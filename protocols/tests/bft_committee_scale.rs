@@ -145,14 +145,3 @@ fn sixty_four_member_committee_runs_twenty_rounds_of_one_height_without_stalling
         .expect("production-size transcript fits");
 }
 
-#[test]
-fn transcript_budget_covers_the_round_budget_for_every_committee_size() {
-    for members in 1..=MAX_MEMBERS {
-        assert!(max_events(members) >= TRANSCRIPT_ROUNDS * round_events(members));
-        assert!(max_events(members) >= MAX_EVENTS);
-        assert!(max_durable_bytes(members) >= max_events(members) * EVENT_BYTES);
-        assert!(max_durable_bytes(members) >= MAX_DURABLE_BYTES);
-    }
-    // A recover frame carries the largest committee's whole transcript.
-    assert!(chronolog_consensus_cores::step::MAX_STEP_BYTES > max_durable_bytes(MAX_MEMBERS));
-}

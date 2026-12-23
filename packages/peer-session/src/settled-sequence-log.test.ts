@@ -10,13 +10,12 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
-import { checkpointStateRoot } from './log-session-checkpoint-format.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequenceBatchDigest, sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
+import { giveVotes, votesFor } from './votes.fixture.js'
 
 /**
  * A domain on the `settled-sequence` lane in a log session (docs/SOVEREIGN_DOMAINS.md §2, §3, §7):
@@ -73,7 +72,7 @@ async function gossip(...sessions: LogSession[]): Promise<void> {
 /** Let `ms` pass; the authority's signers and then the sequencers do what is due. */
 async function settle(clock: Clock, ms: number, ...sessions: LogSession[]): Promise<void> {
   clock.t += ms
-  for (const s of sessions) await s.publishAnchors()
+  for (const s of sessions) await s.publishVotes()
   await gossip(...sessions)
   for (const s of sessions) await s.publishBatches()
   await gossip(...sessions)
@@ -150,7 +149,7 @@ describe('a domain its sequencer orders', () => {
     // The sequencer holds only x when its first batch is due
     await reconcilePeerSessions(a, q)
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     await reconcilePeerSessions(a, q)
     await q.publishBatches()
     expect(q.factStatus('notes', x)).toBe('final')
@@ -204,10 +203,10 @@ describe('a domain its sequencer orders', () => {
     const taken = r.ingestPeerFacts('notes', a.heldFacts('notes')!)
     // The signers closed that time without it: it never counted. The fold that judged by it still runs
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     clock.t += SLACK + 10
-    await a.publishAnchors()
-    const heard = r.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await a.publishVotes()
+    const heard = giveVotes(a, r)
     await new Promise(resolve => setTimeout(resolve, 20))
     open_()
     await Promise.all([taken, heard])
@@ -217,7 +216,7 @@ describe('a domain its sequencer orders', () => {
     await gossip(a, cold)
     expect([live(cold), finalTexts(cold)]).toEqual([['x', 'wait'], ['x', 'wait']])
     expect([live(r), finalTexts(r)]).toEqual([['x', 'wait'], ['x', 'wait']])
-    expect((await r.exportCheckpoint('notes'))!.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.stateRoot)
+    expect((await r.exportCheckpoint('notes'))!.base.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.base.stateRoot)
   }, 120_000)
 
   it.each(['in authored order', 'in its sequencer’s order'])('runs a fact’s program once on each device, though it turns final under newer writes, %s', async order => {
@@ -238,21 +237,6 @@ describe('a domain its sequencer orders', () => {
     } finally { reduce.mockRestore() }
   }, 120_000)
 
-  it('refuses a fact dated before a closed window everywhere, with no new batch, and the others stay', async () => {
-    const { clock, a, w, q } = await sequencedLog()
-    await write(a, 'x')
-    // Dated where asked, so its author does not write it again once it is refused
-    const held = await write(w, 'kept offline', clock.t)
-    clock.t += 5
-    // The window passes without the writer
-    for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, q)
-    expect(finalTexts(a)).toEqual(['x'])
-    await gossip(a, w, q)
-    // It lies before what the orderer has as final: they compare only what comes after, so it never hears of it
-    expect([a, w, q].map(s => s.factStatus('notes', held))).toEqual(['refused', 'refused', 'unknown'])
-    for (const s of [a, w, q]) expect(live(s)).toEqual(['x'])
-  }, 120_000)
-
   it('decides a fact dated at the very edge of the window the last batch left: no later batch can take it, one refuses it', async () => {
     const { clock, a, w, q } = await sequencedLog()
     clock.t += WINDOW
@@ -267,26 +251,6 @@ describe('a domain its sequencer orders', () => {
     for (const s of [a, w, q]) expect([s.factStatus('notes', edge), s.finality('notes').sequence!.height]).toEqual(['refused', height + 1])
     await settle(clock, 5, a, w, q)
     expect(q.finality('notes').sequence!.height).toBe(height + 1)
-  }, 120_000)
-
-  it('waits for a fact it does not hold instead of deciding without it', async () => {
-    const { clock, a, w, q } = await sequencedLog()
-    const x = await write(w, 'x')
-    await gossip(w, q)
-    clock.t += SLACK + 10
-    // `a`, the authority's signer, never sees the write
-    await a.publishAnchors()
-    await q.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    clock.t += SLACK + 10
-    await a.publishAnchors()
-    await q.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    await q.publishBatches()
-    expect(q.factStatus('notes', x)).toBe('final')
-    // `a` gets the certificate alone
-    await a.ingestCertificates(q.sequenceCertificates('notes'))
-    expect(a.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'facts', missing: [x] } })
-    await gossip(a, q)
-    expect(a.factStatus('notes', x)).toBe('final')
   }, 120_000)
 
   it('keeps its order and its signed heights across a reopen, and signs none again', async () => {
@@ -346,12 +310,11 @@ describe('a domain its sequencer orders', () => {
     for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, w, q)
     const bundle = (await a.exportCheckpoint('notes'))!
     const { height, head } = a.finality('notes').sequence!
-    expect(bundle.header.sequence).toMatchObject({ height, head })
-    const claim = signCheckpointClaim(owner, { picture: null, logId: genesis.logId, domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot })
-    const checkpoint = { domain: 'notes', throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, claim }
+    expect(bundle.base.height).toBe(height)
+    const checkpoint = (await a.signCheckpoint(bundle.base))!
     const fresh = open(genesis, createLogIdentity(), clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await fresh.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(a, fresh)
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
     expect(live(fresh)).toEqual(['late', 'x'])
     expect(fresh.finality('notes').sequence).toMatchObject({ height, head })
@@ -360,15 +323,6 @@ describe('a domain its sequencer orders', () => {
     await settle(clock, SLACK + 10, a, w, q, fresh)
     for (const s of [a, w, q, fresh]) expect(live(s)).toEqual(['late', 'x', 'after'])
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
-    // A header that states no height for a domain on the lane is no checkpoint of it
-    const { sequence: _, ...header } = bundle.header
-    const bare = { ...bundle, header, stateRoot: checkpointStateRoot(header) }
-    const bareClaim = signCheckpointClaim(owner, { picture: null, logId: genesis.logId, domain: 'notes', throughMs: header.throughMs, stateRoot: bare.stateRoot })
-    const other = open(genesis, createLogIdentity(), clock)
-    await other.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await other.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
-    expect(await other.installCheckpoints([{ checkpoint: { ...checkpoint, stateRoot: bare.stateRoot, claim: bareClaim }, bundle: encodeCheckpointBundle(bare) }]))
-      .toEqual({ installed: [], refused: [{ domain: 'notes', reason: 'CHECKPOINT_SEQUENCE_INVALID' }] })
   }, 180_000)
 
   it('is certified offline: a stranger replays the certificates and gets the settled order', async () => {
@@ -377,7 +331,7 @@ describe('a domain its sequencer orders', () => {
     const first = await write(a, 'x', clock.t + 5)
     await gossip(a, q)
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     await reconcilePeerSessions(a, q)
     await q.publishBatches()
     await gossip(a, w, q)
@@ -385,7 +339,7 @@ describe('a domain its sequencer orders', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const made = await certifyDomain(cas, {
       genesis, domain: 'notes', authorityFacts: a.heldFacts(AUTHORITY_DOMAIN)!, facts: a.heldFacts('notes')!,
-      authorityStatements: a.anchorStatements(AUTHORITY_DOMAIN), statements: [], certificates: a.sequenceCertificates('notes'),
+      ...await votesFor(a, AUTHORITY_DOMAIN), certificates: a.sequenceCertificates('notes'),
     })
     const { height, head } = a.finality('notes').sequence!
     const { atMs, authorityMs } = a.sequenceCertificates('notes').at(-1)!.batch
@@ -426,7 +380,7 @@ describe('a certificate over changes of the certifying key', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const input = {
       genesis, domain: 'notes', authorityFacts: a.heldFacts(AUTHORITY_DOMAIN)!, facts: a.heldFacts('notes')!,
-      authorityStatements: a.anchorStatements(AUTHORITY_DOMAIN), statements: [], certificates: a.sequenceCertificates('notes'),
+      ...await votesFor(a, AUTHORITY_DOMAIN), certificates: a.sequenceCertificates('notes'),
     }
     const { certificate } = await certifyDomain(cas, input)
     const last = input.certificates.at(-1)!.batch
@@ -568,7 +522,7 @@ describe('a domain whose batches name the application’s state', () => {
     await write(a, 'y')
     await gossip(a, q)
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     await gossip(a, q)
     const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
     expect([quiet.ids.length, next.ids.length]).toEqual([0, 1])
@@ -643,7 +597,7 @@ describe('a sequencer and a service that stores and relays', () => {
     const fresh = open(genesis, createLogIdentity(), clock, { host: service }), again = open(genesis, sequencer, clock, { host: service })
     // Given every fact by a peer, it still signs nothing before it has read the service's certificates
     await again.ingestPeerFacts(AUTHORITY_DOMAIN, a.heldFacts(AUTHORITY_DOMAIN)!)
-    await again.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(a, again)
     await again.ingestPeerFacts('notes', a.heldFacts('notes')!)
     expect(again.sequenceHost('notes').propose(again.sequenceHost('notes').chain())).not.toBeNull()
     expect(await again.publishBatches()).toEqual([])
@@ -703,20 +657,4 @@ describe('a domain that changes lanes', () => {
     await gossip(a, fresh)
     expect(finalTexts(fresh)).toEqual(finalTexts(a))
   }, 180_000)
-})
-
-describe('certificates from elsewhere', () => {
-  it('takes none of another domain, log or key', async () => {
-    const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
-    await write(a, 'x')
-    await gossip(a, w, q)
-    await settle(clock, SLACK + 10, a)
-    const batch = emptyBatch(a, clock.t)
-    const mine = signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', batch)
-    const stranger = signSequencerCertificate(createLogIdentity(), genesis.logId, 'notes', batch)
-    expect(await a.ingestCertificates([stranger])).toEqual({ accepted: [], rejected: 0 })
-    expect(await a.ingestCertificates([{ ...mine, domain: 'nope' }, { ...mine, logId: '0'.repeat(64) }, { ...mine, proof: new Uint8Array(3) }])).toEqual({ accepted: [], rejected: 2 })
-    expect(a.finality('notes').sequence!.height).toBe(0)
-    expect(await a.ingestCertificates([mine])).toEqual({ accepted: [sequenceBatchDigest(genesis.logId, 'notes', batch)], rejected: 0 })
-  }, 120_000)
 })

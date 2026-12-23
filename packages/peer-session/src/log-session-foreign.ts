@@ -4,15 +4,16 @@ import { briefCut, signExportedViewCutQuorum, signQuorumRotationCert, type Quoru
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
 import { bytesToHex, principalOf, type PrincipalId } from '@chronolog/canonical'
-import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, importedFactOf, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
-import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
+import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { authorityGenesisOf, familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
+import { authorityGenesisOf, defaultDomainOf, familyHomeOf, familyListing, familyRootOf } from './log-session-genesis.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import type { ExportedViewBody, LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
+import { isGenesisOf } from './genesis-parts.js'
 
 export interface LogSessionForeignAccess {
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
@@ -39,12 +40,6 @@ export interface LogSessionForeignAccess {
   readonly refusalOf: LogSession['refusalOf']
 }
 
-function defaultDomainOf(session: LogSessionForeignAccess): string {
-  const domain = [...session.domainSpecs.values()].find(d => d.isDefaultDomain)?.domain ?? [...session.domainSpecs.keys()][0]
-  if (domain === undefined) throw new Error('DELEGATION_VIEW_NO_DOMAIN')
-  return domain
-}
-
 /** Steps one import fact carries at most: each holds a signature, and a new signer's key. */
 const IMPORT_STEPS = 8
 
@@ -59,7 +54,7 @@ export async function publishDelegationView(session: LogSessionForeignAccess,
   options: { readonly viewName?: string; readonly domain?: string } = {},
 ): Promise<PublishedExportView> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
-  const domain = options.domain ?? defaultDomainOf(session)
+  const domain = options.domain ?? defaultDomainOf(await session.logGenesis()).domain
   const viewName = options.viewName ?? DEFAULT_DELEGATION_VIEW
   const body = isGrantList(grants)
     ? { domain, viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }
@@ -133,7 +128,7 @@ export async function updateViewSigners(session: LogSessionForeignAccess, viewNa
     const { held, domain: published } = await signersHeld(session, viewName)
     if (next.join() === held.signers.join()) return { changed: false, signers: next }
     if (!next.includes(signer.id)) throw Object.assign(new Error('VIEW_SIGNER_REQUIRED: a device that stays an owner\'s signs the next set'), { code: 'VIEW_SIGNER_REQUIRED' })
-    const domain = published ?? options.domain ?? defaultDomainOf(session)
+    const domain = published ?? options.domain ?? defaultDomainOf(await session.logGenesis()).domain
     const body: ExportedViewBody = published === null
       ? { domain, viewName, entries: [], keyMode: 'order-keyed' }
       : { domain, viewName, changes: { set: [], removed: [] }, keyMode: 'order-keyed' }
@@ -178,7 +173,7 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   let sourceGenesis: DomainLogGenesis | undefined
   if (!relay) {
     sourceGenesis = cut.genesis
-    if (sourceGenesis.logId !== sourceLogId || computeGenesisLogId(sourceGenesis) !== sourceLogId) throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
+    if (!isGenesisOf(sourceGenesis, sourceLogId)) throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
   }
   const signed = briefCut(cut.cut, importSigners(registers ?? { imports: new Map() }, { alias: params.alias, sourceLogId, viewName }, sourceGenesis)!)
   // Far behind the source's signers: first to the cut that brought the last step one fact takes
@@ -194,7 +189,7 @@ export async function importExportedView(session: LogSessionForeignAccess, param
       alias: params.alias,
       sourceLogId,
       viewName,
-      ...(sourceGenesis !== undefined && i === 0 ? { sourceGenesis: sourceGenesis as unknown as SourceGenesis } : {}),
+      ...(sourceGenesis !== undefined && i === 0 ? { sourceGenesis } : {}),
       cut: signed,
       ...(grants !== undefined ? { grants } : {}),
     }])
@@ -202,18 +197,6 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   }
   const grants = delegation === null ? null : session.authority?.latest().registers.imports.get(params.alias)?.grants?.size ?? null
   return { cutTimeMs: cut.cutTimeMs, viewRoot: cut.viewRoot, grants }
-}
-
-/**
- * How a fact of this log is offered to its family (`familyFacts`): a family command written here at
- * its author time; an import as the family command it carries, at the import's author time (its
- * place here); anything else not at all.
- */
-export function familyListing(fact: SignedFact, factId: string): { authorTimeMs: number; factId: string; fact: SignedFact } | null {
-  const t = fact.authorTime ?? 0
-  if (fact.target.kind === 'family') return { authorTimeMs: t, factId, fact }
-  const inner = importedFactOf(fact)
-  return inner === null ? null : { authorTimeMs: t, factId: computeFactId(inner), fact: inner }
 }
 
 /**

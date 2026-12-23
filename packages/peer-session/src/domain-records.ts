@@ -224,10 +224,11 @@ export function genesisRecordsProblem(genesis: {
       topics.add(t)
     }
   }
+  if (marked === null) return 'DOMAIN_RECORD_INVALID: one of a log\'s domains is marked default'
   if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
   const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
   const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
-  const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by === null ? [] : [by], ...roots.keys, ...list])
+  const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by === null ? [] : [by], ...roots.keys, ...list.keys])
   return orderingKeyProblem(policies, key => key === genesis.creatorPublicKeyHex ? 'is the creator’s device'
     : genesis.trustedIssuers.includes(key) ? 'signs guests in'
       : signs.has(principalOf(key)) ? 'has a say in who signs'

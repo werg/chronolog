@@ -7,6 +7,8 @@ import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { genesisLogId } from './genesis-parts.js'
+import { buildLogGenesis, createLogIdentity } from './log-session.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -23,6 +25,13 @@ const program = { module: MODULE, exportName: 'default', imports: { 'app/more': 
 const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signatureHex: some(3309, 9) }
 const step = { number: 2, hash: hash('step') }
 const signed = { key: new Uint8Array(1952).fill(7), signature: new Uint8Array(3309).fill(9) }
+const home = (() => {
+  const body = {
+    ...buildLogGenesis({ creator: createLogIdentity({ signingSeed: new Uint8Array(32).fill(1), wrapSeed: new Uint8Array(64).fill(1) }), creatorAccountId: 'ann', createdAtMs: T0, domains: [{ domain: 'app', topics: ['list'], isDefaultDomain: true }] }).genesis,
+    seed: hash('seed'),
+  }
+  return { ...body, logId: genesisLogId(body) }
+})()
 const cut = { v: 2 as const, logId: log, domain: 'app', viewName: 'list', cutTimeMs: T0, viewRoot: hash('root') }
 const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 
@@ -59,7 +68,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   group_pseudonyms: [{ group: 'team', epoch: 1, pseudonyms: [hash('p')] }],
   import: [
     {
-      alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: { logId: log, creatorPublicKeyHex: whole },
+      alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: home,
       cut: {
         ...cut, auth: {
           kind: 'quorum', authoritySeq: 1, signers: [signed],

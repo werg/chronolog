@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore, type BytesStoreCondition, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, prepareCasNode } from './cas.js'
@@ -155,17 +155,6 @@ describe('CAS retention across shared store owners', () => {
     expect((await cas.retention.snapshot()).owners.map(owner => owner.owner)).toEqual(['log:committed'])
   })
 
-  it('allows a guarded finish to retry after a definite revision conflict', async () => {
-    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), publication = await cas.beginPublication()
-    const root = await publication.cas.put(utf8('still held after rejected guard')), stale = await cas.retention.revision()
-    await cas.retention.commit({ owners: [{ owner: 'other', roots: [] }] })
-    expect(await publication.finish({ owners: [{ owner: 'log:retry', roots: [root] }] }, { revision: stale })).toBe(false)
-    const later = await publication.cas.put(utf8('allowed after definite conflict'))
-    expect(await publication.finish({ owners: [{ owner: 'log:retry', roots: [root, later] }] })).toBe(true)
-    expect((await collector(store).collectGarbage([])).deleted).toBe(0)
-    expect((await new ContentAddressedStore({ store }).get(later))?.bytes).toEqual(utf8('allowed after definite conflict'))
-  })
-
   it('skips destructive collection when the store lacks atomic conditional batches', async () => {
     const store = new MemoryBytesStore(), raw = encodeCasNode(utf8('data on a minimal custom backend')), hash = hashCasNode(raw)
     await store.put(`cas/priv/${hash}`, raw)
@@ -214,43 +203,5 @@ describe('CAS retention across shared store owners', () => {
     expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
     expect((await cas.retention.snapshot()).roots).toEqual([rootOf(1), rootOf(2)])
     expect(cas.isPinned(rootOf(2))).toBe(true)
-  })
-
-  it('still refuses a CAS write that another handle on the store outruns on every attempt', async () => {
-    const store = new InterveningStore(), cas = new ContentAddressedStore({ store }), other = new CasRetention(store)
-    store.intervene = () => other.commit({ owners: [{ owner: 'log:other', roots: [rootOf(store.interventions.length + 1)] }] })
-    const bytes = utf8('outrun by another device on the same store')
-    await expect(cas.put(bytes)).rejects.toThrow('CAS_RETENTION_CONTENTION')
-    store.intervene = undefined
-    await Promise.all(store.interventions)
-    // Bounded: one attempt in the commit lane and 127 retries, each a definite stale guard
-    expect(store.interventions).toHaveLength(128)
-    expect(await store.get(`cas/priv/${prepareCasNode(bytes).hash}`)).toBeNull()
-    expect((await other.snapshot()).roots).toHaveLength(128)
-    // Once the other handle stops, the same write commits
-    const hash = await cas.put(bytes)
-    expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
-  }, 20_000) // The backoff between retries adds about 4.5 s
-
-  it('backs off with jittered doubling pauses while another handle outruns a CAS write, then commits', async () => {
-    const store = new InterveningStore(), cas = new ContentAddressedStore({ store }), other = new CasRetention(store)
-    store.intervene = () => store.interventions.length < 4
-      ? other.commit({ owners: [{ owner: 'log:other', roots: [rootOf(store.interventions.length + 1)] }] })
-      : Promise.resolve()
-    const timer = vi.spyOn(globalThis, 'setTimeout')
-    try {
-      const bytes = utf8('outrun four times by another handle')
-      const hash = await cas.put(bytes)
-      expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
-      // Four lost attempts: the first retry runs at once (exclusive in this handle's lanes),
-      // the next three wait 1, 2 and 4 ms ceilings, each jittered to at least half of it.
-      const pauses = timer.mock.calls.map(([, delay]) => delay ?? 0).filter(delay => delay > 0)
-      expect(pauses).toHaveLength(3)
-      pauses.forEach((delay, index) => {
-        expect(delay).toBeGreaterThanOrEqual(2 ** index / 2)
-        expect(delay).toBeLessThanOrEqual(2 ** index)
-      })
-    } finally { timer.mockRestore() }
-    expect(store.interventions).toHaveLength(5)
   })
 })

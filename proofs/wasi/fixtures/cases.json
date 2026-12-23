@@ -3486,5 +3486,3265 @@
    "users": []
   },
   "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"c56d24bcc832657c0f459db4f9dd048b26280963cc4dd81449ec381ba043a56d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":40000000,\"used\":40000000}}"
+ },
+ {
+  "name": "wrong-calls",
+  "scenario": {
+   "module": "wat/wrong-calls.wasm",
+   "args": [
+    "wrong-calls"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "stdin": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "queriesLog": true,
+   "packages": {
+    "p": {
+     "module": "wat/exit.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/wrong-calls.wasm",
+   "args": [
+    "wrong-calls"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHg=",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {
+    "p": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-aff65d306eac3c11c7f6a7f1456a00d8b14caa364259c6ac7f75946ae709e275",
+     "bin": "wrong-calls",
+     "module": "wat/wrong-calls.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a",
+     "bin": "p",
+     "module": "wat/exit.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-aff65d306eac3c11c7f6a7f1456a00d8b14caa364259c6ac7f75946ae709e275\",\"metered\":\"a16f5deb96ccc56d7031155afd3c505f3a7dcd1e331f34b0366a6b5aa7d2490c\",\"maxMemoryBytes\":16777216,\"preState\":\"288dab0260f4db856733f0a85ae68683b8bf039f5ad89717435de41d013c3072\",\"input\":\"0fa5c172b05cb50d4ff9fa6f7a61c89575985fa88cf004e2818446739518ffc9\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"999107d2ed385bbd85ef403c39fe7961e7fcb9d0c6a7b9c46ce0d49a406141ef\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":339}}"
+ },
+ {
+  "name": "file-sizes",
+  "scenario": {
+   "module": "wat/file-sizes.wasm",
+   "args": [
+    "file-sizes"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/file-sizes.wasm",
+   "args": [
+    "file-sizes"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-e8f3d984247c81dd183e12d3af78864a5f34a09b07f85eb75594cd7b822e8ab9",
+     "bin": "file-sizes",
+     "module": "wat/file-sizes.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-e8f3d984247c81dd183e12d3af78864a5f34a09b07f85eb75594cd7b822e8ab9\",\"metered\":\"98d9295229c199c60faa851cb2ad869757228c8d7faf22b2788ca838cf090a95\",\"maxMemoryBytes\":16777216,\"preState\":\"21dea57dbc0b48e1137fb2d4646c6e12ddbe2a3d868705833f9ba2a339acece9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"63044ca255e77e1b570cb861f2e40ff59154d6c098416be5187c14d31e647f27\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":354}}"
+ },
+ {
+  "name": "large-file",
+  "scenario": {
+   "module": "wat/large-file.wasm",
+   "args": [
+    "large-file"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 100000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/large-file.wasm",
+   "args": [
+    "large-file"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 100000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-35cbf1c588f8c25e18957506eaea0d1ae299b8fb1e34090ac6cf85ee5be2ea09",
+     "bin": "large-file",
+     "module": "wat/large-file.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-35cbf1c588f8c25e18957506eaea0d1ae299b8fb1e34090ac6cf85ee5be2ea09\",\"metered\":\"00c049c5c3d3020041da5212c293ab788fb24e111cbf28e163e70d012577e3db\",\"maxMemoryBytes\":16777216,\"preState\":\"f8caba7427fb4a8b3537adf8688986833fd0c768d326ba728929461235624731\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9bd5a8a391149db90795598c47927ab615031c853528f6bceb0a96a92bdd1620\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":661}}",
+  "refused": "large_file"
+ },
+ {
+  "name": "log-device",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "cat",
+    "/dev/chronolog"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "cat",
+    "/dev/chronolog"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"4a73962185690ab943566caabe66d6b48d58583a0bd63e8a2fd97f2c3d4707a8\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6b2a910c08f28d03f29841d4770021d4bb14bfcb4e5226fcd9819263f3558c92\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":12142}}",
+  "refused": "/dev/chronolog"
+ },
+ {
+  "name": "devices-listed",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "ls",
+    "/dev"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "ls",
+    "/dev"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"7ba2017ad87f78c14f6980f458e8cf706e666c0e0372695d2a3e06a314093672\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"16f61b6443898339eb9767af3fd19275f63bdecbb32bca1c1f953263dfcd6a42\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":72207}}"
+ },
+ {
+  "name": "log-as-files",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "stat",
+    "/src"
+   ],
+   "queriesLog": true
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "stat",
+    "/src"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [
+    {
+     "key": "[\"$topics\",null]",
+     "answerJson": "{\"error\":\"not_found\"}"
+    },
+    {
+     "key": "[\"source\",{\"kind\":\"summary\"}]",
+     "answerJson": "{\"error\":\"not_found\"}"
+    }
+   ],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"87f1de91e3b6d0f986be3ca81df8eaef15880f867a321ad70c33cfc3c323b999\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"f9e64a7316dd53fb3470e4c946a19b299c0e03d5e3616682587b484a9d0c1366\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"ab7e79218acdf1fd3d6b597f40478aa52064e5b8e5da14b27c68b2a49e4c4e08\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":14944}}",
+  "refused": "the log as files (/src)"
+ },
+ {
+  "name": "log-in-the-root",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "ls",
+    "/"
+   ],
+   "queriesLog": true
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "ls",
+    "/"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [
+    {
+     "key": "[\"$topics\",null]",
+     "answerJson": "{\"error\":\"not_found\"}"
+    },
+    {
+     "key": "[\"source\",{\"kind\":\"summary\"}]",
+     "answerJson": "{\"error\":\"not_found\"}"
+    },
+    {
+     "key": "[\"$publications\",{\"kind\":\"branches\"}]",
+     "answerJson": "{\"error\":\"not_found\"}"
+    }
+   ],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"c97939eb706267d6a7aec5e44a09b3379edeca0cff0d5179ca135e9a7bc9101f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"4ca8f255d9b180c491181ac2fbacb2f538dbfa1f3ea1ed8be82cd702dac72668\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"441640d7a439a9e35a564329511cc84ca8023598b687569d28167767eef19dea\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":90123}}",
+  "refused": "the log as files (/)"
+ },
+ {
+  "name": "large-write",
+  "scenario": {
+   "module": "wat/large-write.wasm",
+   "args": [
+    "large-write"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "drive": {
+    "files": {
+     "/a.txt": "a"
+    },
+    "updatedAtMs": 1765580000000
+   }
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:large_output"
+ },
+ {
+  "name": "binary-output",
+  "scenario": {
+   "module": "wat/binary-output.wasm",
+   "args": [
+    "binary-output"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:large_output"
+ },
+ {
+  "name": "call-unknown",
+  "scenario": {
+   "module": "wat/call-unknown.wasm",
+   "args": [
+    "call-unknown"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/call-unknown.wasm",
+   "args": [
+    "call-unknown"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-829d97e2c659f837689dd68fc4012192933d91f503650674eaf964e7aeddc2e7",
+     "bin": "call-unknown",
+     "module": "wat/call-unknown.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-829d97e2c659f837689dd68fc4012192933d91f503650674eaf964e7aeddc2e7\",\"metered\":null,\"maxMemoryBytes\":16777216,\"preState\":\"4d3b96753dd416c49b5ebac27a62c3ff8fb97710359981ea021ba266e3809ca7\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "call-type",
+  "scenario": {
+   "module": "wat/call-type.wasm",
+   "args": [
+    "call-type"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/call-type.wasm",
+   "args": [
+    "call-type"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-d4a8c7b263de1edabfba7c833c6c63f18e1c3ef9230e84e908984aa20482d91d",
+     "bin": "call-type",
+     "module": "wat/call-type.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-d4a8c7b263de1edabfba7c833c6c63f18e1c3ef9230e84e908984aa20482d91d\",\"metered\":null,\"maxMemoryBytes\":16777216,\"preState\":\"ecdd129e4eaaba511415c0bde6a9e11f7ccd6a819b36d7f5dab31c065d08170f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "call-pages",
+  "scenario": {
+   "module": "wat/call-pages.wasm",
+   "args": [
+    "call-pages"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/call-pages.wasm",
+   "args": [
+    "call-pages"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-4d9469496ae22488752f49437799d304ddc415f03c57c7f75aa245edfa02c805",
+     "bin": "call-pages",
+     "module": "wat/call-pages.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-4d9469496ae22488752f49437799d304ddc415f03c57c7f75aa245edfa02c805\",\"metered\":null,\"maxMemoryBytes\":16777216,\"preState\":\"e5b6975f4b6603b6fffc466ab84b47c74b94c2f3c698f3d5b0bdb684c898769e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "call-dynamic",
+  "scenario": {
+   "module": "wat/call-dynamic.wasm",
+   "args": [
+    "call-dynamic"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:dynamic_linking"
+ },
+ {
+  "name": "call-offered",
+  "scenario": {
+   "module": "wat/call-offered.wasm",
+   "args": [
+    "call-offered"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/call-offered.wasm",
+   "args": [
+    "call-offered"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-71232ea63858437111de082b01408aea5c4241ffb0a028e6a229320519e9022e",
+     "bin": "call-offered",
+     "module": "wat/call-offered.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-71232ea63858437111de082b01408aea5c4241ffb0a028e6a229320519e9022e\",\"metered\":\"4287fec2e1fdfe05e5d6c8a9099524c55289ca21703da6416c7e39b43f902cb0\",\"maxMemoryBytes\":16777216,\"preState\":\"a2528d322765f5502c2d3b8f052ce52f48e19df7d3dfe6cb203dd72dcb5beb35\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"607f3e3abdb0df2ccabcf1a0d6a0f52bd6c0562f998ed73b981abfb946220a16\",\"outcome\":\"exit\",\"exitCode\":5,\"fuel\":{\"limit\":20000000,\"used\":5}}"
+ },
+ {
+  "name": "call-fork",
+  "scenario": {
+   "module": "wat/call-fork.wasm",
+   "args": [
+    "call-fork"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:wasi_ext.fork"
+ },
+ {
+  "name": "start-type",
+  "scenario": {
+   "module": "wat/start-type.wasm",
+   "args": [
+    "start-type"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/start-type.wasm",
+   "args": [
+    "start-type"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-1598c29eda582c01f950afacbf78a94a4f4bfa4b38d8100ccf9ae240e67de46e",
+     "bin": "start-type",
+     "module": "wat/start-type.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-1598c29eda582c01f950afacbf78a94a4f4bfa4b38d8100ccf9ae240e67de46e\",\"metered\":null,\"maxMemoryBytes\":16777216,\"preState\":\"d1e9d0ccef52c9f1a3212643805d55b5183ddc77087a6e1a115ac5e6e7041e3c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "start-floats",
+  "scenario": {
+   "module": "wat/start-floats.wasm",
+   "args": [
+    "start-floats"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:start_float"
+ },
+ {
+  "name": "start-numbers",
+  "scenario": {
+   "module": "wat/start-numbers.wasm",
+   "args": [
+    "start-numbers"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/start-numbers.wasm",
+   "args": [
+    "start-numbers"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-910c8da9457953848e0d58c1b0a7d62177ac957abdeb471508cfacb4af8c7e98",
+     "bin": "start-numbers",
+     "module": "wat/start-numbers.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-910c8da9457953848e0d58c1b0a7d62177ac957abdeb471508cfacb4af8c7e98\",\"metered\":\"b0808487a2938dc740b6133045bf0ea91ab70f46032cd94142a8bba7f8b79b47\",\"maxMemoryBytes\":16777216,\"preState\":\"4052d605e6a59fe70b5d95974d8b13a7049879b51839254cb7fa40464e519f86\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"c22e243f48ed99df8c237616a6b5941524f09809acf7cd73ce0a6419d5e4fcd8\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":10}}"
+ },
+ {
+  "name": "start-import",
+  "scenario": {
+   "module": "wat/start-import.wasm",
+   "args": [
+    "start-import"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/start-import.wasm",
+   "args": [
+    "start-import"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-5291f7b9bba521ecfbbd80eadf685ecda3cfcb737c79cad92f2272a5d080d3e0",
+     "bin": "start-import",
+     "module": "wat/start-import.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-5291f7b9bba521ecfbbd80eadf685ecda3cfcb737c79cad92f2272a5d080d3e0\",\"metered\":\"1ba56736b74e35c7054280e0a17a48242ce0f6b6bf00c3a3eb5ec823a13140dc\",\"maxMemoryBytes\":16777216,\"preState\":\"e514a4dc95a5b5b57e4082d3911be26ce96645edae9ad9dc9509eb02a0fa4af1\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0d804c9e7493edb7b46ea692af88578659ae300b3ef49c310bfddf00617c0a21\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "start-global",
+  "scenario": {
+   "module": "wat/start-global.wasm",
+   "args": [
+    "start-global"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/start-global.wasm",
+   "args": [
+    "start-global"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-7c34eb67c3d0909917e579758d28d61ec2b5d40174ff826dd1d72dfb387491ce",
+     "bin": "start-global",
+     "module": "wat/start-global.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-7c34eb67c3d0909917e579758d28d61ec2b5d40174ff826dd1d72dfb387491ce\",\"metered\":\"70617ee1c77f2bd8d536d9078ba186bca7f8253a5cf9048296946f818e2f4af9\",\"maxMemoryBytes\":16777216,\"preState\":\"1642a6c1aa4e9fa9f4a1ff5555873e1fb261da6e0eb804a3f93e74dd45b51846\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "memory-global",
+  "scenario": {
+   "module": "wat/memory-global.wasm",
+   "args": [
+    "memory-global"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/memory-global.wasm",
+   "args": [
+    "memory-global"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-2f3247c041e787b2ef4e4aa47e99faad98e6fffa219265676753b19eef714dbf",
+     "bin": "memory-global",
+     "module": "wat/memory-global.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2f3247c041e787b2ef4e4aa47e99faad98e6fffa219265676753b19eef714dbf\",\"metered\":\"b78db461a6dbc88e58f0dc85626f5691b49243acefc175048d94cb80e2e2f1be\",\"maxMemoryBytes\":16777216,\"preState\":\"ac161e6f4f8d9cd5852faad8aae5ebaebaaf84f9ee067d04350aa4ee92a3a47b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"d56e533e8260cf8843d06690fe851c0df3dbafce1abefccfdca18059eedd5ade\",\"outcome\":\"exit\",\"exitCode\":6,\"fuel\":{\"limit\":20000000,\"used\":3}}"
+ },
+ {
+  "name": "memory-missing",
+  "scenario": {
+   "module": "wat/memory-missing.wasm",
+   "args": [
+    "memory-missing"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/memory-missing.wasm",
+   "args": [
+    "memory-missing"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-2eb571bfe89e1a12290475f6ef68594b053d908d32c8bdcf874f3416506b9170",
+     "bin": "memory-missing",
+     "module": "wat/memory-missing.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-2eb571bfe89e1a12290475f6ef68594b053d908d32c8bdcf874f3416506b9170\",\"metered\":\"deab0d120748b3c5f4ae743d0d3caf84d43911983c82e78df40e5d3c47c31140\",\"maxMemoryBytes\":16777216,\"preState\":\"a242cdfd5f7b2fa08792c28d03ef0b15fab885a47ebae6fd89b9435fc8dd93d4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"9ef23d9654a455cc7fa4b036e3b6665218ca27acd958389d5cec8f8dc130372e\",\"outcome\":\"module_rejected\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}",
+  "refused": "WASI_PROCESS_NOT_PROVABLE:a call of a program without memory"
+ },
+ {
+  "name": "memory-empty",
+  "scenario": {
+   "module": "wat/memory-empty.wasm",
+   "args": [
+    "memory-empty"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/memory-empty.wasm",
+   "args": [
+    "memory-empty"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-45baf0b51ef19ff167047fed16b983ec3e3839441cb378726b13954182e1a5f3",
+     "bin": "memory-empty",
+     "module": "wat/memory-empty.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-45baf0b51ef19ff167047fed16b983ec3e3839441cb378726b13954182e1a5f3\",\"metered\":\"767dae06ca513182804f339d03375b720c4f2e9f165ebfb6002442c9aba2ec55\",\"maxMemoryBytes\":16777216,\"preState\":\"4817dd777f475c0a4f03d3ce9d80d1b7ea7ab2e8d9d5cc555b9f47c4428cb7aa\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"47c7453b58ae4995c6fb1fb1619e1521bbc6dcae38f0f2eccf48262838f2fa5f\",\"outcome\":\"exit\",\"exitCode\":53,\"fuel\":{\"limit\":20000000,\"used\":29}}",
+  "refused": "WASI_PROCESS_NOT_PROVABLE:a call of a program without memory"
+ },
+ {
+  "name": "numbers",
+  "scenario": {
+   "module": "wat/numbers.wasm",
+   "args": [
+    "numbers"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 100000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/numbers.wasm",
+   "args": [
+    "numbers"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 100000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-f8790478cc8d1c60d2c3fea4a4572d4cae31f537b2091e19f18df34842c60253",
+     "bin": "numbers",
+     "module": "wat/numbers.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-f8790478cc8d1c60d2c3fea4a4572d4cae31f537b2091e19f18df34842c60253\",\"metered\":\"e6034403f9beab5e5367c9d4daa30fccf75ba4f763c42c754fdaf6ef83df184e\",\"maxMemoryBytes\":16777216,\"preState\":\"720c77d87e6524c1d78f2da3b1b0a5662a5dad33efb3149af4d5bd477d41b4c4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fd366f24373d4ab41e675ab3eaa7b6813a33514704cd3acf735464b741f104e5\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":100000000,\"used\":3038865}}"
+ },
+ {
+  "name": "trap-div-overflow",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"1b1113ca912b8fdc95988fdc80d2b5a55c3ddeda3a81da7b1e6844b040c58098\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":18}}"
+ },
+ {
+  "name": "trap-rem-zero",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"db25638ef78394d47364cb9a5beda5e294fc95ebebb1eeacc45661c7b19d432e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":31}}"
+ },
+ {
+  "name": "trap-div64-zero",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"3224c513600e30fe6a897cabe43ec7021645a97ed47a4fc1047d03b3461df802\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":44}}"
+ },
+ {
+  "name": "trap-div64-overflow",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"0ee9308bae4d48e3c86a42e9f508c26589e201dc8326889efaee856ac39cfcba\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":57}}"
+ },
+ {
+  "name": "trap-trunc-nan",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"76e95a39e662820cd3870740ccc577f52ef83a2bf34df3c281b4bfd09afae26e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":69}}"
+ },
+ {
+  "name": "trap-trunc-large",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"6563c25d58712815e151f51494a2272194ef252a0c06b8f4bdc836700c0953d2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":81}}"
+ },
+ {
+  "name": "trap-trunc-negative",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"0d778d778371d2fe991fb177c97ad8687950cf9114df7d5918d826e49eca76d2\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":93}}"
+ },
+ {
+  "name": "trap-load-end",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"933575f4a8fe16863d4ee14faef70048fc4428fc2efc6abe6b8661e965f4e972\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":105}}"
+ },
+ {
+  "name": "trap-load-offset",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"9c33d37e89f71aa9412077b73b263e94f03dd615d1b52920b0312872eb124e68\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":117}}"
+ },
+ {
+  "name": "trap-store-end",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"ef748b29fea92c57a2e8c2fc21ffae1686aec0b2ae1fa970b548e3b17727fae4\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":129}}"
+ },
+ {
+  "name": "trap-call-null",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"8a2772a60fcca3021d639594dd42e9a46ebbfbd39e278ff38fd900bd7f486e82\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":140}}"
+ },
+ {
+  "name": "trap-call-outside",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"582d5fd2414accce2284a7f32d05fa2de362e6667532380d20ec8584cf4ffeb0\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":151}}"
+ },
+ {
+  "name": "trap-call-type",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"3babb77f7bdb4d1c8c5d58a6c1122e55043779279566e94e7f6c4cafa643edf9\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":162}}"
+ },
+ {
+  "name": "trap-unreachable",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"3adb52653de14323293b5a58e960aee2d1c09d45714a1ca22ea665bfb08316ff\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":172}}"
+ },
+ {
+  "name": "trap-fill-end",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"4a90a1b57ab51bb95680e2c02c7db2e92437db2ac0fdc48f12dd79d548217e2e\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":185}}"
+ },
+ {
+  "name": "trap-copy-end",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"3eff038c20406cef5c45b06e74314e609bc1c2b78d02fbca3de11ee8ab377663\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":198}}"
+ },
+ {
+  "name": "trap-init-dropped",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"871b2b0aa48242e74e0583ae199978c94ae351a89b9f928ac45faae58edddd93\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":212}}"
+ },
+ {
+  "name": "trap-table-get",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"fa90e3e6cd810241ee5d4404dd2aeb0fc6766d6aea34b1bede0f738962c33518\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":224}}"
+ },
+ {
+  "name": "trap-none",
+  "scenario": {
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/traps.wasm",
+   "args": [
+    "traps",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d",
+     "bin": "traps",
+     "module": "wat/traps.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-3e66a9bdc8e84c7d643b4106f1e049831a33f0e6a6b5248c77e88acf2cfc187d\",\"metered\":\"2572a2f09d86f384953abdfc543876aa309d13959d8832e3344f144e7af377d2\",\"maxMemoryBytes\":16777216,\"preState\":\"4dc7d23d5d046dcfeb465b71d0f2002d8c83a0f51f6e0ddb1ee8f0848ca75636\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"090f04f9bf81b598c6c785f467c707cc43d4be517fe6e6d120c7e9850df6b1fd\",\"outcome\":\"exit\",\"exitCode\":1,\"fuel\":{\"limit\":20000000,\"used\":227}}"
+ },
+ {
+  "name": "segment-outside",
+  "scenario": {
+   "module": "wat/segment-outside.wasm",
+   "args": [
+    "segment-outside"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/segment-outside.wasm",
+   "args": [
+    "segment-outside"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-ad84be41b710dee6628058d7b8cdce9727b426f39d73e5842bf2a19e63fa10a4",
+     "bin": "segment-outside",
+     "module": "wat/segment-outside.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-ad84be41b710dee6628058d7b8cdce9727b426f39d73e5842bf2a19e63fa10a4\",\"metered\":null,\"maxMemoryBytes\":16777216,\"preState\":\"2bb28ed4022c771c527534a10b0e44a0f2c8400d2c8ebf4d0bf70b49840e875f\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":0}}"
+ },
+ {
+  "name": "segment-outside-child",
+  "scenario": {
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "spawn",
+    "",
+    "x"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "packages": {
+    "tool": {
+     "module": "wat/segment-outside.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "spawn",
+    "",
+    "x"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "tool": "cas:sha256-f9f2f34318e95d685aea2f662455c9121cc8f47ec3db78ecb64a2d4f4d8d516d"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-f9f2f34318e95d685aea2f662455c9121cc8f47ec3db78ecb64a2d4f4d8d516d",
+     "bin": "tool",
+     "module": "wat/segment-outside.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4\",\"metered\":\"7f60ba88eb593729a056132c7f12df55bc62adaad1b95099d0a834fc68cdc183\",\"maxMemoryBytes\":16777216,\"preState\":\"ff355ad3ea0c370f84b5f7b9119f238bfc08223f38013761f0f11b7e62f6026b\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"6f5ad42d0a1024599b2c558d838996a650e1d0534448c3a64f69b1337fc8afac\",\"outcome\":\"trapped\",\"exitCode\":null,\"fuel\":{\"limit\":20000000,\"used\":12857}}"
+ },
+ {
+  "name": "file-changes",
+  "scenario": {
+   "module": "wat/file-changes.wasm",
+   "args": [
+    "file-changes"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "drive": {
+    "files": {
+     "/f": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "updatedAtMs": 1765580000000
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/file-changes.wasm",
+   "args": [
+    "file-changes"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-6cc802af124822293d96a23230cceec37e469c5ce2dde88c0a41d6fcecaee454",
+     "bin": "file-changes",
+     "module": "wat/file-changes.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": true,
+    "entries": {
+     "/": {
+      "kind": "dir",
+      "ino": 1,
+      "version": 1,
+      "mode": 493,
+      "updatedAtMs": 1765580000000
+     },
+     "/f": {
+      "kind": "file",
+      "ino": 2,
+      "version": 1,
+      "mode": 420,
+      "size": 40000,
+      "pageSize": 4096,
+      "updatedAtMs": 1765580000001,
+      "pageRoot": "cas:sha256-e9416ea969d0b3e944ae6d4f8c5d1931a073ab9194f4804fffe5ced4f0875b7e"
+     }
+    },
+    "dirs": {},
+    "nodes": [
+     {
+      "bytesBase64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQ==",
+      "links": []
+     },
+     {
+      "bytesBase64": "DXI7LjTvxBdImVmpn7G3Aa0vWu9B7dafrAn2GO5yRtMNcjsuNO/EF0iZWamfsbcBrS9a70Ht1p+sCfYY7nJG0w1yOy4078QXSJlZqZ+xtwGtL1rvQe3Wn6wJ9hjuckbTDXI7LjTvxBdImVmpn7G3Aa0vWu9B7dafrAn2GO5yRtMNcjsuNO/EF0iZWamfsbcBrS9a70Ht1p+sCfYY7nJG0w1yOy4078QXSJlZqZ+xtwGtL1rvQe3Wn6wJ9hjuckbTDXI7LjTvxBdImVmpn7G3Aa0vWu9B7dafrAn2GO5yRtMNcjsuNO/EF0iZWamfsbcBrS9a70Ht1p+sCfYY7nJG0w1yOy4078QXSJlZqZ+xtwGtL1rvQe3Wn6wJ9hjuckbTdeiDvALYIWBoHEFijJkTUUlERHLjnoEFuzywngS+Y10AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "links": [
+       "0d723b2e34efc417489959a99fb1b701ad2f5aef41edd69fac09f618ee7246d3",
+       "75e883bc02d82160681c41628c99135149444472e39e8105bb3cb09e04be635d"
+      ]
+     },
+     {
+      "bytesBase64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+      "links": []
+     },
+     {
+      "bytesBase64": "eyJ2IjoxLCJwYWdlU2l6ZSI6NDA5NiwiYnl0ZUxlbmd0aCI6NDAwMDAsImRlcHRoIjoxLCJ0cmVlUm9vdCI6IjcxODFhZjUzYjI5Njk3MjFmZTU4YTVmOTU3OWE5NWRjMzMwNjhmZWU0ZjE0Mjc4MTZkYTUwMzMzMTU0YTI3MzIifQ==",
+      "links": [
+       "7181af53b2969721fe58a5f9579a95dc33068fee4f1427816da50333154a2732"
+      ]
+     }
+    ]
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-6cc802af124822293d96a23230cceec37e469c5ce2dde88c0a41d6fcecaee454\",\"metered\":\"b0d19fcd9d83f2c318febbff18561e3fd94e4752cf39b4c1fb4021214aad7349\",\"maxMemoryBytes\":16777216,\"preState\":\"69f395103967e17e426e24c1bbafaf011d76841c9c2d03f10783e69ebcfe969d\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"64178b99387c72da87e4ef1986283772ddd3fcf4f08f63d533c41d0750731e94\",\"postState\":\"460167e16bd278f845dfb22fe3e9153095b29ab71d594b551e232c2ccfa58e13\",\"outputs\":\"5c8a288bd9f119780a17a9dd40f663661e935631631e680be85d7a845b205d1e\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":92}}"
+ },
+ {
+  "name": "many-pieces",
+  "scenario": {
+   "module": "wat/many-pieces.wasm",
+   "args": [
+    "many-pieces"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "stdin": "the pieces read from standard input"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/many-pieces.wasm",
+   "args": [
+    "many-pieces"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "dGhlIHBpZWNlcyByZWFkIGZyb20gc3RhbmRhcmQgaW5wdXQ=",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-a564eaa0c2faabb4b798e3f2490ab2afc495b0054ad1d93cbb29f2317782f9e4",
+     "bin": "many-pieces",
+     "module": "wat/many-pieces.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-a564eaa0c2faabb4b798e3f2490ab2afc495b0054ad1d93cbb29f2317782f9e4\",\"metered\":\"bfde96103477b27a1a1799f257893646c89fa0c2f4eceea0982f86987ca5f62f\",\"maxMemoryBytes\":16777216,\"preState\":\"ba1c809fb3efe3db2f1d90a31adb350206b5f7c857b342a407a8b69012aef6b5\",\"input\":\"5bbdf543d91daf4ca61e82f69abddb60c5fa52d4388ae344610f5eb6919d9cd7\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7b939d4c80b3f9af12df5a5f487d3ce70838590327bf806000ab1d3ca89164a1\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":20000000,\"used\":7506}}"
+ },
+ {
+  "name": "fuel-limits",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/fuel-limits.wasm",
+   "args": [
+    "fuel-limits"
+   ],
+   "packages": {
+    "p": {
+     "module": "wat/loop.wasm"
+    },
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/fuel-limits.wasm",
+   "args": [
+    "fuel-limits"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "p": "cas:sha256-3adc1e2c4a457fc35b5d16388ad55a89c2b528fdec9f9c104f71282f2c760439",
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9",
+     "bin": "fuel-limits",
+     "module": "wat/fuel-limits.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-3adc1e2c4a457fc35b5d16388ad55a89c2b528fdec9f9c104f71282f2c760439",
+     "bin": "p",
+     "module": "wat/loop.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a",
+     "bin": "q",
+     "module": "wat/exit.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"metered\":\"13191c931de31a90688ff15963e85fd351da6c2b8d79fccad84889adf8bcfcef\",\"maxMemoryBytes\":16777216,\"preState\":\"3cf274f2ea90945e98ffdb18e268ed2e9270b7d51a9be3c7c877fd7623cda374\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"fe8b9e45e13b6cdce25af0e4d41f151008772c96f230a08d0fa54325aa12e2da\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":250912}}"
+ },
+ {
+  "name": "fuel-limits-below-package",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/fuel-limits.wasm",
+   "args": [
+    "fuel-limits"
+   ],
+   "packages": {
+    "p": {
+     "module": "wat/loop.wasm",
+     "limits": {
+      "maxFuel": 70000
+     }
+    },
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/fuel-limits.wasm",
+   "args": [
+    "fuel-limits"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "p": "cas:sha256-3de63c4b5a395364f771e958ae72ad6214b1bca311245e086494e65b72a16fee",
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9",
+     "bin": "fuel-limits",
+     "module": "wat/fuel-limits.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-3de63c4b5a395364f771e958ae72ad6214b1bca311245e086494e65b72a16fee",
+     "bin": "p",
+     "module": "wat/loop.wasm",
+     "env": {},
+     "limits": {
+      "maxFuel": 70000
+     }
+    },
+    {
+     "package": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a",
+     "bin": "q",
+     "module": "wat/exit.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"metered\":\"13191c931de31a90688ff15963e85fd351da6c2b8d79fccad84889adf8bcfcef\",\"maxMemoryBytes\":16777216,\"preState\":\"fea55013e9440d1746e96e4cd7fc4fe19f84c3e1ccb6b8817f514c23d7313d3c\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"3a51c7f5f3b030f779d6e4d4d58f64d3ebe15d1984b2d7dbf5484f7434ddf19b\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":190911}}"
+ },
+ {
+  "name": "fuel-limits-above-parent",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 130000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/fuel-limits.wasm",
+   "args": [
+    "fuel-limits"
+   ],
+   "packages": {
+    "p": {
+     "module": "wat/loop.wasm"
+    },
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/fuel-limits.wasm",
+   "args": [
+    "fuel-limits"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 130000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "p": "cas:sha256-3adc1e2c4a457fc35b5d16388ad55a89c2b528fdec9f9c104f71282f2c760439",
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9",
+     "bin": "fuel-limits",
+     "module": "wat/fuel-limits.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-3adc1e2c4a457fc35b5d16388ad55a89c2b528fdec9f9c104f71282f2c760439",
+     "bin": "p",
+     "module": "wat/loop.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-73ce27e0d4a0ede72927efdfc69df48400431f42ec3ef6de788d0561cf0f1ba9\",\"metered\":\"13191c931de31a90688ff15963e85fd351da6c2b8d79fccad84889adf8bcfcef\",\"maxMemoryBytes\":16777216,\"preState\":\"c3716ba4b396a5b9b9e340f10521b92ee420a135e5af6805b1adac6604bb5a55\",\"input\":\"ce155f05ccdf66634afdb89dee09164a22aa6f4ba2b5b8487c7944b839d91d3f\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"0f4356ae1f04a16f606a83020a6d6589fa26ea4feab7332169aed736b4d93458\",\"outcome\":\"fuel_exhausted\",\"exitCode\":null,\"fuel\":{\"limit\":130000,\"used\":130000}}"
+ },
+ {
+  "name": "spawn-request-fuel",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "packages": {
+    "p": {
+     "module": "wat/loop.wasm",
+     "limits": {
+      "maxFuel": 200000
+     }
+    },
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   },
+   "stdin": "{\"package\":\"p\",\"maxFuel\":100000}\n{\"package\":\"p\",\"maxFuel\":100001}\n{\"package\":\"p\",\"maxFuel\":300000}\n{\"package\":\"p\",\"maxFuel\":1,\"maxFuel\":90000}\n{\"package\":\"q\",\"maxFuel\":9007199254740991}\n{\"package\":\"q\",\"maxFuel\":1}\n"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "eyJwYWNrYWdlIjoicCIsIm1heEZ1ZWwiOjEwMDAwMH0KeyJwYWNrYWdlIjoicCIsIm1heEZ1ZWwiOjEwMDAwMX0KeyJwYWNrYWdlIjoicCIsIm1heEZ1ZWwiOjMwMDAwMH0KeyJwYWNrYWdlIjoicCIsIm1heEZ1ZWwiOjEsIm1heEZ1ZWwiOjkwMDAwfQp7InBhY2thZ2UiOiJxIiwibWF4RnVlbCI6OTAwNzE5OTI1NDc0MDk5MX0KeyJwYWNrYWdlIjoicSIsIm1heEZ1ZWwiOjF9Cg==",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "p": "cas:sha256-ebb4a5508315a6d5a0ec69ab7b46b76ec77e3b4b9c162a63c99f5cfa74f37f20",
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592",
+     "bin": "spawn-request",
+     "module": "wat/spawn-request.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-ebb4a5508315a6d5a0ec69ab7b46b76ec77e3b4b9c162a63c99f5cfa74f37f20",
+     "bin": "p",
+     "module": "wat/loop.wasm",
+     "env": {},
+     "limits": {
+      "maxFuel": 200000
+     }
+    },
+    {
+     "package": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a",
+     "bin": "q",
+     "module": "wat/exit.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"metered\":\"76d32d8428d229ebb0fac11a3a7ebcac2aa88be8bf9807f8c944bcc9601ac581\",\"maxMemoryBytes\":16777216,\"preState\":\"bbd5c40f74d4fa86ce5e7a1c74aede0fd61a379676eb43bb76d0e5c92b4dc638\",\"input\":\"fc95244f00f56b45e8c7a7b5accd7511adadda32c0a31636b94252e9e56a9dc6\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"7bdb15b65b2267e5f8f4ab577a976e38bcdcef622e4bf61926b034c2c542828f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":497773}}"
+ },
+ {
+  "name": "spawn-request-fuel-malformed",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "packages": {
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   },
+   "stdin": "{\"package\":\"q\",\"maxFuel\":0}\n{\"package\":\"q\",\"maxFuel\":-0}\n{\"package\":\"q\",\"maxFuel\":-5}\n{\"package\":\"q\",\"maxFuel\":null}\n{\"package\":\"q\",\"maxFuel\":true}\n{\"package\":\"q\",\"maxFuel\":\"9\"}\n{\"package\":\"q\",\"maxFuel\":[9]}\n{\"package\":\"q\",\"maxFuel\":{}}\n{\"package\":\"none\",\"maxFuel\":0}\n{\"package\":\"none\",\"maxFuel\":9}\n{\"package\":\"q\"}\n"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "eyJwYWNrYWdlIjoicSIsIm1heEZ1ZWwiOjB9CnsicGFja2FnZSI6InEiLCJtYXhGdWVsIjotMH0KeyJwYWNrYWdlIjoicSIsIm1heEZ1ZWwiOi01fQp7InBhY2thZ2UiOiJxIiwibWF4RnVlbCI6bnVsbH0KeyJwYWNrYWdlIjoicSIsIm1heEZ1ZWwiOnRydWV9CnsicGFja2FnZSI6InEiLCJtYXhGdWVsIjoiOSJ9CnsicGFja2FnZSI6InEiLCJtYXhGdWVsIjpbOV19CnsicGFja2FnZSI6InEiLCJtYXhGdWVsIjp7fX0KeyJwYWNrYWdlIjoibm9uZSIsIm1heEZ1ZWwiOjB9CnsicGFja2FnZSI6Im5vbmUiLCJtYXhGdWVsIjo5fQp7InBhY2thZ2UiOiJxIn0K",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592",
+     "bin": "spawn-request",
+     "module": "wat/spawn-request.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a",
+     "bin": "q",
+     "module": "wat/exit.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"metered\":\"76d32d8428d229ebb0fac11a3a7ebcac2aa88be8bf9807f8c944bcc9601ac581\",\"maxMemoryBytes\":16777216,\"preState\":\"675c9bc129d65ce9198b24d78eebb20f8492ae216ac678c62b31c4629497782e\",\"input\":\"c21439449122f8098803b0afe508e467b13b788a2992d28bb2c4a3b31290f227\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"1ee4d1ca5ba69cd7038f851b8ce4e84f7af125b7adce1ab38115c980659abadd\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":11466}}"
+ },
+ {
+  "name": "spawn-request-fuel-fraction",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "packages": {
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   },
+   "stdin": "{\"package\":\"q\",\"maxFuel\":1.5}\n"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "eyJwYWNrYWdlIjoicSIsIm1heEZ1ZWwiOjEuNX0K",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592",
+     "bin": "spawn-request",
+     "module": "wat/spawn-request.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"metered\":\"76d32d8428d229ebb0fac11a3a7ebcac2aa88be8bf9807f8c944bcc9601ac581\",\"maxMemoryBytes\":16777216,\"preState\":\"7db945cf9e632d34e3fb3ed11d894c3b8fcc3ff8fbedb359c3f60ce268b76f3b\",\"input\":\"d85d7d3a9d1ce47cb7bfcf05132ed4cd196b994b25b3af4b97bf48586ef13acd\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"902a6bbf2e80195455af4b5f20cd72504f9f5e23727eb83e53447707627aed6a\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":1137}}",
+  "refused": "a JSON value outside the posix/v1 profile"
+ },
+ {
+  "name": "spawn-request-fuel-unsafe",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "packages": {
+    "q": {
+     "module": "wat/exit.wasm"
+    }
+   },
+   "stdin": "{\"package\":\"q\",\"maxFuel\":9007199254740992}\n"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/spawn-request.wasm",
+   "args": [
+    "spawn-request"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "eyJwYWNrYWdlIjoicSIsIm1heEZ1ZWwiOjkwMDcxOTkyNTQ3NDA5OTJ9Cg==",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "q": "cas:sha256-939a6d1318b46e45c8f7d548824540957fb71c720fa637834569c4c159528a0a"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592",
+     "bin": "spawn-request",
+     "module": "wat/spawn-request.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-32579cfe6840270a0865992879ad54098cda456c35e0bac4d99a2989c8c91592\",\"metered\":\"76d32d8428d229ebb0fac11a3a7ebcac2aa88be8bf9807f8c944bcc9601ac581\",\"maxMemoryBytes\":16777216,\"preState\":\"7db945cf9e632d34e3fb3ed11d894c3b8fcc3ff8fbedb359c3f60ce268b76f3b\",\"input\":\"fedd8492ee10116413004e489213565ff4d32ea3d4369aa147b9d98033c4cd0e\",\"reads\":\"c92d6b7548090281522d13286c447206855e94ed59a7c317c471ceee63872de4\",\"postState\":\"b85e9ad865b91eea5a85acecaf495acf9bf2e2cf6483a92402e2d6323d5d49ee\",\"outputs\":\"93b4f15e6772057c9851f4b3e08d64a1b554651d97de50240b69c90d3b714a6f\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":1592}}",
+  "refused": "a JSON value outside the posix/v1 profile"
+ },
+ {
+  "name": "files-64",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "wat/many-files.wasm",
+   "args": [
+    "many-files"
+   ],
+   "stdin": "................................................................",
+   "drive": {
+    "files": {
+     "/a.txt": "a"
+    },
+    "updatedAtMs": 1765580000000
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v2",
+   "module": "wat/many-files.wasm",
+   "args": [
+    "many-files"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "Li4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLi4uLg==",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-adba5521b7c4cf1e4bdd7a2a4d3691f14f093158ec4525a82a3672ef996c864b",
+     "bin": "many-files",
+     "module": "wat/many-files.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": true,
+    "entries": {
+     "/": {
+      "kind": "dir",
+      "ino": 1,
+      "version": 1,
+      "mode": 493,
+      "updatedAtMs": 1765580000000
+     },
+     "/00": null,
+     "/01": null,
+     "/02": null,
+     "/03": null,
+     "/04": null,
+     "/05": null,
+     "/06": null,
+     "/07": null,
+     "/08": null,
+     "/09": null,
+     "/10": null,
+     "/11": null,
+     "/12": null,
+     "/13": null,
+     "/14": null,
+     "/15": null,
+     "/16": null,
+     "/17": null,
+     "/18": null,
+     "/19": null,
+     "/20": null,
+     "/21": null,
+     "/22": null,
+     "/23": null,
+     "/24": null,
+     "/25": null,
+     "/26": null,
+     "/27": null,
+     "/28": null,
+     "/29": null,
+     "/30": null,
+     "/31": null,
+     "/32": null,
+     "/33": null,
+     "/34": null,
+     "/35": null,
+     "/36": null,
+     "/37": null,
+     "/38": null,
+     "/39": null,
+     "/40": null,
+     "/41": null,
+     "/42": null,
+     "/43": null,
+     "/44": null,
+     "/45": null,
+     "/46": null,
+     "/47": null,
+     "/48": null,
+     "/49": null,
+     "/50": null,
+     "/51": null,
+     "/52": null,
+     "/53": null,
+     "/54": null,
+     "/55": null,
+     "/56": null,
+     "/57": null,
+     "/58": null,
+     "/59": null,
+     "/60": null,
+     "/61": null,
+     "/62": null,
+     "/63": null
+    },
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "{\"format\":\"chronolog-wasi-process-run/v2\",\"profile\":\"wasi-proc-v3\",\"io\":\"posix/v1\",\"module\":\"cas:sha256-adba5521b7c4cf1e4bdd7a2a4d3691f14f093158ec4525a82a3672ef996c864b\",\"metered\":\"e6876bc4f3aae50da9a568c08f6a16dd8753506340ec0686cdecd566454e8ea6\",\"maxMemoryBytes\":16777216,\"preState\":\"dc4118f342bd9527252697685a28da0ef084a8e477dce1f120effca8d8cba18a\",\"input\":\"aaa30bd6cdfca40c9812fccf3625d6c9a6195d5010bac149cecbb6f08783e461\",\"reads\":\"19ec88fa2ca44fbaf030cb0466179b8b04f44de65690079e3d78619c7ee87138\",\"postState\":\"4c97db4f20cec52a8f02321fc2ebec076486d8f8751f796c87df84b024edf767\",\"outputs\":\"22ae10e1e89ca4ecf5f49983f8b2c218e23b05bcddce022f29e051cf3e7b1477\",\"outcome\":\"exit\",\"exitCode\":0,\"fuel\":{\"limit\":40000000,\"used\":3454}}"
  }
 ]

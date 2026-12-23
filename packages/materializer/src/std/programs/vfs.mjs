@@ -16,6 +16,8 @@ const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only',
 const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
 /** Bytes copied per read when a file stored by reference moves into pages. */
 const REF_COPY_BYTES = 1024 * 1024;
+/** Where `applyFrom` holds back the entries it writes: path → `{ value, changed }`. No stored state can carry it. */
+const STAGED = Symbol('staged');
 
 function canWrite(ctx, tx) {
   if (tx.guest !== undefined) return true;
@@ -99,10 +101,40 @@ function conflictPathFor(path, author, opId) {
   return dir + name + tag;
 }
 
-function getEntry(treeRoot, path) {
-  if (!treeRoot) return null;
-  const raw = prollyGet(treeRoot, path);
+/** The entry's stored text, from the writes `cur` holds back (`applyFrom`) or its tree. */
+function rawEntry(cur, path) {
+  if (!cur.treeRoot) return null;
+  const staged = cur[STAGED]?.get(path);
+  if (staged !== undefined) return staged.value;
+  const value = prollyGet(cur.treeRoot, path);
+  if (cur[STAGED]) cur[STAGED].set(path, { value, changed: false });
+  return value;
+}
+
+function getEntry(cur, path) {
+  const raw = rawEntry(cur, path);
   return raw === null ? null : JSON.parse(raw);
+}
+
+/** Write `ops` to the tree of `cur`, or hold them back when `cur` stages its writes. */
+function mutate(cur, ops) {
+  if (!cur[STAGED]) {
+    cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+    return;
+  }
+  for (const op of ops) cur[STAGED].set(op.key, { value: op.type === 'set' ? op.value : null, changed: true });
+}
+
+/** Write what `cur` holds back in one change of the tree. The tree is the same in whatever order its entries came. */
+function settle(cur) {
+  if (!cur[STAGED]) return cur.treeRoot;
+  const ops = [];
+  for (const [key, { value, changed }] of cur[STAGED]) {
+    if (changed) ops.push(value === null ? { type: 'delete', key } : { type: 'set', key, value });
+  }
+  if (ops.length > 0) cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+  cur[STAGED].clear();
+  return cur.treeRoot;
 }
 
 function normalizeState(state, readOnly) {
@@ -111,6 +143,7 @@ function normalizeState(state, readOnly) {
       format: VFS_FORMAT,
       treeRoot: state.treeRoot,
       nextIno: Number.isSafeInteger(state.nextIno) && state.nextIno > 1 ? state.nextIno : 2,
+      ...(state[STAGED] === undefined ? {} : { [STAGED]: state[STAGED] }),
     };
   }
   if (readOnly) {
@@ -126,7 +159,7 @@ function planEnsureParents(cur, path, nowMs, author, ops) {
   let p = parentPath(path);
   const missing = [];
   while (p) {
-    const existing = getEntry(cur.treeRoot, p);
+    const existing = getEntry(cur, p);
     if (existing) {
       if (existing.kind !== 'dir') return false;
       break;
@@ -153,8 +186,8 @@ function planEnsureParents(cur, path, nowMs, author, ops) {
 }
 
 /** True when `path` has at least one entry below it. */
-function hasChildren(treeRoot, path) {
-  return prollyRange(treeRoot, { prefix: path + '/', limit: 1 }).length > 0;
+function hasChildren(cur, path) {
+  return prollyRange(settle(cur), { prefix: path + '/', limit: 1 }).length > 0;
 }
 
 /**
@@ -191,14 +224,14 @@ function validAssertion(reads) {
   return true;
 }
 
-function checkReadSet(treeRoot, basedOnReads) {
+function checkReadSet(cur, basedOnReads) {
   if (!basedOnReads || typeof basedOnReads !== 'object') return null;
   for (const rawPath of Object.keys(basedOnReads)) {
     const path = normalizePath(rawPath);
     if (!path) return rawPath;
     const expected = basedOnReads[rawPath];
     // Match stat('/') before the first write, without creating the directory tree.
-    const current = treeRoot === null && path === '/' ? { version: 1 } : getEntry(treeRoot, path);
+    const current = cur.treeRoot === null && path === '/' ? { version: 1 } : getEntry(cur, path);
     if (expected === null) {
       if (current !== null) return path;
       continue;
@@ -242,7 +275,7 @@ export const vfsComponent = {
 
     if (action === 'assertReads') {
       if (!validAssertion(input.basedOnReads)) return { ok: false, code: 'vfs:invalid_read_set' };
-      const mismatch = checkReadSet(normalizeState(state, true).treeRoot, input.basedOnReads);
+      const mismatch = checkReadSet(normalizeState(state, true), input.basedOnReads);
       if (mismatch !== null) return { ok: false, code: 'vfs:stale_read', detail: mismatch };
       return { ok: true, state };
     }
@@ -261,6 +294,9 @@ export const vfsComponent = {
           return { ok: false, code: 'vfs:topic_denied' };
         }
       }
+      // The entries are held back and written to the tree once: a tree change per file costs more
+      // than the file, and a command that writes hundreds would run out of fuel and lose them all.
+      cur[STAGED] = new Map();
       let next = cur;
       const events = [];
       for (const c of staged.commands) {
@@ -270,10 +306,12 @@ export const vfsComponent = {
         next = out.state;
         if (Array.isArray(out.events)) for (const e of out.events) events.push(e);
       }
+      settle(next);
+      delete next[STAGED];
       return { ok: true, state: next, events };
     }
 
-    const stalePath = checkReadSet(cur.treeRoot, input.basedOnReads);
+    const stalePath = checkReadSet(cur, input.basedOnReads);
     if (stalePath !== null) {
       return { ok: false, code: 'vfs:stale_read', detail: stalePath };
     }
@@ -292,7 +330,7 @@ export const vfsComponent = {
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const existing = getEntry(cur.treeRoot, path);
+      const existing = getEntry(cur, path);
       if (existing) {
         if (existing.kind !== 'dir') return { ok: false, code: 'vfs:path_is_file' };
         return { ok: true, state: cur };
@@ -314,8 +352,8 @@ export const vfsComponent = {
           updatedAtMs: nowMs,
         }),
       });
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
-      return { ok: true, state: cur, events: [{ type: 'vfs.mkdir', payload: { path, treeRoot: cur.treeRoot } }] };
+      mutate(cur, ops);
+      return { ok: true, state: cur, events: [{ type: 'vfs.mkdir', payload: { path } }] };
     }
 
     if (action === 'writeTree') {
@@ -352,7 +390,7 @@ export const vfsComponent = {
           homeUserPrefix = policy.home + '/' + user;
         }
       }
-      const res = prollySpliceTree(cur.treeRoot, {
+      const res = prollySpliceTree(settle(cur), {
         path,
         tree: input.tree,
         nextIno: cur.nextIno,
@@ -369,7 +407,7 @@ export const vfsComponent = {
       }
       cur.treeRoot = res.treeRoot;
       cur.nextIno = res.nextIno;
-      return { ok: true, state: cur, events: [{ type: 'vfs.write_tree', payload: { path, tree: input.tree, files: res.files, treeRoot: cur.treeRoot } }] };
+      return { ok: true, state: cur, events: [{ type: 'vfs.write_tree', payload: { path, tree: input.tree, files: res.files } }] };
     }
 
     if (action === 'writeFile' || action === 'writeRange' || action === 'append' || action === 'truncate') {
@@ -377,7 +415,7 @@ export const vfsComponent = {
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const existing = getEntry(cur.treeRoot, path);
+      const existing = getEntry(cur, path);
       if (existing && existing.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir' };
       if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
 
@@ -515,13 +553,13 @@ export const vfsComponent = {
         updatedAtMs: nowMs,
       };
       ops.push({ type: 'set', key: targetPath, value: JSON.stringify(entry) });
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      mutate(cur, ops);
       return {
         ok: true,
         state: cur,
         events: [{
           type: forkTarget ? 'vfs.conflict_fork' : 'vfs.write',
-          payload: { path: targetPath, ...(forkTarget ? { conflictOf: path } : {}), pageRoot, size, version: nextVersion, treeRoot: cur.treeRoot },
+          payload: { path: targetPath, ...(forkTarget ? { conflictOf: path } : {}), pageRoot, size, version: nextVersion },
         }],
       };
     }
@@ -532,7 +570,7 @@ export const vfsComponent = {
       if (!path || path === '/' || target.length === 0) return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const existing = getEntry(cur.treeRoot, path);
+      const existing = getEntry(cur, path);
       // Replacing a directory entry would orphan everything below it.
       if (existing && existing.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir', detail: path };
       if (!planEnsureParents(cur, path, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
@@ -553,7 +591,7 @@ export const vfsComponent = {
           updatedAtMs: nowMs,
         }),
       });
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      mutate(cur, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.symlink', payload: { path, target } }] };
     }
 
@@ -562,7 +600,7 @@ export const vfsComponent = {
       if (!path) return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const e = getEntry(cur.treeRoot, path);
+      const e = getEntry(cur, path);
       if (!e) return { ok: false, code: 'vfs:not_found' };
       if (!Number.isSafeInteger(input.mode)) return { ok: false, code: 'vfs:invalid_mode' };
       ops.push({
@@ -570,8 +608,30 @@ export const vfsComponent = {
         key: path,
         value: JSON.stringify({ ...e, mode: input.mode, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
       });
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      mutate(cur, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.chmod', payload: { path, mode: input.mode } }] };
+    }
+
+    if (action === 'utimes') {
+      // Modification times beside the operation's own, many at once: { times: { path: nanoseconds } }
+      const times = input.times !== null && typeof input.times === 'object' ? Object.entries(input.times) : [];
+      if (times.length === 0) return { ok: false, code: 'vfs:invalid_time' };
+      for (const [raw, time] of times) {
+        const path = normalizePath(raw);
+        if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+        const refusal = denied(path);
+        if (refusal) return refusal;
+        if (typeof time !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/.test(time)) return { ok: false, code: 'vfs:invalid_time', detail: path };
+        const e = getEntry(cur, path);
+        if (!e) return { ok: false, code: 'vfs:not_found', detail: path };
+        ops.push({
+          type: 'set',
+          key: path,
+          value: JSON.stringify({ ...e, mtimeNs: time, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+        });
+      }
+      mutate(cur, ops);
+      return { ok: true, state: cur, events: [{ type: 'vfs.utimes', payload: { paths: times.length } }] };
     }
 
     if (action === 'move') {
@@ -580,18 +640,18 @@ export const vfsComponent = {
       if (!from || !to || from === '/' || to === '/') return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(from) || denied(to);
       if (refusal) return refusal;
-      const entry = getEntry(cur.treeRoot, from);
+      const entry = getEntry(cur, from);
       if (!entry) return { ok: false, code: 'vfs:not_found' };
       if (entry.kind === 'dir' && (to === from || to.startsWith(from + '/'))) {
         return { ok: false, code: 'vfs:cycle_detected', detail: from + '->' + to };
       }
-      const destination = to === from ? null : getEntry(cur.treeRoot, to);
+      const destination = to === from ? null : getEntry(cur, to);
       if (destination && input.overwrite !== true) {
         return { ok: false, code: 'vfs:destination_exists' };
       }
       // Overwriting replaces the entry; a directory with entries below it is never merged into or
       // orphaned (POSIX `rename` refuses ENOTEMPTY the same way), an empty one is replaced.
-      if (destination && destination.kind === 'dir' && hasChildren(cur.treeRoot, to)) {
+      if (destination && destination.kind === 'dir' && hasChildren(cur, to)) {
         return { ok: false, code: 'vfs:destination_not_empty', detail: to };
       }
       if (!planEnsureParents(cur, to, nowMs, tx.author, ops)) return { ok: false, code: 'vfs:parent_not_dir' };
@@ -609,7 +669,7 @@ export const vfsComponent = {
           key: to,
           value: JSON.stringify({ ...entry, path: to, version: (Number(entry.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
         });
-        const children = prollyRange(cur.treeRoot, { prefix: from + '/' });
+        const children = prollyRange(settle(cur), { prefix: from + '/' });
         for (const item of children) {
           const parsed = JSON.parse(item.value);
           const nextP = to + item.key.slice(from.length);
@@ -623,7 +683,7 @@ export const vfsComponent = {
           });
         }
       }
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      mutate(cur, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.move', payload: { from, to } }] };
     }
 
@@ -632,15 +692,15 @@ export const vfsComponent = {
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const entry = getEntry(cur.treeRoot, path);
+      const entry = getEntry(cur, path);
       if (!entry) return { ok: false, code: 'vfs:not_found' };
       ops.push({ type: 'delete', key: path });
       if (entry.kind === 'dir') {
-        for (const item of prollyRange(cur.treeRoot, { prefix: path + '/' })) {
+        for (const item of prollyRange(settle(cur), { prefix: path + '/' })) {
           ops.push({ type: 'delete', key: item.key });
         }
       }
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      mutate(cur, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.delete', payload: { path } }] };
     }
 
@@ -649,7 +709,7 @@ export const vfsComponent = {
       if (!conflictPath) return { ok: false, code: 'vfs:invalid_path' };
       const refusal = denied(conflictPath);
       if (refusal) return refusal;
-      const conflictEntry = getEntry(cur.treeRoot, conflictPath);
+      const conflictEntry = getEntry(cur, conflictPath);
       if (!conflictEntry || !conflictEntry.conflictOf) return { ok: false, code: 'vfs:conflict_not_found' };
       const originalPath = conflictEntry.conflictOf;
       const strategy = input.strategy || 'keep_original';
@@ -659,7 +719,7 @@ export const vfsComponent = {
         if (normalizePath(originalPath) !== originalPath) return { ok: false, code: 'vfs:invalid_path' };
         const refusal = denied(originalPath);
         if (refusal) return refusal;
-        const prev = getEntry(cur.treeRoot, originalPath);
+        const prev = getEntry(cur, originalPath);
         if (prev?.kind === 'dir') return { ok: false, code: 'vfs:path_is_dir' };
         const nextVersion = prev ? (Number(prev.version) || 0) + 1 : 1;
         const { conflictOf: _drop, ...clean } = conflictEntry;
@@ -675,7 +735,7 @@ export const vfsComponent = {
       } else {
         return { ok: false, code: 'vfs:invalid_strategy' };
       }
-      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      mutate(cur, ops);
       return { ok: true, state: cur, events: [{ type: 'vfs.conflict_resolved', payload: { conflictPath, originalPath, strategy } }] };
     }
 
@@ -694,11 +754,11 @@ export const vfsComponent = {
       if (cur.treeRoot === null) {
         return path === '/' ? { kind: 'dir', ino: 1, path: '/', mode: 0o755, version: 1, createdAtMs: 0, updatedAtMs: 0 } : null;
       }
-      return getEntry(cur.treeRoot, path);
+      return getEntry(cur, path);
     }
     if (qKind === 'readRange') {
       const path = normalizePath(q.path);
-      const entry = path && cur.treeRoot !== null ? getEntry(cur.treeRoot, path) : null;
+      const entry = path && cur.treeRoot !== null ? getEntry(cur, path) : null;
       if (!entry || entry.kind !== 'file') return null;
       // Content written by `ref` lives outside the pages: the answer names the ref, never fake bytes.
       if (!entry.pageRoot) return { size: entry.size ?? 0, offset: 0, length: 0, pageRoot: null, ref: entry.ref ?? null, version: entry.version };
@@ -761,6 +821,7 @@ export const vfsComponent = {
         { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the content list `tree` (chronolog-file-list/v1) below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
+        { name: 'utimes', description: 'Set modification times: { times: { path: nanoseconds as a decimal string } }', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },

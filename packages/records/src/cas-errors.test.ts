@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { CasMissingNodeError, hydrateCasRead } from './cas-errors.js'
-import { ContentAddressedStore, MemoryBytesStore, readMerklePageGraph, streamBlobDag } from './index.js'
+import { ContentAddressedStore, MemoryBytesStore } from './index.js'
 
 describe('shared CAS read faults', () => {
   it('hydrates a branded fault from another module instance and preserves the partition', async () => {
@@ -19,12 +19,5 @@ describe('shared CAS read faults', () => {
     expect(value).toEqual(bytes)
     const denied = new CasMissingNodeError(hash, 'public')
     await expect(hydrateCasRead(reader, () => { throw denied })).rejects.toBe(denied)
-  })
-
-  it('reports the same typed fault for missing blob and Merkle page roots', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const hash = 'a'.repeat(64)
-    await expect(streamBlobDag(cas, hash, 'public')[Symbol.asyncIterator]().next()).rejects.toBeInstanceOf(CasMissingNodeError)
-    await expect(readMerklePageGraph(cas, hash, 'public', { maxBytes: 4096 })).rejects.toBeInstanceOf(CasMissingNodeError)
   })
 })

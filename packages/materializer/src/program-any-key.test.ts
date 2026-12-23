@@ -5,7 +5,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { seedStandardModules } from './std-modules.js'
-import { putWasiImage, readWasiImage, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 const AUTHOR = 'ab'.repeat(1952), INPUT = JSON.parse('{"__proto__":{"role":"owner"},"n":1}') as JsonValue
 
@@ -65,25 +64,6 @@ it('a program that brings the accessor back does so for its own call alone', asy
   }
 })
 
-it('standard programs keep an entry, an account and an anchor of that name', async () => {
-  const reduce = await programs(), own = (record: unknown, key = '__proto__') => Object.getOwnPropertyDescriptor(record, key)?.value as Record<string, unknown> | undefined
-  let map = await reduce('chronolog/crdt', 'lwwMap', null, { action: 'set', key: '__proto__', value: 1 })
-  map = await reduce('chronolog/crdt', 'lwwMap', map.state, { action: 'merge', values: JSON.parse('{"__proto__":2,"a":3}') as JsonValue })
-  const { entries } = map.state as { entries: object }
-  expect([Object.keys(entries).sort(), own(entries)?.value, own(entries, 'a')?.value]).toEqual([['__proto__', 'a'], 2, 3])
-
-  let book = await reduce('chronolog/accounts', 'doubleEntryAccounts', null, { action: 'createAccount', id: '__proto__', allowNegative: true })
-  book = await reduce('chronolog/accounts', 'doubleEntryAccounts', book.state, { action: 'createAccount', id: 'x' })
-  book = await reduce('chronolog/accounts', 'doubleEntryAccounts', book.state, { action: 'post', postings: [{ account: '__proto__', delta: -5 }, { account: 'x', delta: 5 }] })
-  const { accounts } = book.state as { accounts: object }
-  expect([own(accounts)?.balance, own(accounts, 'x')?.balance]).toEqual([-5, 5])
-  expect(await reduce('chronolog/accounts', 'doubleEntryAccounts', book.state, { action: 'createAccount', id: '__proto__' })).toMatchObject({ ok: false, code: 'accounts:account_exists' })
-
-  let text = await reduce('chronolog/text', 'collaborativeText', null, { action: 'insert', text: 'ab' })
-  text = await reduce('chronolog/text', 'collaborativeText', text.state, { action: 'setAnchor', name: '__proto__', nodeId: null })
-  expect(own((text.state as { anchors: object }).anchors)).toMatchObject({ updatedBy: AUTHOR })
-})
-
 it('standard programs take a name every object inherits for one nobody has used yet', async () => {
   const reduce = await programs(), own = (record: unknown) => Object.getOwnPropertyDescriptor(record, 'constructor')?.value as Record<string, unknown> | undefined
   const accounts = (state: JsonValue, input: JsonValue) => reduce('chronolog/accounts', 'doubleEntryAccounts', state, input)
@@ -104,9 +84,15 @@ it('standard programs take a name every object inherits for one nobody has used 
   expect(await reduce('chronolog/workflow', 'stateMachine', null, { action: 'transition', id: 'constructor', transition: 'approve' })).toMatchObject({ ok: false, code: 'workflow:item_not_found' })
 })
 
-it("a process's packages may include one of that name", async () => {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), ref = `cas:sha256-${await cas.put(new Uint8Array([1]), [], 'public')}`
-  const packages = Object.fromEntries([['__proto__', ref], ['tool', ref]])
-  expect(Object.entries(await readWasiImage(cas, await putWasiImage(cas, packages)))).toEqual([['__proto__', ref], ['tool', ref]])
-  expect(Object.entries(validateWasiProcV3Descriptor({ format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, packages, maxMemoryBytes: 65_536, maxFuel: 1 }).packages!)).toEqual([['__proto__', ref], ['tool', ref]])
+it.each(['__proto__', 'constructor'])('standard programs keep an entry, an anchor and an account called %s, alike on two replicas', async name => {
+  const run = async () => {
+    const reduce = await programs()
+    const map = await reduce('chronolog/crdt', 'lwwMap', null, { action: 'set', key: name, value: 1 })
+    const book = await reduce('chronolog/accounts', 'doubleEntryAccounts', null, { action: 'createAccount', id: name })
+    const text = await reduce('chronolog/text', 'collaborativeText', null, { action: 'setAnchor', name, nodeId: null })
+    const { entries } = map.state as { entries: object }, { accounts } = book.state as { accounts: object }, { anchors } = text.state as { anchors: object }
+    expect([entries, accounts, anchors].map(record => Object.keys(record))).toEqual([[name], [name], [name]])
+    return JSON.stringify([map.state, book.state, text.state])
+  }
+  expect(await run()).toBe(await run())
 })

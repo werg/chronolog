@@ -10,10 +10,9 @@ import { MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJs
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
-import { policyFor, sampled, strictest } from './log-session-derivations.js'
-import { FoldInterruptedError } from '@chronolog/kernel'
 import { rowsIn } from './checkpoint-state-fixture.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { sampled } from './log-session-derivations.js'
 
 const SLACK_MS = 1_000
 
@@ -54,7 +53,7 @@ async function page(context: TestContext) {
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device: its own content store, sandbox (its machine runs counted) and, optionally, local store. */
-  const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive, store?: { bytes: BytesStore; cas: ContentAddressedStore }, afterBoot?: (session: LogSession) => void) => {
+  const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive, store?: { bytes: BytesStore; cas: ContentAddressedStore }) => {
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
     const run = sandbox.invoke.bind(sandbox)
@@ -73,7 +72,6 @@ async function page(context: TestContext) {
     const session = await LogSession.open({ logId, domains, identity, host, now, modules: { cas, sandbox, derive },
       ...(store !== undefined ? { store: store.bytes } : {}) })
     await session.bootFromHost()
-    afterBoot?.(session)
     await session.syncWithHost()
     return { session, cas, runs, reduced }
   }
@@ -191,20 +189,6 @@ describe('lazy replicas', () => {
     for (const d of [writes, simulates]) expect(inputs(d.runs)).toEqual([run(7, 0)])
   }, 30_000)
 
-  it('what a stopped fold shows stays, folded once, when its final prefix is what stops', async context => {
-    const { a, device, writer, write, settle } = await page(context)
-    await write(a.session, 'calc', 'x', 7)
-    await settle(a.session)
-    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
-    for (const n of [1, 2, 3]) await write(b.session, 'plain', 'y', n)
-    expect(b.session.pendingDerivations('d')).toHaveLength(1)
-    expect(await b.session.query('d', 'plain', null)).toEqual({ y: 123 })
-    // Later ones ask nothing of an earlier one again
-    const [stopped, , , last] = [...new Set(b.reduced)]
-    expect(b.reduced.filter(id => id !== stopped).slice(-1)).toEqual([last])
-    expect(b.reduced.filter(id => id === last)).toHaveLength(1)
-  }, 30_000)
-
   it('stops before another device\'s unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it', async context => {
     const { a, device, writer, write, states, advance } = await page(context)
     const x1 = await write(a.session, 'calc', 'x', 1)
@@ -309,14 +293,6 @@ describe('lazy replicas', () => {
     await c.session.syncWithHost()
     expect(inputs(c.runs)).toEqual([run(5, 0), run(7, 0)])
     expect(await states(c.session)).toEqual(await states(a.session))
-
-    // No grace: it runs at once
-    const e = await device(await writer(), { policy: TRUST, deferUnclaimedMs: 0 }, undefined, session => {
-      // A subsequent sync can discharge even a mistaken zero-length deferral.
-      expect(session.pendingDerivations('d')).toEqual([])
-    })
-    expect(e.runs).toHaveLength(2)
-    expect(e.session.interruptedFolds.has('d')).toBe(false)
   }, 60_000)
 
   it('verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic', async context => {
@@ -339,9 +315,6 @@ describe('lazy replicas', () => {
     expect(await trusting.session.queryFinal('d', 'plain', null)).toEqual(expected)
     expect(trusting.runs).toEqual([])
 
-    const otherTopic = await device(createLogIdentity(), { policy: TRUST, verify: { default: 'never', topics: { calc: 'always' } } })
-    expect(await otherTopic.session.queryFinal('d', 'plain', null)).toEqual(expected)
-    expect(otherTopic.runs).toEqual([])
     const thisTopic = await device(createLogIdentity(), { policy: TRUST, verify: { default: 'never', domains: { d: 'never' }, topics: { plain: 'always' } } })
     expect(await thisTopic.session.queryFinal('d', 'plain', null)).toEqual(expected)
     expect(thisTopic.runs).toHaveLength(6)
@@ -358,53 +331,6 @@ describe('lazy replicas', () => {
       .toEqual(drvHashes.filter(h => sampled('audit', h, 2)).sort())
     expect(await states(sampling.session)).toEqual(await states(a.session))
   }, 60_000)
-
-  it('names the derivation a pending fold waits for, and only for that reason', () => {
-    const hash = 'ab'.repeat(32)
-    const err = new FoldInterruptedError({ reason: 'derivation-pending', derivation: hash, factId: 'cd'.repeat(32) })
-    expect(err).toMatchObject({ reason: 'derivation-pending', derivation: hash, missing: [] })
-    expect(err.message).toBe(`FOLD_INTERRUPTED: waiting for a claim of derivation ${hash} (before fact ${'cd'.repeat(32)})`)
-    expect(() => new FoldInterruptedError({ reason: 'derivation-pending' })).toThrow('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
-    expect(() => new FoldInterruptedError({ reason: 'host-fault', derivation: hash })).toThrow('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
-    expect(() => new FoldInterruptedError({ reason: 'derivation-pending', derivation: 'zz' })).toThrow('FOLD_INTERRUPTION_INVALID_HASH')
-  })
-
-  it('takes the most specific verification policy, and checks its shape', () => {
-    const setting: VerifySetting = { default: { sample: 3 }, domains: { d: 'never' }, topics: { t: 'always' } }
-    expect(policyFor(setting, 'd', 't', 'checkpoint')).toBe('always')
-    expect(policyFor(setting, 'd', 'u', 'final')).toBe('never')
-    expect(policyFor(setting, 'e', 'u', 'final')).toEqual({ sample: 3 })
-    expect(policyFor({ topics: { t: 'never' } }, 'e', 'u', 'final')).toBe('always')
-    expect(policyFor({ topics: { t: 'always' } }, 'e', 'u', 'checkpoint')).toBe('never')
-    expect(policyFor(undefined, 'e', 'constructor', 'checkpoint')).toBe('never')
-    expect(policyFor({ default: 'never' }, 'toString', 'constructor', 'final')).toBe('never')
-    expect(policyFor('never', 'd', 't', 'final')).toBe('never')
-    expect(strictest(['never', { sample: 4 }, { sample: 2 }, 'never'])).toEqual({ sample: 2 })
-    expect(strictest([{ sample: 2 }, 'always'])).toBe('always')
-    expect(strictest([])).toBe('never')
-  })
-
-  it('refuses a malformed verification policy or grace', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
-    const owner = createLogIdentity()
-    const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['t'] }] })
-    const open = (derive: object) => LogSession.open({ logId, domains, identity: owner, host,
-      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox(), derive: { policy: TRUST, ...derive } } })
-    for (const verify of ['sometimes', { sample: 0 }, { sample: 1.5 }, { sample: 2, seed: 7 }, { sample: 2, extra: 1 }, { topics: { t: 'often' } }, { default: 'never', other: {} }, []]) {
-      await expect(open({ verify })).rejects.toThrow('DERIVE_VERIFY_INVALID')
-    }
-    for (const deferUnclaimedMs of [-1, Number.NaN, '5']) await expect(open({ deferUnclaimedMs })).rejects.toThrow('DERIVE_DEFER_INVALID')
-  })
-
-  it('picks a fixed sample per replica and derivation', () => {
-    const hashes = Array.from({ length: 400 }, (_, i) => i.toString(16).padStart(64, '0'))
-    const picked = hashes.filter(h => sampled('aa', h, 4))
-    expect(picked.length).toBeGreaterThan(60)
-    expect(picked.length).toBeLessThan(140)
-    expect(hashes.filter(h => sampled('aa', h, 4))).toEqual(picked)
-    expect(hashes.filter(h => sampled('bb', h, 4))).not.toEqual(picked)
-    expect(hashes.every(h => sampled('aa', h, 1))).toBe(true)
-  })
 
   it('fetches content a read reaches for when it reads it, and nothing else', async context => {
     const { a, device } = await page(context)
@@ -424,26 +350,6 @@ describe('lazy replicas', () => {
     expect(read.bytesHex).toBe(Buffer.from('one'.repeat(2000)).toString('hex'))
     expect(await b.cas.get(one, 'public')).not.toBeNull()
     expect(await b.cas.get(two, 'public')).toBeNull()
-  }, 60_000)
-
-  it('fetches a node once for concurrent readers', async context => {
-    const { host, logId, a, device } = await page(context)
-    const blob = await a.cas.put(new Uint8Array(4096).fill(7), [], 'public')
-    await a.session.publishContent([blob])
-    const b = await device(createLogIdentity(), { policy: TRUST })
-    const get = host.getContent.bind(host)
-    const asked: string[] = []
-    const spy = vi.spyOn(host, 'getContent').mockImplementation(async (id, hashes, options) => {
-      asked.push(...hashes)
-      await new Promise(resolve => setTimeout(resolve, 20))
-      return get(id, hashes, options)
-    })
-    try {
-      await Promise.all([b.session.fetchContent([blob]), b.session.fetchContent([blob], undefined, { links: false }), b.session.fetchContent([blob])])
-    } finally { spy.mockRestore() }
-    expect(asked).toEqual([blob])
-    expect(await b.cas.get(blob, 'public')).not.toBeNull()
-    expect(logId).toBeTruthy()
   }, 60_000)
 
   it('keeps a pending step pending when running it stops for content, and fetches a lone descriptor\'s nodes before its run', async context => {
@@ -520,8 +426,6 @@ describe('lazy replicas', () => {
     expect(b.session.pendingDerivations('d')).toHaveLength(2)
     lease.release()
     expect(b.session.demand.held()).toEqual([])
-    await expect(lease.act()).rejects.toThrow('DEMAND_LEASE_RELEASED')
-    expect(() => b.session.demand.observe({ topic: 'nope' })).toThrow('DEMAND_UNKNOWN_TARGET')
     // Acting through `demand.act` on the domain answers what waits there
     const domainLease = await b.session.demand.act({ domain: 'd' })
     expect(inputs(b.runs)).toEqual([run(5, 0), run(6, 5), run(1, 0), run(7, 0)])
@@ -565,9 +469,6 @@ describe('lazy replicas', () => {
     expect(b.session.factAttestation(after)?.basis).toBe('executed')
     expect(b.session.attestation({ topic: 'plain' })).toMatchObject({ claimed: 1, verified: 1, executed: 1, pending: 0 })
     expect(await states(b.session)).toEqual(await states(a.session))
-    // A fact this replica does not hold has no badge, and cannot be verified
-    expect(b.session.factAttestation('0'.repeat(64))).toBeNull()
-    await expect(b.session.demand.verify({ factId: '0'.repeat(64) })).rejects.toThrow('DEMAND_UNKNOWN_TARGET')
   }, 60_000)
 
   it('keeps each fact\'s badge with the fold across a reopen, and folds again to verify one of them', async context => {

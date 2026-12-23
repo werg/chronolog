@@ -5,10 +5,11 @@ import { bytesToHex, equalBytes, principalOf, type PrincipalId } from '@chronolo
 import { throwHostFault } from '@chronolog/crypto'
 import { computeFactId, decodeAnyEntry, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { decryptFactFromGroup } from './log-session-identity.js'
-import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
+import { admitsFact, genesisRecordOf } from './log-session-genesis.js'
 import { requestIdOf } from './log-session-derivations.js'
 import type { DomainLogGenesis, GivenEntry, StoredLogEntry } from './log-session-types.js'
 import { errorMessage } from './log-session-wire-limits.js'
+import { isGenesisOf } from './genesis-parts.js'
 
 export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v3' as const
 
@@ -133,13 +134,8 @@ export async function verifyLogHistory(
     throw historyFailure('format', `not a ${LOG_HISTORY_FORMAT} export`)
   }
   const genesis = h.genesis
-  let logId: string
-  try {
-    logId = computeGenesisLogId(genesis)
-  } catch {
-    throw historyFailure('genesis', 'the genesis does not encode')
-  }
-  if (logId !== genesis.logId || logId !== options.logId) throw historyFailure('genesis', `the genesis is not that of log ${options.logId}`)
+  const { logId } = options
+  if (!isGenesisOf(genesis, logId)) throw historyFailure('genesis', `the genesis is not that of log ${logId}`)
   const runs = new Map<string,LogHistoryRun>()
   const verified: VerifiedLogEntry[] = []
   const entryAt = new Map<string, VerifiedLogEntry>()

@@ -1,10 +1,5 @@
 # WASI process proofs
 
-> **Process proofs are off.** No runtime takes one until a new guest is pinned: the pinned guest,
-> and each jet of it, follows the rules of an earlier runtime. A host that passes one in gets
-> `WASI_PROCESS_PROOFS_OFF`, `chronolog_proc.zk_verify` answers -4, and a derivation is run instead,
-> or waited for. Page proofs are not affected. What follows describes the proofs themselves.
-
 Status: implemented for the `posix/v1` profile of `wasi-proc-v3`: drive, pipes, child processes
 and recorded reads. See [What is not covered](#what-is-not-covered).
 
@@ -31,7 +26,7 @@ Both proving engines commit the same journal, a fixed-order JSON object:
 | Field | Meaning |
 | --- | --- |
 | `module` | Blob DAG root of the root module's bytes (`cas:sha256-…`), also when the descriptor names a package |
-| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when it rejected the module |
+| `metered` | SHA-256 of the bytes the metering rewriter produced (`instrumentWasmModule`); `null` when no engine ran them: the module was refused, or a segment lies outside its memory or table |
 | `preState` | `H("chronolog-wasi-pre-state/v2", salt ‖ stableJson{args, cwd, env, executables, intentId, io, maxFuel, maxMemoryBytes, packageInodes, packages, programLimits?, queriesLog, timeMs, writes})` |
 | `input` | `H("chronolog-wasi-input/v1", salt ‖ stdin)` |
 | `reads` | `H("chronolog-wasi-reads/v1", salt ‖ stableJson{entries, dirs, log, pure, users?})`: the read set the run observed, for every outcome |
@@ -138,7 +133,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
 `image` field is a claim and is never trusted by itself.
 
 **Equivalence.** The evidence is differential:
-- `proofs/wasi/fixtures/cases.json` pins 45 runs. Each case is a scenario (module, drive files,
+- `proofs/wasi/fixtures/cases.json` pins the compared runs. Each case is a scenario (module, drive files,
   packages, accounts, topic answers, invocation) with the witness and the journal the runtime
   produces. The scenarios include:
   - every outcome, an unprovable import and a `zk_verify` call;
@@ -149,7 +144,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - spawn environments;
   - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
   - per-program limits: a child's own fuel budget and memory maximum (a child that traps under
-    it, through `chronolog_proc.spawn` and through `posix_spawn`), and the root's budget;
+    it, through `chronolog_proc.spawn` and through `posix_spawn`), the fuel a child is started with (either way, and what neither takes), and the
+    root's budget;
   - small `no_std` programs (`fixtures/pipeline`): `pipeline` (drive read, pipe, child,
     waitpid, drive write) and `notes` (drive read and write in one module, proved on both
     engines).
@@ -181,7 +177,7 @@ certificates, so a certificate is small and its blobs travel as CAS nodes:
   format: 'chronolog-wasi-process-proof/v2',
   proof: {
     profile: 'risc0-wasi/v1', engine: 'reference' | 'jet',
-    verifierRef: string,             // the pinned verifier (SEQUENCE_VERIFIER_CAS_REF)
+    verifierRef: string,             // the pinned verifier (RECEIPT_VERIFIER_CAS_REF)
     image: string,                   // RISC Zero image id (claim)
     receiptRef: string, journalRef: string,
     jet?: { format: 'chronolog-wasi-jet-build/v2', modules, maxMemoryBytes, translator, imageId },
@@ -198,7 +194,15 @@ form `{ certificate, blobs }` that `zk verify` reads. `chronolog-wasi-prover pro
 `receipt.bin`, `journal.json`, `output.json`, `reads.json` and `proof.json`;
 `tools/wasi-process-proof.ts certify` turns them into a certificate and a bundle.
 
-The receipt profile is the one every Chronolog receipt uses (`proofs/common`): one succinct
+The proving itself can run on another computer, on any architecture risc0's `r0vm` 3.1.0 is built for:
+
+1. `chronolog-wasi-prover witness request.json dir [--jet jet]` writes `dir/guest.bin` and `dir/guest.input`.
+2. There, `r0vm --elf guest.bin --initial-input guest.input --receipt receipt --receipt-kind succinct --po2 19`.
+3. `chronolog-wasi-prover prove request.json out [--jet jet] --receipt receipt` checks the receipt against the
+   image and the native reference, and writes the same files as a run that proves (`stats.json` then has
+   no cycle counts).
+
+The receipt profile (`proofs/wasi/verifier/src/profile.rs`): one succinct
 STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Groth16 receipts.
 `verifyWasiProcessProof()` checks, in this order:
 1. the certificate format and pinned verifier reference;
@@ -230,13 +234,14 @@ executing replica runs it, and a claims-only replica waits.
 ## Verifier
 
 Process receipts verify with Chronolog's one receipt verifier, the import-free library the
-TypeScript runtime meters (`assets/sequence-verifier.wasm`, built by `tools/build-sequence-proof.mjs`,
-its metered form and digests pinned in `sequence-proof-artifact.ts`). It compiles in the WASI
-reference image (`proofs/wasi/verifier/src/image-id.rs`) beside the sequence and page-fact images,
-selects it by the `chronolog-wasi-process-run/v2` journal prefix in `chronolog_zk_verify`, and takes
-an explicitly named jet image in `chronolog_zk_verify_image` (WASI process journals only). A new
-reference image therefore needs `tools/build-wasi-process-proof.mjs` and then
-`tools/build-sequence-proof.mjs`.
+TypeScript runtime meters (`assets/receipt-verifier.wasm`, built from `proofs/wasi/verifier` by
+`tools/build-receipt-verifier.mjs`, its metered form and digests pinned in
+`receipt-verifier-artifact.ts`). Every log's registry names it as `risc0`. It takes only
+`chronolog-wasi-process-run/v2` journals. The reference image is compiled in
+(`proofs/wasi/verifier/src/image-id.rs`, `chronolog_zk_verify`), and `chronolog_zk_verify_image`
+takes an explicitly named jet image. `tools/build-wasi-process-proof.mjs` pins a new reference image
+and rebuilds the checker with it. `tools/test-receipt-verifier.mjs` checks the committed receipts
+with the same fuel in Node, Chromium and workerd.
 
 `proofs/wasi/verifier` builds the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
 
@@ -246,14 +251,13 @@ above the default 500 M budget. The runtime therefore provides `chronolog_proc.z
 about 70 M in all:
 - it runs the pinned verifier natively on a fixed verifier budget (`ZK_VERIFY_BUDGET`, 4 M
   sandbox units; one receipt uses 51,403), so the verdict is a function of the bytes;
-- it returns 1 (valid), 0 (invalid), -2 (bad arguments), -3 (over the fixed budget) or -4 (a
-  process proof: none is taken at present, whether the runtime holds the verifier or not);
+- it returns 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
 - a runtime started without the pinned verifier (`zkVerifier` option) faults rather than
   answering.
 
 Derivations get the verifier from `DerivationTable`'s `processProofs` (its `verifierWasm`),
 which a log session takes from `modules.derive.processProofs`; the embedder supplies the pinned
-bytes (`assets/sequence-verifier.wasm`). A reducer can then run `zk verify` on a proof file
+bytes (`assets/receipt-verifier.wasm`). A reducer can then run `zk verify` on a proof file
 in its drive, as a shell does. Every replica holding the verifier folds the same verdict; a
 replica without it stops the fold with a host fault before that fact
 (`log-zk-verify.test.ts`), so none folds a different one.
@@ -265,50 +269,54 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 
 ## Measurements
 
-One machine (16 threads, 30 GB, CPU prover through `r0vm` 3.1.0, `RISC0_PROVER=ipc`), shared
-with other jobs, so wall times are upper bounds; cycle counts are exact.
+Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
+no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2, from `chronolog-wasi-prover execute` and `prove`; proofs at
-`nice -n 15` beside other jobs):
+**posix/v1 runs** (statement v2), with the reference image `5f8c0232…` and jets of the translator
+`681ffc1a…`. Proved on 2026-12-23 with `r0vm` 3.1.0 on an ARM computer, on 6 of its cores and without a
+graphics card. Rows without a time were only executed.
 
-| Run | Fuel used | Engine | User / total cycles | Segments (po2 19) | Proving |
-| --- | ---: | --- | ---: | ---: | --- |
-| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,096,648 / 1,835,008 | 4 | 25 min 57 s |
-| | | jet | 284,336 / 524,288 | 1 | 2 min 28 s |
-| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved (about 30 times the jet's cycles) |
-| | | jet | 872,459 / 1,572,864 | 3 | 21 min 01 s |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,378,110 / 3,801,088 | 8 | 17 min 28 s |
-| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 41,885,538 / 48,234,496 | 46 at po2 20 | not proved (executed only) |
-| | | jet | 848,072 / 1,572,864 | 3 | 8 min 51 s |
+| Run | Fuel used | Engine | User / total cycles | Segments | Running | Proving the segments | Joining them | In all |
+| --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,101,600 / 1,835,008 | 4 (po2 19) | | | | |
+| | | jet | 266,177 / 524,288 | 1 (po2 19) | 0.02 s | 51 s | 11 s | 1 min 02 s |
+| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 42,453,052 / 48,758,784 | 47 (po2 20) | | | | |
+| | | jet | 864,492 / 1,572,864 | 2 (po2 20) | | | | |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,397,209 / 3,670,016 | 4 (po2 20) | 0.07 s | 6 min 33 s | 1 min 15 s | 7 min 48 s |
+| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 42,820,692 / 49,283,072 | 47 (po2 20) | | | | |
+| | | jet | 833,442 / 1,572,864 | 2 (po2 20) | 0.06 s | 2 min 47 s | 33 s | 3 min 19 s |
 
-The `notes` jet, `pipeline` and `drive-mv-dir` rows were proved on 2026-12-15 (reference image
-`174a10d2…`, translator `0970f507…`, after one-shot drive moves); the others are from the previous
-image. The `drive-mv-dir` jet (`e2ed44c9…`) proves the one `move` a one-shot run stages for a
-directory rename, with the run's journal byte for byte.
-Peak RSS was 4.8 GB for every proof at po2 19, and every receipt is about 225 KB. Wall times
-vary with the machine's load more than with segment count. Both `notes`
-proofs commit the same journal. The committed receipts are `proofs/wasi/fixtures/proofs/notes-jet`
-and `drive-mv-dir-jet` (jets) and `proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in
-`wasi-process-proof.test.ts`.
+Over 80% of the time is the proof of the segments: about 1 min 50 s for a full one of 2^20 cycles, half
+of that for 2^19. Joining takes about 11 s for each segment, to make its proof one that can be joined, and 11 s for each
+join. Peak memory was 4.8 GB at po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
+`drive-mv-dir` jet proves the one `move` a one-shot run stages for a directory rename. The committed
+receipts are `proofs/wasi/fixtures/proofs/notes-jet` and `drive-mv-dir-jet` (jets) and
+`proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in `wasi-process-proof.test.ts`.
 
 The reference pays a fixed cost per module in the guest (hashing, metering, validating and
 compiling every executable with wasmi), which dominates small runs: about 1 M cycles for the
 1.4 KB `notes` and 40 M for the 121 KB `tool`. The jet's fixed cost is about 0.27 M cycles in
 posix/v1 (decoding the witness, hashing the executables and the drive pages, the statement).
-For a large program the jet needs 48 times fewer user cycles (30 times fewer in total, with
-paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 26 s once the guest's dependencies are compiled, and an
-independent rebuild of the `notes` jet under translator `0970f507…` reproduced its build record
-and image id (`0e3eb838…`). A run with children still needs the reference image.
+For a large program the jet needs 49 times fewer user cycles (31 times fewer in total, with
+paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 28 s once the guest's dependencies are compiled, and an
+independent rebuild of the `notes` jet under the same translator reproduced its build record
+and image id (`2f975426…`). A run with children still needs the reference image.
 
-**Jet differential.** `tools/wasi-process-proof.ts jet-differential` builds one jet per
-(module, memory limit) and executes every proven case on it in the zkVM:
-- 28 cases commit the runtime's journal byte for byte, including drive reads, listings, writes,
-  `/tmp`, an unmounted drive, recorded log/SQL/account reads, staged writes, a salted run, fuel
-  exhaustion, a stack overflow and a trap;
-- the 7 cases that start a child (`pipe*`, `spawn*`, `pipeline*`) are refused as a child process
-  in a jet;
-- `rejected` has no jet, since metering refuses the module (the reference proves
-  `module_rejected`).
+**Differential.** `tools/wasi-process-proof.ts jet-differential` executes every proven case in the zkVM,
+on the reference image and on a jet built for its (module, memory limit). Each commits the runtime's
+journal byte for byte, except on a jet:
+- a case that starts a child process is refused as a child process in a jet;
+- a program the run refuses before it starts, or whose segments lie outside its memory or tables, has no
+  jet (the reference proves how it ends).
+
+What an engine or a host fills in by itself is compared there too:
+
+| What | Cases |
+| --- | --- |
+| What `_start` is given and returns, and a `_start` or `memory` that is an export of another kind | `start-*`, `call-offered`, `memory-global` |
+| Values things begin with (locals, references, table entries, memory, grown memory), bits of NaN, 118 operations over edge values | `numbers` |
+| Each way to crash (division, conversion, memory, tables, calls through a table, `unreachable`) | `trap-*` |
+| A call that needs a memory the program does not export or that has no pages: declined by name | `memory-missing`, `memory-empty` |
 
 A mutation of the jet guest (trap depth read as 0) turns `recurse` from `stack_exhausted` into
 `trapped`, and the prover refuses it (`ENGINE_DIVERGENCE`).
@@ -357,8 +365,29 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, spawning a program by CAS reference,
-  non-integer JSON numbers in topic answers, and exception handling.
+  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `fork`, `path_chmod` and
+  `fd_chmod`, spawning a program by CAS
+  reference, non-integer JSON numbers in topic answers, and exception handling. A program may import
+  them: the guest refuses the run once one is called.
+- **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
+  time a program set (`drive_entry`).
+- **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
+  ask the log, and an open of `/dev/chronolog` in any run.
+- **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
+  some engines have (`wasm_features`), one over the compile budget (`module_too_complex`), and one whose
+  `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any
+  other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
+  program as the runtime does, in the same order.
+- **Large files and outputs.** The guest holds a file whole, and records what the runtime records
+  inline. It refuses, by name, a drive file or a changed file of more than 16 MiB or than the run's
+  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an
+  outcome), and an output with stdout or stderr that is no text, more than 16 KiB or
+  more than 64 files written to the drive, or more than 64 KiB in all (`large_output`).
+- **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
+  nested more than 30 deep.
+- **Files by reference.** A drive file that is stored as a blob and not in pages (`file_by_reference`).
+- **Broken files.** A drive file whose pages contradict themselves: a page, or a node's child, that
+  is not among the links of the node naming it. The runtime answers the read with `EIO`.
 - **Quanta.** `wasi-proc-v3` quanta (Asyncify continuations: one quantum from a pre-snapshot
   commitment to a post-snapshot commitment) are refused. The quantum runtime is a separate
   1,655-line path whose snapshot format would need its own port.

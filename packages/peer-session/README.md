@@ -96,7 +96,8 @@ checkpoint (`computation`), and how much of the history it holds (`availability`
 the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
 those for decisions that require finality.
 
-`createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
+A page that needs only live views imports them from `@chronolog/peer-session/live-view`, a tenth of
+`./browser`. `createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
 from the device's last state while the first read is pending, with `stale: true`. A write made from
 it takes `snapshot.picture.assumes` along. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even

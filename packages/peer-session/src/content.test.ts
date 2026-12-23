@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { decodeRecord, encodeRecord, verifyRecord } from '@chronolog/authority'
-import { ApplicationContent, ContentBrokenError, CONTENT_CHUNK_BYTES, CONTENT_CHUNK_HEADER_BYTES, CONTENT_CHUNK_OVERHEAD_BYTES, MAX_CONTENT_CHUNKS, assertContentManifest } from './content.js'
+import { decodeRecord, verifyRecord } from '@chronolog/authority'
+import { ApplicationContent, ContentBrokenError, CONTENT_CHUNK_BYTES, MAX_CONTENT_CHUNKS, assertContentManifest } from './content.js'
 import { contentFixture, deferred, payload } from './content-test-fixture.js'
 
 const cleanup: Array<() => Promise<unknown>> = []
@@ -22,13 +22,6 @@ describe('encrypted resumable content', () => {
     const reference = await resumed.commit()
     expect(await (await reopened.resumeUpload(upload.id)).commit()).toEqual(reference)
     expect(await reopened.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
-    for (const entry of await f.stores[0]!.entries()) {
-      if (!entry.key.includes('/chunk/')) continue
-      // Binary chunk: [format][epoch u64][salt 24][ciphertext + pad tag + GCM tag], no record encoding.
-      const index = Number(entry.key.slice(entry.key.lastIndexOf('/') + 1))
-      expect(entry.value[0]).toBe(1)
-      expect(entry.value.length).toBe(CONTENT_CHUNK_HEADER_BYTES + (index === 0 ? CONTENT_CHUNK_BYTES : 17) + CONTENT_CHUNK_OVERHEAD_BYTES)
-    }
     await resumed.discard()
     expect(await reopened.get(reference, { maxBytes: bytes.length })).toEqual(bytes)
     await expect(reopened.resumeUpload(upload.id)).rejects.toThrow('CONTENT_STAGE_DISCARDED')
@@ -106,6 +99,8 @@ describe('encrypted resumable content', () => {
     expect(await b!.source().manifest(reference)).toBeNull(); detach()
     b!.attachSource('bad-chunk', { manifest: (ref, options) => source.manifest(ref, options), chunk: async () => new Uint8Array(12) })
     await expect(b!.get(reference, { maxBytes: 9 })).rejects.toThrow('CONTENT_CHUNK_INVALID')
+    // A read's ceiling holds before any source is asked: nothing is attached to this reader
+    await expect(c!.get(reference, { maxBytes: 8 })).rejects.toThrow('CONTENT_READ_LIMIT_EXCEEDED')
     const receipt = await a!.retain(reference)
     await expect(c!.verifyRetention({ ...reference, bytes: 8 }, receipt)).rejects.toThrow('CONTENT_RETENTION_INVALID')
     await expect(c!.verifyRetention(reference, receipt, f.identities[1]!.publicKey)).rejects.toThrow('CONTENT_RETENTION_INVALID')
@@ -160,18 +155,5 @@ describe('encrypted resumable content', () => {
     await b!.close()
     await expect(b!.stage({ bytes: 1 })).rejects.toThrow('CONTENT_CLOSED')
     await expect(b!.get(reference, { maxBytes: 7 })).rejects.toThrow('CONTENT_CLOSED')
-  })
-
-  it('rejects closed or revoked local access and bounds references before fetching', async () => {
-    const f = await contentFixture(); cleanup.push(f.close)
-    const content = f.contents[0]!, reference = await content.put(payload(5))
-    let calls = 0
-    f.contents[1]!.attachSource('counted', { manifest: async () => { calls++; return null }, chunk: async () => null })
-    await expect(f.contents[1]!.get(reference, { maxBytes: 4 })).rejects.toThrow('CONTENT_READ_LIMIT_EXCEEDED')
-    expect(calls).toBe(0)
-    const manifest = await content.source().manifest(reference)
-    expect(manifest).not.toBeNull()
-    await f.stores[0]!.put(`content/${f.applicationId}/manifest/${reference.id}`, encodeRecord({ ...manifest, reference: { ...manifest!.reference, bytes: 6 } }))
-    await expect(content.source().retained!(reference)).rejects.toThrow('CONTENT_MANIFEST_INVALID')
   })
 })

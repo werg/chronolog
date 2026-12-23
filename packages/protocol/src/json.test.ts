@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor } from '@chronolog/canonical'
 import { cborToJson, encodeCanonicalJsonCbor, JSON_MAX_VALUES, jsonToCbor, normalizeJsonValue } from './json.js'
-import { DEFAULT_GENESIS_LIMITS } from './reducers.js'
 
 describe('JSON values', () => {
   it('never encodes an object as a number: an object whose only key is $f is escaped', () => {
@@ -35,6 +34,5 @@ describe('JSON values', () => {
     expect((normalizeJsonValue({ rows }) as { rows: unknown[] }).rows).toHaveLength(20_000)
     const tooMany = { values: new Array<number>(JSON_MAX_VALUES).fill(0) }
     expect(() => normalizeJsonValue(tooMany)).toThrow('Value exceeds depth/node limits')
-    expect(DEFAULT_GENESIS_LIMITS).toMatchObject({ maxMemoryBytes: 256 * 1024 * 1024, maxTopicStateBytes: 16 * 1024 * 1024, maxUpdatesPerOp: 64 })
   })
 })

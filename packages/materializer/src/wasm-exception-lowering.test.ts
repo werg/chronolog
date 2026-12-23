@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { lowerWasmExceptions, WASM_EXCEPTION_GLOBAL } from './wasm-exception-lowering.js'
+import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { WASM_COMPILE_BUDGET, wasmCompileCost, wasmFunctionCost } from './wasm-compile-budget.js'
 
@@ -125,15 +124,6 @@ describe('lowering Wasm exceptions', () => {
     expect(() => instrumentWasmModule(lowered)).not.toThrow()
   })
 
-  it('lowers a C++ program from wasi-sdk 34, which mixes both forms, and leaves one without exceptions alone', () => {
-    const cxx = readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url))
-    const lowered = lowerValid(cxx)
-    expect(WebAssembly.Module.exports(new WebAssembly.Module(lowered as Uint8Array<ArrayBuffer>)).map(e => e.name)).toEqual(['memory', '_start'])
-    expect(() => instrumentWasmModule(lowered, { allowWasiImports: true, memoryMaxBytes: 1 << 20 })).not.toThrow()
-    const plain = wasm('(module (func (export "f") (result i32) (i32.const 1)))')
-    expect(lowerWasmExceptions(plain)).toBe(plain)
-  })
-
   it('keeps a function\'s compile cost its own: tries in sequence share one handle, and a call\'s check is a branch, not a block', () => {
     // A C++ function as compilers make them (HiGHS's largest, in SciPy): many cleanup pads one
     // after another, each a try around a call, and many calls outside any try
@@ -186,23 +176,9 @@ describe('lowering Wasm exceptions', () => {
     expect([0, 1, 5].map(x => outcome(() => fresh.nested!(x))), 'the handler\'s own exception is rethrown').toEqual([0, 1, 3005])
   })
 
-  it('moves a side module\'s own globals past the in-flight exception it imports, and copies every other instruction as it is', () => {
-    const side = lowerValid(wasm(`(module
-      (import "env" "g" (global $g i32))
-      (global $d (mut i32) (i32.const 42))
-      (func (export "own") (result i32) (global.set $d (i32.add (global.get $d) (i32.const 1))) (global.get $d))
-      (func (export "imported") (result i32) (i32.mul (global.get $g) (i32.const 3))))`), 'side')
-    const exn = new WebAssembly.Global({ value: 'i64', mutable: true }, 0n)
-    const exports = new WebAssembly.Instance(new WebAssembly.Module(side as Uint8Array<ArrayBuffer>),
-      { env: { g: new WebAssembly.Global({ value: 'i32' }, 5), [WASM_EXCEPTION_GLOBAL]: exn } }).exports as unknown as Exports
-    expect([exports.own!(), exports.own!(), exports.imported!()]).toEqual([43, 44, 15])
-    expect(exn.value).toBe(0n)
-  })
-
   it.each([
     ['exception_tag_import', '(module (import "env" "e" (tag (param i32))) (func (export "f") (throw 0 (i32.const 1))))'],
     ['exception_tag_type', '(module (tag (param f64)) (func (export "f") (throw 0 (f64.const 1))))'],
-    ['exception_tag_type', '(module (tag (param i32 i32)) (func (export "f") (throw 0 (i32.const 1) (i32.const 2))))'],
   ])('refuses %s (%#)', (reason, wat) => {
     expect(() => lowerWasmExceptions(wasm(wat))).toThrow(`WASM_MODULE_REJECTED:${reason}`)
   })

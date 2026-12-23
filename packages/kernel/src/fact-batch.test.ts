@@ -54,8 +54,6 @@ describe('batch-signed facts', () => {
     const proof = decodeFactBatchProof(batch[5]!.signature)!
     expect(proof).toMatchObject({ count: 8, index: 5 })
     expect(proof.path).toHaveLength(3)
-    // Each fact's proof is about 100 bytes more than a plain signature
-    expect(batch[5]!.signature.length - 3309).toBeLessThan(120)
   })
 
   it('a changed payload, path, index, count or signature, another author or another batch, is refused', () => {

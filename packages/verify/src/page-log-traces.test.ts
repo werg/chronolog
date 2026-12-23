@@ -24,10 +24,11 @@ import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
 import {
   admitAs, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
-  LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeDeviceAndRotateGroup,
+  LogApplicationSession, LogService, LogSession, notaryPolicy, removeDeviceAndRotateGroup,
   sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { DstCluster } from './dst.js'
+import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import { runTlaTraceValidation, type TraceRecorder } from './tla.js'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
@@ -193,26 +194,26 @@ describe('live page-log traces against the TLA+ specifications', () => {
       closes.push(() => app.close())
       return app
     }
-    const sealerOf = (signer: Uint8Array | undefined) => signer === undefined ? 'none' : bytesToHex(signer) === owner.publicKeyHex ? 's1' : 's2'
+    const sealerOf = (checkpoint: Awaited<ReturnType<LogService['getLatestCheckpoint']>>) => checkpoint === null ? 'none' : bytesToHex(checkpoint.votes[0]!.head.by) === owner.id ? 's1' : 's2'
     const WRITES = 12
     const base = { adoptedKind: 'none', adoptedSealer: 'none', adoptedFrontier: 0, adoptedForged: false, ownCacheSealed: false, checkpointSigned: false, rejectedMem: { $tlaSet: [] }, factsHeld: false }
     const frontiers = new Map<number, number>()
     const frontierOf = (throughMs: number) => frontiers.get(throughMs) ?? (frontiers.set(throughMs, frontiers.size + 1), frontiers.size)
-    /** A device's state for the domain, from its session: checkpoint base, the facts it holds, the claims it refused. */
+    /** A device's state for the domain, from its session: checkpoint base, the facts it holds, the roots it refused. */
     const project = async (app: LogApplicationSession, signed: boolean): Promise<State> => {
       const cut = app.session.checkpointBaseOf('app')
       const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
       const held = app.session.exportNegentropyItems('app').length >= WRITES
-      const refused = app.checkpointNotes.get('app') === 'CHECKPOINT_CLAIM_INVALID' && latest !== null
+      const refused = app.checkpointNotes.get('app') === 'CHECKPOINT_STATE_INVALID' && latest !== null
       const replayed = cut === undefined && held && (await app.query<{ n: number }>('counter', null)).n === WRITES
       return {
         ...base,
         adoptedKind: cut !== undefined ? 'checkpoint' : replayed ? 'replayed' : 'none',
-        adoptedSealer: cut !== undefined ? sealerOf(latest?.claim.signer) : 'none',
+        adoptedSealer: cut !== undefined ? sealerOf(latest) : 'none',
         // A replay starts from no bundle: the frontier stays as it was (Recompute leaves it)
         adoptedFrontier: cut !== undefined ? frontierOf(cut.throughMs) : 0,
         checkpointSigned: signed,
-        rejectedMem: { $tlaSet: refused ? [[sealerOf(latest.claim.signer), frontierOf(latest.throughMs)]] : [] },
+        rejectedMem: { $tlaSet: refused ? [[sealerOf(latest), frontierOf(latest.throughMs)]] : [] },
         factsHeld: held,
       }
     }
@@ -227,18 +228,18 @@ describe('live page-log traces against the TLA+ specifications', () => {
     for (let i = 0; i < WRITES; i++) await ownerApp.write('counter', 'inc', { i })
     await settle(ownerApp)
     const bundle = (await ownerApp.session.exportCheckpoint('app'))!
-    frontierOf(bundle.header.throughMs)
+    frontierOf(bundle.base.throughMs)
     const ownerTrace = new DstCluster(1).createTrace('SnapshotTrust/owner', base)
     // The writes and the fold happen in one session: recorded as DeliverFacts then Recompute
     ownerTrace.record('DeliverFacts', {}, { ...base, factsHeld: true })
     const folded = await project(ownerApp, false)
     ownerTrace.record('Recompute', {}, folded)
-    await expect(publishCheckpointClaim(host, genesis.logId, { ...bundle.header, state: null, stateRoot: bundle.stateRoot, signer: writer })).rejects.toThrow(/CHECKPOINT_CLAIM_UNAUTHORIZED/u)
+    await expect(host.publishCheckpoint(genesis.logId, await rootSaidBy(writer, host.address, { logId: genesis.logId, domain: 'app', throughMs: bundle.base.throughMs, root: bundle.base.stateRoot, now: now() }))).rejects.toThrow(/CHECKPOINT_UNAUTHORIZED/u)
     const ref = await ownerApp.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' })
     await ownerApp.session.publishContent([(ref as { hash: string }).hash])
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, state: null, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(ref as { hash: string }).hash], refs: [ref] } })
+    await ownerApp.session.publishCheckpoint(bundle, { roots: [(ref as { hash: string }).hash], refs: [ref] })
     const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
-    expect(sealerOf(latest?.claim.signer)).toBe('s1')
+    expect(sealerOf(latest)).toBe('s1')
     ownerTrace.record('SignCheckpoint', {}, await project(ownerApp, true))
     expect(folded.adoptedKind).toBe('replayed')
 
@@ -251,17 +252,17 @@ describe('live page-log traces against the TLA+ specifications', () => {
     expect(adopted).toMatchObject({ adoptedKind: 'checkpoint', adoptedSealer: 's1', factsHeld: false })
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(WRITES)
 
-    // The owner's claim over the honest root now names a bundle with another state: refused, and replayed
+    // The owner's word for the honest root now comes with a bundle with another state: refused, and replayed
     const lyingRef = await ownerApp.content.put(encodeCheckpointBundle(await lyingAbout(bundle, 'counter', { n: 1000 })), { visibility: 'public' })
     await ownerApp.session.publishContent([(lyingRef as { hash: string }).hash])
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, state: null, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(lyingRef as { hash: string }).hash], refs: [lyingRef] } })
+    await ownerApp.session.publishCheckpoint(bundle, { roots: [(lyingRef as { hash: string }).hash], refs: [lyingRef] })
     const victim = await open(createLogIdentity())
     const victimTrace = new DstCluster(3).createTrace('SnapshotTrust/victim', await project(victim, false))
     await victim.caughtUp()
     const after = await project(victim, false)
     expect(victim.session.checkpointBaseOf('app')).toBeUndefined()
     expect(after).toMatchObject({ adoptedKind: 'replayed', factsHeld: true, rejectedMem: { $tlaSet: [['s1', 1]] } })
-    // Catching up refuses the claim, takes the facts and folds them: recorded in the order the spec names
+    // Catching up refuses the root, takes the facts and folds them: recorded in the order the spec names
     victimTrace.record('RefuseCheckpoint', { sealer: 's1' }, { ...base, rejectedMem: after.rejectedMem! })
     victimTrace.record('DeliverFacts', {}, { ...base, rejectedMem: after.rejectedMem!, factsHeld: true })
     victimTrace.record('Recompute', {}, after)

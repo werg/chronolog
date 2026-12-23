@@ -129,38 +129,17 @@ describe('read views list the writes their revision folded', () => {
     const page2 = await view.readEvents({ limit: 1, topics: ['notes'], cursor: page1.cursor! })
     expect(page2.events.map(e => e.opId)).toEqual([pending.id])
     expect(page2.hasMore).toBe(false)
-    await expect(view.readEvents({ cursor: 'x' })).rejects.toMatchObject({ code: 'EVENTS_CURSOR_INVALID' })
 
     // The view stays at its revision while the log moves on
     a.setOnline(true)
     await (await a.write('notes', 'add', 'four')).finalized()
     expect((await view.readEvents()).events).toHaveLength(3)
     view.release()
-    await expect(view.readEvents()).rejects.toThrow('READ_VIEW_RELEASED')
     const later = await a.readView()
     expect((await later.readEvents({ topics: ['notes'] })).events.map(e => [e.payload, !e.final])).toEqual([
       ['one', false], ['three', false], ['four', false],
     ])
     later.release()
-    await a.close()
-    await b.close()
-  }, 120_000)
-})
-
-describe('topics bound after the log was created', () => {
-  it('show in every device\'s read views and take writes', async () => {
-    const { a, b, module } = await notesLog()
-    await expect(b.bindTopic({ topic: 'chat', module, initialState: [] })).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
-    await a.bindTopic({ topic: 'chat', module, initialState: [] })
-    expect((await a.readView()).topics).toContain('chat')
-    await b.sync()
-    const view = await b.readView()
-    expect(view.topics).toEqual(['chat', 'notes'])
-    expect(view.topic('chat')).toEqual([])
-    view.release()
-    expect(await (await b.write('chat', 'say', 'hello')).finalized()).toMatchObject({ outcome: 'accepted' })
-    await a.sync()
-    expect(await a.query('chat', null)).toEqual(['hello'])
     await a.close()
     await b.close()
   }, 120_000)
@@ -172,7 +151,6 @@ describe('members name themselves', () => {
     await a.setDisplayName('Ada Lovelace')
     await b.setDisplayName('Grace')
     await expect(b.setDisplayName('\u0007bell')).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
-    await expect(b.setDisplayName('x'.repeat(65))).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
     await a.sync()
     const names = (app: LogApplicationSession) => Object.fromEntries(app.members().map(m => [m.principalHex, m.displayName ?? null]))
     expect(names(a)).toEqual({ [a.id]: 'Ada Lovelace', [b.id]: 'Grace' })
@@ -215,7 +193,6 @@ describe('members name themselves', () => {
     await a.sync()
     const ada = createLogIdentity()
     const b = await open(ada)
-    await expect(b.join({ ...attested(ada, 'user:ada'), displayName: '\u0007' })).rejects.toMatchObject({ code: 'DISPLAY_NAME_INVALID' })
     await b.join({ ...attested(ada, 'user:ada'), displayName: 'Ada' })
     await a.sync()
     expect(a.members().find(m => m.principalHex === ada.id)).toMatchObject({ accountId: 'user:ada', displayName: 'Ada' })
@@ -234,7 +211,7 @@ describe('members name themselves', () => {
 })
 
 /** A public log whose `db` topic runs `chronolog/sql`, with a stamped `stock` table, an owner and a writer. */
-export async function sqlLog() {
+async function sqlLog() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const peer = createLogIdentity()

@@ -11,7 +11,7 @@ import {
   type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
 } from './datalog-authority.js'
 import { openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare } from './log-recovery.js'
-import { computeGenesisLogId } from './log-session-genesis.js'
+import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
 import type { AuthorityFactResult, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
@@ -232,7 +232,7 @@ export class LogEntrance {
   }
 
   #checked(genesis: DomainLogGenesis): DomainLogGenesis {
-    if (genesis.logId !== this.#o.logId || computeGenesisLogId(genesis) !== genesis.logId) throw refused('SESSION_GENESIS_MISMATCH')
+    if (!isGenesisOf(genesis, this.#o.logId)) throw refused('SESSION_GENESIS_MISMATCH')
     return genesis
   }
 }

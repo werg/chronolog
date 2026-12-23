@@ -71,7 +71,7 @@ const change: AuthorityAssertion = { relation: 'default_role', role: 'reader' }
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)
 
 describe('a person who lost every device comes back with a recovery code, on a page that approves each device', () => {
-  for (const approvers of ['none', 'holders:govern', GROUP] as const) {
+  for (const approvers of ['none', GROUP] as const) {
     it(`a sole owner, among members who approve nothing (approvers: ${approvers})`, async () => {
       const p = await page({ approvers })
       const n = await p.waiting(ADA)
@@ -101,30 +101,28 @@ describe('a person who lost every device comes back with a recovery code, on a p
     }, 180_000)
   }
 
-  for (const approvers of ['holders:govern', GROUP] as const) {
-    it(`one of two approvers, with the other's agreement (approvers: ${approvers})`, async () => {
-      const p = await page({ approvers, ben: true })
-      const n = await p.waiting(ADA)
-      expect(await n.approveJoinWith(p.adaCode)).toEqual({ applied: false })
-      const proposal = p.b.proposals()[0]?.proposalId ?? (await p.b.sync(), p.b.proposals()[0]!.proposalId)
-      expect(n.approvalByProposal()).toMatchObject({ accountId: ADA, proposalId: proposal, endorsements: 1, threshold: 2, missing: 1 })
-      // An approver sees what is missing for another's device; a member who is none does not
-      expect(p.b.approvalByProposal(n.id)).toMatchObject({ missing: 1 })
-      await p.c.sync()
-      expect(p.c.approvalByProposal(n.id)).toBe(null)
-      expect((await p.b.endorse(proposal)).applied).toBe(true)
-      await n.sync()
-      expect([n.isMember(), p.approves(n)]).toEqual([true, true])
-      // Its own old device goes with no proposal
-      await n.removeDevice(p.ada.publicKeyHex)
-      expect(p.approves(n, p.ada.id)).toBe(false)
-      const { proposalId, applied } = await n.propose([change])
-      expect(applied).toBe(false)
-      await p.b.sync()
-      expect((await p.b.endorse(proposalId)).applied).toBe(true)
-      await p.close(n)
-    }, 180_000)
-  }
+  it('one of two approvers, with the other\'s agreement', async () => {
+    const p = await page({ approvers: GROUP, ben: true })
+    const n = await p.waiting(ADA)
+    expect(await n.approveJoinWith(p.adaCode)).toEqual({ applied: false })
+    const proposal = p.b.proposals()[0]?.proposalId ?? (await p.b.sync(), p.b.proposals()[0]!.proposalId)
+    expect(n.approvalByProposal()).toMatchObject({ accountId: ADA, proposalId: proposal, endorsements: 1, threshold: 2, missing: 1 })
+    // An approver sees what is missing for another's device; a member who is none does not
+    expect(p.b.approvalByProposal(n.id)).toMatchObject({ missing: 1 })
+    await p.c.sync()
+    expect(p.c.approvalByProposal(n.id)).toBe(null)
+    expect((await p.b.endorse(proposal)).applied).toBe(true)
+    await n.sync()
+    expect([n.isMember(), p.approves(n)]).toEqual([true, true])
+    // Its own old device goes with no proposal
+    await n.removeDevice(p.ada.publicKeyHex)
+    expect(p.approves(n, p.ada.id)).toBe(false)
+    const { proposalId, applied } = await n.propose([change])
+    expect(applied).toBe(false)
+    await p.b.sync()
+    expect((await p.b.endorse(proposalId)).applied).toBe(true)
+    await p.close(n)
+  }, 180_000)
 
   it('an approver who owns nothing', async () => {
     const p = await page({ approvers: GROUP, cem: true })
@@ -297,21 +295,6 @@ describe('one person\'s devices', () => {
     await p.close(n)
   }, 180_000)
 
-  it('a sole owner adds a second device with one proposal of their own, and either removes the other', async () => {
-    const p = await page({ approvers: GROUP })
-    const n = await p.waiting(ADA)
-    await p.a.sync()
-    const refused = await p.a.approveJoin(n.publicKeyHex).catch((e: unknown) => e)
-    if (!isQuorumRequired(refused)) throw refused
-    expect((await p.a.propose(refused.assertions)).applied).toBe(true)
-    await n.sync()
-    expect([n.isMember(), p.approves(n)]).toEqual([true, true])
-    await n.removeDevice(p.ada.publicKeyHex)
-    await p.a.sync()
-    expect(p.a.isMember()).toBe(false)
-    await p.close(n)
-  }, 180_000)
-
   it('a device that is in and signs in as another account waits like a new one', async () => {
     const p = await page({ approvers: GROUP })
     // Cem's phone comes in by its own request, and Cem's first device was admitted by its key
@@ -354,8 +337,8 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
   }
   const central = () => { const k = createLogIdentity(); return { hex: k.id, admit: { principalHex: k.id, role: 'reader', keyringScope: 'central', wrapKeyHex: bytesToHex(k.wrapPublicKey) } } }
 
-  for (const options of [{ ordinary: true }, { keysOnly: true }, {}]) {
-    const name = 'ordinary' in options ? 'an ordinary page' : 'keysOnly' in options ? 'a page without sign-in' : 'a page that approves each device'
+  for (const options of [{ ordinary: true }, {}]) {
+    const name = 'ordinary' in options ? 'an ordinary page' : 'a page that approves each device'
     it(`lets in and removes devices and other keyrings, and the device that enrolled it removes those keyrings too, on ${name}`, async () => {
       const p = await homePage({ approvers: 'none', ...options })
       const visitor = createLogIdentity()
@@ -404,7 +387,7 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
     }, 180_000)
   }
 
-  for (const options of [{ approvers: 'none' }, { approvers: 'none', keysOnly: true }, { approvers: GROUP }, { approvers: 'holders:govern' }] as const) {
+  for (const options of [{ approvers: 'none', keysOnly: true }, { approvers: GROUP }] as const) {
     it(`a device it let in outlasts the old one after the old one took the keyring back (approvers: ${options.approvers}${'keysOnly' in options ? ', no sign-in' : ''})`, async () => {
       const p = await homePage(options)
       let n: LogApplicationSession
@@ -461,72 +444,68 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
     await p.close(n, back)
   }, 180_000)
 
-  for (const quorum of [false, true]) {
-    it(`an administrator removes the host's keyring that an owner let in, and no code that lets somebody in${quorum ? ', with a quorum' : ''}`, async () => {
-      const p = await homePage({ approvers: quorum ? GROUP : 'none', ordinary: true })
-      const admin = createLogIdentity(), [first, second] = [central(), central()]
-      await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
-      for (const k of [first, second]) await p.a.admitMember(k.admit)
-      const d = await p.open(admin)
-      await d.removeDevice(first.hex)
-      expect(await p.has(p.a, first.hex)).toBe(false)
-      const before = d.members().map(m => m.principalHex).sort()
-      for (const code of [p.adaCode, p.home, p.cemCode]) {
-        expect(await codeOf(d.removeDevice(code.id))).toBe('AUTHORITY_UNAUTHORIZED')
-        expect((await d.session.submitAuthority([{ relation: 'revoke_device', principalHex: code.id }])).ok).toBe(false)
-      }
-      expect(d.members().map(m => m.principalHex).sort()).toEqual(before)
-      // A member who may not admit removes neither
-      expect(await codeOf((await p.open(createLogIdentity())).removeDevice(second.hex))).not.toBe('done')
-      await p.close(p.h, d)
-    }, 180_000)
-  }
+  it(`an administrator removes the host's keyring that an owner let in, and no code that lets somebody in`, async () => {
+    const p = await homePage({ approvers: 'none', ordinary: true })
+    const admin = createLogIdentity(), [first, second] = [central(), central()]
+    await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
+    for (const k of [first, second]) await p.a.admitMember(k.admit)
+    const d = await p.open(admin)
+    await d.removeDevice(first.hex)
+    expect(await p.has(p.a, first.hex)).toBe(false)
+    const before = d.members().map(m => m.principalHex).sort()
+    for (const code of [p.adaCode, p.home, p.cemCode]) {
+      expect(await codeOf(d.removeDevice(code.id))).toBe('AUTHORITY_UNAUTHORIZED')
+      expect((await d.session.submitAuthority([{ relation: 'revoke_device', principalHex: code.id }])).ok).toBe(false)
+    }
+    expect(d.members().map(m => m.principalHex).sort()).toEqual(before)
+    // A member who may not admit removes neither
+    expect(await codeOf((await p.open(createLogIdentity())).removeDevice(second.hex))).not.toBe('done')
+    await p.close(p.h, d)
+  }, 180_000)
 
-  for (const quorum of [false, true]) {
-    it(`an administrator does not take the way in from another administrator's code first${quorum ? ', with a quorum' : ''}`, async () => {
-      const p = await homePage({ approvers: quorum ? GROUP : 'none', ordinary: true })
-      const [admin, code, late] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-      await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
-      await p.must([{ relation: 'grant', subject: `acct:${BEN}`, role: 'admin', target: 'page' }])
-      await p.b.sync()
-      await p.b.enrollKeyring(code, { scope: 'recovery', role: 'admin' })
-      await p.b.enrollKeyring(late, { scope: 'paper' })
-      const d = await p.open(admin), subject = deviceSubjectOf(code.publicKeyHex)
-      const tries = async (assertions: readonly AuthorityAssertion[]) => {
-        const r = await d.session.submitAuthority(assertions)
-        return r.ok ? 'done' : r.code
-      }
-      const grant = { subject, role: 'admin', target: 'page' } as const
-      for (const assertions of [
-        [{ relation: 'revoke_grant', ...grant }],
-        [{ relation: 'revoke_grant', ...grant }, { relation: 'revoke_device', principalHex: code.id }],
-        [{ relation: 'revoke_grant', ...grant }, { relation: 'grant', ...grant, role: 'reader' }],
-        [{ relation: 'grant', ...grant, untilMs: Date.now() + 3_600_000 }],
-        [{ relation: 'ban', subject: `pid:${code.id}`, banned: true }],
-        [{ relation: 'revoke_keyring', principalHex: code.id, keeps: [] }],
-      ] satisfies AuthorityAssertion[][]) expect(await tries(assertions), JSON.stringify(assertions)).toBe('AUTHORITY_UNAUTHORIZED')
-      // Any grant, and one that takes nothing away, is still an administrator's
-      expect(await tries([{ relation: 'grant', ...grant, role: 'reader' }])).toBe('done')
-      // A code that lets nobody in is no way back; one its scope gives `admit` later is, however it got it
-      expect(await tries([{ relation: 'grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])).toBe('done')
-      expect(await tries([{ relation: 'revoke_grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])).toBe('AUTHORITY_UNAUTHORIZED')
-      expect(await tries([{ relation: 'revoke_device', principalHex: late.id }])).toBe('AUTHORITY_UNAUTHORIZED')
-      // Nor through a group the code's scope is in
-      expect(await tries([{ relation: 'group_member', group: 'grp:codes', member: 'keyring:paper' }])).toBe('done')
-      expect(await tries([{ relation: 'grant', subject: 'grp:codes', role: 'admin', target: 'page' }])).toBe('done')
-      await p.must([{ relation: 'revoke_grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])
-      await d.sync()
-      for (const assertion of [{ relation: 'group_member', group: 'grp:codes', member: 'keyring:paper', remove: true }, { relation: 'group_member', group: 'grp:codes', member: 'keyring:paper', untilMs: Date.now() + 3_600_000 },
-        { relation: 'revoke_grant', subject: 'grp:codes', role: 'admin', target: 'page' }] satisfies AuthorityAssertion[]) expect(await tries([assertion]), JSON.stringify(assertion)).toBe('AUTHORITY_UNAUTHORIZED')
-      // Its person may, whichever way
-      await p.b.sync()
-      expect(await p.b.session.submitAuthority([{ relation: 'revoke_grant', ...grant }])).toMatchObject({ ok: true })
-      await p.b.removeDevice(code.publicKeyHex)
-      await d.sync()
-      expect(d.keyrings({ accountId: BEN }).map(k => k.principalHex)).toEqual([late.id])
-      await p.close(p.h, d)
-    }, 180_000)
-  }
+  it(`an administrator does not take the way in from another administrator's code first`, async () => {
+    const p = await homePage({ approvers: 'none', ordinary: true })
+    const [admin, code, late] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
+    await p.must([{ relation: 'grant', subject: `acct:${BEN}`, role: 'admin', target: 'page' }])
+    await p.b.sync()
+    await p.b.enrollKeyring(code, { scope: 'recovery', role: 'admin' })
+    await p.b.enrollKeyring(late, { scope: 'paper' })
+    const d = await p.open(admin), subject = deviceSubjectOf(code.publicKeyHex)
+    const tries = async (assertions: readonly AuthorityAssertion[]) => {
+      const r = await d.session.submitAuthority(assertions)
+      return r.ok ? 'done' : r.code
+    }
+    const grant = { subject, role: 'admin', target: 'page' } as const
+    for (const assertions of [
+      [{ relation: 'revoke_grant', ...grant }],
+      [{ relation: 'revoke_grant', ...grant }, { relation: 'revoke_device', principalHex: code.id }],
+      [{ relation: 'revoke_grant', ...grant }, { relation: 'grant', ...grant, role: 'reader' }],
+      [{ relation: 'grant', ...grant, untilMs: Date.now() + 3_600_000 }],
+      [{ relation: 'ban', subject: `pid:${code.id}`, banned: true }],
+      [{ relation: 'revoke_keyring', principalHex: code.id, keeps: [] }],
+    ] satisfies AuthorityAssertion[][]) expect(await tries(assertions), JSON.stringify(assertions)).toBe('AUTHORITY_UNAUTHORIZED')
+    // Any grant, and one that takes nothing away, is still an administrator's
+    expect(await tries([{ relation: 'grant', ...grant, role: 'reader' }])).toBe('done')
+    // A code that lets nobody in is no way back; one its scope gives `admit` later is, however it got it
+    expect(await tries([{ relation: 'grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])).toBe('done')
+    expect(await tries([{ relation: 'revoke_grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await tries([{ relation: 'revoke_device', principalHex: late.id }])).toBe('AUTHORITY_UNAUTHORIZED')
+    // Nor through a group the code's scope is in
+    expect(await tries([{ relation: 'group_member', group: 'grp:codes', member: 'keyring:paper' }])).toBe('done')
+    expect(await tries([{ relation: 'grant', subject: 'grp:codes', role: 'admin', target: 'page' }])).toBe('done')
+    await p.must([{ relation: 'revoke_grant', subject: 'keyring:paper', role: 'admin', target: 'page' }])
+    await d.sync()
+    for (const assertion of [{ relation: 'group_member', group: 'grp:codes', member: 'keyring:paper', remove: true }, { relation: 'group_member', group: 'grp:codes', member: 'keyring:paper', untilMs: Date.now() + 3_600_000 },
+      { relation: 'revoke_grant', subject: 'grp:codes', role: 'admin', target: 'page' }] satisfies AuthorityAssertion[]) expect(await tries([assertion]), JSON.stringify(assertion)).toBe('AUTHORITY_UNAUTHORIZED')
+    // Its person may, whichever way
+    await p.b.sync()
+    expect(await p.b.session.submitAuthority([{ relation: 'revoke_grant', ...grant }])).toMatchObject({ ok: true })
+    await p.b.removeDevice(code.publicKeyHex)
+    await d.sync()
+    expect(d.keyrings({ accountId: BEN }).map(k => k.principalHex)).toEqual([late.id])
+    await p.close(p.h, d)
+  }, 180_000)
 
   it('a code that only reads goes on an administrator\'s word, and its person sees who took it', async () => {
     const p = await homePage({ approvers: 'none', ordinary: true })

@@ -21,7 +21,7 @@ import type { GenesisSigners } from './authority-signers.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
 import type { ResultNode } from './log-result-nodes.js'
-import type { ModuleProgram } from './log-programs.js'
+import type { LogProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
@@ -142,10 +142,10 @@ export interface ForkBase {
 export type LogChangeSource = 'local' | 'store'
 
 export interface DomainLogGenesis {
-  readonly v: 2
-  /** Hash of every other genesis field (`computeGenesisLogId`): the log id commits to them all. */
+  /** Over the parts all the others are (`genesisLogId`). */
   readonly logId: string
-  readonly nonce: string
+  /** 32 random bytes (hex) that the parts' salts are made of: whoever is shown one part learns nothing of the others. */
+  readonly seed: string
   readonly creatorPublicKeyHex: string
   readonly createdAtMs: number
   /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
@@ -161,7 +161,7 @@ export interface DomainLogGenesis {
   readonly signers: GenesisSigners
   /** What makes the authority domain final (`authorityRecordOf`). */
   readonly authorityFinality: AnchorBinding
-  /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
+  /** The application domains' initial records, by name (the authority domain's is `authorityRecordOf`). Exactly one is the default. */
   readonly domains: readonly DomainRecord[]
   /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
   readonly signals: string
@@ -388,7 +388,9 @@ export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
 export type RestoreProgress = Readonly<Record<string, number>>
 export interface RestorePage {
   readonly domain: string
-  readonly entries: readonly StoredLogEntry[]
+  readonly entries?: readonly StoredLogEntry[]
+  /** Votes on `domain`. */
+  readonly votes?: readonly GivenEntry[]
 }
 
 /** A CAS node in transit between services. */
@@ -500,9 +502,16 @@ export type AuthorityFactResult =
  */
 export type BindTopicResult = AuthorityFactResult | RebindTopicResult
 
+/**
+ * What the device that binds a batch program finds before it writes anything: the program can't take over what the topics hold now, or it doesn't take what it is
+ * to begin with (or can't run at all). In the log the first would leave the program before in place, and the second a program that begins with nothing.
+ */
+export interface BatchBindRefused { readonly ok: false; readonly code: 'BATCH_PROGRAM_NOT_FOLLOWED' | 'BATCH_GENESIS_REFUSED'; readonly reason: string }
+
 export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
+  | BatchBindRefused
   | Extract<AuthorityFactResult, { readonly ok: false }>
 
 export interface LogSessionSnapshot {
@@ -520,7 +529,7 @@ export interface LogSessionSnapshot {
     /** The program hash each bound topic runs. */
     readonly topicPrograms: ReadonlyMap<string, string>
     /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): ModuleProgram | undefined
+    programOf(topic: string): LogProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
     /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `UnsignedFact.assumes` names it. */
@@ -778,7 +787,7 @@ export interface LogSessionOptions {
        */
       readonly attest?: boolean | 'deferred' | 'own'
       /**
-       * Chronolog's pinned receipt verifier (`assets/sequence-verifier.wasm`, refused
+       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
        * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
        * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
        * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica
@@ -939,6 +948,8 @@ export interface PendingOutboxItem {
   readonly authoredEpoch?: number
   /** Its key in the session's store, when it has one. */
   readonly seq?: number
+  /** The session that wrote it, when its store is shared (`StoredOutboxItem.writer`). */
+  readonly writer?: string
   /**
    * The envelope a private write was sealed in before this session opened (the store keeps it,
    * `StoredOutboxItem.envelope`): sent again as is while its epoch is the one to write under.

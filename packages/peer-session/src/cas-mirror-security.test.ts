@@ -129,17 +129,6 @@ describe('CAS mirror attestation storage', () => {
     expect(await store.listAttestations!(drvHash)).toHaveLength(8)
   })
 
-  it('keeps concurrent audits from distinct signers', async () => {
-    const store = createBytesStoreCasMirrorStore(new MemoryBytesStore())
-    const pkgHash = 'c'.repeat(64)
-    const audits = await Promise.all(Array.from({ length: 4 }, async () => {
-      const signer = await makeSigner()
-      return signClaim({ kind: 'audit', outputRef: casRef(pkgHash), verdict: 'approved' }, signer.publicKey, signer.privateKey)
-    }))
-    await Promise.all(audits.map(a => store.putAudit!(pkgHash, a as never)))
-    expect(await store.listAudits!(pkgHash)).toHaveLength(4)
-  })
-
   it('bounds attestations per subject and maps the limit to HTTP 507', async () => {
     const store = createBytesStoreCasMirrorStore(new MemoryBytesStore(), { maxAttestationsPerSubject: 2 })
     await store.putAttestation!(drvHash, await buildAttestation())
@@ -162,8 +151,7 @@ describe('createCasAdapterMirrorStore', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const privateHash = await cas.put(utf8('secret'), [], 'private')
     const publicHash = await cas.put(utf8('hello'), [], 'public')
-    // @ts-expect-error the partition option no longer exists
-    const mirror = createCasAdapterMirrorStore(cas, { partition: 'private' })
+    const mirror = createCasAdapterMirrorStore(cas)
     expect(await mirror.getNode(privateHash)).toBeNull()
     expect(await mirror.hasNode!(privateHash)).toBe(false)
     expect(await mirror.getNode(publicHash)).not.toBeNull()

@@ -3,7 +3,6 @@ import { bytesToHex, principalIdHexSync, principalIdSync } from '@chronolog/cano
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { computeFactId, signFact, type SignedFact } from './codec.js'
 import {
-  authorHeadKey,
   DomainFoldEngine,
   type AuthorityOracle,
   type DomainProgram,
@@ -37,7 +36,6 @@ describe('an exported state', () => {
 describe('the author register is keyed by principal id', () => {
   const seed = new Uint8Array(32).fill(11)
   const author = mldsa65PublicKeyFromSeedSync(seed)
-  const authorHex = bytesToHex(author)
   const principal = principalIdHexSync(author)
   const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
   const fact = (time: number, topic: string): SignedFact => signFact({
@@ -86,21 +84,5 @@ describe('the author register is keyed by principal id', () => {
     await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
     expect(kept.map(v => JSON.stringify(v))).toEqual([JSON.stringify(state)])
     expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
-  })
-
-  it('looks an author up by the id of their key, and by nothing else', () => {
-    expect(authorHeadKey(principal)).toBe(principal)
-    expect(authorHeadKey(authorHex)).toBeNull()
-    expect(authorHeadKey(principal.toUpperCase())).toBeNull()
-    expect(authorHeadKey(principal.slice(2))).toBeNull()
-    expect(authorHeadKey('')).toBeNull()
-  })
-
-  it('refuses a state whose author register is keyed by public key', async () => {
-    const fold = engine()
-    await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
-    const state = fold.exportState()
-    const byKey = { ...state, authorLastOps: [[authorHex, computeFactId(first), 1] as const] }
-    expect(() => engine().importState(byKey)).toThrow('FOLD_STATE_INVALID')
   })
 })

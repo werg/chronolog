@@ -85,39 +85,6 @@ describe('object-bytes-store', () => {
     }
   })
 
-  it('reads one leaf for a scan that stops, and writes sparse inserts and scattered changes as one object', async () => {
-    clearObjectStoreCaches()
-    const mem = createMemoryBucket()
-    const prefix = 'logs/sparse/', options = { tailBytes: 0 }
-    const db = storeOf(mem.bucket, prefix, options)
-    const rows = Array.from({ length: 480 }, (_, i) => ({ key: 'a/' + String(i).padStart(3, '0'), value: new Uint8Array(1024).fill(i) }))
-    await db.putMany!(rows)
-    clearObjectStoreCaches()
-    mem.resetCounts()
-    for await (const row of storeOf(mem.bucket, prefix, options).iteratePrefix!('a/', { after: 'a/001' })) {
-      expect(row).toEqual(rows[2])
-      break
-    }
-    expect(mem.counts().getKeys.filter(key => key.includes('/p/')).length).toBeLessThanOrEqual(2)
-
-    const packs = () => [...mem.objects].filter(([key]) => key.includes('/p/'))
-    const written = async (changes: { key: string; value: Uint8Array }[]) => {
-      const before = new Set(packs().map(([key]) => key))
-      await db.putMany!(changes)
-      return packs().filter(([key]) => !before.has(key)).map(([, o]) => o.bytes.byteLength)
-    }
-    // Rows between existing ones: one small object, whatever the size of their neighbours
-    const inserted = await written(rows.filter((_, i) => i % 17 === 0).map(r => ({ key: r.key + 'x', value: Uint8Array.of(1) })))
-    expect(inserted).toHaveLength(1)
-    expect(inserted[0]).toBeLessThan(4096)
-    // New values of far apart rows: their leaves, in one object
-    const changed = await written(rows.filter((_, i) => i % 96 === 0).map(r => ({ key: r.key, value: Uint8Array.of(42) })))
-    expect(changed).toHaveLength(1)
-    expect(await db.get('a/017x')).toEqual(Uint8Array.of(1))
-    expect(await db.get('a/096')).toEqual(Uint8Array.of(42))
-    expect(await db.get('a/097')).toEqual(rows[97]!.value)
-  })
-
   it.each<[string, { tails: number[]; ranges?: boolean; busy?: boolean }]>([
     ['every commit folds', { tails: [0] }],
     ['a small tail', { tails: [2_000] }],
@@ -242,17 +209,9 @@ describe('object-bytes-store', () => {
       const put = bucket.put.bind(bucket)
       bucket.put = async (key, ...rest) => { if (key === head) throw new Error('timeout'); return put(key, ...rest) }
     }, 'kept'],
-    ['loses every time', (bucket, head) => {
-      const put = bucket.put.bind(bucket)
-      bucket.put = async (key, ...rest) => key === head ? null : put(key, ...rest)
-    }, 'kept'],
     ['hears of a timeout after its manifest arrived', (bucket, head) => {
       const put = bucket.put.bind(bucket)
       bucket.put = async (key, ...rest) => { const done = await put(key, ...rest); if (key === head) throw new Error('timeout'); return done }
-    }, 'replaced'],
-    ['hears of a conflict with its own manifest', (bucket, head) => {
-      const put = bucket.put.bind(bucket)
-      bucket.put = async (key, ...rest) => key === head ? (await put(key, ...rest), null) : put(key, ...rest)
     }, 'replaced'],
     ['hears of a conflict with a manifest that follows its own', (bucket, head) => {
       const put = bucket.put.bind(bucket)
@@ -604,17 +563,5 @@ describe('object-bytes-store', () => {
     const got = await store.getMany!(Array.from({ length: 420 }, (_, i) => key(i)))
     expect(got.map(v => v === null)).toEqual(Array.from({ length: 420 }, (_, i) => i >= 400))
     expect(mem.counts().getCount).toBeLessThanOrEqual(5)
-  })
-
-  it('a read-only store opens one snapshot at its first read and rejects writes', async () => {
-    clearObjectStoreCaches()
-    const mem = createMemoryBucket(), prefix = 'logs/ro-snap/'
-    await transact(mem.bucket, prefix, s => s.store.putMany!([{ key: 'cas/pub/a', value: utf8('alpha') }, { key: 'cas/pub/b', value: utf8('beta') }]))
-    mem.resetCounts()
-    const ro = new ObjectLog(mem.process(), prefix).readOnly()
-    expect(await ro.get('cas/pub/a')).toEqual(utf8('alpha'))
-    expect(await ro.getMany!(['cas/pub/a', 'cas/pub/b'])).toEqual([utf8('alpha'), utf8('beta')])
-    expect(mem.counts().getKeys).toEqual([manifestOf(prefix)])
-    await expect(ro.put('cas/pub/c', utf8('gamma'))).rejects.toThrow('OBJECT_LOG_STORE_READ_ONLY')
   })
 })

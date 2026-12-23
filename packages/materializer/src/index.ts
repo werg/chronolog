@@ -28,7 +28,9 @@ export {
 } from './continuation-chain.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
+export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 export * from './wasm-continuation-compiler.js'
+export { compileWasmFork, importsFork, WASM_FORK_GLOBAL_PREFIX } from './wasm-fork-compiler.js'
 export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'
 export { assertImageable } from './wasm-image.js'
 export { WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
@@ -38,7 +40,6 @@ export { WASM_CONTINUATION_COMPILER, type ContinuationProfile, type WasmContinua
 export * from './derivation.js'
 export * from './derivation-salt.js'
 export * from './wasi-cas-runner.js'
-
 export * from './prop-verify.js'
 export * from './reducer-host.js'
 export * from './reducer-host-local.js'
@@ -46,12 +47,7 @@ export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
 
 
-
 export * from './observation-projection.js'
-export * from './sequence-proof-artifact.js'
-
-export * from './page-replay-artifact.js'
-export * from './attest-quorum.js'
-export * from './attest-quorum-artifact.js'
+export * from './receipt-verifier-artifact.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 export { decodeStateNode, encodeStateNode, type StateNode, type StatePart } from './state-node.js'

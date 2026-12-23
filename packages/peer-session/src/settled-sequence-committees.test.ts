@@ -14,7 +14,6 @@ import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-
 import { buildLogGenesis, createLogIdentity, encodeCheckpointBundle, groupEpoch, LogSession } from './log-session.js'
 import { generateEpochKey } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
@@ -23,6 +22,8 @@ import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import {
   bftPolicy, crashQuorumPolicy, sequencerPolicy, signSequencerCertificate, type SequenceBatch,
 } from './settled-sequence.js'
+import { giveVotes } from './votes.fixture.js'
+import { votedOn } from './entry-log.js'
 
 /**
  * Domains of one log under different orderings and verifiers (docs/SOVEREIGN_DOMAINS.md §2, §3): each
@@ -95,8 +96,10 @@ class Mesh {
     const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peer: b.identity.id })
     const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.identity.id })
     for (const [s, link] of [[a, la], [b, lb]] as const) {
-      const off = s.onAnchors((domains, from) => { if (from !== link) for (const d of domains) link.pushAnchors(d) })
-      stop.signal.addEventListener('abort', off)
+      const off = s.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) })
+      // Certificates, too
+      const quiet = s.onEvidence((domains, from) => { if (from !== link) for (const d of domains) link.pushEvidence(d) })
+      stop.signal.addEventListener('abort', () => { off(); quiet() })
     }
     la.start()
     lb.start()
@@ -119,7 +122,7 @@ class Mesh {
     const sessions = [...new Set(this.links.flatMap(l => [l.a, l.b]))]
     for (const l of this.links) for (const d of l.a.peerDomains()) if (reads(l.a)(d.domain) && reads(l.b)(d.domain)) l.ends[l.a.identity.publicKeyHex < l.b.identity.publicKeyHex ? 0 : 1]!.reconcile(d.domain)
     await this.quiet()
-    for (const s of sessions) await s.publishAnchors()
+    for (const s of sessions) await s.publishVotes()
     await this.quiet()
     for (const s of sessions) await s.publishBatches()
     await this.quiet()
@@ -254,7 +257,7 @@ describe('a bft-qc domain in a log session', () => {
     clock.t += SLACK + 10
     const [owner] = sessions
     await reconcilePeerSessions(owner!, away)
-    await owner!.publishAnchors()
+    await owner!.publishVotes()
     await reconcilePeerSessions(owner!, away)
     await mesh.exchange()
     await mesh.run(60_000, () => finalTexts(away, 'pay').length === 6)
@@ -262,27 +265,6 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.close()
   }, 240_000)
 
-  it('runs no driver for a key that has none, and changes committees with a step', async () => {
-    const { sessions, mesh, clock, ids } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 3), TIMING) }])
-    mesh.all(...sessions)
-    for (const s of sessions) await mesh.seat(s, 'pay')
-    expect(mesh.members.map(m => m.status().committee?.phase ?? null)).toEqual(['idle', 'idle', 'idle', null, null])
-    await write(sessions[4]!, 'pay', 'old members')
-    await mesh.exchange()
-    await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members'])
-    clock.t += 10
-    const next = bftPolicy([{ key: orderingKeyOf(ids[2]!).publicKeyHex, weight: 2 }, orderingKeyOf(ids[3]!).publicKeyHex, orderingKeyOf(ids[4]!).publicKeyHex], TIMING)
-    await nameOrderers(sessions[0]!, { pay: finalityBinding(next) }, clock.t)
-    for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
-    expect(mesh.members.map(m => m.status().committee === null)).toEqual([true, true, false, false, false])
-    await write(sessions[0]!, 'pay', 'new members')
-    await mesh.exchange()
-    await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members', 'new members'])
-    expect(sessions[0]!.finality('pay').sequence!.policy).toEqual(next)
-    await mesh.close()
-  }, 240_000)
 })
 
 const FORMAT = 'test/list/v1'
@@ -338,13 +320,11 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     for (let i = 0; i < 2; i++) await mesh.settle()
     clock.t += 61_000
     for (let i = 0; i < 3; i++) await mesh.settle()
-    const bundle = (await owner.exportCheckpoint('pay'))!, { throughMs } = bundle.header, { stateRoot } = bundle
-    const claim = signCheckpointClaim(ids[0]!, { picture: null, logId: genesis.logId, domain: 'pay', throughMs, stateRoot })
+    const bundle = (await owner.exportCheckpoint('pay'))!, checkpoint = (await owner.signCheckpoint(bundle.base))!
     mesh.cut(sessions[last]!)
     const fresh = await open(genesis, ids[last]!, clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await fresh.ingestAnchors(owner.anchorStatements(AUTHORITY_DOMAIN))
-    const checkpoint = { domain: 'pay', throughMs, stateRoot, claim }
+    await giveVotes(owner, fresh)
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
     expect(finalTexts(fresh, 'pay')).toEqual([])
     for (const s of sessions) if (s !== sessions[last]) mesh.link(s, fresh)
@@ -438,7 +418,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     owner!.setGroupKey(group, 2, key(2))
     await write(owner!, 'pay', 'two')
     clock.t += SLACK + 10
-    await owner!.publishAnchors()
+    await owner!.publishVotes()
     await reconcilePeerSessions(owner!, other!)
     const host = other!.sequenceHost('pay'), chain = host.chain(), batch = owner!.sequenceHost('pay').propose(chain) as SequenceBatch
     const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain)
@@ -614,17 +594,16 @@ describe('different orderings in one log', () => {
     await reconcilePeerSessions(sequencer!, late)
     for (const d of DOMAINS) expect([finalTexts(late, d), live(late, d), late.finality(d).sequence?.head]).toEqual([finalTexts(owner!, d), live(owner!, d), owner!.finality(d).sequence?.head])
     await quick.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-    await quick.ingestAnchors(owner!.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(owner!, quick)
     // Every window closes first, so that a cut is there
     clock.t += 61_000
     await mesh.exchange()
-    await quick.ingestAnchors(owner!.anchorStatements(AUTHORITY_DOMAIN))
+    await giveVotes(owner!, quick)
     const bundles = []
     for (const domain of ['notes', 'seq']) {
       const bundle = (await owner!.exportCheckpoint(domain))!
-      expect(bundle.header.sequence === undefined).toBe(domain === 'notes')
-      const { throughMs } = bundle.header, { stateRoot } = bundle
-      bundles.push({ checkpoint: { domain, throughMs, stateRoot, claim: signCheckpointClaim(ids[0]!, { picture: null, logId: genesis.logId, domain, throughMs, stateRoot }) }, bundle: encodeCheckpointBundle(bundle) })
+      expect(bundle.base.height === undefined).toBe(domain === 'notes')
+      bundles.push({ checkpoint: (await owner!.signCheckpoint(bundle.base))!, bundle: encodeCheckpointBundle(bundle) })
     }
     expect(await quick.installCheckpoints(bundles)).toEqual({ installed: ['notes', 'seq'], refused: [] })
     await reconcilePeerSessions(owner!, quick)
@@ -673,7 +652,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     clock.t += 10
     expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[1]!).publicKeyHex, { ...TIMING, windowMs: TIMING.windowMs + 1 })) }])).toMatchObject({ ok: true })
     clock.t += SLACK + 10
-    await owner!.publishAnchors()
+    await owner!.publishVotes()
     await reconcilePeerSessions(owner!, blind)
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
     expect(await blind.publishBatches()).toEqual([])

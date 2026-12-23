@@ -253,10 +253,11 @@ export class LogPeerMesh {
     host.lifetime.addEventListener('abort', () => { void this.close() }, { once: true })
     this.#unsubscribe.push(host.signals.presence.onChange(() => this.#reconcileSoon()))
     this.#unsubscribe.push(host.session.onPeerFacts(event => {
-      const ids = event.source === 'service' ? event.factIds.filter(id => host.session.isOwnFact(event.domain, id))
+      const on = votedOn(event.domain)
+      // A vote goes on wherever it came from: a member that doesn't reach the service counts it, too
+      const ids = event.source === 'service' && on === null ? event.factIds.filter(id => host.session.isOwnFact(event.domain, id))
         : event.source === 'store' ? [] : event.factIds
       if (ids.length === 0) return
-      const on = votedOn(event.domain)
       // Not back over the link they came by: it already holds them
       for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, ids); else link.facts.pushVotes(on, ids) }
     }))

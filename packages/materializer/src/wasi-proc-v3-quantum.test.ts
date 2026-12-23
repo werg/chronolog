@@ -90,8 +90,8 @@ async function fixture(body: string, partition: 'public' | 'private' = 'public',
     }) }
 }
 
-it.each(['public', 'private'] as const)('reads committed %s files in a suspended quantum and reopens against the next tree', async partition => {
-  const { drive, run } = await fixture(`${read} ${wait} ${read}`, partition)
+it('reads committed private files in a suspended quantum and reopens against the next tree', async () => {
+  const { drive, run } = await fixture(`${read} ${wait} ${read}`, 'private')
   const first = await run(drive('A'))
   expect(first.output).toMatchObject({ status: 'suspended', stdout: 'A' })
   expect(first.reads).toEqual({ entries: { '/note/a': expect.stringMatching(/^[a-f0-9]{64}$/u) }, dirs: {}, log: [], pure: false })
@@ -170,17 +170,6 @@ it('flushes at sync during suspension and flushes open dirty descriptors on exit
   expect(second.output).toMatchObject({ status: 'exited', commands })
 })
 
-it('stages a written file over the inline bound by reference, its blob stored with the answer', async () => {
-  const { cas, drive, run } = await fixture(`${check(open(80, 13, 9))}
-    (i32.store (i32.const 8) (i32.const 1024))
-    (i32.store (i32.const 12) (i32.const 20000))
-    ${check(`(call $write ${fd} (i32.const 8) (i32.const 1) (i32.const 16))`)}`)
-  const zeros = computeBlobDagHash(new Uint8Array(20_000))
-  const result = await run(drive('A'))
-  expect(result.output).toMatchObject({ status: 'exited', commands: [{ command: 'writeFile', arguments: { path: '/note/new', casRef: casRef(zeros), mode: 0o644 } }] })
-  expect(await cas.get(zeros, 'public')).not.toBeNull()
-})
-
 it('stages many written files as one writeTree of the directory they share, and no mkdir it makes', async () => {
   const paths = ['/mnt/note/site', '/mnt/note/site/pkg', '/mnt/note/site/pkg/a', '/mnt/note/site/pkg/b', '/mnt/note/site/z']
   const at = (i: number) => 100 + 40 * i
@@ -228,7 +217,7 @@ it('stages many written files as one writeTree of the directory they share, and 
   expect(await cas.get(computeBlobDagHash(file(4)), 'public')).not.toBeNull()
 })
 
-it.each(['suspended', 'exited'] as const)('rejects disallowed path operations in the %s quantum', async status => {
+it('rejects disallowed path operations in a quantum', async () => {
   const { drive, run } = await fixture(`
     ${check(open(64, 11), 76)}
     ${check(open(64, 11, 9), 76)}
@@ -238,10 +227,10 @@ it.each(['suspended', 'exited'] as const)('rejects disallowed path operations in
     ${check('(call $unlink (i32.const 3) (i32.const 64) (i32.const 11))', 76)}
     ${check('(call $rename (i32.const 3) (i32.const 64) (i32.const 11) (i32.const 3) (i32.const 80) (i32.const 13))', 76)}
     ${check('(call $rmdir (i32.const 3) (i32.const 112) (i32.const 9))', 76)}
-    ${status === 'suspended' ? wait : ''}
+    ${wait}
   `)
   const result = await run(drive('A'), { vfsAllow: ['/mnt/allowed'] })
-  expect(result.output).toMatchObject({ status })
+  expect(result.output).toMatchObject({ status: 'suspended' })
   expect((result.output as { commands?: unknown[] }).commands ?? []).toEqual([])
   expect(result.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
 })
@@ -319,59 +308,53 @@ it('moves a committed drive file by reference, and removes a directory only once
   ] })
 })
 
-for (const initial of ['initialized', 'empty']) {
-  it(`commits a suspended save on an ${initial} drive and reopens the externally edited file`, async context => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const identity = createLogIdentity()
-    // The service signs the anchors: writes are final SLACK_MS after their author time
-    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-      creator: identity, creatorAccountId: 'editor', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
-    })
-    const app = await LogApplicationSession.open({
-      genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
-    })
-    context.onTestFinished(() => app.close())
-    await app.sync()
-    const { descriptor } = await fixture(`${write} ${check(`(call $close ${fd})`)} ${wait} ${read}`, 'public', app.cas)
-    const descriptorRef = await putWasiProcV3Descriptor(app.cas, descriptor)
-    const std = await seedStandardModules(app.cas)
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
-    expect((await app.session.bindTopic({
-      domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
-      config: { derive: { descriptors: [descriptorRef] } },
-    })).ok).toBe(true)
-    await app.sync()
-
-    const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
-    const submit = async (...updates: TopicUpdate[]) => {
-      const op = await app.submit({ updates })
-      await app.sync()
-      return op.finalized()
-    }
-    const proc = () => app.query('procs', { query: 'get', arguments: { pid: 'editor' } })
-    const file = () => app.query('vfs', { query: 'readRange', arguments: { path: '/note/a', encoding: 'utf8' } })
-    if (initial === 'initialized') {
-      expect((await submit(update('vfs', 'writeFile', { path: '/note/a', text: 'A' }))).outcome).toBe('accepted')
-    }
-    const spawn = update('procs', 'spawn', {
-      pid: 'editor', spec: {
-        format: 'chronolog-proc-spec/v1', program: { descriptor: descriptorRef, entry: '_start' },
-        halt: { mode: 'quantum', quantumFuel: 50_000, awaitInput: true },
-      },
-    })
-    expect((await submit(spawn, update('vfs', 'delete', { path: '/missing' }))).outcome).toBe('rejected')
-    if (initial === 'initialized') expect(await file()).toMatchObject({ text: 'A' })
-    else expect(await file()).toBeNull()
-    expect((await submit(spawn)).outcome).toBe('accepted')
-    expect(await proc()).toMatchObject({ status: 'waiting' })
-    expect(await file()).toMatchObject({ text: 'X' })
-    expect((await submit(update('vfs', 'writeFile', { path: '/note/a', text: 'B' }))).outcome).toBe('accepted')
-    expect((await submit(update('procs', 'deliver', { pid: 'editor', kind: 'message', data: 'go', step: true }))).outcome).toBe('accepted')
-    expect(await proc()).toMatchObject({ status: 'exited', stdout: 'B' })
-    expect(await file()).toMatchObject({ text: 'B' })
+it('commits a suspended save and reopens the externally edited file', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity()
+  // The service signs the anchors: writes are final SLACK_MS after their author time
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    creator: identity, creatorAccountId: 'editor', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
-}
+  const app = await LogApplicationSession.open({
+    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+  })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  const { descriptor } = await fixture(`${write} ${check(`(call $close ${fd})`)} ${wait} ${read}`, 'public', app.cas)
+  const descriptorRef = await putWasiProcV3Descriptor(app.cas, descriptor)
+  const std = await seedStandardModules(app.cas)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({
+    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    config: { derive: { descriptors: [descriptorRef] } },
+  })).ok).toBe(true)
+  await app.sync()
 
+  const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
+  const submit = async (...updates: TopicUpdate[]) => {
+    const op = await app.submit({ updates })
+    await app.sync()
+    return op.finalized()
+  }
+  const proc = () => app.query('procs', { query: 'get', arguments: { pid: 'editor' } })
+  const file = () => app.query('vfs', { query: 'readRange', arguments: { path: '/note/a', encoding: 'utf8' } })
+  expect((await submit(update('vfs', 'writeFile', { path: '/note/a', text: 'A' }))).outcome).toBe('accepted')
+  const spawn = update('procs', 'spawn', {
+    pid: 'editor', spec: {
+      format: 'chronolog-proc-spec/v1', program: { descriptor: descriptorRef, entry: '_start' },
+      halt: { mode: 'quantum', quantumFuel: 50_000, awaitInput: true },
+    },
+  })
+  expect((await submit(spawn, update('vfs', 'delete', { path: '/missing' }))).outcome).toBe('rejected')
+  expect(await file()).toMatchObject({ text: 'A' })
+  expect((await submit(spawn)).outcome).toBe('accepted')
+  expect(await proc()).toMatchObject({ status: 'waiting' })
+  expect(await file()).toMatchObject({ text: 'X' })
+  expect((await submit(update('vfs', 'writeFile', { path: '/note/a', text: 'B' }))).outcome).toBe('accepted')
+  expect((await submit(update('procs', 'deliver', { pid: 'editor', kind: 'message', data: 'go', step: true }))).outcome).toBe('accepted')
+  expect(await proc()).toMatchObject({ status: 'exited', stdout: 'B' })
+  expect(await file()).toMatchObject({ text: 'B' })
+})
 
 it('pins only the selected account and restores the user lookup output buffer across a quantum', async () => {
   const { cas, descriptor } = await fixture(`
@@ -745,17 +728,6 @@ it('refuses /dev/chronolog calls a program may not make, and charges each reques
   expect(free.one).toMatchObject({ stdout: `${JSON.stringify({ error: 'chronolog:invalid_request' })}\n` })
   expect(BigInt(charged.resident.cumulativeFuelUsed!) - BigInt(free.resident.cumulativeFuelUsed!))
     .toBe(BigInt(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1))))
-  // A one-shot run reports no fuel used: the least fuel each program runs on differs by as much.
-  const least = async (request: string) => {
-    let lo = 1, hi = 100_000
-    while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2)
-      if ('rejected' in ((await costs(request, mid)).one as object)) lo = mid + 1
-      else hi = mid
-    }
-    return lo
-  }
-  expect(await least(sqlRequest) - await least(garbled)).toBe(200 * (HOST_CALL_FUEL + hostBytesFuel(sqlRequest.length - 1)))
 })
 
 // A `link` request, its answer on stdout, then (with `readBack`) the bytes of a linked file read

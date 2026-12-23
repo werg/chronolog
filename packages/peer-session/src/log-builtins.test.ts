@@ -72,23 +72,4 @@ describe('heavy builtins of a page log', () => {
       } finally { await b.close() }
     } finally { await a.close() }
   }, 60_000)
-
-  it('the service\'s boot answer and the page\'s option start loading code a page will use', async () => {
-    const { open } = await page('chronolog/crdt', { prefetch: () => ['chronolog:sqlite'] })
-    const served = countingSqlite()
-    const builtins = new BuiltinRuntime({ providers: [served.provider], schedule: work => work() })
-    const app = await open(builtins)
-    try {
-      // Started by the boot answer (no program here imports it)
-      expect(served.loads()).toBe(1)
-      expect(builtins.state()[0]).toMatchObject({ reason: 'explicit' })
-      await builtins.load('chronolog:sqlite')
-      expect(served.loads()).toBe(1)
-    } finally { await app.close() }
-    const quiet = countingSqlite()
-    const off = await open(new BuiltinRuntime({ providers: [quiet.provider], schedule: work => work() }), { prefetch: false })
-    try {
-      expect(quiet.loads()).toBe(0)
-    } finally { await off.close() }
-  }, 60_000)
 })

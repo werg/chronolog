@@ -10,7 +10,8 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): files inside `/pkg/<name>`, `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
+//! different program): files inside `/pkg/<name>`, the log as files (`/src` and the like, and
+//! `/dev/chronolog`), `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
 //! sockets, `mmap`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
 //! not safe integers.
 
@@ -20,6 +21,7 @@ use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::Range;
 use sha2::Digest;
 
 pub const HOST_CALL_FUEL: u64 = 1;
@@ -39,6 +41,7 @@ const ERRNO_CHILD: u32 = 12;
 const ERRNO_EXIST: u32 = 20;
 const ERRNO_FAULT: u32 = 21;
 const ERRNO_FBIG: u32 = 22;
+const ERRNO_ILSEQ: u32 = 25;
 const ERRNO_INVAL: u32 = 28;
 const ERRNO_MFILE: u32 = 33;
 const ERRNO_NOENT: u32 = 44;
@@ -90,14 +93,18 @@ pub enum Stop {
     ModuleRejected,
     /// The runtime would serve this import from state the `posix/v1` profile does not model.
     Unsupported(String),
-    /// The runtime would throw a host error (an out-of-range pointer), which is not an outcome.
+    /// What the program passed cannot be used (`GuestCallError`): its call answers `errno`
+    /// (`refusingCalls`). `read`: how many of its bytes were looked at to find out.
+    Refused { errno: u32, read: u64 },
+    /// The runtime would throw a host error, which is not an outcome.
     Fault(String),
 }
 
 type HostResult = Result<u32, Stop>;
 
-fn fault<T>(what: &str) -> Result<T, Stop> {
-    Err(Stop::Fault(String::from(what)))
+/// A place outside the program's memory.
+fn outside<T>() -> Result<T, Stop> {
+    Err(Stop::Refused { errno: ERRNO_FAULT, read: 0 })
 }
 
 fn unsupported<T>(what: &str) -> Result<T, Stop> {
@@ -183,20 +190,17 @@ pub struct OpenFd {
     append: bool,
     offset: i64,
     data: Rc<Vec<u8>>,
-    /// A committed drive file keeps the snapshot it had at open until its first mutation.
-    reader: Option<Rc<Vec<u8>>>,
+    /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
+    base: bool,
     package_dir: Option<Vec<vfs::DirItem>>,
 }
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), reader: None, package_dir: None }
+        OpenFd { kind, path: String::from(path), writable, append, offset: 0, data: Rc::new(data), base: false, package_dir: None }
     }
     fn size(&self) -> u64 {
-        self.reader.as_ref().map(|r| r.len()).unwrap_or(self.data.len()) as u64
-    }
-    fn bytes(&self) -> &[u8] {
-        self.reader.as_deref().unwrap_or(&self.data)
+        self.data.len() as u64
     }
 }
 
@@ -404,9 +408,19 @@ impl Shared {
         self.charge(units)
     }
     fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
-        self.sync_from(inst)?;
+        self.charge_call(inst, bytes, 0)
+    }
+    /// `chargeHost(bytes, items)`: a call, the bytes it moves and the list it walks.
+    fn charge_call(&mut self, inst: &mut dyn Instance, bytes: u64, items: u64) -> Result<(), Stop> {
         let extra = if bytes > 0 { HOST_CALL_FUEL + bytes / HOST_BYTES_PER_FUEL } else { 0 };
-        self.charge_units(HOST_CALL_FUEL + extra)?;
+        self.pay(inst, HOST_CALL_FUEL + extra + list_fuel(items))
+    }
+    fn pay(&mut self, inst: &mut dyn Instance, units: u64) -> Result<(), Stop> {
+        if units == 0 {
+            return Ok(());
+        }
+        self.sync_from(inst)?;
+        self.charge_units(units)?;
         self.sync_to(inst);
         Ok(())
     }
@@ -513,6 +527,10 @@ impl Shared {
         canonical_limits(&key)?;
         let ans = self.answers.get(&key).cloned().ok_or_else(|| Stop::Fault(alloc::format!("WITNESS_MISSING: answer {key}")))?;
         if self.log_seen.insert(key) {
+            // `RepeatedQueries`: from here on the runtime counts the work they repeat
+            if self.log_seen.len() > PROVEN_QUERIES {
+                return unsupported("more than 255 questions to the log");
+            }
             let digest = vfs::digest_str(&ans.canonical_string());
             self.log_reads.push(Json::Object(alloc::vec![
                 (String::from("topic"), Json::Str(String::from(topic))),
@@ -531,22 +549,66 @@ impl Shared {
     }
 }
 
+/// The questions a run may ask before the runtime counts what they repeat (`FREE_QUERIES`).
+const PROVEN_QUERIES: usize = 255;
+
 /// `canonicalJson`'s default bounds (65,536 bytes; nesting and node counts are far above any
 /// accepted request here): exceeding them throws.
 fn canonical_limits(text: &str) -> Result<(), Stop> {
     if text.len() > 65_536 {
-        return fault("SCHEMA_INVALID: JSON payload is too large");
+        return unsupported("a question of more than 64 KiB");
     }
     Ok(())
 }
 
-/// `JSON.parse` of guest text, mapping the parse outcome onto the runtime's behaviour.
+/// `guestJson(text)`: text that is no JSON is refused.
 fn parse_json(text: &str) -> Result<Json, Stop> {
+    if json_depth(text) > PROVEN_JSON_DEPTH {
+        return unsupported("deeply nested JSON");
+    }
     match crate::json::parse(text) {
         Ok(v) => Ok(v),
-        Err(ParseError::Syntax) => fault("SyntaxError: JSON.parse"),
+        Err(ParseError::Syntax) => Err(Stop::Refused { errno: ERRNO_ILSEQ, read: text.encode_utf16().count() as u64 }),
         Err(ParseError::Number) => unsupported("a JSON value outside the posix/v1 profile (non-integer number or lone surrogate)"),
     }
+}
+
+/// `guestObject(text)`: JSON that is no object is refused too.
+fn parse_object(text: &str) -> Result<Json, Stop> {
+    match parse_json(text)? {
+        v @ Json::Object(_) => Ok(v),
+        _ => Err(Stop::Refused { errno: ERRNO_ILSEQ, read: text.encode_utf16().count() as u64 }),
+    }
+}
+
+/// Every JSON text no deeper than this is within the runtime's bounds, which it refuses beyond.
+const PROVEN_JSON_DEPTH: usize = 30;
+
+/// How deep arrays and objects lie in the JSON `text`.
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut deepest, mut quoted, mut escaped) = (0usize, 0usize, false, false);
+    for c in text.bytes() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == b'\\' {
+                escaped = true;
+            } else if c == b'"' {
+                quoted = false;
+            }
+        } else {
+            match c {
+                b'"' => quoted = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    deepest
 }
 
 /// `String(v)` for the JSON values this profile reproduces.
@@ -595,108 +657,88 @@ pub fn base64_decode(value: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Every name the runtime's import objects define for a run. Any other import fails to link.
-pub fn runtime_defines(module: &str, field: &str) -> bool {
-    match module {
-        "wasi_snapshot_preview1" => matches!(field,
-            "args_sizes_get" | "args_get" | "environ_sizes_get" | "environ_get" | "clock_res_get" | "clock_time_get"
-            | "random_get" | "fd_prestat_get" | "fd_prestat_dir_name" | "fd_fdstat_get" | "fd_fdstat_set_flags"
-            | "fd_allocate" | "fd_filestat_get" | "fd_filestat_set_size" | "fd_read" | "fd_pread" | "fd_write"
-            | "fd_pwrite" | "fd_seek" | "fd_tell" | "fd_readdir" | "fd_close" | "fd_sync" | "fd_datasync"
-            | "fd_advise" | "path_open" | "path_filestat_get" | "path_create_directory" | "path_remove_directory"
-            | "path_unlink_file" | "path_rename" | "path_readlink" | "path_symlink" | "path_link"
-            | "path_filestat_set_times" | "fd_filestat_set_times" | "poll_oneoff" | "sched_yield" | "sock_accept"
-            | "sock_recv" | "sock_send" | "sock_shutdown" | "proc_exit" | "proc_raise"),
-        "chronolog_proc" => matches!(field,
-            "last_out_len" | "read_last_out" | "sha256" | "sha1" | "deflate_raw" | "inflate_raw" | "cas_get"
-            | "cas_put" | "user_lookup" | "topic_write" | "log_query" | "sql_query" | "sql_exec" | "source_query"
-            | "source_push" | "spawn" | "zk_verify"),
-        "wasi_ext" => matches!(field,
-            "pipe" | "dup2" | "posix_spawn" | "waitpid" | "mmap" | "munmap" | "mprotect" | "msync" | "tty_get"
-            | "tty_set" | "sig_next" | "proc_ids" | "sock_open" | "sock_bind" | "sock_connect" | "sock_listen"
-            | "sock_accept" | "sock_poll"),
-        _ => false,
+/// The calls a one-shot run has (`wasm-call-types.ts`): each parameter, `i` for an i32 and `I` for an
+/// i64. Each returns an i32, except `proc_exit`, which returns nothing.
+const CALLS: &[(&str, &[(&str, &str)])] = &[
+    ("wasi_snapshot_preview1", &[
+        ("args_get", "ii"), ("args_sizes_get", "ii"), ("environ_get", "ii"), ("environ_sizes_get", "ii"),
+        ("clock_res_get", "ii"), ("clock_time_get", "iIi"), ("random_get", "ii"), ("poll_oneoff", "iiii"),
+        ("proc_exit", "i"), ("proc_raise", "i"), ("sched_yield", ""),
+        ("fd_advise", "iIIi"), ("fd_allocate", "iII"), ("fd_close", "i"), ("fd_datasync", "i"), ("fd_fdstat_get", "ii"),
+        ("fd_fdstat_set_flags", "ii"), ("fd_filestat_get", "ii"), ("fd_filestat_set_size", "iI"), ("fd_filestat_set_times", "iIIi"),
+        ("fd_pread", "iiiIi"), ("fd_prestat_dir_name", "iii"), ("fd_prestat_get", "ii"), ("fd_pwrite", "iiiIi"),
+        ("fd_read", "iiii"), ("fd_readdir", "iiiIi"), ("fd_seek", "iIii"), ("fd_sync", "i"), ("fd_tell", "ii"), ("fd_write", "iiii"),
+        ("path_create_directory", "iii"), ("path_filestat_get", "iiiii"), ("path_filestat_set_times", "iiiiIIi"),
+        ("path_link", "iiiiiii"), ("path_open", "iiiiiIIii"), ("path_readlink", "iiiiii"), ("path_remove_directory", "iii"),
+        ("path_rename", "iiiiii"), ("path_symlink", "iiiii"), ("path_unlink_file", "iii"),
+        ("sock_accept", "iii"), ("sock_recv", "iiiiii"), ("sock_send", "iiiii"), ("sock_shutdown", "ii"),
+    ]),
+    ("chronolog_proc", &[
+        ("log_query", "iiiiii"), ("sql_query", "iiiiii"), ("sql_exec", "iiii"), ("source_query", "iiiiii"), ("source_push", "iiii"),
+        ("user_lookup", "iiiii"), ("topic_write", "iiii"), ("cas_get", "iiii"), ("cas_put", "iiiii"), ("sha256", "iii"), ("sha1", "iii"),
+        ("deflate_raw", "iiii"), ("inflate_raw", "iiii"), ("spawn", "iiii"), ("last_out_len", ""), ("read_last_out", "ii"), ("zk_verify", "iiiii"),
+    ]),
+    ("wasi_ext", &[
+        ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
+        ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
+        ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
+        ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
+    ]),
+];
+
+/// The parameters of a call a one-shot run has.
+pub fn call_params(module: &str, field: &str) -> Option<&'static str> {
+    let (_, calls) = CALLS.iter().find(|(name, _)| *name == module)?;
+    calls.iter().find(|(name, _)| *name == field).map(|(_, params)| *params)
+}
+
+/// `listFuel`: what a list of `count` items costs beside its call, which covers the first 16.
+fn list_fuel(count: u64) -> u64 {
+    count.saturating_sub(16) * 100
+}
+
+/// `GuestMemory.pieces`: the buffers listed at `ptr`, of which a call moves at most `most` bytes, and how
+/// many it moves. The list is paid for before it is walked. A buffer to move bytes to or from must lie
+/// within the memory.
+fn pieces(sh: &mut Shared, inst: &mut dyn Instance, ptr: u32, count: u32, most: u64) -> Result<(Vec<Range<usize>>, u64), Stop> {
+    let list = u64::from(ptr)..u64::from(ptr) + u64::from(count) * 8;
+    if list.end > inst.memory().len() as u64 {
+        return outside();
     }
+    sh.pay(inst, list_fuel(u64::from(count)))?;
+    let mem = inst.memory();
+    let (mut parts, mut total) = (Vec::new(), 0);
+    for at in list.step_by(8) {
+        let (base, len) = (u64::from(get_u32(mem, at)?), u64::from(get_u32(mem, at + 4)?));
+        let take = len.min(most - total);
+        if take == 0 {
+            continue;
+        }
+        if base + take > mem.len() as u64 {
+            return outside();
+        }
+        parts.push(base as usize..(base + take) as usize);
+        total += take;
+    }
+    Ok((parts, total))
 }
 
-/// The signature (params, results; `i` = i32, `I` = i64) of every import this host implements.
-/// The runtime's JavaScript functions accept any signature; a module that declares a different
-/// one is refused rather than coerced.
-pub fn implemented_signature(module: &str, field: &str) -> Option<(&'static str, &'static str)> {
-    Some(match (module, field) {
-        ("wasi_snapshot_preview1", f) => match f {
-            "args_sizes_get" | "args_get" | "environ_sizes_get" | "environ_get" | "clock_res_get" | "random_get"
-            | "fd_prestat_get" | "fd_fdstat_get" | "fd_fdstat_set_flags" | "fd_filestat_get" | "fd_tell" => ("ii", "i"),
-            "clock_time_get" => ("iIi", "i"),
-            "fd_prestat_dir_name" => ("iii", "i"),
-            "fd_allocate" => ("iII", "i"),
-            "fd_filestat_set_size" => ("iI", "i"),
-            "fd_read" | "fd_write" => ("iiii", "i"),
-            "fd_pread" | "fd_pwrite" => ("iiiIi", "i"),
-            "fd_seek" => ("iIii", "i"),
-            "fd_readdir" => ("iiiIi", "i"),
-            "fd_close" | "fd_sync" | "fd_datasync" => ("i", "i"),
-            "fd_advise" => ("iIIi", "i"),
-            "path_open" => ("iiiiiIIii", "i"),
-            "path_filestat_get" => ("iiiii", "i"),
-            "path_create_directory" | "path_remove_directory" | "path_unlink_file" => ("iii", "i"),
-            "path_rename" => ("iiiiii", "i"),
-            "path_readlink" => ("iiiiii", "i"),
-            "path_symlink" => ("iiiii", "i"),
-            "path_link" => ("iiiiiii", "i"),
-            "path_filestat_set_times" => ("iiiiIIi", "i"),
-            "fd_filestat_set_times" => ("iIIi", "i"),
-            "sched_yield" => ("", "i"),
-            "sock_accept" => ("iii", "i"),
-            "sock_recv" => ("iiiiii", "i"),
-            "sock_send" => ("iiiii", "i"),
-            "sock_shutdown" => ("ii", "i"),
-            "proc_exit" => ("i", ""),
-            "proc_raise" => ("i", "i"),
-            _ => return None,
-        },
-        ("chronolog_proc", f) => match f {
-            "sha256" | "sha1" => ("iii", "i"),
-            "last_out_len" => ("", "i"),
-            "read_last_out" => ("ii", "i"),
-            "user_lookup" => ("iiiii", "i"),
-            "topic_write" | "sql_exec" | "source_push" | "spawn" => ("iiii", "i"),
-            "zk_verify" => ("iiiii", "i"),
-            "log_query" | "sql_query" | "source_query" => ("iiiiii", "i"),
-            _ => return None,
-        },
-        ("wasi_ext", f) => match f {
-            "dup2" | "munmap" => ("ii", "i"),
-            "pipe" | "proc_ids" | "sig_next" => ("i", "i"),
-            "tty_get" => ("ii", "i"),
-            "tty_set" | "waitpid" | "mprotect" | "msync" => ("iii", "i"),
-            "posix_spawn" => ("iiiiiii", "i"),
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
-
-// DataView and TypedArray accessors: an index past the end throws a RangeError.
+// `GuestView` and `GuestBytes`: a place past the end of the memory is refused.
 fn set_u8(mem: &mut [u8], ptr: u64, v: u8) -> Result<(), Stop> {
-    if ptr + 1 > mem.len() as u64 {
-        return fault("RangeError: DataView offset");
-    }
-    mem[ptr as usize] = v;
-    Ok(())
+    set_bytes(mem, &[v], ptr)
 }
 fn set_u16(mem: &mut [u8], ptr: u64, v: u16) -> Result<(), Stop> {
-    set_bytes(mem, &v.to_le_bytes(), ptr).map_err(|_| Stop::Fault(String::from("RangeError: DataView offset")))
+    set_bytes(mem, &v.to_le_bytes(), ptr)
 }
 fn set_u32(mem: &mut [u8], ptr: u64, v: u32) -> Result<(), Stop> {
-    set_bytes(mem, &v.to_le_bytes(), ptr).map_err(|_| Stop::Fault(String::from("RangeError: DataView offset")))
+    set_bytes(mem, &v.to_le_bytes(), ptr)
 }
 fn set_u64(mem: &mut [u8], ptr: u64, v: u64) -> Result<(), Stop> {
-    set_bytes(mem, &v.to_le_bytes(), ptr).map_err(|_| Stop::Fault(String::from("RangeError: DataView offset")))
+    set_bytes(mem, &v.to_le_bytes(), ptr)
 }
 fn get_u32(mem: &[u8], ptr: u64) -> Result<u32, Stop> {
     if ptr + 4 > mem.len() as u64 {
-        return fault("RangeError: DataView offset");
+        return outside();
     }
     let mut b = [0u8; 4];
     b.copy_from_slice(&mem[ptr as usize..ptr as usize + 4]);
@@ -705,32 +747,35 @@ fn get_u32(mem: &[u8], ptr: u64) -> Result<u32, Stop> {
 fn get_i32(mem: &[u8], ptr: u64) -> Result<i32, Stop> {
     get_u32(mem, ptr).map(|v| v as i32)
 }
-/// `Uint8Array.prototype.set(src, offset)`.
 fn set_bytes(mem: &mut [u8], src: &[u8], ptr: u64) -> Result<(), Stop> {
     if src.len() as u64 + ptr > mem.len() as u64 {
-        return fault("RangeError: offset is out of bounds");
+        return outside();
     }
     mem[ptr as usize..ptr as usize + src.len()].copy_from_slice(src);
     Ok(())
 }
-/// `u8().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))`: clamped, never throws.
-fn read_mem(mem: &[u8], ptr: u32, len: u32) -> &[u8] {
-    let size = mem.len() as u64;
-    let start = u64::from(ptr).min(size);
-    let end = (u64::from(ptr) + u64::from(len)).min(size).max(start);
-    &mem[start as usize..end as usize]
+/// `GuestMemory.range(ptr, len)`.
+fn read_mem(mem: &[u8], ptr: u32, len: u32) -> Result<&[u8], Stop> {
+    if u64::from(ptr) + u64::from(len) > mem.len() as u64 {
+        return outside();
+    }
+    Ok(&mem[ptr as usize..ptr as usize + len as usize])
 }
-/// `readStr(ptr, len)`: `decodeUtf8` of the clamped span; invalid UTF-8 throws.
+/// `GuestMemory.text(ptr, len)`.
 fn read_str(mem: &[u8], ptr: u32, len: u32) -> Result<String, Stop> {
-    decode_utf8(read_mem(mem, ptr, len)).map(String::from).ok_or_else(|| Stop::Fault(String::from("INVALID_UTF8")))
+    let bytes = read_mem(mem, ptr, len)?;
+    if bytes.len() > 1 << 27 {
+        return unsupported("text of more than 128 MiB");
+    }
+    decode_utf8(bytes).map(String::from).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: u64::from(len) })
 }
 /// `WasiExt.valid(ptr, length)`.
 fn valid(mem: &[u8], ptr: i32, length: i64) -> bool {
     length >= 0 && u64::from(ptr as u32) + length as u64 <= mem.len() as u64
 }
-/// `WasiExt.text(ptr, len)`: undefined for invalid UTF-8.
+/// `WasiExt.text(ptr, len)`, of a place the caller found `valid`: undefined for invalid UTF-8.
 fn ext_text(mem: &[u8], ptr: i32, len: i32) -> Option<String> {
-    decode_utf8(read_mem(mem, ptr as u32, len as u32)).map(String::from)
+    decode_utf8(read_mem(mem, ptr as u32, len as u32).ok()?).map(String::from)
 }
 
 /// `deterministicRandomBytes(intentId, counter, len)`.
@@ -888,33 +933,60 @@ impl Process {
             }
         }
         let d = &mut sh.descs[index];
-        if let Some(r) = d.reader.take() {
-            d.data = Rc::new((*r).clone());
-        }
         f(Rc::make_mut(&mut d.data));
     }
 
-    fn prepare_write(sh: &mut Shared, index: usize, end: u64) {
-        let old = sh.descs[index].size();
-        if sh.descs[index].reader.is_none() && end <= old {
-            return;
+    /// The file `fd` when the program may change it, or the error for that.
+    fn writable_file(&self, sh: &Shared, fd: i32) -> Result<usize, u32> {
+        match self.table.files.get(&fd) {
+            Some(&i) if sh.descs[i].kind == FdKind::File => if sh.descs[i].writable { Ok(i) } else { Err(ERRNO_ACCES) },
+            _ => Err(ERRNO_BADF),
         }
-        let length = old.max(end) as usize;
-        Self::mutate_file(sh, index, |data| data.resize(length, 0));
     }
 
-    fn resize(sh: &mut Shared, index: usize, length: usize) {
-        Self::mutate_file(sh, index, |data| data.resize(length, 0));
+    /// `resize`: what a file gains costs what writing it would.
+    fn resize(sh: &mut Shared, inst: &mut dyn Instance, index: usize, size: u64) -> HostResult {
+        let gained = size.saturating_sub(sh.descs[index].size());
+        Self::change_file(sh, inst, index, size, gained, |_, data| data.resize(size as usize, 0))
     }
 
-    fn write_back(sh: &mut Shared, index: usize) -> Result<u32, Stop> {
-        let path = sh.descs[index].path.clone();
-        let data = sh.descs[index].data.clone();
-        sh.vfs.write_file_shared(&path, data, 0o644)
+    /// `changeFile`: `change` a file, which then has `size` bytes: `bytes` of content written, paid here,
+    /// before anything is changed. The first change of a drive file pays for what stays of it too. The
+    /// runtime counts what a run writes, with holes for free. The guest holds a file whole, so it proves
+    /// files whose size is within the run's memory limit: they fit there too, whatever of them is written.
+    fn change_file(sh: &mut Shared, inst: &mut dyn Instance, index: usize, size: u64, bytes: u64, change: impl FnOnce(&[u8], &mut Vec<u8>)) -> HostResult {
+        if size > sh.max_memory_bytes.min(vfs::PROVEN_FILE_BYTES) {
+            return unsupported("large_file (a changed file past the memory limit or 16 MiB)");
+        }
+        let d = &sh.descs[index];
+        let stays = if d.base { d.size().min(size) } else { 0 };
+        // A file set to the size it has stays as it was found
+        let changed = bytes > 0 || size != d.size();
+        sh.charge_host(inst, bytes + stays)?;
+        if changed {
+            Self::mutate_file(sh, index, |data| change(inst.memory(), data));
+            sh.descs[index].base = false;
+        }
+        let OpenFd { path, data, base, .. } = &sh.descs[index];
+        sh.vfs.write_file_shared(path, data.clone(), *base, 0o644)
     }
 
-    /// Call one import. `args` hold the raw bits of each parameter (i32 zero-extended).
+    /// Call one import. `args` hold the raw bits of each parameter (i32 zero-extended). What the
+    /// program passed and cannot be used is its call's answer, as in `refusingCalls`.
     pub fn call(&mut self, sh: &mut Shared, sp: &mut dyn Spawner, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> HostResult {
+        if field != "proc_exit" && inst.memory().is_empty() {
+            return unsupported("a call of a program without memory");
+        }
+        match self.answer(sh, sp, inst, module, field, args) {
+            Err(Stop::Refused { errno, read }) => {
+                sh.charge_host(inst, read)?;
+                Ok(if module == "chronolog_proc" { -2i32 as u32 } else { errno })
+            }
+            answer => answer,
+        }
+    }
+
+    fn answer(&mut self, sh: &mut Shared, sp: &mut dyn Spawner, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> HostResult {
         let a = |i: usize| args.get(i).copied().unwrap_or(0);
         let u = |i: usize| a(i) as u32; // `x >>> 0`
         let s = |i: usize| a(i) as u32 as i32; // a JavaScript number from an i32
@@ -959,10 +1031,8 @@ impl Process {
             }
             ("wasi_snapshot_preview1", "random_get") => {
                 let n = u(1);
-                sh.charge_host(inst, u64::from(n))?;
-                if u64::from(u(0)) + u64::from(n) > inst.memory().len() as u64 {
-                    return fault("RangeError: offset is out of bounds");
-                }
+                read_mem(inst.memory(), u(0), n)?;
+                sh.charge_call(inst, u64::from(n), u64::from(n).div_ceil(32))?;
                 let bytes = deterministic_random_bytes(&sh.intent_id, self.rng_counter, n as usize);
                 self.rng_counter += 1;
                 set_bytes(inst.memory(), &bytes, u64::from(u(0)))?;
@@ -1020,27 +1090,17 @@ impl Process {
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_allocate") => {
-                sh.charge_host(inst, 0)?;
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File {
-                    return Ok(ERRNO_BADF);
-                }
-                if !sh.descs[i].writable {
-                    return Ok(ERRNO_ACCES);
-                }
                 let (offset, length) = (big(1) as i128, big(2) as i128);
-                if offset < 0 || length <= 0 {
-                    return Ok(ERRNO_INVAL);
-                }
                 let end = offset + length;
-                if end <= sh.descs[i].size() as i128 {
-                    return Ok(ERRNO_SUCCESS);
-                }
-                if end > sh.max_memory_bytes as i128 {
-                    return Ok(ERRNO_FBIG);
-                }
-                Self::resize(sh, i, end as usize);
-                Self::write_back(sh, i)
+                let errno = match self.writable_file(sh, s(0)) {
+                    Err(errno) => errno,
+                    Ok(_) if offset < 0 || length <= 0 => ERRNO_INVAL,
+                    Ok(_) if end > i128::from(crate::json::MAX_SAFE_INTEGER) => ERRNO_FBIG,
+                    Ok(i) if end > sh.descs[i].size() as i128 => return Self::resize(sh, inst, i, end as u64),
+                    Ok(_) => ERRNO_SUCCESS,
+                };
+                sh.charge_host(inst, 0)?;
+                Ok(errno)
             }
             ("wasi_snapshot_preview1", "fd_filestat_get") => {
                 sh.charge_host(inst, 0)?;
@@ -1072,27 +1132,14 @@ impl Process {
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_snapshot_preview1", "fd_filestat_set_size") => {
-                sh.charge_host(inst, 0)?;
-                let Some(&i) = self.table.files.get(&s(0)) else { return Ok(ERRNO_BADF) };
-                if sh.descs[i].kind != FdKind::File {
-                    return Ok(ERRNO_BADF);
-                }
-                if !sh.descs[i].writable {
-                    return Ok(ERRNO_ACCES);
-                }
                 let size = big(1);
-                if size < 0 || size > crate::json::MAX_SAFE_INTEGER {
-                    return Ok(ERRNO_INVAL);
-                }
-                if size as u64 > sh.max_memory_bytes.max(1 << 32) {
-                    return unsupported("fd_filestat_set_size beyond the memory bound");
-                }
-                // resizeFd allocates a fresh, zero-filled store.
-                Self::mutate_file(sh, i, |data| {
-                    data.truncate(size as usize);
-                    data.resize(size as usize, 0);
-                });
-                Self::write_back(sh, i)
+                let errno = match self.writable_file(sh, s(0)) {
+                    Err(errno) => errno,
+                    Ok(_) if size < 0 || size > crate::json::MAX_SAFE_INTEGER => ERRNO_INVAL,
+                    Ok(i) => return Self::resize(sh, inst, i, size as u64),
+                };
+                sh.charge_host(inst, 0)?;
+                Ok(errno)
             }
             ("wasi_snapshot_preview1", "fd_read") => {
                 if self.table.handles.contains_key(&s(0)) {
@@ -1230,7 +1277,7 @@ impl Process {
                 Err(Stop::Exit(s(0)))
             }
             ("chronolog_proc", "sha256") | ("chronolog_proc", "sha1") => {
-                let data = read_mem(inst.memory(), u(0), u(1)).to_vec();
+                let data = read_mem(inst.memory(), u(0), u(1))?.to_vec();
                 sh.charge_host(inst, data.len() as u64)?;
                 let hex = if field == "sha256" { crate::cas::hex(&sha2::Sha256::digest(&data)) } else { crate::cas::hex(&sha1::Sha1::digest(&data)) };
                 let n = hex.len() as u32;
@@ -1313,12 +1360,10 @@ impl Process {
                     let code = if sql { "db:invalid_topic" } else { "source:invalid_topic" };
                     return self.write_out(inst, alloc::format!("{{\"ok\":false,\"code\":\"{code}\"}}").into_bytes(), u(4), u(5));
                 }
-                let req = parse_json(&read_str(inst.memory(), u(2), u(3))?)?;
+                let text = read_str(inst.memory(), u(2), u(3))?;
+                let req = if sql { parse_object(&text)? } else { parse_json(&text)? };
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
                 let query = if sql {
-                    if req == Json::Null {
-                        return fault("TypeError: Cannot read properties of null");
-                    }
                     let text = match req.get("sql") {
                         None | Some(Json::Null) => String::new(),
                         Some(v) => js_string(v)?,
@@ -1347,7 +1392,7 @@ impl Process {
                 if !sh.writes_allowed.iter().any(|t| *t == topic) {
                     return Ok(-3i32 as u32);
                 }
-                let req = parse_json(&read_str(inst.memory(), u(2), u(3))?)?;
+                let req = parse_object(&read_str(inst.memory(), u(2), u(3))?)?;
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
                 if sql {
                     sh.stage(&topic, write_entry("exec", req));
@@ -1433,7 +1478,7 @@ impl Process {
                 let fd = s(0);
                 Ok(if self.table.files.contains_key(&fd) || self.table.handles.contains_key(&fd) { ERRNO_NOTTY } else { ERRNO_BADF })
             }
-            _ if runtime_defines(module, field) => Err(Stop::Unsupported(alloc::format!("{module}.{field}"))),
+            _ if call_params(module, field).is_some() => Err(Stop::Unsupported(alloc::format!("{module}.{field}"))),
             _ => Err(Stop::Fault(alloc::format!("LinkError: {module}.{field}"))),
         }
     }
@@ -1449,43 +1494,26 @@ impl Process {
         if let Some(o) = at {
             sh.descs[i].offset = o;
         }
-        let r = (|| {
-            let mut total: u64 = 0;
-            {
-                let mem = inst.memory();
-                for k in 0..u64::from(iovs_len) {
-                    let base = u64::from(get_u32(mem, u64::from(iovs) + k * 8)?);
-                    let len = u64::from(get_u32(mem, u64::from(iovs) + k * 8 + 4)?);
-                    let d = &sh.descs[i];
-                    let avail = if kind == FdKind::Device && d.path != "/dev/null" { len } else { (d.size() as i64 - d.offset).max(0) as u64 };
-                    let take = len.min(avail);
-                    if take > 0 {
-                        if base + take > mem.len() as u64 {
-                            return Ok(Err(ERRNO_INVAL));
-                        }
-                        let dst = &mut mem[base as usize..(base + take) as usize];
-                        if kind == FdKind::Device {
-                            dst.fill(0);
-                        } else {
-                            let src = d.bytes();
-                            let off = d.offset as usize;
-                            dst.copy_from_slice(&src[off..off + take as usize]);
-                        }
-                        sh.descs[i].offset += take as i64;
-                        total += take;
-                    }
+        let result = (|| {
+            let d = &sh.descs[i];
+            let zeros = kind == FdKind::Device && d.path != "/dev/null";
+            let most = if zeros { u64::MAX } else { (d.size() as i64).saturating_sub(d.offset).max(0) as u64 };
+            let (parts, total) = pieces(sh, inst, iovs, iovs_len, most)?;
+            sh.charge_host(inst, total)?;
+            let mem = inst.memory();
+            for part in parts {
+                let d = &mut sh.descs[i];
+                let (from, len) = (d.offset as usize, part.len());
+                if zeros {
+                    mem[part].fill(0);
+                } else {
+                    mem[part].copy_from_slice(&d.data[from..from + len]);
                 }
+                d.offset += len as i64;
             }
-            Ok::<_, Stop>(Ok(total))
+            set_u32(mem, u64::from(nread), total as u32)?;
+            Ok(ERRNO_SUCCESS)
         })();
-        let result = match r {
-            Err(e) => Err(e),
-            Ok(Err(errno)) => Ok(errno),
-            Ok(Ok(total)) => match sh.charge_host(inst, total).and_then(|_| set_u32(inst.memory(), u64::from(nread), total as u32)) {
-                Ok(()) => Ok(ERRNO_SUCCESS),
-                Err(e) => Err(e),
-            },
-        };
         if at.is_some() {
             sh.descs[i].offset = saved;
         }
@@ -1503,51 +1531,42 @@ impl Process {
             sh.descs[i].offset = o;
         }
         let kind = sh.descs[i].kind;
-        let r: Result<Option<u32>, Stop> = (|| {
-            let mut total: u64 = 0;
-            for k in 0..u64::from(iovs_len) {
-                let (base, len) = {
-                    let mem = inst.memory();
-                    (u64::from(get_u32(mem, u64::from(iovs) + k * 8)?), u64::from(get_u32(mem, u64::from(iovs) + k * 8 + 4)?))
-                };
-                if base + len > inst.memory().len() as u64 {
-                    return Ok(Some(ERRNO_INVAL));
-                }
-                if len == 0 {
-                    continue;
-                }
-                if kind == FdKind::Device && sh.descs[i].path == "/dev/full" {
-                    sh.charge_host(inst, 0)?;
-                    return Ok(Some(ERRNO_NOSPC));
-                }
-                let chunk = inst.memory()[base as usize..(base + len) as usize].to_vec();
-                match kind {
-                    FdKind::Stdout | FdKind::Stderr => sh.output(self.sink, kind == FdKind::Stdout, &chunk),
-                    FdKind::File => {
-                        let pos = if sh.descs[i].append { sh.descs[i].size() } else { sh.descs[i].offset as u64 };
-                        let end = pos + len;
-                        Self::prepare_write(sh, i, end);
-                        Self::mutate_file(sh, i, |data| data[pos as usize..end as usize].copy_from_slice(&chunk));
-                        sh.descs[i].offset = end as i64;
-                    }
-                    _ => {}
-                }
-                total += len;
-            }
-            sh.charge_host(inst, total)?;
+        let result = (|| {
+            let (parts, total) = pieces(sh, inst, iovs, iovs_len, u64::MAX)?;
             if kind == FdKind::File && total > 0 {
-                let rc = Self::write_back(sh, i)?;
+                let d = &sh.descs[i];
+                let (old, start) = (d.size(), if d.append { d.size() } else { d.offset as u64 });
+                let end = start + total;
+                let rc = Self::change_file(sh, inst, i, old.max(end), total, |mem, data| {
+                    data.resize(old.max(end) as usize, 0);
+                    let mut at = start as usize;
+                    for part in parts {
+                        data[at..at + part.len()].copy_from_slice(&mem[part.clone()]);
+                        at += part.len();
+                    }
+                })?;
+                sh.descs[i].offset = end as i64;
                 if rc != ERRNO_SUCCESS {
-                    return Ok(Some(rc));
+                    return Ok(rc);
+                }
+            } else {
+                sh.charge_host(inst, total)?;
+                if sh.descs[i].path == "/dev/full" && total > 0 {
+                    return Ok(ERRNO_NOSPC);
+                }
+                for part in parts {
+                    if matches!(kind, FdKind::Stdout | FdKind::Stderr) {
+                        sh.output(self.sink, kind == FdKind::Stdout, &inst.memory()[part]);
+                    }
                 }
             }
             set_u32(inst.memory(), u64::from(nwritten), total as u32)?;
-            Ok(None)
+            Ok(ERRNO_SUCCESS)
         })();
         if at.is_some() {
             sh.descs[i].offset = saved;
         }
-        r.map(|rc| rc.unwrap_or(ERRNO_SUCCESS))
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1646,6 +1665,7 @@ impl Process {
                 "/dev/stdin" => Some(0),
                 "/dev/stdout" => Some(1),
                 "/dev/stderr" => Some(2),
+                "/dev/chronolog" => return unsupported("/dev/chronolog"),
                 _ => None,
             };
             match target {
@@ -1662,8 +1682,14 @@ impl Process {
         if trunc && st.read_only {
             return Ok(ERRNO_ROFS);
         }
-        let reader = if trunc { None } else { sh.vfs.open_committed(&full)? };
-        let data = if trunc || reader.is_some() { Vec::new() } else { sh.vfs.read_overlay(&full) };
+        let (data, base) = if trunc {
+            Default::default()
+        } else {
+            match sh.vfs.open_committed(&full)? {
+                Some(bytes) => (bytes, true),
+                None => sh.vfs.read_overlay(&full),
+            }
+        };
         if trunc {
             let rc = sh.vfs.write_file(&full, Vec::new(), 0o644)?;
             if rc != ERRNO_SUCCESS {
@@ -1671,7 +1697,7 @@ impl Process {
             }
         }
         let mut desc = OpenFd::new(FdKind::File, &full, !st.read_only, append, data);
-        desc.reader = reader.map(Rc::new);
+        desc.base = base;
         self.install(sh, fd, desc);
         set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
@@ -1713,7 +1739,7 @@ impl Process {
     /// `WasiExt.transfer` for a pipe end.
     #[allow(clippy::too_many_arguments)]
     fn ext_transfer(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, ptr: i32, count: i32, out: i32, write: bool) -> HostResult {
-        sh.charge_host(inst, 0)?;
+        sh.charge_call(inst, 0, if count > 1024 { 0 } else { count.max(0) as u64 })?;
         let net = self.table.net;
         let id = *self.table.handles.get(&fd).expect("handle");
         let (kind, peer_id) = {
@@ -1814,6 +1840,7 @@ impl Process {
         }
         let mut env: Option<Vec<(String, String)>> = None;
         let mut cwd: Option<String> = None;
+        let mut max_fuel: Option<u64> = None;
         let result = (|| -> HostResult {
             for k in 0..count as u64 {
                 let at = u64::from(actions as u32) + k * 12;
@@ -1827,6 +1854,10 @@ impl Process {
                     sh.close(&mut child, from)
                 } else if op == 3 || op == 4 {
                     launch_option(sh, inst, op, from, to, &mut env, &mut cwd)?
+                } else if op == 5 {
+                    let fuel = u64::from(to as u32) << 32 | u64::from(from as u32);
+                    max_fuel = Some(fuel);
+                    if (1..=crate::json::MAX_SAFE_INTEGER as u64).contains(&fuel) { 0 } else { ERRNO_INVAL }
                 } else {
                     ERRNO_INVAL
                 };
@@ -1863,7 +1894,7 @@ impl Process {
             // finishes is released below, as `host.spawn(name, args, child)` then `finally`.
             let table = core::mem::replace(&mut child, Table { files: BTreeMap::new(), handles: BTreeMap::new(), net, pid, ppid: self.table.pid });
             let proc = Process::build(launch, table, self.sink, self.depth + 1);
-            let (status, finished) = run_child(sh, sp, exe, proc);
+            let (status, finished) = run_child(sh, sp, exe, proc, max_fuel);
             if let Some(finished) = finished {
                 child = finished.table;
             }
@@ -1890,10 +1921,14 @@ impl Process {
         if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:spawn_limit\"}".to_vec(), out_ptr, out_cap);
         }
-        let req = parse_json(&read_str(inst.memory(), req_ptr, req_len)?)?;
-        if req == Json::Null {
-            return fault("TypeError: Cannot read properties of null");
-        }
+        let text = read_str(inst.memory(), req_ptr, req_len)?;
+        let req = parse_object(&text)?;
+        // `guestFuelLimit`: anything but a positive safe integer makes the request malformed.
+        let max_fuel = match req.get("maxFuel") {
+            None => None,
+            Some(Json::Int(n)) if *n > 0 => Some(*n as u64),
+            Some(_) => return Err(Stop::Refused { errno: ERRNO_ILSEQ, read: text.encode_utf16().count() as u64 }),
+        };
         sh.charge_host(inst, u64::from(req_len))?;
         let package = req.get("package").and_then(Json::as_str).map(String::from);
         let target = match &package {
@@ -1916,7 +1951,7 @@ impl Process {
         let bin = package.clone().unwrap_or_else(|| args.first().cloned().unwrap_or_default());
         let exe = sh.resolve(&target, &bin)?;
         let stdin = match (req.get("stdinBase64"), req.get("stdin")) {
-            (Some(Json::Str(b)), _) => base64_decode(b).ok_or_else(|| Stop::Fault(String::from("SCHEMA_INVALID: Base64 text is malformed")))?,
+            (Some(Json::Str(b)), _) => base64_decode(b).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: 0 })?,
             (_, Some(Json::Str(t))) => t.as_bytes().to_vec(),
             _ => Vec::new(),
         };
@@ -1932,7 +1967,7 @@ impl Process {
         let child = Process::root(sh, launch, stdin);
         let child = Process { depth: self.depth + 1, ..child };
         let sink = child.sink;
-        let (ending, _) = run_child(sh, sp, exe, child);
+        let (ending, _) = run_child(sh, sp, exe, child, max_fuel);
         sh.sync_to(inst);
         // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
         let (code, signal) = match ending? {
@@ -1955,11 +1990,11 @@ enum Ending {
     Signal(i32),
 }
 
-/// Run `executables[exe]` as `child` within its program's budget (`runSingleWasmInstance` of a
-/// child): a child that used its own budget stops with `SIGXCPU`, and its parent pays exactly
+/// Run `executables[exe]` as `child` within the least of its program's budget and the one it is
+/// started with (`runSingleWasmInstance` of a child): a child that used its own budget stops with `SIGXCPU`, and its parent pays exactly
 /// that budget. Any other ending of the run passes on.
-fn run_child(sh: &mut Shared, sp: &mut dyn Spawner, exe: usize, child: Process) -> (Result<Ending, Stop>, Option<Process>) {
-    let max_fuel = sh.executables[exe].limits.max_fuel;
+fn run_child(sh: &mut Shared, sp: &mut dyn Spawner, exe: usize, child: Process, given: Option<u64>) -> (Result<Ending, Stop>, Option<Process>) {
+    let max_fuel = sh.executables[exe].limits.max_fuel.into_iter().chain(given).min();
     let parent = sh.enter(max_fuel);
     let own = sh.budget.own;
     let (ended, finished) = sp.spawn(sh, exe, child);

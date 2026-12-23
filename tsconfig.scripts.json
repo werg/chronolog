@@ -20,8 +20,6 @@
     "eslint.config.mjs",
     "bench/**/*.mjs",
     "tools/**/*.mjs",
-    "proofs/mldsa-air/scripts/*.mjs",
-    "proofs/mldsa-air/wasm/*.mjs",
     "examples/**/*.mjs",
     "packages/materializer/reducer-env.d.ts"
   ]

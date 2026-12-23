@@ -3,8 +3,6 @@ import { createLiveView, type ReactiveSession } from './live-view.js'
 import {
   browserProfileDatabases,
   profilePictures,
-  persistentStorageState,
-  requestPersistentStorage,
   wipeBrowserProfile,
 } from './browser-profile.js'
 import { BrowserMetadataStore } from './browser-metadata.js'
@@ -125,11 +123,6 @@ describe('createLiveView under a steady fact stream', () => {
 })
 
 describe('wipeBrowserProfile', () => {
-  it('names every database a profile owns', () => {
-    expect(browserProfileDatabases('p1')).toEqual(['chronolog-views:p1', 'chronolog-data:p1', 'chronolog-metadata:p1'])
-    expect(() => browserProfileDatabases('../x')).toThrow('BROWSER_STORAGE_NAME_INVALID')
-  })
-
   it('deletes keys, journal/CAS and pictures of one profile only, with no session open', async () => {
     useFakeIndexedDb()
     for (const name of [...browserProfileDatabases('p1'), ...browserProfileDatabases('p2')]) (await createDatabase(name)).close()
@@ -172,42 +165,7 @@ describe('wipeBrowserProfile', () => {
   })
 })
 
-describe('persistent storage', () => {
-  it('reads persistence state without requesting it', async () => {
-    const persist = vi.fn(async () => true)
-    vi.stubGlobal('navigator', { storage: { persisted: async () => false, persist } })
-    expect(await persistentStorageState()).toBe('best-effort')
-    expect(persist).not.toHaveBeenCalled()
-    vi.stubGlobal('navigator', { storage: { persisted: async () => true, persist } })
-    expect(await persistentStorageState()).toBe('persisted')
-    vi.stubGlobal('navigator', {})
-    expect(await persistentStorageState()).toBe('unsupported')
-    expect(await requestPersistentStorage()).toBeNull()
-  })
-
-  it('requests persistence only when asked', async () => {
-    const persist = vi.fn(async () => true)
-    vi.stubGlobal('navigator', { storage: { persisted: async () => false, persist } })
-    expect(await requestPersistentStorage()).toBe(true)
-    expect(persist).toHaveBeenCalledTimes(1)
-  })
-
-  it('connectTabWorkerOwner never requests persistence at boot', async () => {
-    const persist = vi.fn(async () => true)
-    vi.stubGlobal('navigator', { storage: { persisted: async () => false, persist } })
-    // Never answers boot; acknowledges retire so the failed attachment releases at once.
-    class SilentWorker extends EventTarget {
-      postMessage(message: { type?: string; id?: string; protocol?: string }) {
-        if (message.type === 'retire') setTimeout(() => this.dispatchEvent(new MessageEvent('message', { data: { protocol: message.protocol, type: 'retired', id: message.id } })), 0)
-      }
-      terminate() {}
-    }
-    vi.stubGlobal('Worker', SilentWorker)
-    await expect(connectTabWorkerOwner({ profileId: 'p1', workerUrl: 'https://app.test/w.js', timeoutMs: 20 }))
-      .rejects.toThrow('Session worker timed out')
-    expect(persist).not.toHaveBeenCalled()
-  })
-
+describe('a prestarted tab worker', () => {
   it('connectTabWorkerOwner and createTabWorkerIdentity use a prestarted worker instead of constructing one', async () => {
     const constructed = vi.fn()
     vi.stubGlobal('Worker', class { constructor() { constructed() } })

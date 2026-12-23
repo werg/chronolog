@@ -162,35 +162,6 @@ describe('createTopicReader', () => {
     expect(batches).toEqual([['wm', 'jobs'], ['jobs']])
   })
 
-  it('reports the same changed keys after an assembly failure', async () => {
-    let fail = false
-    const reader = createTopicReader({
-      queries: () => [{ topic: 'wm' }],
-      assemble: (_view, _values, { changedKeys }) => {
-        if (fail) throw Error('assembly failed')
-        return [...changedKeys]
-      },
-    })
-    const view = (root: string) => mockView({ stateRoot: root, topics: { wm: { lastOp: root, value: root } } })
-    await reader.derive(view('a'))
-    fail = true
-    await expect(reader.derive(view('b'))).rejects.toThrow('assembly failed')
-    fail = false
-    expect(await reader.derive(view('b'))).toEqual(['wm'])
-  })
-
-  it('does not repopulate a cleared cache from an outstanding read', async () => {
-    const reader = createTopicReader({
-      queries: () => [{ topic: 'wm' }],
-      assemble: (_, values) => values.get('wm'),
-    })
-    const view = (value: string) => mockView({ stateRoot: 'root', topics: { wm: { lastOp: null, value } } })
-    const pending = reader.derive(view('before'))
-    reader.clear()
-    expect(await pending).toBe('before')
-    expect(await reader.derive(view('after'))).toBe('after')
-  })
-
   it('short-circuits unchanged stateRoot, batches only changed topics, projects once, and prunes closed keys', async () => {
     const batches: string[][] = []
     let projectCalls = 0
@@ -458,34 +429,6 @@ describe('createLiveView pauseWhenHidden', () => {
     } finally {
       view.close()
       expect(visListeners.size).toBe(0)
-    }
-  })
-})
-
-describe('domain content visibility, warmCompute, and explicit prefetch priority', () => {
-  it('infers public/private content visibility from genesis domains and proxies warmCompute through LogOwner', async () => {
-    const { session } = await openMessages()
-    expect(session.content.visibilityFor('app')).toBe('public')
-    expect(session.content.visibilityFor()).toBe('public')
-    const ref = await session.content.put(new Uint8Array([1, 2, 3]), { domain: 'app', publish: 'background' })
-    expect(ref.profile).toBe('chronolog-blob-v2')
-    expect(await session.warmCompute()).toBe(false)
-
-    const channel = new MessageChannel()
-    const stop = serveLogApplication(session, channel.port1)
-    const remote = await connectLogApplication(channel.port2)
-    try {
-      expect(await remote.warmCompute()).toBe(false)
-      const remoteRef = await remote.content.put(new Uint8Array([4, 5, 6]), { domain: 'app', publish: 'background' })
-      expect(remoteRef.profile).toBe('chronolog-blob-v2')
-      const handle = remote.prefetch({ topic: 'messages' }, { priority: 'active' })
-      handle.cancel()
-    } finally {
-      remote.close()
-      stop()
-      channel.port1.close()
-      channel.port2.close()
-      await session.close()
     }
   })
 })

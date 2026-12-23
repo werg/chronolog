@@ -10,7 +10,6 @@ export {
   WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
 } from './wasm-instrumentation.js'
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
-export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 
 import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm, setOwn } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'

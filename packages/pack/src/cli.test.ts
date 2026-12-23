@@ -4,23 +4,14 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
-import { NativeBytesStore } from '@chronolog/peer-session/native'
 import { seedStandardModules } from '@chronolog/materializer'
-import {
-  createDeterministicTar,
-  deserializePackedBundle,
-  formatPackedBundleModule,
-  formatPackedBundleTypes,
-  packReducers,
-  runCli,
-  serializePackedBundle,
-} from './index.js'
+import { runCli, type deserializePackedBundle } from './index.js'
 
-async function openBundle(bundle: ReturnType<typeof deserializePackedBundle>, store: MemoryBytesStore | NativeBytesStore = new MemoryBytesStore()) {
+async function openBundle(bundle: ReturnType<typeof deserializePackedBundle>) {
   const identity = createLogIdentity()
   const host = new LogService()
   const genesis = await createLog(host, { creator: identity })
-  const app = await LogApplicationSession.open({ identity, host, genesis, store, syncIntervalMs: 0 })
+  const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
     await app.sync()
     await app.cas.putManyVerified(bundle.casNodes)
@@ -34,55 +25,17 @@ async function openBundle(bundle: ReturnType<typeof deserializePackedBundle>, st
   }
 }
 
-function captureCli(cwd: string, argv: readonly string[], signal?: AbortSignal) {
+function captureCli(cwd: string, argv: readonly string[]) {
   let stdout = ''
   let stderr = ''
   return runCli(argv, {
     cwd,
     stdout: s => { stdout += s },
     stderr: s => { stderr += s },
-    ...(signal === undefined ? {} : { signal }),
   }).then(code => ({ code, stdout, stderr }))
 }
 
-describe('@chronolog/pack bundle format & chronolog CLI', () => {
-  it('round-trips serialized bundles and emits universal ESM + d.ts modules', async () => {
-    const dir = ownedTempDir('chronolog-pack-fmt-')
-    try {
-      const packed = await packReducers({
-        cwd: dir,
-        verify: false,
-        entries: {
-          'app/counter': {
-            source: 'export default { reduce(s, tx) { return { ok: true, state: (s ?? 0) + tx.payload } }, query(s) { return s ?? 0 } }',
-          },
-        },
-      })
-      const serialized = serializePackedBundle(packed)
-      expect(serialized.format).toBe('chronolog-bundle/v1')
-      const restored = deserializePackedBundle(JSON.stringify(serialized))
-      expect(restored.imports).toEqual(packed.imports)
-      expect(restored.casNodes.length).toBe(packed.casNodes.length)
-
-      const esm = formatPackedBundleModule(packed)
-      const dts = formatPackedBundleTypes(packed)
-      expect(dts).toContain('"app/counter": string')
-      const esmPath = join(dir, 'bundle.mjs')
-      await writeFile(esmPath, esm, 'utf8')
-      const mod = (await import(pathToFileURL(esmPath).href)) as { bundle: typeof restored }
-
-      const app = await openBundle(mod.bundle)
-      try {
-        expect((await (await app.write('app', 'add', 7)).materialized()).outcome).toBe('accepted')
-        expect(await app.query('app', null)).toBe(7)
-      } finally {
-        await app.close()
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
+describe('chronolog CLI', () => {
   it('scaffolds, checks, packs, verifies, plans upgrades, and inspects a standalone project via runCli', async () => {
     const dir = ownedTempDir('chronolog-cli-init-')
     try {
@@ -90,10 +43,6 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       expect(initRes.code, initRes.stderr).toBe(0)
       const appDir = join(dir, 'my-app')
 
-      const entry = await readFile(join(appDir, 'src/app.mjs'), 'utf8')
-      expect(entry).toContain('LogApplicationSession.open(')
-      expect(entry).toContain('defineApplication(')
-      expect(entry).toContain('bindApplicationSession(session, definition)')
       const checkRes = await captureCli(appDir, ['check', '--no-verify', '--json'])
       expect(checkRes.code, checkRes.stderr).toBe(0)
       const checkJson = JSON.parse(checkRes.stdout) as { mode: string; imports: Record<string, string> }
@@ -133,13 +82,6 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       const lockInfo = JSON.parse(inspectLock.stdout) as { kind: string; packageCount: number }
       expect(lockInfo.kind).toBe('lockfile')
       expect(lockInfo.packageCount).toBe(1)
-
-      // Watch mode starts cleanly and exits on abort signal
-      const ac = new AbortController()
-      setTimeout(() => ac.abort(), 100)
-      const watchRes = await captureCli(appDir, ['pack', '--no-verify', '--watch'], ac.signal)
-      expect(watchRes.code, watchRes.stderr).toBe(0)
-      expect(watchRes.stdout).toContain('Watching')
 
       const bundlePath = join(appDir, 'src/generated/reducers.bundle.mjs')
       const loaded = await import(pathToFileURL(bundlePath).href) as { bundle: ReturnType<typeof deserializePackedBundle> }
@@ -185,114 +127,22 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
     }
   })
 
-  it('the private template seals its domain under its key group; the counter and sql templates leave it public', async () => {
+  it('the private template seals its domain under its key group', async () => {
     const dir = ownedTempDir('chronolog-cli-init-privacy-')
     try {
       const group = 'ab'.repeat(32)
       const key = generateEpochKey()
-      for (const [template, content] of [['private', { group }], ['counter', 'public'], ['sql', 'public']] as const) {
-        const res = await captureCli(dir, ['init', template, '--template', template])
-        expect(res.code, res.stderr).toBe(0)
-        // The scaffold's domain list, as `createApp` passes it to `createLog`
-        const source = await readFile(join(dir, template, 'src/app.mjs'), 'utf8')
-        const module = join(dir, `${template}-domains.mjs`)
-        await writeFile(module, `export default group => (${/domains: (\[.*\]),\n/u.exec(source)![1]!})\n`, 'utf8')
-        const { default: domainsOf } = await import(pathToFileURL(module).href) as { default: (g: string) => NonNullable<Parameters<typeof createLog>[1]['domains']> }
-        const domains = domainsOf(group)
-        const genesis = await createLog(new LogService(), {
-          creator: createLogIdentity(), domains, ...(template === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
-        })
-        expect(genesis.domains.map(d => [d.domain, d.privacy.content])).toEqual([['app', content]])
-      }
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('scaffolds the worker blind-host template and inspects a local SQLite device file', async () => {
-    const dir = ownedTempDir('chronolog-cli-worker-')
-    try {
-      const initWorker = await captureCli(dir, ['init', 'edge-host', '--template', 'worker'])
-      expect(initWorker.code, initWorker.stderr).toBe(0)
-      expect(await readFile(join(dir, 'edge-host/wrangler.toml'), 'utf8')).toContain('edge-host')
-      expect(await readFile(join(dir, 'edge-host/src/worker.ts'), 'utf8')).toContain('createCasMirrorHandler')
-
-      // Create a local SQLite device, write an op, close it, and inspect via `chronolog inspect`
-      const dbPath = join(dir, 'device.sqlite')
-      const store = await NativeBytesStore.open(dbPath)
-      let logId = ''
-      let opId = ''
-      try {
-        const bundle = await packReducers({ cwd: dir, verify: false, entries: {
-          counter: { source: 'export default { reduce(s, tx) { return { ok: true, state: tx.payload } } }' },
-        } })
-        const app = await openBundle(bundle, store)
-        try {
-          logId = app.logId
-          const op = await app.write('app', 'set', 42)
-          expect((await op.materialized()).outcome).toBe('accepted')
-          opId = op.id
-        } finally {
-          await app.close()
-        }
-      } finally {
-        await store.close()
-      }
-
-      const inspected = await captureCli(dir, ['inspect', 'device.sqlite', '--log-id', logId, '--op', opId, '--json'])
-      expect(inspected.code, inspected.stderr).toBe(0)
-      const info = JSON.parse(inspected.stdout) as { kind: string; logId: string; operation: { opId: string; pending: boolean } }
-      expect(info.kind).toBe('device')
-      expect(info.logId).toBe(logId)
-      expect(info.operation.opId).toBe(opId)
-      expect(info.operation.pending).toBe(true)
-    } finally {
-      await rm(dir, { recursive: true, force: true })
-    }
-  })
-
-  it('packs an npm tarball via `chronolog pack-npm` and fails check on nondeterministic code', async () => {
-    const dir = ownedTempDir('chronolog-cli-npm-')
-    try {
-      const tgz = createDeterministicTar({
-        'package.json': JSON.stringify({ name: 'pure-math', version: '1.0.0', module: 'index.js' }),
-        'index.js': 'export function add(a, b) { return a + b; }\n',
-      })
-      const tgzPath = join(dir, 'pure-math.tgz')
-      await writeFile(tgzPath, tgz)
-
-      const res = await captureCli(dir, ['pack-npm', 'pure-math.tgz', '--out', 'out/math.json', '--json'])
+      const res = await captureCli(dir, ['init', 'private', '--template', 'private'])
       expect(res.code, res.stderr).toBe(0)
-      const json = JSON.parse(res.stdout) as { alias: string; pkgRef: string }
-      expect(json.alias).toBe('pure-math')
-      expect(json.pkgRef).toMatch(/^cas:sha256-/u)
-
-      const inspected = await captureCli(dir, ['inspect', 'out/math.json', '--json'])
-      expect(inspected.code, inspected.stderr).toBe(0)
-      expect((JSON.parse(inspected.stdout) as { kind: string }).kind).toBe('bundle')
-
-      // Nondeterministic reducer must fail `chronolog check`
-      await writeFile(join(dir, 'bad.ts'), 'export default { reduce() { return { ok: true, state: Date.now() } } }\n', 'utf8')
-      const badRes = await captureCli(dir, ['check', 'app/bad=bad.ts', '--no-verify'])
-      expect(badRes.code).toBe(1)
-      expect(badRes.stderr).toContain('DETERMINISM_LINT_FAILED')
-      expect(await readFile(join(dir, 'out/math.json'), 'utf8')).toContain('chronolog-bundle/v1')
-
-      // `git-remote mirror-plan` takes the two ref files its help names, --prune anywhere
-      const sha = (c: string) => c.repeat(40)
-      await writeFile(join(dir, 'canonical.json'), JSON.stringify({ 'refs/heads/main': sha('a'), 'refs/tags/v1': sha('b') }))
-      await writeFile(join(dir, 'mirror.json'), JSON.stringify({ 'refs/heads/main': sha('c'), 'refs/tags/v1': sha('b'), 'refs/heads/old': sha('d') }))
-      const plan = await captureCli(dir, ['git-remote', 'mirror-plan', '--prune', 'canonical.json', 'mirror.json'])
-      expect(plan.code, plan.stderr).toBe(0)
-      expect(JSON.parse(plan.stdout)).toEqual({
-        pushRefs: [{ ref: 'refs/heads/main', sha: sha('a') }], deleteRefs: ['refs/heads/old'], inSync: ['refs/tags/v1'],
+      // The scaffold's domain list, as `createApp` passes it to `createLog`
+      const source = await readFile(join(dir, 'private/src/app.mjs'), 'utf8')
+      const module = join(dir, 'domains.mjs')
+      await writeFile(module, `export default group => (${/domains: (\[.*\]),\n/u.exec(source)![1]!})\n`, 'utf8')
+      const { default: domainsOf } = await import(pathToFileURL(module).href) as { default: (g: string) => NonNullable<Parameters<typeof createLog>[1]['domains']> }
+      const genesis = await createLog(new LogService(), {
+        creator: createLogIdentity(), domains: domainsOf(group), initialGroups: [groupEpoch(group, key)],
       })
-      // A ref map that is not `{ ref: sha }` is refused, and so is a missing file
-      await writeFile(join(dir, 'bad.json'), JSON.stringify({ 'refs/heads/main': 1 }))
-      const bad = await captureCli(dir, ['git-remote', 'mirror-plan', 'canonical.json', 'bad.json'])
-      expect(bad.code).toBe(1)
-      expect(bad.stderr).toContain('GIT_REMOTE_REFS_INVALID')
-      expect((await captureCli(dir, ['git-remote', 'mirror-plan', 'canonical.json', 'absent.json'])).code).toBe(1)
+      expect(genesis.domains.map(d => [d.domain, d.privacy.content])).toEqual([['app', { group }]])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

@@ -55,8 +55,7 @@ refused and has an outcome, a vote with one says nothing and keeps its place in 
 
 ## 2. Hashes
 
-A tree of salted parts. A seat in the ledger's state is built the same way, with uses of its own. The genesis is one too, without head and seal: the log's
-id is `K(genesis)` over the root of its parts. `K(use)` is keyed
+A tree of salted parts. A seat in the ledger's state is built the same way, with uses of its own, and so is a log's genesis (below). `K(use)` is keyed
 BLAKE3 with the key `BLAKE3("chronolog/entry/v2/<use>")`.
 
 ```
@@ -75,6 +74,33 @@ id     = K(id)     over  BLAKE3(CBOR(head)) ‖ root
 - A way has at most 10 digests, checked before anything is hashed, and what is shown must be canonical CBOR.
 - **A shown part proves that the author signed it, not that it counted.** The rest of the entry could make it none, for example a second part with the
   same name. That it counted, the domain's `history` proves, which has one item for each entry.
+
+**A log's genesis is such a tree without head and seal.** The log's id is `K(genesis)` over the root of its parts, so one of them can be shown without the
+others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, wherever it is stored or sent. Built (`packages/kernel/src/genesis.ts`), with vectors in
+`packages/kernel/vectors/genesis-v1.json`.
+
+| Part | Holds |
+|---|---|
+| `creator` | The public key that made the log |
+| `account` | The account it signed in as |
+| `created` | The date in ms |
+| `rules`, `roles` | The hashes of the rules and of the roles it starts with |
+| `grants` | What it grants from its start |
+| `signers` | Whose keys change who signs, and who counts the days |
+| `finality` | What makes the authority final |
+| `signals` | The domain whose readers get the live signals |
+| `issuers` | The keys whose word on an account it takes |
+| `skew` | How old such a word may be, in ms |
+| `rate` | How much one person may write |
+| `origin` | What it is a copy of, and of which moment |
+| `domains` | How many domains follow |
+| `domain/<name>` … | Each domain's first record, by name in ascending order. Exactly one is the default |
+
+- **All of them are always there, in this order,** each with one value: `null` where the log has none. A genesis with a part missing, twice, in another
+  place or with another name is none.
+- A key or a hash is bytes, never text: whatever a session writes as 32 bytes or more in lowercase hex. A table whose rows are about keys or people
+  (`proofs` and the helpers' `weights` in `signers`) is a list of pairs, ascending by the text a session has for them.
+- At most 1,000 domains, so the way stays within 10 digests.
 
 BLAKE3 for whatever a proof opens, SHA-256 for people's ids and for content. The page's thread uses
 a small implementation of our own.

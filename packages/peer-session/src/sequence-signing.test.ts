@@ -32,7 +32,7 @@ const orderingKeyOf = ({ publicKeyHex, signingSeed }: Identity): OrderingKey => 
 type Start = { create?: true | 'lost'; fromLog?: true }
 
 const session = (genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { store?: MemoryBytesStore; orderingKey?: OrderingKey; signing?: ProtocolStepJournal } = {}) => ({
-  logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
+  logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], gatherMs: 0,
   initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t, ...extra,
 })
 const write = (s: LogSession, text: string) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })
@@ -69,7 +69,7 @@ async function ordered() {
   /** Everything is in the sequencer's hands, and its next batch is due. */
   const due = async (...sessions: LogSession[]): Promise<void> => {
     clock.t += SLACK + 10
-    await a.publishAnchors()
+    await a.publishVotes()
     for (const s of sessions) await reconcilePeerSessions(a, s)
   }
   return { clock, genesis, sequencer, a, disk, signed, machine, due }

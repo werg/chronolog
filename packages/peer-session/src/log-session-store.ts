@@ -16,6 +16,7 @@ import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact 
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
+import { genesisBytes } from './genesis-parts.js'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
@@ -52,6 +53,8 @@ export interface StoredOutboxItem {
   readonly factId: string
   readonly fact: SignedFact
   readonly authoredEpoch?: number
+  /** The session that wrote it and sends it while it lives (`OutboxWriters`). */
+  readonly writer?: string
   /**
    * The envelope a private write was last sealed in (`putOutboxEnvelope`): sent again as the same
    * bytes after a reopen, so a service that stored it before its answer was lost knows it again.
@@ -261,7 +264,7 @@ export class LogSessionStore {
   putGenesis(genesis: DomainLogGenesis): void {
     const key = this.#prefix + 'g'
     this.#write(async () => {
-      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis } satisfies StoredGenesis))
+      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis))
     })
   }
 
@@ -378,9 +381,9 @@ export class LogSessionStore {
     return this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000)
   }
 
-  #authoredRows({ domain, factId, fact, authoredEpoch, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
+  #authoredRows({ domain, factId, fact, authoredEpoch, writer, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
     const signed = encodeSignedFact(fact)
-    const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(unsent ? { unsent } : {}) }
+    const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(writer !== undefined ? { writer } : {}), ...(unsent ? { unsent } : {}) }
     const at = (kind: string) => this.#at(domain, fact.authorTime ?? 0, `${kind}/${factId}`)
     return [
       { key: at('f'), value: encodeKernelCbor(signed) },
@@ -540,10 +543,11 @@ export class LogSessionStore {
    * caller puts it only while the item is still in the outbox, so a write that already left it is
    * never put back.
    */
-  putOutboxEnvelope(item: { readonly domain: string; readonly factId: string; readonly fact: SignedFact; readonly seq: number; readonly authoredEpoch?: number }, envelope: EncryptedFactEnvelope): void {
+  putOutboxEnvelope(item: { readonly domain: string; readonly factId: string; readonly fact: SignedFact; readonly seq: number; readonly authoredEpoch?: number; readonly writer?: string }, envelope: EncryptedFactEnvelope): void {
     this.#put(`o/${item.factId}`, {
       domain: item.domain, factId: item.factId, fact: encodeSignedFact(item.fact), seq: item.seq,
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
+      ...(item.writer !== undefined ? { writer: item.writer } : {}),
       envelope, envelopeDigest: outboxEnvelopeDigest(envelope),
     })
   }
@@ -627,10 +631,10 @@ export class LogSessionStore {
   async load(after?: (domain: string) => LoadAfter | undefined): Promise<LoadedSessionState | null> {
     await this.flush()
     if (!this.#closed) await this.#run(() => this.#finishMove())
-    const genesisBytes = await this.#store.get(this.#prefix + 'g')
-    if (genesisBytes === null) return null
+    const stored = await this.#store.get(this.#prefix + 'g')
+    if (stored === null) return null
     // Before anything else is read: the rest of another build's store may not even decode here
-    const { genesis } = ofThisBuild(decodeKernelCbor(genesisBytes) as StoredGenesis)!
+    const { genesis } = ofThisBuild(decodeKernelCbor(stored) as StoredGenesis)!
     const voidEntries = new Map<string, string[]>()
     const givenUp: GivenUp[] = []
     let contactTime: ContactTime | null = null

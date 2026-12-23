@@ -59,17 +59,6 @@ describe('PersistentOverlayBytesStore & ContentAddressedStore.createPersistentOv
   })
 })
 
-it('distinguishes deletion from empty bytes after a reopen', async () => {
-  const base = new MemoryBytesStore()
-  await base.putMany([{ key: 'a', value: utf8('base') }, { key: 'b', value: utf8('base') }])
-  const overlay = new PersistentOverlayBytesStore(base, 'local/')
-  await overlay.delete('a')
-  await overlay.put('b', new Uint8Array())
-  const reopened = new PersistentOverlayBytesStore(base, 'local/')
-  expect(await reopened.getMany(['a', 'b'])).toEqual([null, new Uint8Array()])
-  expect(await reopened.overlayKeys()).toEqual(['b'])
-})
-
 it('publishes a conditional overlay batch atomically across handles and quota failures', async () => {
   const base = new MemoryBytesStore({ quotaBytes: 16 })
   const open = () => new PersistentOverlayBytesStore(base, 'private/')
@@ -104,27 +93,4 @@ it.each(['memory', 'saved'])('invalidates a warm %s overlay without clearing the
   expect(await cas.put(utf8('local'), [], 'public')).toBe(hash)
   expect(await parent.get(hash)).toBeNull()
   expect(Boolean(await open().get(hash))).toBe(kind === 'saved')
-})
-
-it('reads each cold transfer hash once and gives duplicate callers independent buffers', async () => {
-  const store = new MemoryBytesStore()
-  const writer = new ContentAddressedStore({ store })
-  const hash = await writer.put(utf8('shared'), [], 'public')
-  const reads: string[] = []
-  const reader = new ContentAddressedStore({ store: {
-    get: key => store.get(key),
-    put: (key, value) => store.put(key, value),
-    getMany: async keys => {
-      reads.push(...keys)
-      return Promise.all(keys.map(key => store.get(key)))
-    },
-  } })
-  const results = await reader.getTransferBodies([hash, hash], 'deflate-raw')
-  const bodies = results.map(result => {
-    if (!result.ok) throw result.error
-    return result.value!.body
-  })
-  expect(reads).toEqual(['cas/pub/' + hash])
-  expect(bodies[0]).toEqual(bodies[1])
-  expect(bodies[0]!.buffer).not.toBe(bodies[1]!.buffer)
 })

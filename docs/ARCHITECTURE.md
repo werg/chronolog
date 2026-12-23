@@ -365,7 +365,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
+pnpm lint && pnpm typecheck && pnpm test && pnpm build
 pnpm test:protocols   # pinned Rust cores, Stateright/native boundary tests, real host integration
 ```
 

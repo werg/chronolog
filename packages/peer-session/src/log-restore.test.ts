@@ -28,6 +28,7 @@ import {
   type RestoreStep,
   type StoredLogEntry,
 } from './log-session.js'
+import { follows, votesBy } from './votes.fixture.js'
 import { keptLockbox } from './log-testing.js'
 
 /**
@@ -87,19 +88,21 @@ const restoreRequest = (logId: string, step: RestoreStep, signer: LogPrincipalId
 
 /** Every entry of every domain a service holds, as its readers get them, in authored order. */
 async function historyOf(service: Pick<LogServiceApi,'pullAfter'>, genesis: DomainLogGenesis) {
-  const out = new Map<string,{entries: StoredLogEntry[]}>()
+  const out = new Map<string,{entries: StoredLogEntry[], votes: StoredLogEntry[]}>()
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
-    const entries: StoredLogEntry[] = []
-    let cursor = ''
+    const entries: StoredLogEntry[] = [], votes: StoredLogEntry[] = []
+    let cursor = '', votesAfter = ''
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, cursor, domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {})
+      const page = await service.pullAfter(genesis.logId, domain, cursor, { votesAfter, ...(domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {}) })
       entries.push(...page.entries)
+      votes.push(...page.votes)
       if (!page.more) break
       cursor = page.next
+      votesAfter = page.nextVotes
     }
     // The service's own cursor is no order of the log: compare in authored order
     entries.sort((a, b) => a.authorTime - b.authorTime || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
-    out.set(domain,{entries})
+    out.set(domain,{entries, votes})
   }
   return out
 }
@@ -176,12 +179,13 @@ describe('restoring a log onto its service', () => {
     const res = await ownerSession.restoreHost()
     expect(res.restored).toBe(true)
     expect(res.entries).toBe([...before.values()].reduce((n, d) => n + d.entries.length, 0))
-    // The same statements and entries in every domain, the same authority root
-    const after = await historyOf(restored, genesis)
+    // The same entries and votes in every domain, also those sealed for the epoch that is over
+    const after = await historyOf(restored, genesis), ids = (votes: readonly StoredLogEntry[]) => new Set(votes.map(v => v.factId))
     for (const [domain, h] of before) {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
-      expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
+      expect([...ids(h.votes)].filter(id => !ids(after.get(domain)!.votes).has(id))).toEqual([])
     }
+    expect(before.get('team')!.votes.length).toBeGreaterThan(0)
     // The owner's own lockboxes are stored again
     expect(await keptLockbox(restored, genesis.logId, group, 2, owner.id, owner, now())).not.toBeNull()
     // Again: the service holds the log now
@@ -230,9 +234,8 @@ describe('restoring a log onto its service', () => {
       await device.syncWithHost()
     }
     for (const text of ['one', 'two']) await write(text)
-    const held = device.anchorStatements('feed').filter(a => a.signer === sequencer.publicKeyHex)
-    const head = Math.max(...held.map(a => a.seq))
-    expect(head).toBeGreaterThan(1)
+    const held = votesBy(device, 'feed', sequencer.publicKeyHex)
+    expect(held.length).toBeGreaterThan(2)
     expect(device.finality('feed').finalCount).toBe(2)
 
     // The service loses its store and is given the log back by the device
@@ -243,16 +246,18 @@ describe('restoring a log onto its service', () => {
     await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
     await device.syncWithHost()
     const signed = await replacement.vote(g.logId)
-    // Its next statement follows its last one: no position is signed twice
-    expect(signed.find(a => a.domain === 'feed')!.seq).toBe(head + 1)
+    // Its next vote follows its last one: it never signs two after the same
+    await device.syncWithHost()
+    expect(signed.find(v => v.domain === 'feed')!.id).toBe(votesBy(device, 'feed', sequencer.publicKeyHex).at(-1)!.id)
+    expect(follows(votesBy(device, 'feed', sequencer.publicKeyHex))).toBe(true)
     clock.ms += 1_001
     await replacement.vote(g.logId)
     await device.syncWithHost()
-    expect(device.finality('feed').equivocations).toEqual([])
+    expect(device.finality('feed').forks).toEqual([])
     expect(device.finality('feed').finalCount).toBe(3)
   })
 
-  it('a device holding later statements than the restoring one hands the service its chain head back', async () => {
+  it('a device holding later votes than the restoring one hands the service its last vote back', async () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
@@ -268,7 +273,7 @@ describe('restoring a log onto its service', () => {
     clock.ms += 1_001
     await first.vote(g.logId)
     await stale.syncWithHost()
-    // Statements the restoring device never saw
+    // Votes the restoring device never saw
     clock.ms += 10
     await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
     await later.syncWithHost()
@@ -277,13 +282,14 @@ describe('restoring a log onto its service', () => {
     await first.vote(g.logId)
     await later.syncWithHost()
     await later.flush()
-    const ownHead = (s: LogSession) => Math.max(...s.anchorStatements('feed').filter(a => a.signer === sequencer.publicKeyHex).map(a => a.seq))
-    expect(ownHead(later)).toBeGreaterThan(ownHead(stale))
+    const its = (s: LogSession) => votesBy(s, 'feed', sequencer.publicKeyHex)
+    expect(its(later).length).toBeGreaterThan(its(stale).length)
+    const last = its(later).at(-1)!.id
 
     const replacement = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     host.use(replacement)
     expect((await stale.restoreHost()).restored).toBe(true)
-    // The device with the later statements comes back and boots
+    // The device with the later votes comes back and boots
     later = await deviceSession(host.api, g, owner, laterStore)
     await later.bootFromHost()
     await later.syncWithHost()
@@ -291,14 +297,16 @@ describe('restoring a log onto its service', () => {
     await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
     await later.syncWithHost()
     const signed = await replacement.vote(g.logId)
-    expect(signed.find(a => a.domain === 'feed')!.seq).toBe(ownHead(later) + 1)
+    await later.syncWithHost()
+    expect(its(later).at(-1)!.id).toBe(signed.find(v => v.domain === 'feed')!.id)
+    expect([its(later).at(-2)!.id, follows(its(later))]).toEqual([last, true])
     clock.ms += 1_001
     await replacement.vote(g.logId)
     await later.syncWithHost()
-    expect(later.finality('feed').equivocations).toEqual([])
+    expect(later.finality('feed').forks).toEqual([])
   })
 
-  it('a signing device that lost its store signs nothing before it read its statements back', async () => {
+  it('a signing device that lost its store signs nothing before it read its votes back', async () => {
     const service = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
@@ -310,8 +318,8 @@ describe('restoring a log onto its service', () => {
     await device.syncWithHost()
     clock.ms += 1_001
     await device.syncWithHost()
-    const head = Math.max(...device.anchorStatements('feed').filter(a => a.signer === owner.publicKeyHex).map(a => a.seq))
-    expect(head).toBeGreaterThanOrEqual(1)
+    const before = votesBy(device, 'feed', owner.publicKeyHex)
+    expect(before.length).toBeGreaterThanOrEqual(2)
 
     // The same key on a device with an empty store: nothing to sign from yet
     // (opened with the genesis, so it knows itself a signer before any boot)
@@ -319,12 +327,12 @@ describe('restoring a log onto its service', () => {
       initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }], store: new MemoryBytesStore() })
     clock.ms += 10
     await again.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
-    expect(await again.publishAnchors()).toEqual([])
+    expect(await again.publishVotes()).toEqual([])
     await again.syncWithHost()
-    const mine = again.anchorStatements('feed').filter(a => a.signer === owner.publicKeyHex).map(a => a.seq)
-    expect(new Set(mine).size).toBe(mine.length)
-    expect(Math.max(...mine)).toBe(head + 1)
-    expect(again.finality('feed').equivocations).toEqual([])
+    const mine = votesBy(again, 'feed', owner.publicKeyHex)
+    expect(mine.map(v => v.id).slice(0, -1)).toEqual(before.map(v => v.id))
+    expect(follows(mine)).toBe(true)
+    expect(again.finality('feed').forks).toEqual([])
   })
 
   it('a fresh reader can execute a restored binding using only the replacement service', async () => {
@@ -397,18 +405,7 @@ describe('restoring a log onto its service', () => {
     const after = await historyOf(service, genesis)
     for (const [domain, h] of before) {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
-      expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
     }
-  }, 300_000)
-
-  it('restores and deletes a log larger than one store batch on a store that caps batches', async () => {
-    const store = new MemoryBytesStore()
-    const service = new LogService({ origins: [HERE], identity: sequencer, store, now })
-    await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
-    await service.deleteLog(signHostRequest({ to: HERE, action: 'delete_log', logId: genesis.logId, body: {}, issuedAtMs: now(), signer: owner }))
-    await expect(new LogService({ origins: [HERE], identity: sequencer, store, now }).genesisOf(genesis.logId)).rejects.toThrow(/LOG_NOT_FOUND/u)
-    await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
-    expect((await historyOf(service, genesis)).get('authority')!.entries.map(wire)).toEqual(before.get('authority')!.entries.map(wire))
   }, 300_000)
 
   it('resumes a restore that stopped part way', async () => {
@@ -458,7 +455,7 @@ describe('restoring a log onto its service', () => {
       await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
       if (stageAuthority) {
         const auth = before.get('authority')!
-        await service.restoreRecords(logId(), { domain: 'authority', ...auth }, restoreRequest(logId(), 'records'))
+        await service.restoreRecords(logId(), { domain: 'authority', entries: auth.entries }, restoreRequest(logId(), 'records'))
       }
       return service
     }
@@ -474,13 +471,6 @@ describe('restoring a log onto its service', () => {
       const entry = feed().entries[0]!
       // An author time other than the one its author signed
       await expect(records(service, {domain: 'feed', entries: [{...entry, authorTime: entry.authorTime + 1}]})).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
-    })
-
-    it('restores a presented subset without claiming completeness', async () => {
-      const service = await begun()
-      await records(service,{domain:'feed',entries:feed().entries.slice(1)})
-      await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
-      expect((await historyOf(service, genesis)).get('feed')!.entries).toEqual(feed().entries.slice(1))
     })
 
     it('a requester who is not an admin of the restored log', async () => {

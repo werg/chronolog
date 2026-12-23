@@ -427,6 +427,8 @@ export interface FoldRow {
   readonly authorityPosition: number
   /** The time of a fact that names none itself (`authorTime`). */
   readonly timeMs: number
+  /** Its place in the log, where that isn't the time that counts (`BatchCommand.placeMs`). */
+  readonly placeMs?: number
   /**
    * What it is judged by besides its place, as one value (the authority's version). A fact that
    * finished behind one the last fold stopped at is not run again when it comes back with the same.
@@ -829,6 +831,8 @@ export class DomainFoldEngine {
   #boundSince = new SharedMap<number>()
   /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
   broughtTo: unknown = undefined
+  /** By name, the last change of a batch program's binding that was tried here, and why that program couldn't take the topics over; null: it did. Whoever starts from a state says it anew. */
+  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null }> = new Map()
   #at = noRows()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
@@ -881,6 +885,18 @@ export class DomainFoldEngine {
     return [...this.#at.states.keys()].flatMap(t => { const tree = this.#at.states.raw(t); return tree instanceof TopicTree ? [[t, tree] as const] : [] })
   }
 
+  /** The state of a batch program's topic with all that was added to it; undefined where there is none. */
+  async batchTopic(topic: string): Promise<TopicTree | undefined> {
+    const tree = this.#at.states.raw(topic)
+    if (!(tree instanceof TopicTree)) return undefined
+    await this.#merged(topic, tree)
+    return tree
+  }
+
+  /** While this engine folds: as it was when nothing in it waited to be merged (`mergeAdds`), so it has a root and can be exported. Never fold onto it. */
+  get whole(): DomainFoldEngine { return this.#at.unmerged.size === 0 ? this : this.#whole! }
+  #whole: DomainFoldEngine | null = null
+
   /** Merge what commands only added to topics. The state's root and an exported state need it. */
   async mergeAdds(names?: Iterable<string>): Promise<void> {
     for (const topic of [...names ?? this.#at.unmerged]) await this.#merged(topic, treeAt(this.#at, topic))
@@ -889,14 +905,14 @@ export class DomainFoldEngine {
 
   async #merged(topic: string, tree: TopicTree): Promise<TreeState | null> {
     if (tree.merged) return tree.state
-    const hash = this.#programAt(topic), program = hash === undefined ? undefined : this.#batches.get(hash)
+    const hash = this.programAt(topic), program = hash === undefined ? undefined : this.#batches.get(hash)
     if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${hash ?? 'unbound'}` })
     await tree.merge((state, adds) => program.merge(topic, state, adds))
     return tree.state
   }
 
   /** The program of `topic`, whether it is there or could be made. */
-  #programAt(topic: string): string | undefined {
+  programAt(topic: string): string | undefined {
     const own = this.#at.programs.get(topic), template = own === undefined ? templateOf(topic) : undefined
     return template === undefined ? own : this.#at.programs.get(template)
   }
@@ -1071,6 +1087,7 @@ export class DomainFoldEngine {
     this.#at = copyRows(rows)
     for (const topic of named) this.#at.topics.add(topic)
     this.broughtTo = undefined
+    this.followed = new Map()
   }
 
   /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
@@ -1210,6 +1227,7 @@ export class DomainFoldEngine {
   }
 
   #apply(run: FactRun): void {
+    if ((run.change?.adds?.size ?? 0) > 0 && this.#at.unmerged.size === 0) this.#whole = this.#copy()
     if (run.change !== undefined) applyTo(this.#at, run.change)
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
@@ -1328,7 +1346,7 @@ export class DomainFoldEngine {
     void (async () => {
       const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
       for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
-      const commands = group.jobs.map(({ row, plan }) => ({ fact: row.fact, factId: computeFactId(row.fact), input: plan!.batch!.input, atMs: timeOf(row) }))
+      const commands = group.jobs.map(({ row, plan }) => ({ fact: row.fact, factId: computeFactId(row.fact), input: plan!.batch!.input, atMs: timeOf(row), placeMs: row.placeMs ?? timeOf(row) }))
       for (const job of group.jobs) job.row.begin?.()
       await group.program.run(commands, states, group.sinceMs, result => {
         const job = group.jobs[done]!, { factId, atMs } = commands[done]!, { partIndex, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
@@ -1475,7 +1493,7 @@ export class DomainFoldEngine {
     if (this.#batches.size === 0) return null
     for (const [partIndex, part] of fact.parts.entries()) {
       if (part.kind !== 'command' && part.kind !== 'upgrade') continue
-      const program = this.#batches.get(this.#programAt(part.topic) ?? '')
+      const program = this.#batches.get(this.programAt(part.topic) ?? '')
       if (program !== undefined) return { program, partIndex, topic: part.topic, input: part.kind === 'command' ? part.input : undefined }
     }
     return null
@@ -1491,7 +1509,7 @@ export class DomainFoldEngine {
     // A batch program is called with one command that names everything it uses, and with nothing else beside it
     const refused = !alone ? 'topic:one_command' : bound === null ? 'program:work_limit'
       : !uses.some(u => u.name === topic) ? 'topic:not_named'
-      : uses.some(u => this.#programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
+      : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
     const used = refused === undefined ? uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
     return {
       alone: false,
@@ -2063,7 +2081,9 @@ export class DomainFoldEngine {
     copy.#at = copyRows(this.#at)
     copy.#boundSince = this.#boundSince.copy()
     copy.broughtTo = this.broughtTo
+    copy.followed = this.followed
     copy.#under = this
+    copy.#whole = this.#whole
     copy.#missing = this.#missing
     copy.#keeps = this.#keeps
     return copy

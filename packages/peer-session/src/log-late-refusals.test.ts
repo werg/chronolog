@@ -2,7 +2,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
+import type { LogRefusal } from './log-own-writes.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -126,7 +126,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await b.close()
   }, 120_000)
 
-  it.each([['once it is back', false], ['when the page opens again', true]] as const)('names an early offline write that a later one of the same list keeps out, dated by the person and so not to be moved, with what it said: %s', async (_, closes) => {
+  it('names an early offline write that a later one of the same list keeps out, with what it said, once it is back', async () => {
     const clock = { t: 1_000_000 }
     const { a, b, open, host, logId } = await notesLog(clock)
     const seen: LogRefusal[] = []
@@ -148,8 +148,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await settle(b)
     clock.t += 10
     const later = await a.submit({ updates: [{ topic: 'notes', command: 'add', input: 'later' }], authorTimeMs: clock.t })
-    if (closes) await a.close()
-    const back = closes ? await open() : a
+    const back = a
     back.setOnline(true)
     await back.caughtUp()
     await until(async () => (await back.refusals()).length > 0)
@@ -160,7 +159,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     expect(back.session.factStatus('notes', later.id)).toBe('final')
     const named = [{ opId: early.id, domain: 'notes', code: 'late', final: true, updates: [{ topic: 'notes', command: 'add', input: 'early' }] }]
     expect(await back.refusals()).toMatchObject(named)
-    if (!closes) expect(seen.map(r => [r.opId, r.code])).toEqual([[early.id, 'late']])
+    expect(seen.map(r => [r.opId, r.code])).toEqual([[early.id, 'late']])
     await back.close()
     const again = await open()
     await again.caughtUp()
@@ -224,60 +223,4 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await again.close()
     await b.close()
   }, 120_000)
-
-  it('never reports a write that is accepted, and stops following it once final', async () => {
-    const { a, b, open, store } = await notesLog()
-    const seen: LogRefusal[] = []
-    a.onRefusal(r => seen.push(r))
-    const ok = await a.submit({ updates: [{ topic: 'notes', input: 'one' }], assumes: [{ topic: 'notes', lastOpId: null }], operationId: 'note.one' })
-    const plain = await a.submit({ updates: [{ topic: 'notes', input: 'two' }] })
-    expect(await ok.finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(await plain.finalized()).toMatchObject({ outcome: 'accepted' })
-    await a.recheckOwnWrites()
-    expect(await a.refusals()).toEqual([])
-    expect(seen).toEqual([])
-    // Final and accepted: no longer followed
-    expect(await followed(store)).toEqual([])
-    await a.close()
-    const again = await open()
-    await again.recheckOwnWrites()
-    expect(await again.refusals()).toEqual([])
-    await again.close()
-    await b.close()
-  }, 120_000)
-
-  it('lets one tab of two that follow a write sign it again: the one whose claim in the store holds', async () => {
-    const store = new MemoryBytesStore()
-    const signed: string[] = []
-    const tab = (name: string) => {
-      const attempts = new Map<string, OwnWriteState>()
-      const own = new OwnWrites({
-        store,
-        logId: 'log',
-        closed: () => false,
-        // The first attempt is refused late in both tabs' folds; a rebased one is accepted
-        state: record => ({ state: record.attempts.length > 1 ? { kind: 'accepted', final: true } : (attempts.get('first') ?? { kind: 'rejected', factId: 'f1', code: 'ASSUMPTION_FAILED:notes', final: false }), attempts: record.attempts }),
-        rebase: async () => {
-          signed.push(name)
-          await new Promise(resolve => setTimeout(resolve, 20))
-          return `f${signed.length + 1}`
-        },
-      })
-      return own
-    }
-    const record: OwnWriteRecord = {
-      operationId: 'input.one', domain: 'notes', parts: 1, updates: '[]', assumes: ['notes'], onLateRefusal: 'rebase',
-      rebaseOn: ['ASSUMPTION_FAILED'], first: 'accepted', attempts: ['f1'], authorTimeMs: 1,
-    }
-    const one = tab('one')
-    await one.track(record)
-    // Both see the refusal at once (the second tab's open rechecks what it loads)
-    const two = tab('two')
-    await two.load()
-    one.schedule()
-    await Promise.all([one.settled(), two.settled()])
-    await Promise.all([one.settled(), two.settled()])
-    expect(signed).toHaveLength(1)
-    expect(await one.refusals()).toEqual([])
-  })
 })

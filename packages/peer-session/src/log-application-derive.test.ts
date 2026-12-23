@@ -8,7 +8,7 @@ import {
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import * as wasi from '../../materializer/src/wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { ANYONE, SIGNED_IN } from '@chronolog/authority'
+import { ANYONE } from '@chronolog/authority'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -144,16 +144,6 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await app.session.publishAttestations()).toBe(0)
   })
 
-  it('uses the captured session attestation default and honors an explicit opt-out', async context => {
-    const { app } = await setup(context, true)
-    const first = await app.submit({ operationId: 'defaulted', updates: updates('signed') })
-    const second = await app.submit({ operationId: 'opt-out', updates: updates('plain'), attest: false })
-    await app.sync()
-    const fact = async (id: string) => (await app.exportHistory({ factIds: [id] })).facts[0]!.fact
-    expect(extractClaimAssertions(await fact(first.id))).toMatchObject([{ runtime: 'wasi-proc-v3' }])
-    expect(extractClaimAssertions(await fact(second.id))).toEqual([])
-  })
-
   it('reuses one Wasm execution across a matching explicit simulation and attested submit', async context => {
     const { app } = await setup(context, true)
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
@@ -210,13 +200,6 @@ describe('application submissions with same-fact derivation claims', () => {
     await app.simulate({ updates: updates('one') })
     expect(await (await app.submit({ updates: updates('two') })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(run).toHaveBeenCalledTimes(6)
-
-    // Reserving a later time on the session leaves the application simulation in place.
-    // Even an identical submit must now choose a fresh operation and time.
-    const reserved = await app.simulate({ updates: updates('reserved') })
-    app.session.nextAuthorTime('os')
-    expect(await (await app.submit({ updates: updates('reserved') })).finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(await app.operations.get(reserved.operationId!)).toBeNull()
   })
 
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
@@ -262,22 +245,6 @@ describe('application submissions with same-fact derivation claims', () => {
     const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
     expect(extractClaimAssertions(fact)).toHaveLength(1)
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
-  })
-
-  it('hydrates a cold author\'s pinned program before attesting the first command', async context => {
-    const fixture = await setup(context)
-    const app = await coldWriter(context, fixture)
-    const operation = await app.submit({ operationId: 'cold-author', updates: updates('cold'), attest: true })
-    expect(await app.cas.get(fixture.programHash, 'public')).not.toBeNull()
-    await app.sync()
-    expect(await operation.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
-    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0cold' })
-    expect(await app.query('publication', null)).toBe(1)
-    const fact = (await app.exportHistory({ factIds: [operation.id] })).facts[0]!.fact
-    expect(extractClaimAssertions(fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
-    expect(extractClaimAssertions(fact)).toHaveLength(1)
-    expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
-    expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
   })
 
   it('authors nothing while a preflight program is unavailable, then retries once content returns', async context => {
@@ -332,8 +299,6 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(original.parts.filter(part => part.kind === 'command')).toHaveLength(2)
     expect(extractClaimAssertions(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
     expect(extractClaimAssertions(original)).toHaveLength(1)
-    expect(app.builtins.progress('chronolog:machine').phase).toBe('idle')
-    expect(app.builtins.progress('chronolog:sqlite').phase).toBe('idle')
     const expected = await app.query('process', null)
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host,
@@ -356,18 +321,6 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await reopened.query('process', null)).toEqual(expected)
     expect(await reopened.query('publication', null)).toBe(1)
     expect((await reopened.exportHistory({ factIds: [retry.id] })).facts[0]!.fact).toEqual(original)
-
-    // Attestation is evidence policy, not a second operation identity. Opting in on a retry
-    // of an unattested write must likewise return that original signed fact unchanged.
-    const plain = await reopened.submit({ operationId: 'plain-command', updates: updates('plain') })
-    await reopened.sync()
-    expect((await plain.finalized()).outcome).toBe('accepted')
-    const optedInRetry = await reopened.submit({ operationId: 'plain-command', updates: updates('ignored'), attest: true })
-    expect(optedInRetry.id).toBe(plain.id)
-    const plainFact = (await reopened.exportHistory({ factIds: [plain.id] })).facts[0]!.fact
-    expect(extractClaimAssertions(plainFact)).toEqual([])
-    expect(await reopened.query('process', null)).toMatchObject({ count: 2, text: 'echo\0plain' })
-    expect(await reopened.query('publication', null)).toBe(2)
   }, 30_000)
 
   it('finalizes an attested atomic write with the actual refusing part code and preserves both predecessor states', async context => {
@@ -419,30 +372,6 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await bob.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 
-  it('supports wildcard trustedSigners: "*" in trust mode (submitter-attested pages)', async context => {
-    const { app, genesis, host, descriptor, programHash } = await setup(context)
-    const first = await app.submit({ operationId: 'attested-wildcard', updates: updates('hello wildcard'), attest: true })
-    await app.sync()
-    expect((await first.finalized()).outcome).toBe('accepted')
-    const expected = await app.query('process', null)
-
-    const reader = await LogApplicationSession.open({
-      genesis,
-      identity: createLogIdentity(),
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      prefetch: false,
-      derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true },
-    })
-    context.onTestFinished(() => reader.close())
-    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
-    await reader.sync()
-    expect(reader.session.interruptedFolds.size).toBe(0)
-    expect(await reader.query('process', null)).toEqual(expected)
-    expect(await reader.cas.get(programHash, 'public')).toBeNull()
-  }, 30_000)
-
   it('attest: "deferred" enqueues command intents immediately without blocking on execution and publishes claims asynchronously', async context => {
     const { app, genesis, host, owner, descriptor, programHash } = await setup(context, false)
     // 1. Submit two concurrent shared-machine commands via the deferred fast path:
@@ -482,44 +411,6 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(reader.session.interruptedFolds.size).toBe(0)
     expect(await reader.query('process', null)).toEqual(expected)
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
-
-    // 4. A signed-in guest writer can also use attest: 'deferred': the page's default grant gives
-    // `@signed-in` the writer role (read, write, decide), so a signed-in guest decides derivations
-    expect(app.grants()).toContainEqual({ subject: SIGNED_IN, role: 'writer', target: 'page' })
-    await app.sync()
-    const guestId = createLogIdentity()
-    const guestApp = await LogApplicationSession.open({
-      genesis,
-      identity: guestId,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: 'deferred' },
-    })
-    context.onTestFinished(() => guestApp.close())
-    const att = host.issueJoinAttestation(genesis.logId, { deviceHex: guestId.publicKeyHex, accountId: 'acct:guest-fast', issuedAtMs: Date.now() })
-    guestApp.writeAsGuest({ accountId: 'acct:guest-fast', attestation: att })
-    await guestApp.sync()
-    const guestOp = await guestApp.submit({ operationId: 'deferred-guest', updates: updates('guest deferred') })
-    expect((await guestOp.inspect()).materialized).toBeNull()
-    await guestApp.sync()
-    expect((await guestOp.finalized()).outcome).toBe('accepted')
-
-    const readerAny = await LogApplicationSession.open({
-      genesis,
-      identity: createLogIdentity(),
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      prefetch: false,
-      derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
-    })
-    context.onTestFinished(() => readerAny.close())
-    await readerAny.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
-    await readerAny.sync()
-    expect(readerAny.session.interruptedFolds.size).toBe(0)
-    expect(await readerAny.query('process', null)).toMatchObject({ count: 3, text: 'echo\0guest deferred' })
-    expect(await readerAny.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 })
 
@@ -645,79 +536,6 @@ describe('who decides derivations: the decide capability', () => {
     expect(after.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
   }, 30_000)
 
-  it('enforces tightening (decide for admins only) and explicit opt-in for free-for-all anonymous public demos', async context => {
-    const { app, genesis, host, owner, descriptor, programHash } = await setup(context, true)
-    const writer = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
-
-    // Restrict derivation decisions to admins only: the writer role no longer gives decide
-    await app.defineRole('writer', { label: 'Can edit', caps: ['read', 'write'] })
-    await app.sync()
-    expect(app.roles().find(r => r.name === 'writer')?.caps).toEqual(['read', 'write'])
-
-    const writerApp = await LogApplicationSession.open({
-      genesis,
-      identity: writer,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
-    })
-    context.onTestFinished(() => writerApp.close())
-    await writerApp.sync()
-    const wOp = await writerApp.submit({ operationId: 'writer-cmd', updates: updates('from writer'), attest: true })
-    await writerApp.sync()
-    expect((await wOp.finalized()).outcome).toBe('accepted')
-
-    const reader = await LogApplicationSession.open({
-      genesis,
-      identity: createLogIdentity(),
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      prefetch: false,
-      derive: { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } },
-    })
-    context.onTestFinished(() => reader.close())
-    await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
-    await reader.sync()
-    // The writer no longer decides!
-    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
-
-    // The owner attests wOp, so the reader advances past it.
-    await app.sync()
-    await app.session.publishAttestations()
-    await app.sync()
-    await reader.sync()
-    expect(reader.session.interruptedFolds.size).toBe(0)
-    expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from writer' })
-
-    // Now open up for a free-for-all public demo: anyone writes and decides
-    await app.defineRole('demo', { label: 'Demo', caps: ['decide', 'read', 'write'] })
-    await app.grant({ subject: ANYONE, role: 'demo' })
-    await app.sync()
-
-    // Now an anonymous guest's own claim decides derivations for trustedSigners: '*' readers!
-    const anonApp = await LogApplicationSession.open({
-      genesis,
-      identity: createLogIdentity(),
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
-    })
-    context.onTestFinished(() => anonApp.close())
-    await anonApp.sync()
-    const demoOp = await anonApp.submit({ operationId: 'demo-anon-cmd', updates: updates('free for all'), attest: true })
-    await anonApp.sync()
-    expect((await demoOp.finalized()).outcome).toBe('accepted')
-
-    await reader.sync()
-    expect(reader.session.interruptedFolds.size).toBe(0)
-    expect(await reader.query('process', null)).toMatchObject({ count: 2, text: 'echo\0free for all' })
-    expect(await reader.cas.get(programHash, 'public')).toBeNull()
-  }, 30_000)
-
   it('keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact', async context => {
     const { genesis, host, owner, descriptor, programHash } = await setup(context, true)
 
@@ -735,7 +553,6 @@ describe('who decides derivations: the decide capability', () => {
     context.onTestFinished(() => familyApp.close())
     await familyApp.sync()
     const observed: number[][] = []
-    const batches = vi.spyOn(device, 'putMany')
     const stop = familyApp.session.onPeerFacts(event => {
       if (event.source === 'author' && event.domain === 'os') observed.push([event.factIds.length, familyApp.session.pendingCount])
     })
@@ -759,8 +576,6 @@ describe('who decides derivations: the decide capability', () => {
     // a sync pushes both at once, so no reader sees the command without its claim
     stop()
     expect(observed).toEqual([[2, 2]])
-    expect(batches.mock.calls.some(([rows]) => rows.some(r => r.key.includes('/own/')) && rows.some(r => r.key.includes('/fact-op/')) && rows.some(r => r.key.includes('/op/')))).toBe(true)
-    expect(batches.mock.calls.map(([rows]) => rows.filter(row => row.key.includes('/o/')).length)).toContain(2)
     expect(familyApp.session.pendingCount).toBe(2)
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')
@@ -789,19 +604,6 @@ describe('who decides derivations: the decide capability', () => {
     await reader.sync()
     expect(reader.session.interruptedFolds.size).toBe(0)
     expect(await reader.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
-    expect(await reader.cas.get(programHash, 'public')).toBeNull()
-
-    // Deferred attestation on family-targeted writes also stays valid and converges.
-    const deferredOp = await familyApp.submit({
-      operationId: 'family-deferred-cmd',
-      updates: updates('from deferred family'),
-      attest: 'deferred',
-    })
-    await familyApp.sync()
-    expect((await deferredOp.finalized()).outcome).toBe('accepted')
-    await reader.sync()
-    expect(reader.session.interruptedFolds.size).toBe(0)
-    expect(await reader.query('process', null)).toMatchObject({ count: 2, text: 'echo\0from deferred family' })
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 })

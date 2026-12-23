@@ -1,9 +1,10 @@
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
-import { importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
+import { computeFactId, GenesisError, importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
 import { votedOn, votesRecord } from './entry-log.js'
+import { isGenesisOf } from './genesis-parts.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './log-session-types.js'
@@ -45,6 +46,18 @@ export function familyHomeOf(target: Extract<FactTarget, { kind: 'family' }>): s
 
 /** Why a log does not take a fact (`familyAdmission`). */
 export type FamilyRefusal = 'UNAUTHORIZED' | 'FAMILY_NOT_HOME' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN' | 'BEFORE_GENESIS'
+
+/**
+ * How a fact of this log is offered to its family (`familyFacts`): a family command written here at
+ * its author time; an import as the family command it carries, at the import's author time (its
+ * place here); anything else not at all.
+ */
+export function familyListing(fact: SignedFact, factId: string): { authorTimeMs: number; factId: string; fact: SignedFact } | null {
+  const t = fact.authorTime ?? 0
+  if (fact.target.kind === 'family') return { authorTimeMs: t, factId, fact }
+  const inner = importedFactOf(fact)
+  return inner === null ? null : { authorTimeMs: t, factId: computeFactId(inner), fact: inner }
+}
 
 /**
  * Why this log does not take `fact` (null: it does): its target (`targetMatchesLog`), or for an
@@ -117,18 +130,16 @@ export function assertCreatorKey(hex: unknown): void {
   if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw new Error('GENESIS_CREATOR_KEY_INVALID: the creator key must be an ML-DSA-65 public key')
 }
 
-/**
- * Refuse a genesis of any version but 2 (`GENESIS_INVALID`), as the service does at `openLog` and
- * `beginRestore`.
- */
-export function assertGenesisV2(genesis: unknown): void {
-  if (genesis === null || typeof genesis !== 'object' || (genesis as { readonly v?: unknown }).v !== 2) {
-    throw Object.assign(new Error('GENESIS_INVALID: only a v2 genesis opens a session'), { code: 'GENESIS_INVALID' })
-  }
-  const { domains, signals } = genesis as DomainLogGenesis
-  if (!domains.some(d => d.domain === signals)) throw Object.assign(new Error('GENESIS_INVALID: signals name none of its domains'), { code: 'GENESIS_INVALID' })
-  assertForkBaseBeforeGenesis(genesis as DomainLogGenesis)
+/** Refuse what is not the genesis of the log `logId`, or none a session can work with. */
+export function assertGenesis(genesis: DomainLogGenesis, logId: string): void {
+  if (!isGenesisOf(genesis, logId)) throw new GenesisError('it is not this log\'s')
+  if (!genesis.domains.some(d => d.domain === genesis.signals)) throw new GenesisError('signals name none of its domains')
+  if (genesis.domains.filter(d => d.isDefaultDomain).length !== 1) throw new GenesisError('one of its domains is the default')
+  assertForkBaseBeforeGenesis(genesis)
 }
+
+/** The domain that stands for whoever names none. */
+export const defaultDomainOf = (genesis: Pick<DomainLogGenesis, 'domains'>): DomainRecord => genesis.domains.find(d => d.isDefaultDomain)!
 
 /**
  * The newest author time among a fork base's facts (`ForkBase`): its last tail fact's, else its
@@ -153,10 +164,6 @@ export function assertForkBaseBeforeGenesis(genesis: Pick<DomainLogGenesis, 'cre
   if (through !== null && !(genesis.createdAtMs > through)) {
     throw Object.assign(new Error(`FORK_BASE_AFTER_GENESIS: the base names a fact at ${through}, not before the copy's genesis at ${genesis.createdAtMs}`), { code: 'FORK_BASE_AFTER_GENESIS' })
   }
-}
-
-export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | DomainLogGenesis): string {
-  return genesisLogId(genesis as unknown as { readonly [field: string]: unknown })
 }
 
 const AUTHORITY_GENESES = new WeakMap<DomainLogGenesis, AuthorityGenesis>()

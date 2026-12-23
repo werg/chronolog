@@ -33,7 +33,7 @@ Inside reducers the driver is reached through `chronolog:sqlite` (`openDb`) or t
   - `gmtime`/`localtime` are computed in C (Emscripten's are JavaScript imports), and `localtime` is UTC. There is no `tzset` and no environment.
   - A failed assert traps inside the module.
 
-  `ALLOWED_IMPORTS` in `tools/build-sqlite-cas.mjs` is the list: the build, `--check` and `--verify` parse the wasm's import section and fail on anything else, `wasm/manifest.json` records the imports, and `src/host-imports.test.ts` asserts the list.
+  `ALLOWED_IMPORTS` in `tools/build-sqlite-cas.mjs` is the list: the build, `--check` and `--verify` parse the wasm's import section and fail on anything else, and `wasm/manifest.json` records the imports.
 - **Commands:**
   - `pnpm build:sqlite-cas` rebuilds the module. It writes `wasm/sqlite-cas.{wasm,mjs}` and `wasm/manifest.json` (toolchain, source hashes, a digest over sources, flags and toolchain, and the output hashes) and updates both builtin-id pins.
   - `pnpm build:sqlite-cas --verify` rebuilds from source and fails unless the bytes match the committed ones. CI's `sqlite-cas.wasm reproducible build` workflow runs it.

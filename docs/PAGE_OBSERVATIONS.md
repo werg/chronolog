@@ -16,7 +16,7 @@ word, but hands over every fact it covers.
 
 | Object | Format | Holds |
 | --- | --- | --- |
-| Genesis node | kernel CBOR of the `DomainLogGenesis` | The source's public genesis. Its hash rule (`genesisLogId`) gives the log id, so the node pins the source |
+| Genesis node | `genesisBytes` | The source's public genesis. Its hash rule (`genesisLogId`) gives the log id, so the node pins the source |
 | Fact set | `chronolog-page-facts/v1` | The covered signed facts, per domain, in authored order. Each fact is its own content node (`encodeSignedFact`) |
 | Certificate | `chronolog-page-observation/v1` | Source, genesis node, observed domain, fact set, projection, result |
 | Consent | a replay certificate of the outbox's consent query, linked as `consent` | The source's signed declaration of who may receive an export |

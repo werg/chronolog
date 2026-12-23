@@ -34,7 +34,8 @@ export function contentResourceHashes(values: readonly unknown[]): readonly stri
   const scan = (value: unknown): void => {
     const own = contentHash(value)
     if (own !== null) hashes.add(own)
-    if (value !== null && typeof value === 'object') for (const child of Object.values(value)) scan(child)
+    // Bytes hold no references, and there may be many
+    if (value !== null && typeof value === 'object' && !ArrayBuffer.isView(value)) for (const child of Object.values(value)) scan(child)
   }
   for (const value of values) scan(value)
   return [...hashes].sort()
@@ -48,7 +49,7 @@ export function contentResourceHashes(values: readonly unknown[]): readonly stri
 export function sealedContentIds(values: readonly unknown[]): readonly string[] {
   const ids = new Set<string>()
   const scan = (value: unknown): void => {
-    if (value === null || typeof value !== 'object') return
+    if (value === null || typeof value !== 'object' || ArrayBuffer.isView(value)) return
     const own = contentHash(value)
     if (own !== null && (value as { profile?: unknown }).profile === 'authored-content-v1') ids.add(own)
     for (const child of Object.values(value)) scan(child)

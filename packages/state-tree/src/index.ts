@@ -288,7 +288,7 @@ export function showRight(tree: Tree, audience: string, person: Seated, device: 
 
 export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeKeyError, WitnessError, type WitnessLimits }
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
-export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }): StateParts => new StateParts(host.load(), keys)
+export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states?: boolean): StateParts => new StateParts(host.load(), keys, states)
 
 export { valuesIn } from './values-in.js'
 export type { PlaceKey } from './exports.js'

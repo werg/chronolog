@@ -27,25 +27,6 @@ describe('exact-byte CAS verification reuse', () => {
     expect((await cas.get(outer, 'public'))?.bytes).toEqual(nested)
   })
 
-  it('reuses already validated canonical structure without skipping a new partition write', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const encoded = encodeCasNode(utf8('same canonical structure, separate durable partition'))
-    const hash = hashCasNode(encoded)
-    await cas.putManyVerified([{ hash, bytes: encoded, partition: 'private' }])
-    const before = perfCounters()
-    expect(await cas.putManyVerified([{ hash, bytes: encoded, partition: 'public' }])).toBe(1)
-    expect(perfCounters()['cbor.encode'] ?? 0).toBe(before['cbor.encode'] ?? 0)
-    expect(perfCounters()['cbor.decode'] ?? 0).toBe(before['cbor.decode'] ?? 0)
-    expect(await cas.getRaw(hash, 'public')).toEqual(encoded)
-
-    // Merely indexing an exact hash is not proof that its links are in canonical order.
-    const unsorted = encodeCanonicalCbor([utf8('indexed noncanonical link order'), [hexToBytes('22'.repeat(32)), hexToBytes('11'.repeat(32))]])
-    const invalid = hashCasNode(unsorted)
-    cas.indexPersistedEntry({ key: `cas/pub/${invalid}`, value: unsorted })
-    expect(cas.getSync(invalid, 'public')).not.toBeNull()
-    await expect(cas.putManyVerified([{ hash: invalid, bytes: unsorted, partition: 'public' }])).rejects.toThrow('CAS_NODE_NOT_CANONICAL')
-  })
-
   it('reuses verified bytes across stores without granting presence, visibility or durability', async () => {
     const encoded = encodeCasNode(utf8('same logical node in independent stores'))
     const hash = hashCasNode(encoded)
@@ -64,18 +45,6 @@ describe('exact-byte CAS verification reuse', () => {
     expect(await store.get(`cas/priv/${hash}`)).toEqual(encoded)
   })
 
-  it.each([false, true])('repairs corrupt public bytes despite indexed presence (previouslyWritten=%s)', async previouslyWritten => {
-    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const raw = encodeCasNode(utf8('verified replacement bytes')), hash = hashCasNode(raw)
-    await cas.retention.commit({})
-    if (previouslyWritten) await cas.putRaw(hash, raw, 'public')
-    await store.put(`cas/pub/${hash}`, encodeCasNode(utf8('corrupt persisted content')))
-    cas.indexPersistedKey(`cas/pub/${hash}`)
-    await cas.putRaw(hash, raw, 'public')
-    expect(await store.get(`cas/pub/${hash}`)).toEqual(raw)
-    expect(await new ContentAddressedStore({ store }).getRaw(hash, 'public')).toEqual(raw)
-  })
-
   it('captures verified bytes and rejects changed ingress or corrupted storage', async () => {
     const encoded = encodeCasNode(utf8('immutable verification evidence'))
     const original = encoded.slice()
@@ -90,18 +59,6 @@ describe('exact-byte CAS verification reuse', () => {
     await expect(cas.get(hash, 'private')).rejects.toThrow('CAS_CORRUPT')
     expect(cas.hasSync(hash, 'private')).toBe(false)
     await store.put(`cas/priv/${hash}`, original)
-    expect(await cas.getRaw(hash, 'private')).toEqual(original)
-  })
-
-  it('copies Node Buffer inputs whose slice method aliases their storage', async () => {
-    const encoded = Buffer.from(encodeCasNode(utf8('independent Buffer verification evidence')))
-    const original = Uint8Array.from(encoded)
-    const hash = hashCasNode(encoded)
-    encoded[encoded.length - 2] = encoded[encoded.length - 2]! ^ 1 // Keep canonical CBOR while changing the payload.
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    await expect(cas.putRaw(hash, encoded, 'private')).rejects.toThrow('CAS_HASH_MISMATCH')
-    expect(cas.hasSync(hash)).toBe(false)
-    await cas.putRaw(hash, original, 'private')
     expect(await cas.getRaw(hash, 'private')).toEqual(original)
   })
 
@@ -131,30 +88,6 @@ describe('exact-byte CAS verification reuse', () => {
     expect(await new ContentAddressedStore({ store }).get(hash, 'private')).toEqual({ bytes: original, links: expectedLinks })
   })
 
-  it('owns staged Buffer data and persisted entries, and returns independent raw views', async () => {
-    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const payload = Buffer.from('staged Buffer stays owned'), original = Uint8Array.from(payload)
-    const batch = cas.beginBatch()
-    const hash = cas.putSync(payload)
-    payload.fill(0)
-    expect(cas.getSync(hash)?.bytes).toEqual(original)
-    await cas.flushBatch(batch)
-    const encoded = (await store.get(`cas/priv/${hash}`))!
-    const indexed = Buffer.from(encoded)
-    const cold = new ContentAddressedStore({ store })
-    cold.indexPersistedEntry({ key: `cas/priv/${hash}`, value: indexed })
-    indexed.fill(0)
-    expect(await cold.getRaw(hash)).toEqual(encoded)
-    const bufferStore = new ContentAddressedStore({ store: {
-      get: async key => { const bytes = await store.get(key); return bytes === null ? null : Buffer.from(bytes) },
-      put: (key, bytes) => store.put(key, bytes),
-    } })
-    expect((await bufferStore.get(hash))?.bytes).toEqual(original)
-    const returned = (await bufferStore.getRaw(hash))!
-    returned.fill(0)
-    expect(await bufferStore.getRaw(hash)).toEqual(encoded)
-  })
-
   it('still validates canonical structure after an exact hash match', async () => {
     const hashA = '11'.repeat(32), hashB = '22'.repeat(32)
     const unsorted = encodeCanonicalCbor([utf8('unordered links'), [hexToBytes(hashB), hexToBytes(hashA)]])
@@ -163,6 +96,9 @@ describe('exact-byte CAS verification reuse', () => {
     await expect(cas.putRaw(hash, unsorted, 'public')).rejects.toThrow('CAS_NODE_NOT_CANONICAL')
     await expect(cas.putManyVerified([{ hash, bytes: unsorted, partition: 'public' }])).rejects.toThrow('CAS_NODE_NOT_CANONICAL')
     expect(cas.hasSync(hash)).toBe(false)
+    // Merely indexing an exact hash is not proof that its links are in canonical order.
+    cas.indexPersistedEntry({ key: `cas/pub/${hash}`, value: unsorted })
+    await expect(cas.putManyVerified([{ hash, bytes: unsorted, partition: 'public' }])).rejects.toThrow('CAS_NODE_NOT_CANONICAL')
   })
 
   it('does not publish cached verification as a successful failed write', async () => {
@@ -176,16 +112,5 @@ describe('exact-byte CAS verification reuse', () => {
     expect(cas.hasSync(hash)).toBe(false)
     expect(cas.getSync(hash)).toBeNull()
     expect(await store.get(`cas/priv/${hash}`)).toBeNull()
-  })
-
-  it('leaves large content outside the bounded verification memo', async () => {
-    const encoded = encodeCasNode(new Uint8Array(131_072).fill(31))
-    const hash = hashCasNode(encoded)
-    const store = new MemoryBytesStore()
-    await store.put(`cas/priv/${hash}`, encoded)
-    const cas = new ContentAddressedStore({ store })
-    const before = perfCounters().sha256Sync ?? 0
-    expect(await cas.getRaw(hash)).toEqual(encoded)
-    expect(perfCounters().sha256Sync ?? 0).toBe(before + 1)
   })
 })

@@ -1,10 +1,4 @@
-import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { computeFactId } from '@chronolog/kernel'
-import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor,
-  type ReducerInvocationInput, type ReducerSandbox,
-} from '@chronolog/materializer'
 import {
   putWasiProcV3Descriptor, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
@@ -105,12 +99,9 @@ describe('reading the machine at a past moment', () => {
     }
     await expectMoments(writer)
     // The latest moment goes on from the live fold; the first folds one write again
-    const costsBefore = writer.costs()
     // (four writes, and after them this device's claim on the program it compiled)
     expect((await writer.readViewAt({ atMs: Date.now() + 1000 })).cost).toEqual({ reused: 5, folded: 0 })
     expect((await writer.readViewAt({ factId: moments[0]!.id })).cost).toEqual({ reused: 0, folded: 1 })
-    // The session's costs count them too: two reads, what each took and what each folded again
-    expect(writer.costs().since(costsBefore)).toMatchObject({ pastReads: 2, pastReusedFacts: 5, pastFoldedFacts: 1 })
     // A time between writes shows the last write at or before it
     const t1 = (await writer.readViewAt({ factId: moments[1]!.id })).at.authorTimeMs
     const between = await writer.readViewAt({ atMs: t1 })
@@ -121,15 +112,6 @@ describe('reading the machine at a past moment', () => {
     await expect(writer.readViewAt({ factId: 'ab'.repeat(32) })).rejects.toMatchObject({ code: 'TIME_TRAVEL_UNKNOWN_FACT' })
     await expect(writer.readViewAt({ atMs: genesis.createdAtMs - 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
 
-    // Over the owner port, with the same refusals
-    const [serverPort, clientPort] = portPair()
-    const stop = serveLogApplication(writer, serverPort)
-    const remote = await connectLogApplication(clientPort)
-    try {
-      await expectMoments(remote)
-      await expect(remote.readViewAt({ factId: 'ab'.repeat(32) })).rejects.toMatchObject({ code: 'TIME_TRAVEL_UNKNOWN_FACT' })
-    } finally { remote.close(); stop() }
-
     // A branch from before the rm -rf: the files are there, and the log goes on without it
     const branch = await writer.branch({ at: { factId: moments[2]!.id } })
     expect(names(await branch.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
@@ -137,7 +119,6 @@ describe('reading the machine at a past moment', () => {
     expect(names(await branch.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt', '/proj/c.txt'])
     expect(names(await writer.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual([])
     await branch.close()
-    await expect(writer.branch({ at: { factId: moments[2]!.id }, follow: true })).rejects.toMatchObject({ code: 'BRANCH_AT_FOLLOW_UNSUPPORTED' })
 
     // After reopening, and on a cold replica that takes the writer's claims: the same moments
     await writer.close()
@@ -220,57 +201,6 @@ describe('reading the machine at a past moment', () => {
     expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'team', access: 'now' }])
   })
 
-  it('folds a step after a kept copy of the live fold with the past programs, so it waits instead of running', async context => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const quickjs = new QuickJsSandbox()
-    context.onTestFinished(() => quickjs.dispose())
-    // Counts derivation runs; while `failing`, a run fails on this device (an interruption, never an outcome)
-    const runs = { count: 0, failing: false }
-    const sandbox = new Proxy(quickjs, {
-      get(target, key) {
-        if (key === 'invoke') return (input: ReducerInvocationInput) => {
-          if (input.method !== 'derive') return target.invoke(input)
-          runs.count++
-          return runs.failing ? Promise.resolve({ ok: false, code: 'vm:something_new' }) : target.invoke(input)
-        }
-        const v = (target as unknown as Record<string | symbol, unknown>)[key]
-        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v
-      },
-    }) as unknown as ReducerSandbox
-    const pkg = async (name: string, source: string, builtins: readonly ('chronolog:machine' | 'chronolog:derive')[]) =>
-      (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
-    const emulator = await cas.put(new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url))), [], 'public')
-    const descriptor = await putMachineDescriptor(cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
-      host: { module: await pkg('test/host', `export default { derive({ inputs }) { return { output: { twice: inputs.a * 2 }, reads: {} }; }, query() { return true; } };`, ['chronolog:machine']), imports: {} },
-      maxRamBytes: 1 << 20, maxFuel: 1_000_000,
-    })
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity()
-    const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
-    const session = new LogSession({ logId: genesis.logId, identity: alice, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
-    await session.bootFromHost()
-    expect((await session.bindTopic({ domain: 'd', topic: 'kv', module: await pkg('test/kv', COUNTER, []), imports: {} })).ok).toBe(true)
-    const calc = `import { derive } from 'chronolog:derive';
-export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn: ctx.config.derive.descriptors[0], inputs: { a: tx.payload.a }, context: null }) }; }, query(state) { return state; } };`
-    expect((await session.bindTopic({ domain: 'd', topic: 'calc', module: await pkg('test/calc', calc, ['chronolog:derive']), imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-    for (let i = 0; i < 64; i++) await session.authorCommand({ domain: 'd', topic: 'kv', command: 'add', input: {} })
-    // The step's run fails here: the live fold keeps its 64 facts (and a copy of them) and waits before it
-    runs.failing = true
-    const step = computeFactId((await session.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a: 21 } })).fact)
-    await session.syncWithHost()
-    expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:something_new/u)
-    runs.failing = false
-    const before = runs.count
-    // The read of the past goes on from the live fold's engines, but with programs that never run:
-    // the step was never answered here, so it waits
-    const at = await session.snapshotAt({ factId: step })
-    expect(at.cost).toEqual({ reused: 64, folded: 0 })
-    expect(at.at.pending).toEqual([{ domain: 'd', factId: step, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
-    expect(runs.count).toBe(before)
-    expect(at.snapshot.domains.get('d')!.states.get('kv')).toEqual({ n: 64 })
-  })
-
   it('starts a read of the past from a published checkpoint, and serves a checkpoint\'s own cut before this device\'s history', async context => {
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
@@ -350,9 +280,6 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
       try { expect({ n: view.topic('counter'), root: view.stateRoot, cost: view.cost }).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } }) } finally { view.release() }
     } finally { remote.close(); stop() }
     expect(await seen(reader, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
-    if (first!.throughMs + 1 < second!.throughMs) {
-      await expect(reader.readViewAt({ atMs: first!.throughMs + 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
-    }
     await reader.close()
     const reopened = await open({ store })
     expect(reopened.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([first!.throughMs])

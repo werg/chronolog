@@ -4,7 +4,7 @@ export type { ReceiptProof, ReceiptLimits } from '../../materializer/src/receipt
 export { verifyPageObservation, createPageObservation, decodePageObservationPacket, encodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageExportDigest,
   pageCoverageStatus, pageKnowledgeKey,
   type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageObservationProjection, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'
-export { SEQUENCE_VERIFIER_CAS_REF, SEQUENCE_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'
+export { RECEIPT_VERIFIER_CAS_REF, RECEIPT_VERIFIER_SHA256 } from '../../materializer/src/receipt-verifier-artifact.js'
 /** Finality certificates (`chronolog-finality-certificate/v3`), what a release observes, and a channel followed by both. */
 export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
   finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,

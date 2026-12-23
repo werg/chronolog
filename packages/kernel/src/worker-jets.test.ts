@@ -4,8 +4,8 @@
  * registry does, report what its runs did, and never use a jet the session would not.
  */
 import { describe, expect, it } from 'vitest'
-import { JetRegistry, MAX_DIVERGENCE_RECORDS, type ChronologJet, type ExecutionProfileId } from './contracts.js'
-import { applyWorkerJetReport, jetsForWorker, UnavailableJets, WorkerJetRegistry } from './worker-jets.js'
+import { JetRegistry, type ChronologJet, type ExecutionProfileId } from './contracts.js'
+import { applyWorkerJetReport, jetsForWorker, WorkerJetRegistry } from './worker-jets.js'
 
 const FIXTURE = new URL('./worker-jets.fixture.ts', import.meta.url).href
 const PROGRAM = 'a'.repeat(64)
@@ -76,37 +76,5 @@ describe('a pool worker\'s jet registry', () => {
       expect([leftOut, worker.resolve(PROGRAM, { profileId: PROFILE })]).toEqual([leftOut, null])
       expect([leftOut, await answerOf(session.resolve(PROGRAM, { profileId: PROFILE }))]).toEqual([leftOut, leftOut === 'quarantined' ? null : 'from-exact'])
     }
-  })
-
-  it('builds a jet again after a failed load; the session keeps it off workers for a doubling while', async () => {
-    const session = new JetRegistry()
-    session.register({ ...sessionJet('flaky', null, 'flaky'), worker: { module: FIXTURE, export: 'registerFlakyJet', args: ['flaky', PROGRAM], workerSafe: true } })
-    const worker = new WorkerJetRegistry()
-    let now = 0
-    const unavailable = new UnavailableJets(1_000, 4_000, () => now)
-    await worker.prepare(jetsForWorker(session, unavailable))
-    const failed = worker.take()
-    expect(failed?.unavailable).toEqual(['flaky'])
-    applyWorkerJetReport(session, failed!, unavailable)
-    expect(jetsForWorker(session, unavailable)).toBeUndefined()
-    now = 1_000
-    await worker.prepare(jetsForWorker(session, unavailable))
-    expect([worker.take(), await answerOf(worker.resolve(PROGRAM))]).toEqual([undefined, 'flaky'])
-    // Each failure doubles the wait, up to the cap
-    for (const wait of [2_000, 4_000, 4_000]) {
-      unavailable.add('flaky')
-      expect(unavailable.has('flaky')).toBe(true)
-      now += wait - 1
-      expect(unavailable.has('flaky')).toBe(true)
-      now += 1
-      expect(unavailable.has('flaky')).toBe(false)
-    }
-  })
-
-  it('keeps the latest divergence records only', () => {
-    const registry = new JetRegistry()
-    for (let i = 0; i < MAX_DIVERGENCE_RECORDS + 10; i++) registry.recordDivergence({ jetId: `j${i}`, programHash: PROGRAM }, 'r')
-    const kept = registry.divergences()
-    expect([kept.length, kept[0]!.jetId, kept.at(-1)!.jetId]).toEqual([MAX_DIVERGENCE_RECORDS, 'j10', `j${MAX_DIVERGENCE_RECORDS + 9}`])
   })
 })

@@ -1,5 +1,5 @@
 import { bytesToHex, equalBytes, perfCount, sha256Sync } from '@chronolog/canonical'
-import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
@@ -320,18 +320,6 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   if (ok) receipts?.push(receiptOf(publicKey, message, signature))
   remember(at, publicKey, message, signature, ok)
   return ok
-}
-/**
- * FIPS 204 verification of a 64-byte message representative µ (no context or message applied here):
- * only `verifyMLDSA65Representative` of `@chronolog/crypto` uses it, alongside a preimage binding.
- */
-export function verifyMLDSA65MuSync(publicKey: Uint8Array, mu: Uint8Array, signature: Uint8Array): boolean {
-  const start = perfNow()
-  try { return mldsa65VerifyMu(publicKey, mu, signature) }
-  finally {
-    perfCount('mldsa65.verify'); perfCount('mldsa65.verify:mu')
-    perfCount('mldsa65.verify.ms', perfNow() - start)
-  }
 }
 export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {
   return verifyMLDSA65Sync(publicKey, message, signature)

@@ -3,6 +3,7 @@
 // device, so it is named by a key, stored, claimed and fetched instead of compiled again.
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { computeBlobDagHash } from '@chronolog/records'
 import {
   resolveContinuationCompileOptions, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
@@ -15,7 +16,7 @@ export const BUILD_FORMAT_PREFIX = 'chronolog-build/'
 export interface BuildSpec {
   /** What is built, and how: `chronolog-build/<kind>/v<n>`. */
   readonly format: string
-  /** The hex SHA-256 of the source bytes. */
+  /** The hex hash that names the source bytes: their SHA-256, or their blob root (each format says which). */
   readonly source: string
   /** The compiler and every option that changes its output. */
   readonly profile: Readonly<Record<string, JsonValue>>
@@ -80,7 +81,8 @@ export function continuationBuildKey(sourceHash: string, options: WasmContinuati
  * (`lowering`: none, `static`, `main` for a dynamic main, `side` for a side module it loads) and
  * metered (`instrumentWasmModule`).
  */
-export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v1' as const
+// v2: a main program is named by its blob root (`wasiProcV3BuildSource`)
+export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v2' as const
 /**
  * What lowers and meters a one-shot program. A change to either that changes a program's bytes is
  * another builder: bump it, or a device would take the builds it kept under the old one
@@ -89,10 +91,18 @@ export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v1' as co
 export const WASI_PROC_V3_BUILDER = 'chronolog-wasi-proc-v3-builder/v2' as const
 export type WasiProcV3Lowering = 'none' | 'static' | 'main' | 'side'
 
-/** The key of the one-shot build of the source with hash `sourceHash` (hex SHA-256), under the memory cap `maxMemoryBytes`. */
-export function wasiProcV3BuildKey(sourceHash: string, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): string {
+/**
+ * How a one-shot build's key names its source: a main program by its blob root, which its package
+ * names, so nothing reads the program to find its build; a side module by its SHA-256.
+ */
+export function wasiProcV3BuildSource(bytes: Uint8Array, lowering: WasiProcV3Lowering): string {
+  return lowering === 'side' ? bytesToHex(sha256Sync(bytes)) : computeBlobDagHash(bytes)
+}
+
+/** The key of the one-shot build of `source` (`wasiProcV3BuildSource`), under the memory cap `maxMemoryBytes`. */
+export function wasiProcV3BuildKey(source: string, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): string {
   return buildKey({
-    format: WASI_PROC_V3_BUILD_FORMAT, source: sourceHash,
+    format: WASI_PROC_V3_BUILD_FORMAT, source,
     profile: { builder: WASI_PROC_V3_BUILDER, lowering: options.lowering },
     limits: { maxMemoryBytes: options.maxMemoryBytes },
   })

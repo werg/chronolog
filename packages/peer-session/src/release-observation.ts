@@ -20,7 +20,6 @@
  *   missing signed facts.
  */
 import { utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor } from '@chronolog/kernel'
 import { canonicalJson, throwHostFault, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { ReducerSandbox } from '@chronolog/materializer'
@@ -30,6 +29,7 @@ import { createExportedViewCutObservation, type ExportedViewCut } from './log-si
 import { buildProllyTree } from '@chronolog/prolly'
 import type { ReleaseEvidence } from './release-track.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { readGenesis } from './genesis-parts.js'
 
 export const RELEASE_OBSERVATION_FORMAT = 'chronolog-release-observation/v1' as const
 
@@ -196,7 +196,7 @@ export async function verifyReleaseObservation(
     return { valid: false, reason: `finality certificate invalid: ${String(error)}` }
   }
   const genesis = await cas.get(parseCasRef(finCert.genesis), 'public')
-  if (!genesis || (decodeKernelCbor(genesis.bytes) as { logId: string }).logId !== cert.sourceLogId || finCert.domain !== cert.domain) {
+  if (!genesis || readGenesis(genesis.bytes).logId !== cert.sourceLogId || finCert.domain !== cert.domain) {
     return { valid: false, reason: 'finality certificate source/domain mismatch' }
   }
   if (finCert.cut.lane !== 'authored-order' || finCert.cut.finalThroughMs !== cert.domainCutThroughMs) {
@@ -312,7 +312,7 @@ export async function verifyReleaseEvidence(evidence: ReleaseEvidence, logId: st
   const cert = await readFinalityCertificate(cas, evidence.ref)
   if (cert.domain !== AUTHORITY_DOMAIN || cert.cut.lane !== 'authored-order') return null
   const genesis = await cas.get(parseCasRef(cert.genesis), 'public')
-  if (!genesis || (decodeKernelCbor(genesis.bytes) as { logId: string }).logId !== logId) return null
+  if (!genesis || readGenesis(genesis.bytes).logId !== logId) return null
   await verifyFinalityCertificate(cert, cas)
   return cert.cut.finalThroughMs
 }

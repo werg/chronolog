@@ -19,13 +19,13 @@ import {
   createLog,
   removeDeviceAndRotateGroup,
   rotateGroupEpoch,
-  publishCheckpointClaim,
   publishExportedView,
   notaryPolicy,
   ProgramRejectedError,
-  reconcilePeerSessions,
   stateRootOf,
 } from '@chronolog/peer-session'
+import { rootNamed } from '../../peer-session/src/signed-root.js'
+import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
 const signed = <B>(host: { readonly address: string }, signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
@@ -136,7 +136,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, state: null, signer: owner })
+    const publicCheckpoint = (await host.publishCheckpoint(genesis.logId, await rootSaidBy(owner, host.address, { logId: genesis.logId, domain: 'public', throughMs: clock.ms, root: pubCpRoot })))!
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
@@ -160,7 +160,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(boot1.response.authenticated).toBe(false)
     expect(boot1.response.principalHex).toBeNull()
     expect(boot1.response.genesis.logId).toBe(genesis.logId)
-    expect(boot1.response.bestCheckpoints['public']?.stateRoot).toBe(pubCpRoot)
+    expect(rootNamed(boot1.response.bestCheckpoints['public']!.votes)?.stateRoot).toBe(pubCpRoot)
     // Only public domain exposed before admission; zero private domain entries or lockboxes leaked!
     expect(boot1.response.deltaEntries['public']).toBeDefined()
     expect(boot1.response.deltaEntries['private']).toBeUndefined()
@@ -232,7 +232,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_004_000)
     const bootReturn = await bobReturning.bootFromHost({
       authenticated: true,
-      trustedClaimers: new Set([owner.id]),
     })
     expect(bootReturn.response.authenticated).toBe(true)
     expect(bootReturn.response.principalHex).toBe(newDevice.id)
@@ -245,100 +244,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Private entry was decrypted automatically from the lockbox unwrapped on boot!
     const privState = bobReturning.getEngine('private').getTopicState('notes') as Array<{ text: string }>
     expect(privState.map(n => n.text)).toEqual(['priv-secret'])
-  })
-
-  // =========================================================================
-  // 2. Multi-peer convergence over cursor-based catch-up + intrinsic Negentropy
-  // =========================================================================
-  it('2. Multi-peer convergence over cursor-based catch-up + content-intrinsic Negentropy after network partition', async () => {
-    const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity()
-    const bob = createLogIdentity()
-    const carol = createLogIdentity()
-    const notesProg = createNotesProgram()
-
-    const genesis = await createLog(host, {
-      creator: alice, creatorAccountId: 'acct:alice',
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
-    })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.id, role: 'writer' })
-
-    // `sealTimes`: a device holding records that seal author times (before it reads the log's authority)
-    const makePeer = (id: ReturnType<typeof createLogIdentity>, sealTimes = false) =>
-      new LogSession({
-        now: clock.now,
-        logId: genesis.logId,
-        identity: id,
-        host,
-        domains: sealTimes ? genesis.domains.map(d => ({ ...d, privacy: { ...d.privacy, authorTime: 'sealed' as const, author: 'pseudonym' as const } })) : genesis.domains,
-        programs: [notesProg],
-        initialBindings: [{ domain: 'app', topic: 'notes', programHash: notesProg.hash, initialState: [] }],
-      })
-
-    const peerA = makePeer(alice)
-    const peerB = makePeer(bob)
-    const peerC = makePeer(carol)
-
-    // Phase 1: Alice writes initial fact and Bob catches up via pullAfter
-    await peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-0' }, authorTimeMs: 1000 })
-    clock.set(1000)
-    await peerA.syncWithHost()
-    clock.set(1001)
-    const bCatchup = await peerB.syncWithHost()
-    expect(bCatchup.pulledCount).toBe(1)
-
-    // Phase 2: Network partition! Bob and Carol go offline from host and author concurrent facts
-    peerB.setOnline(false)
-    peerC.setOnline(false)
-
-    // Alice keeps writing to host during partition
-    await peerA.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'a-1' }, authorTimeMs: 2500 })
-    clock.set(2500)
-    await peerA.syncWithHost()
-
-    // Bob and Carol author concurrent interleaved offline facts (ordered by their own author times)
-    for (let i = 0; i < 6; i++) {
-      await peerB.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `b-${i}` }, authorTimeMs: 2000 + i * 200 })
-      await peerC.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: `c-${i}` }, authorTimeMs: 2100 + i * 200 })
-    }
-
-    // Verify Negentropy items use strictly content-intrinsic (authorTime, factId)
-    const bItems = peerB.exportNegentropyItems('app')
-    expect(bItems.some(it => it.timestamp === 2000)).toBe(true)
-
-    // Partitioned Bob & Carol reconcile over the peer fabric's fact protocol (zero host contact)
-    const p2p = await reconcilePeerSessions(peerB, peerC)
-    expect(p2p.a.factsSent).toBeGreaterThanOrEqual(6)
-    expect(p2p.a.factsReceived).toBe(6)
-    expect(p2p.b.factsReceived).toBe(p2p.a.factsSent)
-    expect(stateRootOf(peerB.getEngine('app'))).toBe(stateRootOf(peerC.getEngine('app')))
-
-    // Sealed author times: Negentropy strictly keys by (0, factId)
-    const hiddenPeer = makePeer(carol, true)
-    await hiddenPeer.authorCommand({ domain: 'app', topic: 'notes', command: 'add', input: { text: 'hidden-t' }, authorTimeMs: 999999 })
-    expect(hiddenPeer.exportNegentropyItems('app').every(it => it.timestamp === 0)).toBe(true)
-
-    // Phase 3: Partition heals — all 3 peers sync & reconcile with host and converge bit-identically!
-    peerB.setOnline(true)
-    peerC.setOnline(true)
-    clock.set(5000)
-    await peerB.syncWithHost()
-    clock.set(5001)
-    await peerC.syncWithHost()
-    clock.set(5002)
-    await peerA.syncWithHost()
-    const hostRec = await peerA.reconcileWithHost('app')
-    expect(hostRec.hostMissingIds).toHaveLength(0)
-
-    const rootA = stateRootOf(peerA.getEngine('app'))
-    const rootB = stateRootOf(peerB.getEngine('app'))
-    const rootC = stateRootOf(peerC.getEngine('app'))
-    expect(rootA).toBe(rootB)
-    expect(rootB).toBe(rootC)
-
-    const finalNotes = peerA.getEngine('app').getTopicState('notes') as Array<{ text: string }>
-    expect(finalNotes).toHaveLength(14) // a-0, a-1, 6*b, 6*c
   })
 
   // =========================================================================
@@ -687,7 +592,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
-    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, state: null, signer: alice })
+    await host.publishCheckpoint(parentGenesis.logId, await rootSaidBy(alice, host.address, { logId: parentGenesis.logId, domain: 'repo', throughMs: clock.ms, root: sharedCpRoot }))
 
     // Content of the parent alone
     const bytes = utf8('parent-only-ephemeral-artifact'), parentOnlyBlob = computeCasHash(bytes)

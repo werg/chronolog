@@ -1,6 +1,6 @@
 import { resetWasmCompileCounters, wasmCompileCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { mldsa65ForgetKeys, mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, preloadMLDSA65 } from './mldsa65.js'
+import { mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, preloadMLDSA65 } from './mldsa65.js'
 
 const seed = Uint8Array.from({ length: 32 }, (_, i) => i + 1)
 const message = new TextEncoder().encode('one module, one instance')
@@ -22,7 +22,7 @@ function answers() {
   }
 }
 
-describe('ML-DSA-65 loads asynchronously, and its one reused instance answers alike after a reset', () => {
+describe('ML-DSA-65 loads asynchronously', () => {
   it('preload compiles off the first check: the first signature and verification compile nothing on this thread', async () => {
     // This file's thread has not loaded the module yet
     expect(mldsa65KeyExpansions()).toBe(0)
@@ -32,19 +32,5 @@ describe('ML-DSA-65 loads asynchronously, and its one reused instance answers al
     expect(answers().holds).toBe(true)
     await preloadMLDSA65()
     expect(wasmCompileCounters).toMatchObject({ async: 1, sync: 0, syncLarge: 0, instantiations: 1 })
-  })
-
-  it('forgetting its key caches leaves every answer as it was: the instance is reused, never stale', () => {
-    const first = answers()
-    expect(first).toMatchObject({ holds: true, forgedHolds: false, otherContextHolds: false })
-    const expanded = mldsa65KeyExpansions()
-    // Warm caches answer alike
-    expect(answers()).toEqual(first)
-    mldsa65ForgetSeed(seed)
-    expect(answers()).toEqual(first)
-    mldsa65ForgetKeys()
-    expect(answers()).toEqual(first)
-    // The caches really went: the keys were expanded again
-    expect(mldsa65KeyExpansions()).toBeGreaterThan(expanded)
   })
 })

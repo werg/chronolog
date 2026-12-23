@@ -19,7 +19,7 @@ const author = mldsa65PublicKeyFromSeedSync(seed)
 const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
 
 /** Faults the next calls of `fault`'s kind raise; `null` folds normally. */
-let fault: 'crash' | 'missing' | 'tree' | 'nodes' | 'prolly' | 'interrupt' | null = null
+let fault: 'crash' | 'missing' | 'tree' | 'nodes' | 'prolly' | null = null
 
 const program: DomainProgram = {
   hash: PROG_HASH,
@@ -34,7 +34,6 @@ const program: DomainProgram = {
     // A node read alone (a WASI run's `MissingContentNodesError`) names the others fetched alone with it.
     if (command === 'faulty' && fault === 'nodes') throw Object.assign(new Error(`MISSING_DEPENDENCY:cas/${NODE}`), { code: 'MISSING_DEPENDENCY', hash: NODE, nodes: [TREE, NODE] })
     if (command === 'faulty' && fault === 'prolly') throw Object.assign(new Error(`PROLLY_NODE_MISSING: ${NODE}`), { code: 'PROLLY_NODE_MISSING', hash: NODE, kind: 'node' })
-    if (command === 'faulty' && fault === 'interrupt') throw new FoldInterruptedError({ reason: 'missing-content', missing: [NODE] })
     return { state: [...list, n] }
   },
 }
@@ -87,7 +86,6 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     ['a missing node of a tree read whole', 'tree', 'missing-content', [NODE], [TREE], []],
     ['a missing node read alone, with others', 'nodes', 'missing-content', [NODE], [], [NODE, TREE]],
     ['a missing prolly node (ProllyMissingNodeError)', 'prolly', 'missing-content', [NODE], [], []],
-    ['an interruption the program raises', 'interrupt', 'missing-content', [NODE], [], []],
   ] as const)('%s stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does', async (_name, kind, reason, missing, trees, nodes) => {
     const clean = engine()
     fault = null
@@ -261,41 +259,6 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     expect((err as Error).message).toContain('TOPIC_PROGRAM_MISSING:a')
   })
 
-  it('overlaps disjoint multi-part atomic facts (e.g. os+vfs alongside wm) with bit-for-bit serial parity', async () => {
-    const make = (parallel: boolean) => {
-      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['os', 'vfs', 'wm', 'db'], logId: LOG_ID })
-      for (const t of ['os', 'vfs', 'wm', 'db']) e.bindInitial(t, PROG_HASH, [])
-      const starts: string[] = []
-      const p: DomainProgram = {
-        hash: PROG_HASH,
-        parallel,
-        async reduce(state, command, input, ctx) {
-          starts.push(command)
-          await Promise.resolve()
-          const extra = command === 'read_vfs' ? ctx.readTopic('vfs') : null
-          ctx.meter.charge('wasmOps', 1)
-          return { state: [...(state as unknown[]), { command, input, extra }] }
-        },
-      }
-      e.registerProgram(p)
-      return { e, starts }
-    }
-    const req = batch([
-      fact(1, [{ topic: 'os', command: 'run_os' }, { topic: 'vfs', command: 'apply_vfs' }]),
-      fact(2, [{ topic: 'wm', command: 'open_win' }]),
-      fact(3, [{ topic: 'db', command: 'read_vfs' }]),
-    ])
-    const par = make(true), ser = make(false)
-    expect(await par.e.fold(req)).toEqual(await ser.e.fold(req))
-    expect(par.e.exportState()).toEqual(ser.e.exportState())
-    // Fact 1 (os+vfs), Fact 2 (wm), and Fact 3 (db) all started concurrently in the same window!
-    expect(par.starts.slice(0, 3)).toEqual(['run_os', 'open_win', 'read_vfs'])
-    // Fact 3 read vfs which Fact 1 mutated, so Fact 3 transparently retried after Fact 1 committed
-    expect(par.starts.filter(x => x === 'read_vfs')).toHaveLength(2)
-    // Fact 2 (wm) was independent and ran only once!
-    expect(par.starts.filter(x => x === 'open_win')).toHaveLength(1)
-  })
-
   it('gives every fact its own fuel: one refused for its total takes nothing from its neighbours', async () => {
     const costSchedule = {
       ...DEFAULT_COST_SCHEDULE,
@@ -339,9 +302,5 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
       ['a', 'accepted', undefined],
       ['c', 'accepted', undefined],
     ])
-  })
-
-  it('names only content hashes as missing', () => {
-    expect(() => new FoldInterruptedError({ reason: 'missing-content', missing: ['not-a-hash'] })).toThrow('FOLD_INTERRUPTION_INVALID_HASH')
   })
 })

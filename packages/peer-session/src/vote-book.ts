@@ -18,7 +18,7 @@
  * answers goes by its step: here the roots, which stand beside the history and need none of it
  * (`latestRoot`). First words on places and steps of an agreement are for `VoteAgreements`.
  */
-import { bytesToHex, compareBytes, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, NO_STEP, perfCount, sameStep, type StepName } from '@chronolog/canonical'
 import { readVote, readVoteRoot, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
@@ -53,6 +53,7 @@ export interface Vote {
  */
 export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly head: EntryHead; readonly parts: readonly EntryPart[] }): Vote | null {
   if (head.at === null) return null
+  perfCount('vote.read')
   const said = readVote(head, parts), alone = said === null ? readVoteRoot(parts) : null, root = said?.root ?? alone?.root ?? null, after = parts.find(p => p[0] === 'after')?.[1]
   return {
     id: bytesToHex(id), by: bytesToHex(head.by), after: after instanceof Uint8Array ? bytesToHex(after) : null, atMs: head.at, under: said?.under ?? alone?.under ?? NO_STEP,

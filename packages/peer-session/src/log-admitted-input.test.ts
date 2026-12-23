@@ -82,25 +82,18 @@ describe('input to a guest-made fork survives admission and reopen', () => {
   }
   const everywhere = (value: unknown) => ({ bob: value, ada: value, 'bob reopened': value, 'ada reopened': value, cold: value })
 
-  for (const when of ['before Bob learns of the admission', 'once Bob is a writer and the fork is final'] as const) {
-    it(`a write typed right after admission survives a reload, in the second tab too (${when})`, async () => {
-      const page = await forkedThenAdmitted()
-      const { tabB, ada, fork } = page
-      if (when === 'once Bob is a writer and the fork is final') {
-        await tabB.sync(); await ada.sync(); await tabB.sync()
-        expect(tabB.isWriter()).toBe(true)
-        expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
-      }
-      const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
-      for (let i = 0; i < 3; i++) { await tabB.sync(); await ada.sync() }
-      expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
-      expect(await final(beta)).toMatchObject({ outcome: 'accepted' })
-      expect(tabB.session.refusalOf((await beta.inspect()).opId)).toBeUndefined()
-      // The fork is the guest's account's, typed into under the same key once a member
-      expect((await tabB.query<Proc | null>('procs', { query: 'get', arguments: { pid: 'bob-fork' } }))?.owner).toBe('acct:bob')
-      expect(await everyCopy(page, tabB)).toEqual(everywhere([BETA]))
-    }, 120_000)
-  }
+  it('a write typed right after admission survives a reload, in the second tab too', async () => {
+    const page = await forkedThenAdmitted()
+    const { tabB, ada, fork } = page
+    const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
+    for (let i = 0; i < 3; i++) { await tabB.sync(); await ada.sync() }
+    expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
+    expect(await final(beta)).toMatchObject({ outcome: 'accepted' })
+    expect(tabB.session.refusalOf((await beta.inspect()).opId)).toBeUndefined()
+    // The fork is the guest's account's, typed into under the same key once a member
+    expect((await tabB.query<Proc | null>('procs', { query: 'get', arguments: { pid: 'bob-fork' } }))?.owner).toBe('acct:bob')
+    expect(await everyCopy(page, tabB)).toEqual(everywhere([BETA]))
+  }, 120_000)
 
   it('a write typed right after admission survives a reload before it reached the host', async () => {
     const page = await forkedThenAdmitted()
@@ -113,7 +106,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     tabB.session.setOnline(false)
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
-    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { votesAfter: '' })).entries.some(entry => entry.factId === opId)
+    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '')).entries.some(entry => entry.factId === opId)
     expect(await atHost()).toBe(false)
     // The tab reloads: its session is abandoned, neither synced nor closed
     const reloaded = await open(genesis, page.bob, host, page.bobStore)

@@ -1,10 +1,9 @@
 # Pure ML-KEM-768 independent vectors
 
-These are the first three cases in each ML-KEM-768 group of NIST ACVP's
-FIPS 203 key-generation and encapsulation/decapsulation fixtures, including
-invalid key checks and implicit rejection. `sources.json` records upstream
-revision URLs and SHA-256 digests of the full downloaded inputs. Values are
+These are the first three ML-KEM-768 cases of NIST ACVP's FIPS 203
+key-generation fixtures. `sources.json` records the upstream revision URL and
+SHA-256 digest of the full downloaded input. Values are
 synthetic public test data. Expected results come from NIST, not this implementation.
 
 The protocol stores the 64-byte `d || z` seed. The 2400-byte `dk` in NIST's
-vectors is the expanded decapsulation key, reconstructed transiently and erased.
+vectors is the expanded decapsulation key, which is never stored.

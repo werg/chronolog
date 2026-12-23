@@ -6,13 +6,15 @@ import { TopicState, lazyRecord, topicView } from '@chronolog/kernel'
  * contract: `reduce(state, tx, ctx)` gets the command's input as `tx.payload` and answers
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
-import { type WriteResult, FoldInterruptedError, RESULTS_MAX, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
+import { TopicTree, type WriteResult, FoldInterruptedError, RESULTS_MAX, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
-import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
+import type { BatchBinding, BatchModules } from './batch-binding.js'
+import { isBatch, type BatchAccess } from './batch-config.js'
+import { BATCH_INTERPRETER_REF, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 
 /** Default memory ceiling for one reducer call. */
 export const PROGRAM_MAX_MEMORY_BYTES = 256 * 1024 * 1024
@@ -23,6 +25,9 @@ export interface ModuleProgram extends DomainProgram {
   /** Run the module's `query(state, input, ctx)` against a topic state. */
   query(state: unknown, input: unknown, options: ProgramQueryOptions): Promise<unknown>
 }
+
+/** The program of a binding, whichever interpreter runs it. */
+export type LogProgram = ModuleProgram | BatchBinding
 
 /**
  * What a program reads beyond its own state. A write (`reduce`, from the fold's context) and a read
@@ -68,6 +73,8 @@ export interface ModuleProgramOptions {
    * `ingest`. Scheduling only: never part of the call's result.
    */
   readonly localAuthor?: string
+  /** For bindings under the interpreter `batch`. */
+  readonly batch?: BatchSource
 }
 
 /**
@@ -397,29 +404,51 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   }
 }
 
+/** What runs batch programs: loaded when a binding needs it, and one for all that fold a log, so they share compiled modules. */
+export class BatchSource {
+  #loaded: Promise<{ readonly BatchBinding: typeof BatchBinding; readonly modules: BatchModules }> | null = null
+  constructor(readonly cas: ContentAddressedStore, readonly access: BatchAccess) {}
+  load(): Promise<{ readonly BatchBinding: typeof BatchBinding; readonly modules: BatchModules }> {
+    this.#loaded ??= import('./batch-binding.js').then(({ BatchBinding, BatchModules }) => ({ BatchBinding, modules: new BatchModules(this.cas, this.access) }))
+    this.#loaded.catch(() => { this.#loaded = null })
+    return this.#loaded
+  }
+}
+
 /**
  * Programs by binding, built once each. A binding's module and imports must be in the CAS (pulled
  * with the log's content); `missing` names what is not, so a session fetches it and asks again.
  */
 export class ModulePrograms {
-  readonly #programs = new Map<string, ModuleProgram>()
+  readonly #programs = new Map<string, LogProgram>()
   readonly options: ModuleProgramOptions
   constructor(options: ModuleProgramOptions) {
-    this.options = { ...options, bindingOf: (hash, domain) => this.get(hash, domain)?.binding }
+    this.options = { ...options, bindingOf: (hash, domain) => { const program = this.get(hash, domain); return isBatch(program) ? undefined : program?.binding } }
   }
 
   /** A domain's program for `programHash` (a hash names code; derivation grants and claims belong to one domain). */
-  get(programHash: string, domain: string): ModuleProgram | undefined {
+  get(programHash: string, domain: string): LogProgram | undefined {
     return this.#programs.get(JSON.stringify([domain, programHash]))
   }
 
-  /** The program for `binding`, created on first use. */
-  forBinding(binding: BindRegister): ModuleProgram {
+  /** The program for `binding`, ready to be folded with. */
+  async prepare(binding: BindRegister): Promise<LogProgram> {
+    if (binding.interpreterRef !== BATCH_INTERPRETER_REF || this.options.batch === undefined) return this.forBinding(binding)
+    const { BatchBinding, modules } = await this.options.batch.load(), key = JSON.stringify([binding.domain, binding.programHash]), held = this.#programs.get(key)
+    const program = isBatch(held) ? held : new BatchBinding(binding, { logId: this.options.logId, modules })
+    this.#programs.set(key, program)
+    await program.ready()
+    return program
+  }
+
+  /** The program for `binding`, created on first use, or the batch program that was prepared. */
+  forBinding(binding: BindRegister): LogProgram {
     // The program hash describes immutable code/config, not execution scope. Derivation
     // grants, claims and private-domain refusal callbacks belong to one domain.
     const key = JSON.stringify([binding.domain, binding.programHash])
     let program = this.#programs.get(key)
     if (program === undefined) {
+      if (binding.interpreterRef === BATCH_INTERPRETER_REF && this.options.batch !== undefined) throw new Error(`BATCH_PROGRAM_NOT_READY:${binding.programHash}`)
       program = createModuleProgram(binding, this.options)
       this.#programs.set(key, program)
     }
@@ -427,13 +456,14 @@ export class ModulePrograms {
   }
 
   /** Every program created so far for `domain`'s bindings. */
-  *ofDomain(domain: string): IterableIterator<ModuleProgram> {
+  *ofDomain(domain: string): IterableIterator<LogProgram> {
     for (const program of this.#programs.values()) if (program.binding.domain === domain) yield program
   }
 
-  /** Content hashes of the binding's module and import targets absent from the CAS. */
+  /** Content hashes of the binding's module and import targets absent from the CAS, and of what a batch program begins with. */
   async missing(binding: BindRegister): Promise<readonly string[]> {
     const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])
+    if (binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
     for (const { program } of binding.migrations ?? []) {
       refs.add(program.pkgRef)
       if (program.testPkgRef) refs.add(program.testPkgRef)
@@ -451,11 +481,13 @@ export class ModulePrograms {
 
 /** A pinned state's topics as a query reads them, `note` told each. */
 export function queryTopics(states: ReadonlyMap<string, unknown>, note?: (name: string) => void): Readonly<Record<string, unknown>> {
+  const raw = (name: string): unknown => states instanceof TopicState ? states.raw(name) : states.get(name)
   return topicView({
     size: states.size,
-    has: name => states.has(name),
-    names: () => states.keys(),
-    raw: name => states instanceof TopicState ? states.raw(name) : states.get(name),
+    // A batch program's topic has nothing to read here: only its module knows what it says
+    has: name => states.has(name) && !(raw(name) instanceof TopicTree),
+    names: () => [...states.keys()].filter(name => !(raw(name) instanceof TopicTree)),
+    raw,
     ...(note === undefined ? {} : { note }),
   }, (_, name) => states.get(name))
 }

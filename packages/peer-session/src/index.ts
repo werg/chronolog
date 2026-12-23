@@ -98,7 +98,7 @@ export {
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
-export { stateRootOf } from './domain-tree.js'
+export { stateRootOf, type StateRef } from './domain-tree.js'
 export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
@@ -107,6 +107,8 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
+export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
 export * from './log-programs.js'
 export * from './log-authority-view.js'
 export * from './authority-index.js'
@@ -170,16 +172,14 @@ export {
   type SessionEffectsOptions,
   type VerifiedEffectRelease,
 } from './effect-release.js'
-export {
-  createEffectDeliverySupervisor,
-  createTransactionalEffectSink,
-  type LogEffectDeliveryPass,
-  type EffectDeliveryRecord,
-  type EffectDispatchRequest,
-  type EffectLookup,
-  type EffectReceipt,
-  type EffectSink,
-  type EffectSinkContract,
+export type {
+  LogEffectDeliveryPass,
+  EffectDeliveryRecord,
+  EffectDispatchRequest,
+  EffectLookup,
+  EffectReceipt,
+  EffectSink,
+  EffectSinkContract,
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'

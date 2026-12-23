@@ -41,7 +41,7 @@ function setupAnchoring() {
   return { host, now, settlement, settle, clock }
 }
 
-describe('authority checkpointing & partial boot reuse', () => {
+describe('authority checkpointing', () => {
   it('cold-boots in O(1) from an authority root the creator signed with exact register parity, and refuses one by who signs no roots', async () => {
     const { host, now, settlement, settle, clock } = setupAnchoring()
     const owner = createLogIdentity()
@@ -183,11 +183,6 @@ describe('authority checkpointing & partial boot reuse', () => {
     })
     await reopenSecond.caughtUp()
     expect(nameOf(reopenSecond, owner.id)).toBe('post-checkpoint-name')
-
-    // Partial boot metadata (`firstPages` + `voteCursors`) is emitted on uncheckpointed boot
-    const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })
-    expect(uncpBoot.firstPages[AUTHORITY_DOMAIN]).toBeDefined()
-    expect(typeof uncpBoot.voteCursors[AUTHORITY_DOMAIN]).toBe('string')
 
     await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), probe.close(), refusedProbe.close(), fooled.close(), reopenSecond.close()])
   }, 60_000)

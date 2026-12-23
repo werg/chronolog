@@ -12,10 +12,3 @@ export function registerAnswerJet(registry: JetRegistry, jetId: string, programH
     invoke: () => ({ value: answer, usage: { fuel: 0 }, maxCallDepth: 0 }),
   } as unknown as ChronologJet)
 }
-
-let flakyCalls = 0
-/** As `registerAnswerJet`, but the first call throws (a module that failed to load once). */
-export function registerFlakyJet(registry: JetRegistry, jetId: string, programHash: string): void {
-  if (flakyCalls++ === 0) throw new Error('JET_LOAD_FAILED_ONCE')
-  registerAnswerJet(registry, jetId, programHash, null, 'flaky')
-}

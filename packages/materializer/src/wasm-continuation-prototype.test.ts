@@ -74,9 +74,6 @@ describe('isolated Wasm continuation compiler and codec', () => {
       binaryen.setDebugInfo(true)
       const actual = await compileWasmContinuation(bytes, { maxMemoryBytes: 2 * PAGE, stackMemoryBytes: PAGE })
       expect(actual).toEqual(expected)
-      expect(binaryen.getPassArgument('asyncify-ignore-indirect')).toBe('1')
-      expect(binaryen.getOptimizeLevel()).toBe(3)
-      expect(binaryen.getDebugInfo()).toBe(true)
     } finally {
       binaryen.setPassArgument('asyncify-ignore-indirect', previousIgnore)
       binaryen.setOptimizeLevel(previousLevel)

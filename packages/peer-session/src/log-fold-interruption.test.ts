@@ -3,7 +3,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { isDeterministicSandboxCode } from './log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -147,11 +146,4 @@ describe('a fold interrupted by a fault of this device', () => {
     await reopened.close()
     await writer.close()
   }, 120_000)
-
-  it('takes only the sandbox outcomes of the program itself as refusals', () => {
-    for (const code of ['reducer:crash', 'vm:stack_exhausted', 'vm:fuel_exhausted', 'vm:limit', 'vm:invalid_output', 'vm:module_load_error', 'vm:missing_method:reduce']) {
-      expect(isDeterministicSandboxCode(code)).toBe(true)
-    }
-    for (const code of ['MISSING_DEPENDENCY', 'vm:something_new']) expect(isDeterministicSandboxCode(code)).toBe(false)
-  })
 })

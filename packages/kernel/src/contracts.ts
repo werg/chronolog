@@ -126,13 +126,8 @@ export function isJetOutcome(value: unknown): value is JetOutcome {
 
 export const JET_MANIFEST_FORMAT = 'chronolog-jet-manifest/v1' as const
 
-/**
- * `host-js`: a TypeScript accelerator running in the host's own JS engine (portable everywhere the host runs).
- * `stark-verifier-wasm-v1` is a proving form: a zero-import wasm verifier of proofs that the canonical
- * program accepted inputs it never sees. It runs nothing, so its equivalence is audited by the prover
- * (`auditProvingForm`), the one party holding the inputs.
- */
-export type JetAbi = 'host-js' | 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1' | 'stark-verifier-wasm-v1'
+/** `host-js`: a TypeScript accelerator running in the host's own JS engine (portable everywhere the host runs). */
+export type JetAbi = 'host-js' | 'wasm-aot-v1' | 'wasm-component-v1' | 'napi-linux-x64' | 'napi-linux-arm64' | 'napi-darwin-arm64' | 'napi-darwin-x64' | 'napi-win32-x64' | 'host-native-v1'
 
 /**
  * Signed/shareable descriptor advertising a conforming accelerator for a canonical program.
@@ -395,34 +390,6 @@ export class JetRegistry {
       audits: this.#audits,
     }
   }
-}
-
-/**
- * Prover-side audit of a proving-form jet. Before proving that the canonical program decided `claimed`
- * on `inputs`, a sampled prover (`registry.shouldAudit(sampleKey)`) re-runs the canonical program on each
- * input. Any disagreement quarantines the jet with a `JetDivergenceRecord`. Returns whether the proving
- * form may be used, which is false once the jet is quarantined.
- */
-export async function auditProvingForm<TInput>(
-  registry: JetRegistry,
-  jet: Pick<ChronologJet, 'jetId' | 'programHash' | 'profileId'>,
-  sampleKey: string,
-  inputs: readonly TInput[],
-  claimed: readonly boolean[],
-  canonical: (input: TInput) => boolean | Promise<boolean>,
-): Promise<boolean> {
-  if (registry.isQuarantined(jet.jetId)) return false
-  if (inputs.length !== claimed.length) throw new Error('JET_AUDIT_LENGTH_MISMATCH')
-  if (!registry.shouldAudit(sampleKey)) return true
-  registry.recordAudit()
-  for (let i = 0; i < inputs.length; i++) {
-    const expected = await canonical(inputs[i]!)
-    if (expected !== claimed[i]) {
-      registry.recordDivergence(jet, `proving form claimed ${claimed[i]} for input ${i}; canonical program decided ${expected}`)
-      return false
-    }
-  }
-  return true
 }
 
 let defaultJetRegistry: JetRegistry | null = null

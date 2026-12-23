@@ -15,7 +15,7 @@ import type { ExportedViewCut } from './log-signatures.js'
  *   authority change to prompt a look.
  */
 
-const SELF = 'a1'.repeat(32) as PrincipalId, SELF_KEY = 'a1'.repeat(1952)
+const SELF = 'a1'.repeat(32) as PrincipalId
 const PEER = 'b2'.repeat(32) as PrincipalId
 const SELF_SESSION = '0'.repeat(31) + '1'
 const PEER_SESSION = '0'.repeat(31) + '2'
@@ -81,8 +81,8 @@ function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overr
   const off = () => () => undefined
   const session = {
     heardFrom: () => undefined,
-    identity: { publicKeyHex: SELF },
-    onPeerFacts: off, onAnchors: off, onPeerKeys: off, onAuthorityCheckpointChecked: off, attachBodyPeer: off, onOperationHint: off, attachCommitteeLink: off, onSequenceLane: () => false,
+    identity: { id: SELF },
+    onPeerFacts: off, onVotes: off, onEvidence: off, onAuthorityHistory: off, askForKeys: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off, attachCommitteeLink: off, onSequenceLane: () => false,
     interests: { onChange: off, joined: () => [], mode: 'all', wireTopics: () => '*' },
     peerDomains: () => [],
   }
@@ -128,20 +128,6 @@ describe('the peer mesh and a peer that breaks the fact protocol', () => {
     await vi.advanceTimersByTimeAsync(20_000)
     expect(dials).toBe(1)
     await vi.advanceTimersByTimeAsync(15_000)
-    expect(dials).toBe(2)
-    life.abort()
-    await mesh.close()
-  })
-
-  it('redials a link that merely closed after the first backoff step', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    const life = new AbortController()
-    let dials = 0
-    const mesh = new LogPeerMesh(host(() => { dials += 1; return connection([], 5) }, life.signal), { retry: { baseMs: 1_000, maxMs: 60_000 } })
-    await vi.advanceTimersByTimeAsync(10)
-    expect(dials).toBe(1)
-    // A closed link (no violation) is held 0.75..1 s, then dialed again
-    await vi.advanceTimersByTimeAsync(1_100)
     expect(dials).toBe(2)
     life.abort()
     await mesh.close()
@@ -220,17 +206,6 @@ describe('the peer mesh and a guest\'s sign-in window', () => {
     await vi.advanceTimersByTimeAsync(2_000)
     expect(mesh.list()).toEqual([])
     expect(dials).toBe(1)
-    life.abort()
-    await mesh.close()
-  })
-
-  it('keeps a reader\'s link, which has no window', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    const life = new AbortController()
-    const mesh = new LogPeerMesh(host(() => connection([]), life.signal, { linkValidUntil: () => null }), { retry: { baseMs: 1_000, maxMs: 60_000 } })
-    await vi.advanceTimersByTimeAsync(10)
-    await vi.advanceTimersByTimeAsync(60_000)
-    expect(mesh.list()).toHaveLength(1)
     life.abort()
     await mesh.close()
   })

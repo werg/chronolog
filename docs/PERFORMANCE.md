@@ -10,8 +10,7 @@ pnpm bench --sizes 400,2000 --reducers sql --json bench/results/run.json
 BENCH_DEBUG=1 pnpm bench --sizes 50          # phase logging
 pnpm tsx bench/pagelog.bench.ts              # crypto, service time per submit call, cold readers
 pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS reducer call
-pnpm tsx bench/replay-ci.mjs memory 128 5    # a late-authored fact: time to a query that includes it
-node --import tsx bench/ordered-replay.mjs   # the same, appended vs authored halfway
+node --import tsx bench/ordered-replay.mjs   # a late-authored fact: appended vs authored halfway
 pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --json out.json [--profile dir]  # page load phases
 pnpm tsx bench/worker-memory.bench.ts        # RSS of a worker with QuickJS + SQLite-wasm loaded
 ```
@@ -224,8 +223,8 @@ both to a limit and fails when something meant for later is in them:
 - **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
 - **The server's side of a log** is no part of a page.
-- **What few pages do**: the check of P-256 signatures in a program, page observations, release checks and direct
-  connections. The first program call that checks such a signature runs again once the check has loaded.
+- **What few pages do**: the check of P-256 signatures in a program, page observations, release checks, direct
+  connections, branches and simulations, and the delivery of effects. The first program call that checks such a signature runs again once the check has loaded.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.
@@ -521,10 +520,7 @@ Measured on a shared Linux development machine, Node 22.22.1, Intel Core i7-1360
 
 ## CI replay-distance study
 
-The **Ordered replay performance** workflow runs a common signed SQLite insertion workload against fresh observers on GitHub-hosted Ubuntu. Its matrix uses an in-memory store, Node's durable SQLite store, and IndexedDB in headless Chromium. At history lengths 32, 128 and 512, it delivers one insert with zero, half or all existing inserts after it. Five repetitions rotate case order. Each measurement begins immediately before fact ingestion and ends after the corrected SQL row count returns. Key generation, signing, network transfer and observer bootstrap are outside the timer.
-
-The job summary shows median query-ready latency, median logical write volume and the largest sampled RSS for each distance. Download the nine `replay-<backend>-<length>-<commit>` artifacts for individual observations. `logicalBytesWritten` counts successful store value writes during the merge and query, including repeated writes. Filesystem journals, metadata and write amplification are outside that metric. Baseline and sampled peak RSS (KiB) cover the Node worker process tree or the entire isolated Chromium tree, including existing fixture memory. Linux samples at the boundaries and about every 50 ms; short spikes can fall between samples and shared mappings can appear in more than one Chromium process. Compare like runners and retain the commit, CPU, browser and Node versions with results. [Hosted runs and measurements](https://github.com/werg/chronolog/actions/workflows/replay-performance.yml) · [Workflow](../.github/workflows/replay-performance.yml) · [Workload](../bench/replay-workload.mjs)
-
+A signed SQLite insert delivered to fresh observers (in-memory, Node SQLite and Chromium IndexedDB) with none, half or all of the existing inserts after it, five observations each.
 
 ### Hosted results for `b88213f7`
 
@@ -552,13 +548,13 @@ Measured on branch `perf-harness` (base `2207779f`) on the shared development ma
 
 ### New counter checks (`pnpm bench:check`)
 
-`pnpm bench:check` now runs `tools/check-bench-regression.ts` and then `tools/run-bench-checks.mjs`, which runs `bench/checks/*.check.ts` with `vitest.bench.config.ts` and fails when a check file is missing, empty, skipped or below its test floor. Their ceilings are in `bench/checks/budgets.ts`. A counter above its ceiling fails the check.
+`pnpm bench:check` now runs `tools/check-bench-regression.ts` and then `bench/checks/*.check.ts` with `vitest.bench.config.ts`. Their ceilings are in `bench/checks/budgets.ts`. A counter above its ceiling fails the check.
 
 - **Signature trace.** `vitest.bench.config.ts` instruments `@chronolog/protocol/primitives` for these runs only; the source is unchanged. Both signing paths and every verification request are reported to `bench/checks/sig-trace.ts`, which attributes each to a call site and an actor (service or member). It reports arithmetic verifications, memo hits, the verifications a deployment does (one per actor and signature) and same-actor repeats. The `perfCounters()` key `mldsa65.sign` counts only `signMLDSA65` with a key handle. It misses `signMLDSA65Sync`, which signs every fact, anchor, signal frame and signed request. Use the trace for sign counts.
 - **`op-costs.check.ts`.** Per operation, it counts signatures, signed bytes, verifications, service requests, HTTP-wire bytes, pushed bytes, link frames and bytes, device and service store writes and reads, SHA-256 bytes and QuickJS calls. It runs on a three-member page with a public and a private domain. The operations are: author a public or private fact, upload it, receive it through the service, a presence update, a signal frame, an admission at 5 and at 50 members, and receiving a fact over a peer link, with and without the receiver's pulls. Set `BENCH_TABLES=1` for call-site tables and `BENCH_JSON=<file>` for the numbers.
 - **`server-load.check.ts`.** It measures 2, 6 and 12 members (`BENCH_LOAD_SIZES`; add 30 for a large page) with the peer mesh on and one pushed stream per member. Each phase runs five simulated minutes (`BENCH_LOAD_MINUTES`). The idle phase has no writes, and starts once the setup window has closed: the owner's closing statement, due `slackMs` (600 s) after the setup facts, and each member's one sync after it. That window's cost is reported apart as `setup` (requests per member, service store reads and writes), not gated. Above nine members the mesh counts as formed once every member is reached, since some wanted ring pairs never link. The active phase has one write a minute and one signal per member a minute. Per member-minute it reports requests, wire bytes, pushes, service store reads and writes, link frames and bytes, held sockets and held plain calls. It also reports mesh connection time and link count, the simulated time until a write is visible everywhere, and Track R's Cloudflare cost model.
 - **`no-finality-wait.check.ts`.** The settlement policy names one signer key that nobody holds, so the log never becomes final. These flows must finish within a time bound with zero `whenFinal` calls: author to own view, upload, receipt over a link, receipt through the service, a private write reaching a key holder, presence, the operation handle, and reopen. Flows that still wait are listed in `KNOWN_FINALITY_WAITS`. The check fails when a new flow starts waiting and when a listed flow stops waiting.
-- **`page-log.check.ts`** (added 2026-12-14, see "Cold boot: checked shortcuts" below). A reader's new device opens a page whose owner published a checkpoint after 24 or 48 facts, with 6 final facts after it. Gated: on a cold join, reducer calls per fact after the checkpoint (1), fact and signature verifications and service requests, the same at both sizes; the cold read's wall time to its first answer (a coarse ceiling); on a warm open of the unchanged log, reducer calls, verifications and requests (all 0) and the reopen time (a coarse ceiling). CI runs `pnpm bench:check` in its own job (`Performance budgets`), each of its two commands as a step that runs even if the other failed.
+- **`page-log.check.ts`** (added 2026-12-14, see "Cold boot: checked shortcuts" below). A reader's new device opens a page whose owner published a checkpoint after 24 or 48 facts, with 6 final facts after it. Gated: on a cold join, reducer calls per fact after the checkpoint (1), fact and signature verifications and service requests, the same at both sizes; the cold read's wall time to its first answer (a coarse ceiling); on a warm open of the unchanged log, reducer calls, verifications and requests (all 0) and the reopen time (a coarse ceiling). CI runs `pnpm bench:check` in its own job (`Performance budgets`).
 - `tools/check-bench-regression.ts`'s key-delivery check counts the sync that delivers the keys: 6 requests at 1,000 members, 4 at 100, and 3 lockbox uploads either way. `bench/pagelog.bench.ts` uses the host notary with a 120 s window, and its writer waits for finality before the cold readers start, since checkpoints are published only from the final prefix.
 - The `logSessionBatchedCatchup` check authors at current times, expects a boot to fold each entry once, and caps the next sync at N reducer calls (finding 5).
 

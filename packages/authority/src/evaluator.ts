@@ -222,6 +222,15 @@ export function can(state: AuthorityState, principal: string, cap: string, targe
   return explainPath(state, principal, cap, target, at) !== null
 }
 
+/**
+ * Whether what somebody holds on the page reaches down to `target`: `read`, and every other capability. Whoever governs the page is stopped by
+ * no cut.
+ */
+export function reachedFromPage(state: AuthorityFacts, target: string): { readonly read: boolean; readonly others: boolean } {
+  const [, aboveCut, aboveReadCut] = ancestry(state, target).at(-1)!
+  return { read: !limited('read', aboveCut, aboveReadCut), others: !limited('write', aboveCut, aboveReadCut) }
+}
+
 /** What a member of a circle may do with its key: read, seal to it, and start and hand on the next. */
 const CIRCLE_CAPS = ['courier', 'read', 'write']
 /** The circle whose key `keys:<circle>` names, or null. `targetKind` knows no such target: nothing is granted, cut off or sealed there. */

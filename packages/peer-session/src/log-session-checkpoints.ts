@@ -78,6 +78,8 @@ export interface LogSessionCheckpointsAccess {
   takeSigners(signers: LogSigners): void
   /** The votes dated up to `throughMs` that whoever starts there still needs. */
   votesBefore(domain: string, throughMs: number): EarlierVotes
+  /** `LogSession.#caughtUp`. */
+  caughtUp(engine: DomainFoldEngine, domain: string, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, at: { readonly positionMs: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
@@ -155,7 +157,9 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (previous !== undefined && previous.throughMs >= throughMs) return null
       const log = session.logRows(domain, rows.length), { cut, positionMs } = standingAt(session.authorityView!, domain, throughMs, log), isPublic = domainLabel(spec) === 'public'
       if (cut.authorityMs > (session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
-      const state = await session.states.saveWithContent(domain, base.engine.rows(), positionMs, log), parts = session.states.parts(domain)
+      const engine = await session.caughtUp(base.engine, domain, positionMs)
+      await engine.mergeAdds()
+      const state = await session.states.saveWithContent(domain, engine.rows(), positionMs, log), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null
       // What the page asks first, then from the top down as much as there is room for

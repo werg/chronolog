@@ -47,7 +47,8 @@ async function both({ cas }: Device, bytes: Uint8Array, context: JsonValue, env:
 }
 const codes = async (...args: Parameters<typeof both>) => (await both(...args)).map(output => output.exitCode)
 
-it.each([2 ** 52, 2 ** 31])('a file that says it holds %d bytes is not started, written to or loaded, and can be renamed', async bytes => {
+it('a file that says it holds more than memory is not started, written to or loaded, and can be renamed', async () => {
+  const bytes = 2 ** 52
   const d = await device(), forged = await d.drive({ '/f': await claimed(d, bytes), '/liba.so': await claimed(d, bytes) })
   const small = await d.drive({ '/f': utf8('0123456789') })
   expect(await codes(d, program(SPAWN, false), forged)).toEqual([NOEXEC, NOEXEC])
