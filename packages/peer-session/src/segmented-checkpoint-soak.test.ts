@@ -115,7 +115,8 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     const exported = await writer.session.exportCheckpoint('app')
     expect(exported).not.toBeNull()
     const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.header)).byteLength
-    expect(headerBytes).toBeLessThan(2_048)
+    // The signer's key, in hex, and little besides
+    expect(headerBytes - notaryId.publicKeyHex.length).toBeLessThan(1_024)
 
     const expectedRoot = stateRootOf(writer.session.getEngine('app'))
     // Cold latecomer with focused topicAffinity boots from the 10,000-update log.

@@ -296,13 +296,11 @@ describe('log session robustness', () => {
     expect(texts(reader)).toEqual(['n0', 'n1', 'n2'])
     await reader.flush()
     // A stored fact misfiled under another id (one signature byte changed): its record no longer hashes to its key
-    const prefix = `ls/${genesis.logId}/f/team/`
-    let filed: string | undefined
-    for await (const e of store.iteratePrefix(prefix)) { filed = e.key; break }
-    const record = decodeKernelCbor((await store.get(filed!))!) as Uint8Array
+    const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/team/`) && key.includes('/f/'))!
+    const record = decodeKernelCbor((await store.get(filed))!) as Uint8Array
     const fact = decodeSignedFact(record)
     const signature = fact.signature.slice(); signature[9]! ^= 1
-    await store.put(`${prefix}${'0'.repeat(64)}`, encodeKernelCbor(encodeSignedFact({ ...fact, signature })))
+    await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor(encodeSignedFact({ ...fact, signature })))
     clearMLDSA65Memo()
     const before = perfCounters()
     const reopened = await LogSession.open({

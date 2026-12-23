@@ -3292,7 +3292,7 @@ export class LogApplicationSession {
       batches.set(key, batch)
     }
     for (const domain of new Set([...batches.values()].map(b => b.domain))) {
-      if (this.isAdministrator() && this.approvalScope !== 'every') await this.#tryCheckpoint(domain)
+      if (this.#signsStates() && this.approvalScope !== 'every') await this.#tryCheckpoint(domain)
     }
     for (const { domain, height, ids } of batches.values()) await this.#forget(domain, [...ids], height)
   }
@@ -4773,7 +4773,7 @@ export class LogApplicationSession {
    */
   #scheduleCheckpointDue(): void {
     let delay = Number.POSITIVE_INFINITY
-    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
+    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
         const lastTime = this.#checkpointTime.get(domain), spaced = lastTime === undefined ? 0 : lastTime + this.#checkpointMinIntervalMs - nowMs
@@ -5289,20 +5289,31 @@ export class LogApplicationSession {
     if (this.#settledSince.count !== count) this.#settledSince = { count, atMs: now }
     if (this.#newReader) return 0
     // The others only when those before them did not
-    const turn = this.members().filter(m => m.capabilities.includes('admin')).map(m => m.principalHex).sort().indexOf(this.publicKeyHex)
+    const turn = this.#stateSigners().indexOf(this.publicKeyHex)
     return Math.max(0, this.#settledSince.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
+  }
+
+  /** Whether `principalHex` may sign a state that others start from: `anchor` on the page, which owners and administrators have. */
+  #signsStates(principalHex: string = this.publicKeyHex): boolean {
+    const at = this.session.authority?.latest()
+    return at !== undefined && capable(this.#authorityGenesis, at.registers, principalHex, 'anchor', PAGE, this.#keyTime(at))
+  }
+
+  /** The devices that may, in the order of their turns. A keyring is no device: nobody can wait for it. */
+  #stateSigners(): readonly string[] {
+    return this.members().filter(m => m.keyringScope === undefined && this.#signsStates(m.principalHex)).map(m => m.principalHex).sort()
   }
 
   /** Somebody new will read the log: they start from what is published by then. */
   #expectReader(): void {
-    if (this.#checkpointEvery === 0 || !this.isAdministrator()) return
+    if (this.#checkpointEvery === 0 || !this.#signsStates()) return
     this.#newReader = true
     if (this.#intervalMs > 0) this.#kick(0)
   }
 
   /** Whether another administrator's device published what settled in `domain` already. */
   async #publishedElsewhere(domain: string): Promise<boolean> {
-    if (this.members().filter(m => m.capabilities.includes('admin')).length < 2) return false
+    if (this.#stateSigners().length < 2) return false
     const latest = await this.session.host!.getLatestCheckpoint(this.logId, domain)
     const from = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : this.session.finality(domain).finalThroughMs!
     if (latest?.bundle === undefined || latest.claim.throughMs <= this.#checkpointCut(domain)) return false
@@ -5337,7 +5348,7 @@ export class LogApplicationSession {
   /** Publish the checkpoints owed (`#checkpointOwed`; owner and admin devices). */
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
-    if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
+    if (this.#checkpointEvery === 0 || !this.#signsStates() || this.approvalScope === 'every') return
     for (const { domain } of this.session.domains) if (this.#checkpointDueNow(domain) !== null) await this.#tryCheckpoint(domain)
     // The authority's too: a cold reader then starts it from its registers (checked against the
     // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all.

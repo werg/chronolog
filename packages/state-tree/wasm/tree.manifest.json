@@ -22,9 +22,9 @@
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "1aaede5797651388e11affdc1daad720ab08b5d0f7b3a91dbafcc4483c57186d",
+  "sourceSha256": "8673a3d6a5fb9f686d50b7ab0fcc44f48d6c9544573c28d32e77561458bba4ed",
   "wasmSha256": {
-    "tree": "6f702ce98e688e592ec9bb466a27d4f029091f96c5048613bf6edb2c71b9e95f",
-    "tree-check": "87d14873e5be07cefbacfbc90cb8ae3ba35ec8cb18dade49b41eb3a6c8909cfb"
+    "tree": "4f366f14d95efff2f6c02aa1ac736cd66c989b48c5b64917448863603fde1c8c",
+    "tree-check": "814e9e59a4d2f5ce2f20efd3aabeeece3fd969291dc224e5f180eb47d45399b0"
   }
 }

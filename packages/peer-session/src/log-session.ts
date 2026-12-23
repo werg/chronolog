@@ -9259,8 +9259,8 @@ export class LogSession {
     if (throughMs === null || this.#locked.has(domain) || this.#prunedBehind.has(domain) || this.#rereading.has(domain) || this.#checkpointStale.has(domain) || this.#lacksHistory(domain) !== null || this.hasOwnUndecided(domain, throughMs)) return null
     const access = this.#checkpointsAccess, standing = standingAt(access, domain, throughMs), final = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
     if (standing === null || final === null || Math.max(standing.position, standing.sequence?.authorityMs ?? standing.position) > final) return null
-    // Its signers' statements could not be read from there on
-    if (standing.heads.length === 0 && (this.#anchors.get(domain)?.held().size ?? 0) > 0) return null
+    // Its signers' statements could not be read from there on: one before the cut, and no chain that names it
+    if (standing.heads.length === 0 && (this.#anchors.get(domain)?.statements() ?? []).some(s => s.atMs <= throughMs)) return null
     const state = this.#states.save(domain, engine.rows(), standing.position)
     const header = stateHeader(access, domain, throughMs, count, standing, state, this.#checkpointBases.get(domain)?.sealed ?? {}), stateRoot = checkpointStateRoot(header)
     const earlier = earlierParts(facts.map(r => r.id), engine.listOutcomes(), ids => this.#keepSteps(ids.map(id => ({ id, t: 0 }))), before?.earlier)
