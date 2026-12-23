@@ -18,6 +18,7 @@ import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
 import type { DerivationJob, DerivationJobEnv, DerivationJobResult } from './derivation-job.js'
+import { programOf, programStart, type ProgramStart } from './program-start.js'
 import type { QuickJsSandboxOptions, ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { MissingContentNodesError, MissingContentTreeError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { ReducerStuckError } from './wasm-sandbox.js'
@@ -915,7 +916,13 @@ class WorkerSandbox implements ReducerSandbox {
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, { late: reply => { this.#applyJets(reply) } })
     settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)
     this.#applyJets(reply)
+    this.#host.ran(this, input)
     return answer(reply, hostFailure) as ReducerInvocationResult
+  }
+
+  /** Start on `worker`, which this host took for it, a program this sandbox ran elsewhere. */
+  async startOn(worker: PoolWorker, program: ProgramStart): Promise<void> {
+    if (!this.#aborted) await this.#invokeOn(worker, programStart(program))
   }
 
   async runJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
@@ -1058,6 +1065,9 @@ const WORKER_REDUCER_HOST_OPTIONS = optionKeys<WorkerReducerHostOptions>()([
   'spawn', 'startupTimeoutMs', 'sqliteWasmModule', 'deferStart', 'idleMs', 'spareAfterMs', 'agingMs', 'maxWorkers', 'nestedWorkers',
 ])
 
+/** The programs a worker host remembers for its next worker: those of one page's view. */
+const PROGRAMS_REMEMBERED = 8
+
 export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #options: WorkerReducerHostOptions
   /** Live worker threads, oldest first. */
@@ -1087,6 +1097,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #wasmContinuations = new Map<string, WebAssembly.Module>()
   readonly #merkleMemories = new Map<string, { readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }>()
   #merkleMemoryBytes = 0
+  /** The programs this host's calls ran last (`ran`). */
+  readonly #ran = new Map<string, { readonly sandbox: WorkerSandbox; readonly program: ProgramStart }>()
   #closed = false
   #degraded = false
   #everReady = false
@@ -1492,6 +1504,34 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     this.#everReady = true
     this.#startFailures = 0
     if (!worker.busy) this.#handOff(worker)
+    void this.#startPrograms(worker)
+  }
+
+  /** Remember the program a call ran, for workers still to come. */
+  ran(sandbox: WorkerSandbox, input: ReducerInvocationInput): void {
+    if (this.#options.spawn === undefined) return
+    const key = JSON.stringify([input.moduleSpecifier, input.exportName, input.casPartition, input.maxMemoryBytes])
+    // Newest last; the same name under another import map is another version, which took its place
+    this.#ran.delete(key)
+    this.#ran.set(key, { sandbox, program: programOf(input) })
+    for (const oldest of this.#ran.keys()) {
+      if (this.#ran.size <= PROGRAMS_REMEMBERED) break
+      this.#ran.delete(oldest)
+    }
+  }
+
+  /**
+   * A worker that just started has compiled nothing: a page whose programs ran on its own thread
+   * while the worker loaded would wait for them again at its first click. Start those that ran
+   * last, newest first, as long as nothing else wants the worker.
+   */
+  async #startPrograms(worker: PoolWorker): Promise<void> {
+    for (const { sandbox, program } of [...this.#ran.values()].reverse()) {
+      if (this.#closed || worker.dead || worker.busy || this.#waiting() > 0) return
+      if (sandbox.disposed) continue
+      this.#take(worker)
+      try { await sandbox.startOn(worker, program) } catch { /* its next call says why */ } finally { this.release(worker) }
+    }
   }
 
   workerFailed(worker: PoolWorker, wasReady: boolean, cause: string): void {

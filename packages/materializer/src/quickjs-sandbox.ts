@@ -509,6 +509,12 @@ export interface ReducerInvocationInput {
    * call waits): a pooled host never queues it behind other work. Scheduling only, as `priority`.
    */
   readonly nested?: boolean
+  /**
+   * Start the program and call nothing (`programStart`): its module graph is loaded, compiled and
+   * evaluated, what it imports is loaded, and the next call with the same program finds that done
+   * (`quickjs-images.ts`). The answer is null; whatever it is, it is no outcome of the program.
+   */
+  readonly startOnly?: true
 }
 
 export type ReducerInvocationResult =
@@ -692,6 +698,14 @@ function configJson(value: unknown): string {
   return json
 }
 
+const referencesJsonMemo = new WeakMap<object, string>()
+/** An import map (or the builtins) whatever order its names were written in: an app names its modules in one, the log keeps them in another. */
+function referencesJson(value: Readonly<Record<string, string>>): string {
+  let json = referencesJsonMemo.get(value)
+  if (json === undefined) { json = JSON.stringify(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1)); referencesJsonMemo.set(value, json) }
+  return json
+}
+
 const deriveViews = new WeakMap<ReducerInvocationInput, DeriveView>()
 
 /** An invocation's view of the log for `chronolog:derive`: one object per invocation, every attempt. */
@@ -783,8 +797,20 @@ function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinI
   return JSON.stringify([
     depth, enclosingStackBytes, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
     input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null, input.derive !== undefined,
-  ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
+  ]) + '\u0000' + referencesJson(input.builtins) + '\u0000' + referencesJson(input.imports)
 }
+
+/** Drivers that opened a database already: the first one costs tens of milliseconds, whatever it holds. */
+const startedSqlite = new WeakSet<SqliteBuiltinDriver>()
+
+/** Open an empty database once, read-only, and forget it. */
+function startSqlite(driver: SqliteBuiltinDriver, cas: ContentAddressedStore): void {
+  if (startedSqlite.has(driver)) return
+  startedSqlite.add(driver)
+  const db = driver.openDb({ dbRoot: null, cas, partition: 'private', actor: '0'.repeat(3904), opId: '0'.repeat(64), opTimeMs: 0n, readOnly: true, onMissingCas: hash => { throw new Error(hash) } })
+  try { db.query('SELECT count(*) FROM sqlite_master') } finally { db.close() }
+}
+
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
   'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson', 'applicationEffectId', 'commandRequestKey'],
@@ -1050,8 +1076,9 @@ export class QuickJsSandbox {
     const logId = input.logId ?? null
     try {
       for (const name of need.builtins) {
-        if (name === 'chronolog:sqlite') this.#sqliteDriver = await builtins.load(name, { logId })
-        else await builtins.load(name, { logId })
+        const reason = input.startOnly === true ? 'declared' : 'required'
+        if (name === 'chronolog:sqlite') this.#sqliteDriver = await builtins.load(name, { logId, reason })
+        else await builtins.load(name, { logId, reason })
       }
       return true
     } catch { return false }
@@ -1194,7 +1221,7 @@ export class QuickJsSandbox {
     let hostReads = 0
     let provisions = 0
     // One count per call, however many attempts it took
-    perfCount(`vm.${input.method}`)
+    perfCount(input.startOnly === true ? 'vm.start' : `vm.${input.method}`)
     this.#adoptReady()
     if (!await this.#provideAhead(input)) provisions = PROVIDED_BUILTINS.length
     const release = input.cas.retainReads()
@@ -1216,6 +1243,7 @@ export class QuickJsSandbox {
             const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
             const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
             if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
+              if (input.startOnly === true) return { ok: true, value: null }
               const wasmFileRef = inspected.pkg.files[inspected.pkg.wasm.entry]
               if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
               const wasmHash = parseCasRef(wasmFileRef)
@@ -3364,6 +3392,11 @@ export class QuickJsSandbox {
           members = shell.members
           viewNode = shell.viewNode
           entry = shell.entry
+        }
+
+        if (input.startOnly === true) {
+          if (installed?.has('chronolog:sqlite') === true && this.#sqliteDriver !== undefined) startSqlite(this.#sqliteDriver, input.cas)
+          return { ok: true, value: null }
         }
 
         // Phase 2.

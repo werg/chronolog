@@ -9,6 +9,7 @@
     "./reducer-host": "./src/reducer-host.ts",
     "./builtin-runtime": "./src/builtin-runtime.ts",
     "./builtin-need": "./src/builtin-need.ts",
+    "./program-start": "./src/program-start.ts",
     "./protocol-engine": "./src/protocol-engine.ts",
     "./protocol-wasi": "./src/protocol-wasi.ts",
     "./protocol-step-controller": "./src/protocol-step-controller.ts",
