@@ -113,7 +113,7 @@ describe('content that an entry declares', () => {
 describe('where votes decide', () => {
   /** An owner, whose votes decide, and a writer, both with a store of their own for content. */
   function voted() {
-    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 }
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 } as const
     const { genesis, entries } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: policy, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list', 'other'], finality: policy }],
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
