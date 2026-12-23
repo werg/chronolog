@@ -382,6 +382,8 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     expect(given!.factsSent).toBeGreaterThanOrEqual(200)
     expect(app.session.lacksEarlier('app')).toBe(true)
     expect(fresh.session.finality('app').finalCount).toBe(200)
+    // The other device's own word on its seat goes over once
+    await linked(fresh)
     const again = await linked(fresh)
     expect(again.map(stats => stats.factsSent + stats.statementsSent)).toEqual([0, 0])
     await app.session.holdEarlier('app')
