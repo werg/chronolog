@@ -48,7 +48,7 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, hexToBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -8463,7 +8463,7 @@ export class LogSession {
       const digest = sequenceBatchDigest(this.logId, domain, c.batch)
       if (known !== null && known.n === c.batch.height && known.id === digest && known.settled) continue
       // Another key's batch, from before or after this one sequenced the domain, says nothing about this journal
-      if (!verifyMLDSA65Sync(this.orderingKey!.publicKey, sequencerMessage(digest), c.proof)) continue
+      if (!verifyMLDSA65Sync(hexToBytes(this.orderingKey!.publicKeyHex), sequencerMessage(digest), c.proof)) continue
       // The journal lets go of its bytes at the next height: by then the store has to have them
       await this.#store?.flush()
       await journal.settled({ domain, kind: 'batch', n: c.batch.height }, digest)
