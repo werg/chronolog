@@ -44,6 +44,44 @@ to a session and changes it with a rotation. Both work alike:
 | Leader | another each height | the last height's, until it is gone |
 | Weights | yes | no: Raft counts members |
 
+### One question at a time
+
+`Agreement` (`agreement.ts`) is the part around Malachite: a few members with weights, one engine, one
+record in the journal, one answer. `SequenceCommittee` asks it for each batch. `VoteAgreements`
+(`vote-agreements.ts`) asks it for whatever first votes left open: what comes next in a topic's
+[history](FINALITY.md#histories-by-topic), or a closing. **No session opens it yet.**
+
+- **Its messages are ordinary votes** (`agree/n`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). They travel, are kept and are
+  shown to others like any vote, and one vote carries this device's steps on all open questions. What
+  was agreed is shown by the votes that precommit it (`agreedBy`), without the engine.
+- **The voters come with each question,** and may be others for the next one. Nobody is named beforehand,
+  and they take turns to propose. A vote on one question counts for no other. Whoever has no vote in a question
+  counts the precommits and never loads the engine.
+- **A proposal leaves its proposer no choice.** It names the first votes it rests on, and these allow one
+  answer (`placeProposal`). A voter who lacks one of those votes, an entry they name, or what tells whether that
+  entry may come next gives no vote. The host asks for it, first of all the proposer, who has to have it.
+  An entry dated too far ahead by the voter's own clock doesn't count, unless more than half of the named votes are for it. That
+  can come out otherwise in the next try, so voters whose clocks differ agree as soon as the slowest is there.
+- **The turn to propose moves on by one with every place** of a history, also with a refused entry, and with every closing. So a
+  liar is first no more often than anybody else, whatever it writes there.
+- **The wait for a proposal follows the voter.** It begins with 3 s and is then half as much again as this voter's
+  proposals take here, between 0.5 and 6 s; one that says nothing gets half as long each time. Every further try adds
+  half a second. So a phone on a slow line gets its turn, and one that is away holds up little.
+- **Something missing never ends in silence.** The driver looks again when something arrives (`poke`), and by
+  itself after 1 s, then after twice as long, up to an hour. When the try is over the voter says "none in this try", and the
+  next one proposes. With enough others who can judge, the question is settled without it.
+- **Tries don't run out quickly.** The engine's record has room for a limited number of them, at least 64 by its
+  own count. The first 17 grow evenly, and after that each waits twice as long for its proposal, up to a day. When the record
+  is full (`status().phase` is `stopped`) this device gives no more steps on that question, and follows what the others agree on.
+- **A proposal may name an earlier try.** It counts once more than two thirds of the weight prevoted its own
+  answer there. The engine waits for these prevotes, and whoever proposes hands them on.
+- **Two answers by one voter in one step are a lie,** and the two votes prove it. Each still counts for the
+  answer it names: others may have heard only the one that this device heard second.
+- **Whoever sees an answer hands on the votes that show it.** A liar can give its last precommit to one device
+  alone, and the others would wait for good.
+- **A vote leaves only after its step is in the journal.** If the log shows a step by this device's key that the journal
+  doesn't know, the key is in use elsewhere or the journal is an old copy, and the device stops (`CONSENSUS_SIGNED_ELSEWHERE`).
+
 ### When members disagree about the application's state
 
 A member that does not know its state yet waits, as it does for a missing fact. The others go on

@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { signMLDSA65Sync } from '@chronolog/crypto'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -9,7 +10,7 @@ import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { prepareProgram } from './finality-runtime.js'
 import { DOMAIN, factId, keys, LOG, Network, verified, type Kind } from './committee-network.fixture.js'
 import { SequenceCommittee } from './sequence-committee.js'
-import { bftPolicy, bftVoteMessage, certificateSigners, sequenceGenesis } from './settled-sequence.js'
+import { bftPolicy, bftVoteMessage, certificateSigners, sequenceBatchDigest, sequenceGenesis } from './settled-sequence.js'
 
 let engine: ProtocolEngineFactory
 beforeAll(async () => {
@@ -34,6 +35,18 @@ function signedTwice(net: Net, member: number): string[] {
     seen.set(place, content)
   }
   return twice
+}
+
+/** Member 3's prevote in round 0 of height 1, written by hand. */
+function prevoteOf3(net: { readonly committee: string }, digest: string | null): Uint8Array {
+  const message = bftVoteMessage(net.committee, { type: 'prevote', height: 1, round: 0, digest })
+  const frame = new Uint8Array(1 + 32 + 8 + 4 + 4 + 3309 + 1 + (digest === null ? 0 : 32)), view = new DataView(frame.buffer)
+  frame[0] = 2
+  frame.set(hexToBytes(net.committee), 1)
+  view.setUint32(33, 1, true); view.setUint32(41, 0, true); view.setUint32(45, 3, true)
+  frame.set(signMLDSA65Sync(keys[3]!.signingSeed, message), 49)
+  if (digest !== null) { frame[49 + 3309] = 1; frame.set(hexToBytes(digest), 50 + 3309) }
+  return frame
 }
 
 describe('a committee orders a domain', () => {
@@ -200,18 +213,8 @@ describe('a committee orders a domain', () => {
     const net = new Net([1, 1, 1, 1])
     for (const i of [0, 1, 2]) await net.start(i)
     net.fact(1)
-    const { signMLDSA65Sync } = await import('@chronolog/crypto')
-    // Member 3 is played by hand: it prevotes nil to one and something else to another
-    const vote = (digest: string | null) => {
-      const message = bftVoteMessage(net.committee, { type: 'prevote', height: 1, round: 0, digest })
-      const frame = new Uint8Array(1 + 32 + 8 + 4 + 4 + 3309 + 1 + (digest === null ? 0 : 32)), view = new DataView(frame.buffer)
-      frame[0] = 2
-      frame.set(Uint8Array.from(net.committee.match(/../gu)!, h => Number.parseInt(h, 16)), 1)
-      view.setUint32(33, 1, true); view.setUint32(41, 0, true); view.setUint32(45, 3, true)
-      frame.set(signMLDSA65Sync(keys[3]!.signingSeed, message), 49)
-      if (digest !== null) { frame[49 + 3309] = 1; frame.set(Uint8Array.from(digest.match(/../gu)!, h => Number.parseInt(h, 16)), 50 + 3309) }
-      return frame
-    }
+    // It prevotes nil to one and something else to another
+    const vote = (digest: string | null) => prevoteOf3(net, digest)
     const target = net.members[0]!
     target.driver!.receive(vote(null), 3)
     target.driver!.receive(vote('f'.repeat(64)), 3)
@@ -224,6 +227,24 @@ describe('a committee orders a domain', () => {
     expect(new Set(live.map(m => m.chain.head)).size).toBe(1)
     expect(target.equivocations).toHaveLength(1)
     expect(target.equivocations[0]).toMatchObject({ member: keys[3]!.key, height: 1, round: 0, step: 'prevote' })
+    net.close()
+  })
+
+  it('settles though a member helped two to lock on a batch, told the third something else, and says nothing more', async () => {
+    const net = new Net([1, 1, 1, 1]), live = net.members.slice(0, 3)
+    for (const i of [0, 1, 2]) await net.start(i)
+    // The third can't judge the first batch in time
+    net.fact(1, net.members.slice(0, 2))
+    const batch = { height: 1, prev: net.members[0]!.chain.head, atMs: 1_000_000, authorityMs: 1_000_000, ids: [factId(1)] }
+    const word = prevoteOf3(net, sequenceBatchDigest(LOG, DOMAIN, batch))
+    net.members[2]!.driver!.receive(prevoteOf3(net, 'f'.repeat(64)), 3)
+    for (const i of [0, 1]) net.members[i]!.driver!.receive(word, 3)
+    await net.run(10_000)
+    expect(live.map(m => m.chain.height)).toEqual([0, 0, 0])
+    net.fact(1, live)
+    await net.run(120_000, net.settledBy(1, live))
+    expect(live.map(m => m.settled[0])).toEqual([batch, batch, batch])
+    expect(net.members[2]!.equivocations).toHaveLength(1)
     net.close()
   })
 

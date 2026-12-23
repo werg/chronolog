@@ -977,11 +977,6 @@ export function withStops(segments: readonly SignerSegment[], stops: readonly { 
   })
 }
 
-/** The weight among `seg`'s signers that may lie: the segment's own, else what the policy tolerates (`equivocatorsOf`). */
-export function liarsOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
-  return seg.liars ?? equivocatorsOf(policy, segmentWeight(seg))
-}
-
 /** A segment of `signers` (sorted), weighed as `policy` says. */
 export function withWeights(from: number, signers: readonly string[], policy: Pick<ResolvedSettlement, 'weights' | 'roleWeight'>): SignerSegment {
   const w = signers.map(s => policy.weights.get(s) ?? policy.roleWeight)

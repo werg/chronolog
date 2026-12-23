@@ -19,9 +19,8 @@
  * Nothing here reads a clock (the caller gives the time) or checks a signature. Votes are those of one stretch of signers, and
  * none of a signer that showed two chains or was stopped; its weight still counts in what is needed.
  */
-import { liarsOf, segmentWeight, signerWeight, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
-
-type Quorums = Pick<ResolvedSettlement, 'quorum' | 'equivocators'>
+import { segmentWeight, voteWeight, type SignerSegment } from './log-anchors.js'
+import { mayLie, type VotePolicy } from './vote-decision.js'
 
 export interface TopicEntry {
   readonly id: string
@@ -43,8 +42,8 @@ export const comesBefore = (a: Pick<TopicEntry, 'atMs' | 'id'>, b: Pick<TopicEnt
   a.atMs < b.atMs || (a.atMs === b.atMs && a.id < b.id)
 
 /** The weight that makes an entry final in a place: more than `(n + 3 L) / 2`. Then whoever holds the votes of all but `L` sees more than `(n - L) / 2` for it, and for no other. */
-export function placeWeight(policy: Quorums, seg: SignerSegment): number {
-  return Math.floor((segmentWeight(seg) + 3 * liarsOf(policy, seg)) / 2) + 1
+export function placeWeight(policy: VotePolicy, seg: SignerSegment): number {
+  return Math.floor((segmentWeight(seg) + 3 * mayLie(policy, seg)) / 2) + 1
 }
 
 /** Whether `entry` can come next in a topic after `last`: it writes the topic and is dated later. So the dates rise in every history, one order fits them all, and what a history has passed never comes back. */
@@ -53,26 +52,68 @@ export const comesNext = (entry: TopicEntry, topic: string, last: TopicEntry | n
 
 const strength = (e: TopicEntry, topic: string): number => e.changes?.[topic] ?? 0
 
-/** Whether a signer may vote for `entry` already. Its date has come, or it is a change and not too far ahead, or it stands right after `last`: else whatever follows a change would wait for that one's date. */
-export const inTime = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock: PlaceClock): boolean =>
-  entry.atMs <= Math.max(clock.nowMs + strength(entry, topic) * clock.aheadMs, last === null ? -Infinity : last.atMs + 1)
+/** From when on a signer may vote for `entry`. Its date has come, or it is a change and not too far ahead, or it stands right after `last`: else whatever follows a change would wait for that one's date. */
+const dueMs = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock: PlaceClock): number =>
+  last !== null && entry.atMs <= last.atMs + 1 ? -Infinity : entry.atMs - strength(entry, topic) * clock.aheadMs
 
-/** What a signer votes for in a place: of the entries it holds that can come next and are in time, the strongest change, else the earliest. Null while there is none. */
-export function placeVote(topic: string, last: TopicEntry | null, held: Iterable<TopicEntry>, clock: PlaceClock): TopicEntry | null {
-  let first: TopicEntry | null = null
+export const inTime = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock: PlaceClock): boolean => dueMs(entry, topic, last, clock) <= clock.nowMs
+
+/** Of two entries that can both come next, the stronger change, else the earlier one. */
+const goesFirst = (a: TopicEntry, b: TopicEntry, topic: string): boolean => {
+  const more = strength(a, topic) - strength(b, topic)
+  return more > 0 || (more === 0 && comesBefore(a, b))
+}
+
+/**
+ * What the application says of an entry in the next place of `topic`, by the state there: above all,
+ * whether its author may write the topic. Otherwise a stranger who names somebody's account as written
+ * would hold it up. It comes out the same for all who can say.
+ * - `false`: it can't come there.
+ * - `null`: what tells is missing here. Then it gets no vote, and the application asks for that.
+ * - `waitMs`: it can. How long a voter holds it before naming it, so that an earlier one has time to
+ *   come. Voters who differ in that are only slower.
+ */
+export type MayComeNext = (entry: TopicEntry, topic: string) => { readonly waitMs: number } | false | null
+
+export interface PlaceNaming {
+  readonly topic: string
+  readonly last: TopicEntry | null
+  readonly held: Iterable<TopicEntry>
+  readonly mayComeNext: MayComeNext
+  readonly clock: PlaceClock
+  /** Since when this voter holds an entry. */
+  readonly sinceMs: (id: string) => number
+  /** How long an entry the application can't judge keeps this voter from naming a later one. Then it goes past it, or anybody could stop a topic with one that nobody can judge. */
+  readonly unknownMs: number
+}
+
+/**
+ * What a signer votes for in a place: of the entries it holds that can come next and are in time, the
+ * strongest change, else the earliest. Without a vote so far, `againMs` is when to look again, null if only something new can change it.
+ */
+export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unknownMs }: PlaceNaming): { readonly entry: TopicEntry | null; readonly againMs: number | null } {
+  const { nowMs } = clock
+  let first: TopicEntry | null = null, known = true, fromMs = 0, dueNext = Infinity
   for (const e of held) {
-    if (!comesNext(e, topic, last) || !inTime(e, topic, last, clock)) continue
-    const more = first === null ? 1 : strength(e, topic) - strength(first, topic)
-    if (more > 0 || (more === 0 && comesBefore(e, first!))) first = e
+    if (!comesNext(e, topic, last) || (first !== null && goesFirst(first, e, topic))) continue
+    const due = dueMs(e, topic, last, clock)
+    if (due > nowMs) { dueNext = Math.min(dueNext, due); continue }
+    const may = mayComeNext(e, topic)
+    if (may === false || (may === null && nowMs >= sinceMs(e.id) + unknownMs)) continue
+    first = e
+    known = may !== null
+    fromMs = sinceMs(e.id) + (may === null ? unknownMs : may.waitMs)
   }
-  return first
+  if (first !== null && known && nowMs >= fromMs) return { entry: first, againMs: null }
+  const againMs = first === null ? dueNext : Math.min(dueNext, fromMs)
+  return { entry: null, againMs: againMs === Infinity ? null : againMs }
 }
 
 function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, number> {
   const weights = new Map<string, number>()
   seg.signers.forEach((s, i) => {
     const vote = votes.get(s)
-    if (vote !== undefined && vote !== null) weights.set(vote, (weights.get(vote) ?? 0) + signerWeight(seg, i))
+    if (vote !== undefined && vote !== null) weights.set(vote, (weights.get(vote) ?? 0) + voteWeight(seg, i))
   })
   return weights
 }
@@ -84,7 +125,7 @@ function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, 
  * Whoever sees a place final hands on the votes that made it so. A liar may have shown its own to
  * some only, and where they were needed the others would wait for good.
  */
-export function finalByVotes(policy: Quorums, seg: SignerSegment, votes: PlaceVotes): string | null {
+export function finalByVotes(policy: VotePolicy, seg: SignerSegment, votes: PlaceVotes): string | null {
   const need = placeWeight(policy, seg)
   for (const [id, weight] of weightsFor(seg, votes)) if (weight >= need) return id
   return null
@@ -99,8 +140,9 @@ export function finalByVotes(policy: Quorums, seg: SignerSegment, votes: PlaceVo
  * - An entry with more than `(n - L) / 2` of these votes is the one. What is final by votes for
  *   anybody has more than that in every such set, so nothing else can be proposed, however late
  *   messages are. Both steps together are Bosco (Song and van Renesse, 2008).
- * - Otherwise it is the one that `placeVote` takes of those named. Were it the proposer's choice, one
- *   that lies could take a later entry and put the others out.
+ * - Otherwise it is the one that goes first of those named that can come next and are in time. Were
+ *   it the proposer's choice, one that lies could take a later entry and put the others out. Nobody
+ *   can say while the application can't judge one of them.
  *
  * Each signer asks this with its own clock before it accepts a proposal, and again in the next round.
  * So a liar who names a change dated a year ahead puts nothing out, and one at the edge is in time for
@@ -108,25 +150,28 @@ export function finalByVotes(policy: Quorums, seg: SignerSegment, votes: PlaceVo
  * more than half, and the entry may be final already.
  */
 export function placeProposal(input: {
-  readonly policy: Quorums
+  readonly policy: VotePolicy
   readonly segment: SignerSegment
   readonly topic: string
   readonly last: TopicEntry | null
   readonly votes: PlaceVotes
   readonly entryOf: (id: string) => TopicEntry | undefined
+  readonly mayComeNext: MayComeNext
   readonly clock: PlaceClock
 }): TopicEntry | null {
-  const { policy, segment: seg, votes, topic, last } = input, enough = segmentWeight(seg) - liarsOf(policy, seg)
-  const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [signerWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
+  const { policy, segment: seg, votes, topic, last } = input, enough = segmentWeight(seg) - mayLie(policy, seg)
+  const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [voteWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
   if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return null
-  const named: TopicEntry[] = []
+  let first: TopicEntry | null = null
   for (const [id, w] of weightsFor(seg, votes)) {
     const entry = input.entryOf(id)
     if (entry === undefined) return null
-    if (2 * w > enough) return comesNext(entry, topic, last) ? entry : null
-    named.push(entry)
+    const may = comesNext(entry, topic, last) && input.mayComeNext(entry, topic)
+    if (may === null) return null
+    if (2 * w > enough) return may === false ? null : entry
+    if (may !== false && inTime(entry, topic, last, input.clock) && (first === null || goesFirst(entry, first, topic))) first = entry
   }
-  return placeVote(topic, last, named, input.clock)
+  return first
 }
 
 /** The history of a topic as far as it is final, from the state at the last closing on. `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */

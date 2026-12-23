@@ -218,9 +218,9 @@ A consensus engine decides, and a closing is one question to it, however many fa
 Nobody ever decides differently.
 
 **Not wired yet:** votes as entries, what counts of them and what makes a closing are built
-(`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`). The engine isn't asked yet, and signers still
-sign statements. Those count by the policy's quorum alone (`acceptWeight`, `refuseWeight`), and what they
-leave open stays open.
+(`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`), and so is the driver that asks the engine
+([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)). No session uses them yet, and signers
+still sign statements. Those count by the policy's quorum alone, and what they leave open stays open.
 
 ### Members who validate while present
 
@@ -238,7 +238,9 @@ segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is 
 history of each topic an entry writes, each for the first entry it holds. A change of who may write comes
 first, a strong one (two keys) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
 `n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
-one there can come next. An entry counts when it is final in every topic it writes. It is out as soon as
+one there can come next, and only if the application lets it stand there (`MayComeNext`), above all because its
+author may write the topic. A voter who can't tell yet asks for what is missing. After a while it goes past that
+entry, or anybody could stop a topic with one that nobody can judge. An entry counts when it is final in every topic it writes. It is out as soon as
 one of them has gone past its date without it, and is then dated anew. An ordinary entry may be dated up to
 now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing is an ordinary entry
 that writes every topic: once it is final, everything dated before it is in or out.
@@ -251,8 +253,8 @@ together are Bosco (Song and van Renesse, 2008).
 
 One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
 results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
-when an entry may be voted for. **Not wired yet,** and the
-second step has no driver yet. A domain that takes entries written long ago keeps its windows, since a
+when an entry may be voted for. **Not wired yet:** the
+second step has its driver ([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)), and no session opens it. A domain that takes entries written long ago keeps its windows, since a
 history does not go back.
 
 ### The draw

@@ -54,6 +54,7 @@
     "bench": "tsx bench/sync.bench.ts",
     "bench:check": "tsx tools/check-bench-regression.ts && node tools/run-bench-checks.mjs",
     "bench:kernel": "tsx bench/kernel.bench.ts",
+    "bench:agreements": "node --expose-gc --import tsx bench/vote-agreements.bench.ts",
     "bench:kernel:check": "tsx bench/kernel.bench.ts --check",
     "test:mldsa65-differential": "vitest run packages/protocol/src/mldsa65-differential.test.ts",
     "test:pq-platforms": "node tools/test-post-quantum-platforms.mjs",

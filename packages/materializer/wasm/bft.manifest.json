@@ -4,6 +4,6 @@
   "core": "malachite-driver@0.5.0",
   "wire": "chronolog-consensus-step/v1",
   "artifacts": {
-    "wasm32-wasip1-step": "822d84a5a0169ac5e25f61f8e8c9d709f8c5aebe23567b1c16e788cfeff91c32"
+    "wasm32-wasip1-step": "f48095bbfe51735f0c3aa311ec114e64804442c5da4c49204f2c623d1a0b2277"
   }
 }

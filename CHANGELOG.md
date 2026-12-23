@@ -8,9 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- **The engine of `bft-qc` committees is stricter about proposals.** Every member of a committee should take this version. The wire format is the same.
-
 - **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
+
+- **A driver that settles one question with Malachite, by ordinary votes.** `VoteAgreements` in `packages/peer-session/src/vote-agreements.ts` takes a question, its voters with their weights and the first votes, and returns one answer with the votes that prove it. Many questions run side by side and share one vote. A voter on a slow line gets longer for its proposal, and the turn to propose moves on with every place. The part around the engine is now one class (`agreement.ts`), which `SequenceCommittee` uses too. No session opens it yet, so nothing changes for an application. A committee engine takes up to 1,024 members (256 before), and a round that waits for a proposal for long grows up to a day instead of a minute. If a member gives two answers in one step, each counts for the answer it names. See docs/CONSENSUS_ENGINES.md.
 
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 93 bytes that holds the ids by their hash, instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, and `headerNamesIds` checks the ids against it. The digest is new (`chronolog/sequence-header/v1`), and batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 

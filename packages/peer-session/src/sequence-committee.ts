@@ -28,25 +28,25 @@
  */
 import { assertKnownOptions, base64ToBytes, bytesToBase64, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import type { ProtocolEffectKind, ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import { ProtocolStepController } from '@chronolog/materializer/protocol-step-controller'
+import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { BytesStore } from '@chronolog/records'
+import { Agreement, AGREEMENT_KINDS, agreementPlace, ROUND_WINDOW, sameWord, systemClock, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict, type CommitteeClock } from './agreement.js'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import {
-  maxLeadOf, bftVoteMessage, certificateProblem, encodeQuorumProof, sequenceBatchDigest, sequenceCommitteeId, sequenceId, sequenceMembers, sequenceQuorum,
-  type MemberSignature, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequenceMember, type SequencePolicy,
+  maxLeadOf, bftVoteMessage, certificateProblem, encodeQuorumProof, sequenceBatchDigest, sequenceCommitteeId, sequenceId, sequenceMembers,
+  type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequenceMember, type SequencePolicy,
 } from './settled-sequence.js'
 
-/** What a member makes of a batch. `wait`: not decidable yet (a fact or an authority cut is missing); it is asked again on `poke`. */
-export type BatchVerdict = 'valid' | 'invalid' | 'wait'
+/** What a member makes of a batch. `wait`: a fact or an authority cut is missing; it is asked again on `poke`. */
+export type BatchVerdict = AnswerVerdict
 
 /** Two signed messages of one member for one place: proof that it broke the protocol. */
 export interface MemberEquivocation {
   readonly member: string
   readonly height: number
   readonly round: number
-  readonly step: MessageKind | 'commit'
+  readonly step: AgreementKind | 'commit'
   /** The two frames, as sent: each verifies on its own. */
   readonly frames: readonly [Uint8Array, Uint8Array]
 }
@@ -71,25 +71,16 @@ export interface SequenceCommitteeHost {
   equivocation?(proof: MemberEquivocation): void
 }
 
-export interface CommitteeClock {
-  now(): number
-  /** Call `run` once in `ms`; the answer cancels it. */
-  after(ms: number, run: () => void): () => void
-}
+export type { CommitteeClock }
+export { systemClock }
 
-export interface CommitteeTiming {
-  /** How long a round waits for its proposal, and for the rest of its votes once most are in. */
-  readonly proposeMs: number
-  readonly voteMs: number
-  /** What each further round of a height adds to both. */
-  readonly roundMs: number
+export interface CommitteeTiming extends AgreementTiming {
   /** How often a member still deciding asks for what it lacks. */
   readonly wantMs: number
   /** One tick of Raft (`CrashCommittee`): a leader is heard every 2, and missed after 10 to 19. */
   readonly tickMs: number
 }
 export const DEFAULT_COMMITTEE_TIMING: CommitteeTiming = Object.freeze({ proposeMs: 3_000, voteMs: 1_000, roundMs: 500, wantMs: 1_000, tickMs: 250 })
-const MAX_TIMEOUT_MS = 60_000
 
 export interface SequenceCommitteeOptions {
   readonly logId: string
@@ -135,17 +126,9 @@ export interface SequenceCommitteeStatus {
   readonly appState: { readonly known: boolean; readonly mismatch: AppStateMismatch | null } | null
 }
 
-type MessageKind = 'proposal' | 'prevote' | 'precommit'
-const KINDS: readonly MessageKind[] = ['proposal', 'prevote', 'precommit']
-
-/** A signed message of the protocol. `digest` is null for a nil vote; `pol` is -1 but for a proposal that names the round which backs it. */
-interface Signed {
-  readonly kind: MessageKind
+/** A signed message of the protocol; its answer is the batch's digest. */
+interface Signed extends AgreementMessage {
   readonly height: number
-  readonly round: number
-  readonly member: number
-  readonly digest: string | null
-  readonly pol: number
   readonly batch: SequenceBatch | null
   readonly signature: Uint8Array
 }
@@ -153,21 +136,10 @@ interface Signed {
 const FRAME = { proposal: 1, prevote: 2, precommit: 3, want: 4 } as const
 const SIGNATURE_BYTES = 3309
 const MAX_ROUND = 1_000_000
-/** Rounds ahead of its own the engine takes messages for (`FUTURE_ROUND_WINDOW`). */
-const ROUND_WINDOW = 16
 /** Frames waiting to be read; more are dropped, and asked for again. */
 const MAX_QUEUED_FRAMES = 4_096
 /** Messages one answer to a `want` carries. */
 const MAX_ANSWER = 1_024
-
-export const systemClock: CommitteeClock = {
-  now: () => Date.now(),
-  after: (ms, run) => {
-    const timer = setTimeout(run, ms)
-    ;(timer as { unref?: () => void }).unref?.()
-    return () => clearTimeout(timer)
-  },
-}
 
 /** What a proposer signs. Its votes sign `bftVoteMessage`. */
 export function bftProposalMessage(committee: string, p: { readonly height: number; readonly round: number; readonly pol: number; readonly digest: string }): Uint8Array {
@@ -176,23 +148,21 @@ export function bftProposalMessage(committee: string, p: { readonly height: numb
 
 function signedBytes(committee: string, m: Omit<Signed, 'signature'>): Uint8Array {
   return m.kind === 'proposal'
-    ? bftProposalMessage(committee, { height: m.height, round: m.round, pol: m.pol, digest: m.digest! })
-    : bftVoteMessage(committee, { type: m.kind, height: m.height, round: m.round, digest: m.digest })
+    ? bftProposalMessage(committee, { height: m.height, round: m.round, pol: m.backed ?? -1, digest: m.answer! })
+    : bftVoteMessage(committee, { type: m.kind, height: m.height, round: m.round, digest: m.answer })
 }
-
-const placeOf = (m: Pick<Signed, 'kind' | 'round' | 'member'>): string => `${m.round}/${m.kind}/${m.member}`
 
 function encodeMessage(committee: string, m: Signed): Uint8Array {
   const w = new ByteWriter().u8(FRAME[m.kind]).id(committee).u64(m.height).u32(m.round).u32(m.member).raw(m.signature)
-  if (m.kind !== 'proposal') return (m.digest === null ? w.u8(0) : w.u8(1).id(m.digest)).done()
-  return writeBatch(w.u32(m.pol + 1), m.batch!).done()
+  if (m.kind !== 'proposal') return (m.answer === null ? w.u8(0) : w.u8(1).id(m.answer)).done()
+  return writeBatch(w.u32((m.backed ?? -1) + 1), m.batch!).done()
 }
 
 interface Want { readonly height: number; readonly round: number; readonly held: ReadonlySet<string> }
 
 function encodeWant(committee: string, height: number, round: number, held: readonly Signed[]): Uint8Array {
   const w = new ByteWriter().u8(FRAME.want).id(committee).u64(height).u32(round).u32(held.length)
-  for (const m of held) w.u32(m.round).u8(KINDS.indexOf(m.kind)).u32(m.member)
+  for (const m of held) w.u32(m.round).u8(AGREEMENT_KINDS.indexOf(m.kind)).u32(m.member)
   return w.done()
 }
 
@@ -231,14 +201,14 @@ function decodeFrame(bytes: Uint8Array, committee: string, members: number, logI
   if (type === FRAME.want) {
     const held = new Set<string>()
     for (let n = r.count(9); n > 0; n--) {
-      const at = readRound(r), kind = KINDS[r.u8()], member = r.u32()
+      const at = readRound(r), kind = AGREEMENT_KINDS[r.u8()], member = r.u32()
       if (kind === undefined) throw new Error('COMMITTEE_FRAME_INVALID: kind')
-      held.add(placeOf({ round: at, kind, member }))
+      held.add(agreementPlace({ round: at, kind, member }))
     }
     r.done()
     return { height, round, held }
   }
-  const kind = KINDS.find(k => FRAME[k] === type)
+  const kind = AGREEMENT_KINDS.find(k => FRAME[k] === type)
   const member = r.u32()
   if (kind === undefined || member >= members) throw new Error('COMMITTEE_FRAME_INVALID: sender')
   const signature = new Uint8Array(SIGNATURE_BYTES)
@@ -248,60 +218,23 @@ function decodeFrame(bytes: Uint8Array, committee: string, members: number, logI
     if (some > 1) throw new Error('COMMITTEE_FRAME_INVALID: vote')
     const digest = some === 1 ? r.id() : null
     r.done()
-    return { kind, height, round, member, digest, pol: -1, batch: null, signature }
+    return { kind, height, round, member, answer: digest, backed: null, batch: null, signature }
   }
   const pol = readRound(r) - 1, batch = readBatch(r, height)
   r.done()
   if (pol >= round || certificateProblem({ v: 1, logId, domain, batch, proof: new Uint8Array() }) !== null) throw new Error('COMMITTEE_FRAME_INVALID: batch')
-  return { kind, height, round, member, digest: sequenceBatchDigest(logId, domain, batch), pol, batch, signature }
+  return { kind, height, round, member, answer: sequenceBatchDigest(logId, domain, batch), backed: pol < 0 ? null : pol, batch, signature }
 }
-
-// --- The engine's records (protocols/src/bft_wire.rs) ---
-
-interface EngineBody {
-  readonly kind: 'proposal' | 'vote'
-  readonly height: number
-  readonly round: number
-  readonly sender: number
-  readonly polRound?: number | null
-  readonly value?: { readonly id: string }
-  readonly voteType?: 'prevote' | 'precommit'
-  readonly id?: string | null
-}
-interface EngineTimeout { readonly round: number; readonly kind: string }
-interface EngineEffect { readonly sequence: number; readonly kind: string; readonly round?: number; readonly body?: EngineBody; readonly timeout?: EngineTimeout }
-interface EngineEvent { readonly kind: string; readonly round?: number; readonly body?: EngineBody; readonly authentication?: { readonly signature: string } }
-interface EngineState {
-  readonly round: number | null
-  readonly decision: { readonly round: number; readonly value: { readonly id: string } } | null
-  readonly timers: readonly (EngineTimeout & { readonly height: number })[]
-}
-interface EngineResult { readonly kind: string; readonly state?: EngineState; readonly effects?: readonly EngineEffect[]; readonly reason?: string }
-interface EngineCore extends Record<string, unknown> { readonly events: readonly EngineEvent[]; readonly effects: readonly EngineEffect[] }
-
-/** Every engine decides one height, its own first. */
-const ENGINE_HEIGHT = 1
-const EMPTY_CORE = { revision: 0, baseRevision: 0, effectOffset: 0, anchor: null, events: [], effects: [] }
 
 /** One height being decided. */
 interface Deciding {
   readonly chain: SequenceChain
   readonly height: number
   readonly journalKey: string
-  core: EngineCore
-  controller: ProtocolStepController
-  state: EngineState
-  readonly timers: Map<string, () => void>
+  agreement: Agreement<Signed> | null
   /** Batches of proposals taken, by digest: the engine sees only the digest. */
   readonly batches: Map<string, SequenceBatch>
-  /** The first verified message of every place. */
-  readonly messages: Map<string, Signed>
-  /** Verified messages the engine cannot take yet: a batch that waits, a round too far ahead. */
-  readonly later: Map<string, Signed>
-  /** Engine inputs to give it, in order. */
-  readonly inputs: { readonly method: string; readonly params: unknown; readonly message?: Signed }[]
   certificate: SequenceCertificate | null
-  exhausted: boolean
 }
 
 // --- What both drivers do alike (`CrashCommittee` runs Raft) ---
@@ -404,7 +337,6 @@ export class SequenceCommittee {
   readonly #committee: string
   readonly #members: readonly SequenceMember[]
   readonly #keys: readonly Uint8Array[]
-  readonly #quorum: number
   readonly #self: number
   /** The least height this member may still vote at. */
   #floor: number
@@ -435,7 +367,6 @@ export class SequenceCommittee {
     this.#committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.epoch)
     this.#members = members
     this.#keys = members.map(m => hexToBytes(m.key))
-    this.#quorum = sequenceQuorum(options.policy)
     this.#self = members.findIndex(m => m.key === options.signer.key)
     this.#floor = floor
   }
@@ -453,8 +384,8 @@ export class SequenceCommittee {
     const d = this.#deciding
     const phase = this.#closed ? (this.#error === null ? 'closed' : 'failed')
       : this.#behind ? 'behind'
-      : d === null ? 'idle' : d.certificate !== null ? 'decided' : d.exhausted ? 'exhausted' : 'deciding'
-    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.state.round ?? null, error: this.#error, appState: appStateStatus(this.#options, this.#mismatch) }
+      : d === null ? 'idle' : d.certificate !== null ? 'decided' : d.agreement?.full != null ? 'exhausted' : 'deciding'
+    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.agreement?.round ?? null, error: this.#error ?? d?.agreement?.full ?? null, appState: appStateStatus(this.#options, this.#mismatch) }
   }
 
   /** Look again: the chain moved, facts or authority cuts arrived, or there is something to settle. */
@@ -509,9 +440,7 @@ export class SequenceCommittee {
     this.#wantTimer = null
     this.#earlyTimer?.()
     this.#earlyTimer = null
-    if (d === null) return
-    for (const cancel of d.timers.values()) cancel()
-    d.controller.close()
+    d?.agreement?.close()
   }
 
   // --- Joining a height ---
@@ -537,72 +466,43 @@ export class SequenceCommittee {
     const d = this.#deciding
     if (d === null) return
     if (d.certificate !== null) { await this.#host.decided(d.certificate); return }
-    this.#retry(d)
-    await this.#run(d)
+    d.agreement!.retry()
+    await d.agreement!.run()
   }
 
   async #join(chain: SequenceChain): Promise<void> {
     const height = chain.height + 1
     this.#floor = await enterHeight(this.#journal, this.#committee, height, this.#floor)
     const journalKey = `${this.#committee}/${height}`
-    const core = await this.#journal.initializeCore(journalKey, EMPTY_CORE) as EngineCore
     const batches = new Map((await this.#journal.entries<SequenceBatch>(`${journalKey}/batch/`)).map(e => [e.key.slice(`${journalKey}/batch/`.length), e.value]))
-    const d: Deciding = {
-      chain, height, journalKey, core, batches,
-      controller: new ProtocolStepController(await this.#options.engine.open(), (kind, value) => this.#effect(d, kind, value)),
-      state: { round: null, decision: null, timers: [] },
-      timers: new Map(), messages: new Map(), later: new Map(), inputs: [], certificate: null, exhausted: false,
-    }
+    const d: Deciding = { chain, height, journalKey, batches, agreement: null, certificate: null }
     this.#deciding = d
-    const weights = this.#members.map((_, i) => this.#members[this.#memberOf(i + 1, height)]!.weight)
-    const ready = await d.controller.command<EngineResult>('recover', {
-      node: this.#senderOf(this.#self, height), members: this.#members.map((_, i) => i + 1), durable: core,
-      ...(weights.every(w => w === 1) ? {} : { weights }),
+    const agreement = d.agreement = await Agreement.open<Signed>({
+      engine: this.#options.engine, journal: this.#journal, key: journalKey, weights: this.#members.map(m => m.weight), self: this.#self,
+      // Proposers take turns from height to height too
+      first: (height - 1) % this.#members.length, clock: this.#clock, timing: this.#timing,
+      enter: step => { this.#enqueue(async () => { if (this.#deciding === d) await step() }) },
+      hooks: {
+        propose: () => this.#propose(d),
+        judge: async digest => { const batch = d.batches.get(digest); return batch === undefined ? 'invalid' : await this.#verdict(d, batch) },
+        keep: async m => { if (m.batch !== null) await this.#saveBatch(d, m.answer!, m.batch) },
+        proof: m => ({ signature: bytesToBase64(m.signature) }),
+        read: (m, proof) => this.#signed(d, m, base64ToBytes(proof['signature'] as string)),
+        holds: m => this.#verify(m),
+        say: m => this.#say(d, m),
+        decided: (round, digest, precommits) => this.#decide(d, round, digest, precommits),
+      },
     })
-    if (ready.kind !== 'ready') throw new Error(`COMMITTEE_RECOVERY_FAILED: ${ready.reason ?? ready.kind}`)
-    d.state = ready.state!
-    for (const e of core.events) if (e.kind === 'receive') this.#keep(d, this.#messageOf(d, e.body!, base64ToBytes(e.authentication!.signature)))
-    if (d.state.round === null) d.inputs.push({ method: 'start', params: {} })
-    else await this.#resume(d)
-    for (const m of this.#early.values()) this.#offer(d, m)
+    await agreement.begin()
+    for (const m of this.#early.values()) agreement.offer(m)
     this.#early.clear()
     this.#error = null
     this.#armWant(d)
-    await this.#run(d)
+    await agreement.run()
   }
 
-  /** What a restart interrupted: this member's own messages not yet heard back, its proposal, its timers and the decision. */
-  async #resume(d: Deciding): Promise<void> {
-    for (const e of d.core.effects) if (e.kind === 'proposal' || e.kind === 'vote') this.#say(d, e.body!)
-    const round = d.state.round!
-    const asked = d.core.effects.some(e => e.kind === 'getValue' && e.round === round)
-    if (asked && !d.core.events.some(e => e.kind === 'propose' && e.round === round)) await this.#propose(d, round)
-    for (const t of d.state.timers) this.#schedule(d, t)
-    if (d.state.decision !== null) await this.#decide(d, d.state.decision.round, d.state.decision.value.id)
-  }
-
-  // --- Members and the engine's numbering ---
-
-  /** The engine numbers members from 1 and lets number `1 + round` propose: the numbers turn with the height, so proposers do too. */
-  #memberOf(sender: number, height: number): number { return (sender - 1 + (height - 1) % this.#members.length) % this.#members.length }
-  #senderOf(member: number, height: number): number {
-    const n = this.#members.length
-    return (member - (height - 1) % n + n) % n + 1
-  }
-
-  #messageOf(d: Deciding, body: EngineBody, signature: Uint8Array): Signed {
-    const proposal = body.kind === 'proposal', digest = proposal ? body.value!.id : body.id ?? null
-    return {
-      kind: proposal ? 'proposal' : body.voteType!, height: d.height, round: body.round, member: this.#memberOf(body.sender, d.height),
-      digest, pol: body.polRound ?? -1, batch: proposal ? d.batches.get(digest!) ?? null : null, signature,
-    }
-  }
-
-  #bodyOf(m: Signed): EngineBody {
-    const common = { height: ENGINE_HEIGHT, round: m.round, sender: this.#senderOf(m.member, m.height) }
-    return m.kind === 'proposal'
-      ? { kind: 'proposal', ...common, polRound: m.pol < 0 ? null : m.pol, value: { id: m.digest! } }
-      : { kind: 'vote', ...common, voteType: m.kind, id: m.digest }
+  #signed(d: Deciding, m: AgreementMessage, signature: Uint8Array): Signed {
+    return { ...m, height: d.height, batch: m.kind === 'proposal' ? d.batches.get(m.answer!) ?? null : null, signature }
   }
 
   #verify(m: Signed): boolean {
@@ -618,46 +518,31 @@ export class SequenceCommittee {
     const d = this.#deciding, height = this.#host.chain().height + 1
     if ('held' in message) { this.#answer(message, from); return }
     if (message.height !== height || this.#behind) return
-    const place = placeOf(message)
-    const known = d !== null ? d.messages.get(place) ?? d.later.get(place) : this.#early.get(place)
-    if (known !== undefined && known.digest === message.digest && known.pol === message.pol) return
+    const place = agreementPlace(message)
+    const known = d !== null ? d.agreement!.at(place) : this.#early.get(place)
+    if (known !== undefined && sameWord(known, message)) return
     // Only a member's own words take up space, and only for rounds this one could still reach
-    if (known === undefined && message.round > (d?.state.round ?? 0) + 4 * ROUND_WINDOW) return
-    if (known !== undefined && this.#accused.has(`${message.height}/${place}`)) return
+    if (known === undefined && message.round > (d?.agreement!.round ?? 0) + 4 * ROUND_WINDOW) return
+    const accused = known !== undefined && this.#accused.has(`${message.height}/${place}`), needed = known !== undefined && d?.agreement!.restsOn(message) === true
+    if (accused && !needed) return
     if (!this.#verify(message)) return
-    if (known !== undefined) {
+    if (known !== undefined && !accused) {
       this.#accused.add(`${message.height}/${place}`)
       if (this.#accused.size > 1_024) this.#accused.delete(this.#accused.values().next().value!)
       this.#host.equivocation?.({
         member: this.#members[message.member]!.key, height: message.height, round: message.round, step: message.kind,
         frames: [encodeMessage(this.#committee, known), frame.slice()],
       })
-      return
     }
+    // Another word counts for its own answer, where a proposal rests on it
+    if (known !== undefined && !needed) return
     if (d === null) {
       this.#early.set(place, message)
       await this.#look()
       return
     }
-    this.#offer(d, message)
-    await this.#run(d)
-  }
-
-  #keep(d: Deciding, m: Signed): void {
-    d.messages.set(placeOf(m), m)
-    d.later.delete(placeOf(m))
-  }
-
-  /** Give the engine a verified message. */
-  #offer(d: Deciding, m: Signed): void {
-    if (d.messages.has(placeOf(m))) return
-    d.inputs.push({ method: 'receive', message: m, params: { authenticatedSender: this.#senderOf(m.member, d.height), body: this.#bodyOf(m), authentication: { signature: bytesToBase64(m.signature) } } })
-  }
-
-  #retry(d: Deciding): void {
-    const waiting = [...d.later.values()]
-    d.later.clear()
-    for (const m of waiting) this.#offer(d, m)
+    d.agreement!.offer(message)
+    await d.agreement!.run()
   }
 
   /** A peer names what it holds: send it the rest. A member that has not begun asks back instead. */
@@ -671,7 +556,7 @@ export class SequenceCommittee {
       return
     }
     // The newest rounds it can use first: they are what may still decide
-    const lacking = [...d.messages.values()].filter(m => m.round <= want.round + ROUND_WINDOW && !want.held.has(placeOf(m))).sort((a, b) => b.round - a.round)
+    const lacking = d.agreement!.messages().filter(m => m.round <= want.round + ROUND_WINDOW && !want.held.has(agreementPlace(m))).sort((a, b) => b.round - a.round)
     for (const m of lacking.slice(0, MAX_ANSWER)) this.#host.send(encodeMessage(this.#committee, m), from)
   }
 
@@ -682,65 +567,31 @@ export class SequenceCommittee {
       this.#enqueue(async () => {
         if (this.#deciding !== d || d.certificate !== null) return
         this.#armWant(d)
-        this.#host.send(encodeWant(this.#committee, d.height, d.state.round ?? 0, [...d.messages.values(), ...d.later.values()]))
+        this.#host.send(encodeWant(this.#committee, d.height, d.agreement!.round ?? 0, d.agreement!.held()))
         // A held batch may have become decidable without a poke: its time came
-        this.#retry(d)
-        await this.#run(d)
+        d.agreement!.retry()
+        await d.agreement!.run()
       })
     })
   }
 
-  // --- The engine ---
-
-  async #run(d: Deciding): Promise<void> {
-    while (d.inputs.length > 0 && this.#deciding === d && !d.exhausted) {
-      const input = d.inputs.shift()!, before = d.state.round
-      if (input.message !== undefined) {
-        const m = input.message
-        if (d.messages.has(placeOf(m))) continue
-        if (m.batch !== null) await this.#saveBatch(d, m.digest!, m.batch)
-      }
-      const result = await d.controller.command<EngineResult>(input.method, input.params)
-      if (this.#deciding !== d) return
-      if (result.kind === 'unsupported') {
-        // This height's journal is full: only a certificate from the others gets this member past it
-        d.exhausted = true
-        this.#error = result.reason ?? 'unsupported'
-        return
-      }
-      if (result.kind === 'missing' || result.kind === 'deferred') {
-        if (input.message !== undefined) d.later.set(placeOf(input.message), input.message)
-        continue
-      }
-      if (result.kind !== 'applied') continue
-      if (input.message !== undefined) this.#keep(d, input.message)
-      d.state = result.state!
-      for (const e of result.effects ?? []) {
-        if (e.kind === 'proposal' || e.kind === 'vote') this.#say(d, e.body!)
-        else if (e.kind === 'scheduleTimeout') this.#schedule(d, e.timeout!)
-        else if (e.kind === 'getValue') await this.#propose(d, e.round!)
-        else if (e.kind === 'decide') await this.#decide(d, e.round!, e.body!.value!.id)
-      }
-      if (d.state.round !== before) this.#retry(d)
-    }
-  }
+  // --- What the engine asks for ---
 
   /** Sign what the engine committed to, tell the others and hear it too. */
-  #say(d: Deciding, body: EngineBody): void {
-    const unsigned = this.#messageOf(d, body, new Uint8Array())
-    if (d.messages.has(placeOf(unsigned))) return
+  #say(d: Deciding, m: AgreementMessage): Signed {
+    const unsigned = this.#signed(d, m, new Uint8Array())
     const message: Signed = { ...unsigned, signature: signMLDSA65Sync(this.#options.signer.signingSeed, signedBytes(this.#committee, unsigned)) }
-    this.#offer(d, message)
     this.#host.send(encodeMessage(this.#committee, message))
+    return message
   }
 
-  async #propose(d: Deciding, round: number): Promise<void> {
+  async #propose(d: Deciding): Promise<string | null> {
     const batch = await ownBatch(this.#options, d.chain)
     // Nothing to propose, or not yet: the round times out
-    if (batch === null || batch === 'app-state' || this.#deciding !== d || await this.#verdict(d, batch) !== 'valid') return
+    if (batch === null || batch === 'app-state' || this.#deciding !== d) return null
     const digest = sequenceBatchDigest(this.#options.logId, this.#options.domain, batch)
     await this.#saveBatch(d, digest, batch)
-    d.inputs.push({ method: 'propose', params: { round, value: { id: digest } } })
+    return digest
   }
 
   async #saveBatch(d: Deciding, digest: string, batch: SequenceBatch): Promise<void> {
@@ -749,35 +600,10 @@ export class SequenceCommittee {
     d.batches.set(digest, batch)
   }
 
-  #schedule(d: Deciding, t: EngineTimeout): void {
-    const key = `${t.round}/${t.kind}`
-    if (d.timers.has(key)) return
-    const base = t.kind === 'propose' ? this.#timing.proposeMs : this.#timing.voteMs
-    d.timers.set(key, this.#clock.after(Math.min(MAX_TIMEOUT_MS, base + t.round * this.#timing.roundMs), () => {
-      d.timers.delete(key)
-      this.#enqueue(async () => {
-        if (this.#deciding !== d || d.certificate !== null) return
-        d.inputs.push({ method: 'timeout', params: { height: ENGINE_HEIGHT, round: t.round, kind: t.kind } })
-        await this.#run(d)
-      })
-    }))
-  }
-
-  async #decide(d: Deciding, round: number, digest: string): Promise<void> {
-    const signatures: MemberSignature[] = []
-    let weight = 0
-    for (let member = 0; member < this.#members.length && weight < this.#quorum; member++) {
-      const m = d.messages.get(placeOf({ kind: 'precommit', round, member }))
-      if (m === undefined || m.digest !== digest) continue
-      signatures.push({ member, signature: m.signature })
-      weight += this.#members[member]!.weight
-    }
+  async #decide(d: Deciding, round: number, digest: string, precommits: readonly Signed[]): Promise<void> {
     const batch = d.batches.get(digest)
-    if (weight < this.#quorum || batch === undefined) throw new Error('COMMITTEE_DECISION_UNPROVEN')
-    d.certificate = { v: 1, logId: this.#options.logId, domain: this.#options.domain, batch, proof: encodeQuorumProof('bft-qc', signatures, round) }
-    for (const cancel of d.timers.values()) cancel()
-    d.timers.clear()
-    d.inputs.length = 0
+    if (batch === undefined) throw new Error('COMMITTEE_DECISION_UNPROVEN')
+    d.certificate = { v: 1, logId: this.#options.logId, domain: this.#options.domain, batch, proof: encodeQuorumProof('bft-qc', precommits, round) }
     this.#wantTimer?.()
     this.#wantTimer = null
     await this.#host.decided(d.certificate)
@@ -794,29 +620,9 @@ export class SequenceCommittee {
       this.#earlyTimer = null
       this.#enqueue(async () => {
         if (this.#deciding !== d || d.certificate !== null) return
-        this.#retry(d)
-        await this.#run(d)
+        d.agreement!.retry()
+        await d.agreement!.run()
       })
     })
-  }
-
-  /** What the engine needs done before it goes on. */
-  async #effect(d: Deciding, kind: ProtocolEffectKind, input: unknown): Promise<unknown> {
-    if (kind === 'persist') {
-      d.core = await this.#journal.persistCore(d.journalKey, d.core, input) as EngineCore
-      return { revision: d.core['revision'], ok: true }
-    }
-    if (kind === 'authenticate') {
-      const { body, authentication } = input as { readonly body: EngineBody; readonly authentication: { readonly signature: string } }
-      const message = this.#messageOf(d, body, base64ToBytes(authentication.signature))
-      return this.#verify(message) ? { sender: body.sender } : { kind: 'invalid', reason: 'signature' }
-    }
-    if (kind === 'validate') {
-      const batch = d.batches.get((input as { readonly value: { readonly id: string } }).value.id)
-      const verdict = batch === undefined ? 'invalid' : await this.#verdict(d, batch)
-      return verdict === 'wait' ? { kind: 'missing', requirements: ['batch'] } : { kind: verdict }
-    }
-    // Heights never carry over from one engine to the next, so none hands over a checkpoint
-    return { kind: 'unsupported', reason: 'checkpoint' }
   }
 }

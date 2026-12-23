@@ -19,7 +19,7 @@ pub const MAX_AUTHENTICATION_BYTES: usize = 64 * 1024;
 /// Floor of the per-height transcript event budget; see [`max_events`].
 pub const MAX_EVENTS: usize = 4096;
 pub const MAX_EFFECTS: usize = 65_536;
-pub const MAX_MEMBERS: usize = 256;
+pub const MAX_MEMBERS: usize = 1024;
 /// The most a committee may weigh together, as a policy may state it (`MAX_SETTLEMENT_WEIGHT` in
 /// `log-anchors.ts`). Thresholds are taken in `u64`, where three times it fits.
 pub const MAX_TOTAL_WEIGHT: u64 = 1 << 52;

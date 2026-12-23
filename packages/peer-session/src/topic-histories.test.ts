@@ -86,7 +86,7 @@ function run(seed: number, o: Setting) {
     // A liar shows whichever votes suit it, its own for anything
     for (let tries = 0; tries < 200; tries++) {
       const all = [...[...votes].map(v => ({ v, by: rnd() })), ...liars.map(x => ({ v: [x, lie(topic, after)] as const, by: rnd() }))].sort((a, b) => a.by - b.by)
-      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), clock: clock(pick(honest)), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
+      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), mayComeNext: () => ({ waitMs: 0 }), clock: clock(pick(honest)), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
       if (entry === null) continue
       settled.add(place)
       for (const to of seers) post.push({ to, settled: { place, entry: entry.id } })
@@ -98,7 +98,7 @@ function run(seed: number, o: Setting) {
     let any = false
     for (const topic of topics) {
       const { entries: past, after } = history(me, topic), place = `${topic}|${after}`, votes = cast.get(place) ?? new Map<string, string | null>()
-      const mine = placeVote(topic, lastOf(after), [...held.get(me)!].filter(id => !past.includes(id)).map(id => byId.get(id)!), clock(me))
+      const mine = placeVote({ topic, last: lastOf(after), held: [...held.get(me)!].filter(id => !past.includes(id)).map(id => byId.get(id)!), mayComeNext: () => ({ waitMs: 0 }), clock: clock(me), sinceMs: () => 0, unknownMs: 0 }).entry
       if (votes.has(me) || mine === null) continue
       any = true
       cast.set(place, votes.set(me, mine.id))
@@ -182,8 +182,10 @@ describe('the histories of topics', () => {
   it('leave a proposer no choice: what may be final, else the earliest named', () => {
     const at = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
     const all = new Map([at('q', 1, 'A'), at('p', 2, 'A'), at('b', 0, 'B')].map(e => [e.id, e]))
+    let may: Record<string, false | null> = {}
+    const mayComeNext = (e: TopicEntry) => e.id in may ? may[e.id]! : { waitMs: 0 }
     const of = (votes: readonly (string | null)[], last: TopicEntry | null = null, weights?: readonly number[]) =>
-      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), clock: { nowMs: 9, aheadMs: 0 }, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), mayComeNext, clock: { nowMs: 9, aheadMs: 0 }, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
     expect([of(['p', 'p', 'p', 'q', 'q']), of(['p', 'p', 'q', 'q', null]), of(['p', 'p', 'b', 'b', 'q'])]).toEqual(['p', 'q', 'q'])
     // Four of six leave out more than may lie, and with all six two could have more than half
     expect([of(['p', 'p', 'p', 'p']), of(['p', 'p', 'p', 'p', 'p', 'q'])]).toEqual([null, null])
@@ -191,19 +193,43 @@ describe('the histories of topics', () => {
     expect([of(['q', 'q', 'p', 'b', null], at('z', 1, 'A')), of(['b', 'b', null, null, null]), of(['p', 'p', 'q', 'q', 'unknown'])]).toEqual(['p', null, null])
     // With weights: s0 has three of eight, and one may lie
     expect([of(['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1]), of(['p', 'q', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1])]).toEqual(['p', 'q'])
+    // One whose author may not write there counts as none named, and nobody can say while that is unknown for one named
+    may = { q: false }
+    expect([of(['p', 'p', 'q', 'q', null]), of(['q', 'q', 'q', 'p', 'p'])]).toEqual(['p', null])
+    may = { q: null }
+    expect([of(['p', 'p', 'q', 'q', null]), of(['p', 'p', null, null, null])]).toEqual([null, 'p'])
+  })
+  it('are cast for the earliest entry, once the wait for it is over, and past one that nobody can judge', () => {
+    const at = (id: string, atMs: number): TopicEntry => ({ id, atMs, writes: ['A'] }), held = [at('later', 9), at('own', 5), at('strange', 1)]
+    const vote = (nowMs: number, may: Record<string, { waitMs: number } | false | null>) => {
+      const { entry, againMs } = placeVote({ topic: 'A', last: null, held, mayComeNext: e => may[e.id]!, clock: { nowMs, aheadMs: 0 }, sinceMs: () => 100, unknownMs: 50 })
+      return [entry?.id ?? null, againMs]
+    }
+    const none = { waitMs: 0 }
+    expect(vote(100, { later: none, own: none, strange: none })).toEqual(['strange', null])
+    expect(vote(100, { later: none, own: none, strange: false })).toEqual(['own', null])
+    // It names no later one while it waits, though nothing keeps it from that one
+    expect(vote(100, { later: none, own: { waitMs: 30 }, strange: false })).toEqual([null, 130])
+    expect(vote(130, { later: none, own: { waitMs: 30 }, strange: false })).toEqual(['own', null])
+    expect(vote(149, { later: none, own: none, strange: null })).toEqual([null, 150])
+    expect(vote(150, { later: none, own: none, strange: null })).toEqual(['own', null])
+    expect(vote(100, { later: false, own: false, strange: false })).toEqual([null, null])
   })
   it('take a change of who may write first, but none that is dated too far ahead', () => {
     const at = (id: string, atMs: number, keys?: 1 | 2): TopicEntry => ({ id, atMs, writes: ['A', 'B'], ...keys === undefined ? {} : { changes: { A: keys } } })
     const clock = { nowMs: 100, aheadMs: 5 }, pay = at('pay', 90), one = at('one', 105, 1), two = at('two', 110, 2), far = [at('far1', 106, 1), at('far2', 111, 2), at('soon', 101)]
-    const vote = (topic: string, last: TopicEntry | null, ...held: TopicEntry[]) => placeVote(topic, last, held, clock)?.id ?? null
+    const mayComeNext = () => ({ waitMs: 0 })
+    const vote = (topic: string, last: TopicEntry | null, ...held: TopicEntry[]) => placeVote({ topic, last, held, mayComeNext, clock, sinceMs: () => 0, unknownMs: 0 }).entry?.id ?? null
     expect([vote('A', null, pay, one, two), vote('A', null, pay, one), vote('A', null, pay, ...far), vote('A', null, ...far)]).toEqual(['two', 'one', 'pay', null])
     // In the other topic it changes nobody, so it has to wait for its date there
     expect(vote('B', null, pay, one, two)).toBe('pay')
     // Right after a change that was dated ahead, and no later
     expect([vote('A', two, at('next', 111)), vote('A', two, at('later', 112))]).toEqual(['next', null])
+    // Without a vote so far it looks again as soon as the first of them is in time
+    expect(placeVote({ topic: 'A', last: null, held: far, mayComeNext, clock, sinceMs: () => 0, unknownMs: 0 })).toEqual({ entry: null, againMs: 101 })
     // One liar names a change in a year. It counts for nothing, unless enough named it
     const all = new Map([pay, one, ...far].map(e => [e.id, e]))
-    const proposal = (...votes: string[]) => placeProposal({ policy: POLICY, segment: segment(6, 1), topic: 'A', last: null, entryOf: id => all.get(id), clock, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+    const proposal = (...votes: string[]) => placeProposal({ policy: POLICY, segment: segment(6, 1), topic: 'A', last: null, entryOf: id => all.get(id), mayComeNext, clock, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
     expect([proposal('pay', 'pay', 'soon', 'soon', 'far2'), proposal('pay', 'pay', 'one', 'soon', 'far2'), proposal('far2', 'far2', 'far2', 'pay', 'pay')]).toEqual(['pay', 'one', 'far2'])
   })
   it('leave an entry without effect that is in one topic and out in another, and hold up nobody', () => {
