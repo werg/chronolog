@@ -238,7 +238,7 @@ Checkpoints v3 and v4 go in the same commit that brings this form, with their re
 | Values over 4 KB are cut up | Nothing | |
 | A state is at most 256 steps deep, as in the kernel's encoder | An error where such a state is made | |
 | The count is visible | Whoever gets a path learns how many entries that map or list has | Do not show a path into a map whose size is a secret; publish an export |
-| The tree is a WebAssembly module | 138 KB (46 KB compressed) where trees are made, 63 KB (21 KB) for a page that only checks paths | Such a page imports `@chronolog/state-tree/check` |
+| The tree is a WebAssembly module | 202 KB (66 KB compressed) where trees are made, 68 KB (23 KB) for a page that only checks paths | Such a page imports `@chronolog/state-tree/check` |
 
 **Exports give order back.** An author names them next to the program. The kernel fills them whenever it makes a
 root, from the topic's state or from one of the program's own queries, so no reducer code is needed:
@@ -279,7 +279,7 @@ Tables in a Space, SQLite in a page and the authority's own queries are not affe
 | Guessing neighbours | Blinds, except by former readers. A neighbour's *key* can be guessed from a proof that something is missing (§1) |
 | A witness that hands over the bare digest under a blind, so that short values can be tried out | It cannot be written: a place is open with all that stands there, or it is the blind's digest and nothing else (§8.7) |
 | A public state shown as a private one, so that an honest edit is refused, or the reverse | Their roots are nodes of two uses. An edit with the wrong state key, with none, or with one for a public state is refused |
-| A wrong key handed to a judge, so that an honest step looks false | It cannot always be told from a right one. The signer has to answer for the keys (§8.8) |
+| A wrong key handed to a judge, so that an honest step looks false | It cannot always be told from a right one. The signer has to answer for the keys, and a judge asks whether they cover the edit before blaming anybody (§8.8) |
 | A state so deep or so large that it has a root and no proof | One limit on depth for building, changing and reading (§8.5), and one on counts |
 | A value that fills a device's memory | An error of that device (`Memory`), never a verdict about the state. Nothing is left behind |
 
@@ -308,6 +308,11 @@ with a load of 70, an earlier build took 1.05 to 1.6 times as long there as in C
 | Build | 113 (108) |
 | Change 1, 100, 10,000 accounts | 0.0023 (0.0022), 0.076 (0.072), 7.8 (7.5) |
 
+- **The tables are for a public state,** and from before private ones got their blinds. Native, public building and changing are as fast as they were (best of 9 on the same machine:
+  208 ms and 0.0035 ms). In browsers and in Node nothing was measured again.
+- **A private state costs about a third more:** 276 to 281 ms to build, and for 1, 100 and 10,000 changes 0.0047, 0.16 and 33 to 35 ms (native, best of 9). It has 1.44 million nodes.
+- **Memory:** a node takes 76 bytes: its digest (32), its parts (40) and how often it is used (4). 1 MB of CBOR with nothing but small numbers makes 2 million nodes and takes 235 MB in
+  WebAssembly, or 538 MB if private. 830 KB of small objects take 59 MB and 134 MB. What is not nodes is rows that double when they are full, and lists for the change under way.
 - The witness for 5,000 changed entries is 1.4 MB and has 63,836 hashes. A judge in QuickJS took 15 to 19 s for one of that size with 24,000 hashes (on another, loaded machine). So
   the tree must be a builtin of the host there, not JavaScript.
 - Start-up is from the text in the bundle to the first call, compiled each time.

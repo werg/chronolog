@@ -112,8 +112,8 @@ impl Keys {
     }
 
     /// Those of some places by their paths, each once.
-    pub fn places(mut all: Vec<(Vec<Vec<u8>>, Key)>) -> Result<Self> {
-        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    pub fn places(all: Vec<(Vec<Vec<u8>>, Key)>) -> Result<Self> {
+        let all = by_path(all);
         if all.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err(Error::Edit("two keys for one place"));
         }
@@ -721,16 +721,26 @@ impl Store {
     fn blind_all<T>(&mut self, inside: Option<Digest>, all: &mut [T], at: impl Fn(&T) -> Digest, value: impl Fn(&mut T) -> &mut Id) -> Result<()> {
         let Some(inside) = inside else { return Ok(()) };
         for some in all.chunks_mut(16) {
-            let mut blocks = [[0; 64]; 16];
-            for (block, one) in blocks.iter_mut().zip(some.iter()) {
-                *block = hash::join(&inside, &at(one));
+            let (mut places, mut ids) = ([EMPTY; 16], [NONE; 16]);
+            for (i, one) in some.iter_mut().enumerate() {
+                (places[i], ids[i]) = (at(one), *value(one));
             }
-            let mut secrets = [EMPTY; 16];
-            hash::nodes(&keys::SECRET, &blocks[..some.len()], |i, secret| secrets[i] = *secret);
-            for (one, secret) in some.iter_mut().zip(&secrets) {
-                let value = value(one);
-                *value = self.blinded(*value, Some(secret))?;
+            self.blind_some(&inside, &places[..some.len()], &mut ids)?;
+            for (one, id) in some.iter_mut().zip(ids) {
+                *value(one) = id;
             }
+        }
+        Ok(())
+    }
+    fn blind_some(&mut self, inside: &Digest, places: &[Digest], ids: &mut [Id; 16]) -> Result<()> {
+        let mut blocks = [[0; 64]; 16];
+        for (block, place) in blocks.iter_mut().zip(places) {
+            *block = hash::join(inside, place);
+        }
+        let mut secrets = [EMPTY; 16];
+        hash::nodes(&keys::SECRET, &blocks[..places.len()], |i, secret| secrets[i] = *secret);
+        for (id, secret) in ids[..places.len()].iter_mut().zip(&secrets) {
+            *id = self.blinded(*id, Some(secret))?;
         }
         Ok(())
     }
@@ -852,9 +862,9 @@ impl Store {
             }
         }
         // One with an inside comes first, and stays
-        all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.inside.cmp(&a.1.inside)));
+        let mut all = by_path(all);
         all.dedup_by(|a, b| a.0 == b.0);
-        Keys::places(all)
+        Ok(Keys(all))
     }
 
     /// Whether an edit with `keys` can fail for these keys: they have a secret for every place that `edits` go through or set, and the right one wherever
@@ -1039,6 +1049,13 @@ impl Store {
         };
         self.blinded(content, secret.as_ref())
     }
+}
+
+/// By path, and at one path by the inside, the greatest first. In boxes, because sorting large things in place makes much code.
+fn by_path(all: Vec<(Vec<Vec<u8>>, Key)>) -> Vec<(Vec<Vec<u8>>, Key)> {
+    let mut all: Vec<_> = all.into_iter().map(Box::new).collect();
+    all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.inside.cmp(&a.1.inside)));
+    all.into_iter().map(|one| *one).collect()
 }
 
 fn paths_ok(edits: &[Edit]) -> Result<()> {
