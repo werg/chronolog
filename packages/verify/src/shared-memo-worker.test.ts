@@ -22,12 +22,12 @@ async function sessions(context: TestContext, count: number) {
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), sandbox = host.sandbox({})
     /** The blob of its long stdout, how often the program ran, and how often its answer was remembered. */
     let fn: string | undefined
-    const ask = async () => {
+    const ask = async (arg = 'long') => {
       // Stored once: a store learns what others deleted when it writes, and a job alone must learn it too
       fn ??= await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
         program: 'cas:sha256-' + await cas.put(program, [], 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
       const table = new DerivationTable({ cas, allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' }, sandbox })
-      const request = { fn, context: {}, inputs: { args: ['long'] } }
+      const request = { fn, context: {}, inputs: { args: [arg] } }
       resetPerfCounters()
       await table.resolve(request)
       const counted = perfCounters()
@@ -68,6 +68,20 @@ it.for(['itself', 'through a view of the store'])('a session whose store dropped
   expect(await a!.read(blob)).toBeNull()
   expect((await a!.ask()).blob).toBe(blob)
   expect(await a!.read(blob)).toEqual(long)
+})
+
+it.for(['long', 'the same output again'])('content another tab deletes after the fold looked and before the job (%s) comes back with the answer', { timeout: 60_000 }, async (arg, context) => {
+  const [a] = await sessions(context, 1)
+  const { blob } = await a!.ask()
+  const { links } = (await a!.cas.get(blob, 'public'))!
+  await a!.cas.observeSweeps()
+  await new ContentAddressedStore({ store: a!.store }).deleteNodes([blob, ...links], 'public')
+  expect(await a!.read(blob)).toBeNull()
+  // The worker answers from memory, or leaves out the nodes it holds; nobody else has them
+  expect((await a!.ask(arg)).blob).toBe(blob)
+  expect(await a!.read(blob)).toEqual(long)
+  // Once more only where content was deleted
+  expect(await a!.ask('undisturbed')).toMatchObject({ blob, ran: 1, remembered: 0 })
 })
 
 it('a store that gave up a batch is a new one to the workers, one that kept it is not', async context => {

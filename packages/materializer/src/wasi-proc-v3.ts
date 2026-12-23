@@ -435,7 +435,7 @@ export function clearCompiledWasiProcV3Modules(): void {
  * node that is.
  */
 async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Promise<boolean> {
-  const from = memo.from.deref(), store = await cas.observeSweeps()
+  const from = memo.from.deref(), store = cas.readCacheIdentity
   const known = memo.holders.has(store)
   const made = (hash: string): boolean => memo.written.has(hash) || memo.roots.includes(hash)
   const seen = new Set(memo.roots), copy: string[] = []

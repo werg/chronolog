@@ -8202,6 +8202,9 @@ export class LogSession {
   async #foldRows(engine: DomainFoldEngine, domain: string, rows: readonly LogRow[], options: FoldRowsOptions = {}): Promise<readonly CommandOutcomeRecord[]> {
     const { programs = this.#modulePrograms, tried = new Set<string>() } = options
     const outcomes: CommandOutcomeRecord[] = []
+    // What another tab deleted since: the reducers' workers must not count on it (`casId`). Once for
+    // all rows: each read waits behind the store's writes
+    await programs?.options.cas.observeSweeps()
     for (let at = 0; at < rows.length;) {
       let next = at + 1
       while (next < rows.length && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++

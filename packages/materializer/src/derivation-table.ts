@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, perfCount, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -418,6 +418,8 @@ function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, run
 
 /** How many contexts' answers of one derivation a table keeps for `#sameRun`. */
 const SAME_RUN_KEPT = 4
+/** Runs of one request while its store keeps losing content (`#stored`). */
+const MAX_STORE_ATTEMPTS = 4
 
 function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
@@ -1012,17 +1014,12 @@ export class DerivationTable implements DeriveHost {
       d.profile === WASI_PROC_V3_PROFILE && this.#options.prefetchRun !== undefined ? Promise.resolve() : this.#prefetchProgram(request.fn),
       this.#prefetchRun(d, request),
     ])
-    const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling, factId)
-    signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
-    // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
-    // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
-    const outputBytes = utf8(canonicalJson(run.output))
-    const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
-    const outputLinks = contentResourceHashes([run.output])
-    const readsLinks = contentResourceHashes([run.reads])
-    const outputRoot = `cas:sha256-${await this.#options.cas.put(outputBytes, outputLinks, partition)}`
-    const readsRoot = `cas:sha256-${await this.#options.cas.put(readsBytes, readsLinks, partition)}`
+    const { run, outputBytes, readsBytes, outputLinks, outputRoot, readsRoot } = await this.#stored(partition, async () => {
+      const ran = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling, factId)
+      signal?.throwIfAborted()
+      return ran
+    })
     // On private domains, seal output & reads JSON as private content when all linked CAS refs are
     // already publicly retrievable (e.g. ciphertext manifests or none) so peers with `derive: 'submitters'`
     // can adopt the encrypted claim without re-executing locally.
@@ -1063,6 +1060,32 @@ export class DerivationTable implements DeriveHost {
     const node = continuationStepNode(run.output as unknown as ContinuationOutput, answer)
     const continuationStepRef = casRef(await this.cas.put(node.bytes, node.links, partition))
     return { ...answer, continuationStepRef }
+  }
+
+  /**
+   * What `execute` answers, its output and reads stored. A worker leaves out of its answer the nodes
+   * it holds to be in this store, and a remembered run names nodes it stored before. Another tab may
+   * have deleted them, and nobody else has them. Storing the output goes by the store's catalogue, so
+   * by then this store has seen every deletion and has another identity: the run is asked for again,
+   * under that one, and brings all of its content.
+   */
+  async #stored<R extends { readonly output: JsonValue; readonly reads: JsonValue }>(partition: CasPartition, execute: () => Promise<R>) {
+    const cas = this.#options.cas
+    for (let attempt = 1; attempt <= MAX_STORE_ATTEMPTS; attempt++) {
+      const store = cas.readCacheIdentity
+      const run = await execute()
+      // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
+      // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
+      const outputBytes = utf8(canonicalJson(run.output))
+      const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
+      const outputLinks = contentResourceHashes([run.output])
+      const outputRoot = casRef(await cas.put(outputBytes, outputLinks, partition))
+      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition))
+      if (cas.readCacheIdentity === store) return { run, outputBytes, readsBytes, outputLinks, outputRoot, readsRoot }
+      perfCount('derivation.content-deleted')
+    }
+    // This device's fault, not the run's outcome: the fold waits and tries again
+    throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DERIVATION_CONTENT_DELETED' })
   }
 
   /**

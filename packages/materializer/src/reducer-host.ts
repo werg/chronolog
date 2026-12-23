@@ -927,8 +927,6 @@ class WorkerSandbox implements ReducerSandbox {
       const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true })
       this.#host.markJob(worker)
       try {
-        // Another view of the store may have deleted what this worker holds to be there (`casId`)
-        await env.cas.observeSweeps()
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
         return await this.#runJobOn(worker, job, env)

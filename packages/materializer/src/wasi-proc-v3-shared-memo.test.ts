@@ -24,7 +24,10 @@ function log(maxCacheBytes?: number, sameSession = false) {
   /** The answer, and what the run counted: a table each time, over the store as it is on disk. */
   const ask = async (fn: string, inputs: JsonValue) => {
     resetPerfCounters()
-    const table = new DerivationTable({ cas: sameSession ? cas : open(), allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' },
+    const store = sameSession ? cas : open()
+    // A new session's fold looks once at what was deleted before it
+    if (!sameSession) await store.observeSweeps()
+    const table = new DerivationTable({ cas: store, allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' },
       sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
     const request = { fn, context: {}, inputs }
     await table.resolve(request)
