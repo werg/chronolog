@@ -7,6 +7,7 @@ import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { finalityBinding } from './domain-records.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
+import type { OrderingKey } from './log-session-identity.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { sequenceBatchDigest, sequencerPolicy } from './settled-sequence.js'
@@ -25,9 +26,11 @@ const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } 
 const TIMING = { windowMs: 1_000, intervalMs: 0, quietMs: 0 } as const
 type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }
+/** All that a host has to hand over: the two fields, and nothing else an identity has. */
+const orderingKeyOf = ({ publicKeyHex, signingSeed }: Identity): OrderingKey => ({ publicKeyHex, signingSeed })
 type Start = { create?: true; fromLog?: true }
 
-const session = (genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { store?: MemoryBytesStore; orderingKey?: Identity; signing?: ProtocolStepJournal } = {}) => ({
+const session = (genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { store?: MemoryBytesStore; orderingKey?: OrderingKey; signing?: ProtocolStepJournal } = {}) => ({
   logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
   initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t, ...extra,
 })
@@ -59,7 +62,7 @@ async function ordered() {
   const disk = new MemoryBytesStore(), signed = new MemoryBytesStore()
   const machine = async (start: Start = {}, on = { disk, signed }) => {
     const signing = await journalOf(on.signed, genesis.logId, sequencer, start)
-    const q = await LogSession.open(session(genesis, device, clock, { store: on.disk, orderingKey: sequencer, signing }))
+    const q = await LogSession.open(session(genesis, device, clock, { store: on.disk, orderingKey: orderingKeyOf(sequencer), signing }))
     return { q, signing }
   }
   /** Everything is in the sequencer's hands, and its next batch is due. */
@@ -193,7 +196,7 @@ describe('a sequencer with a journal of what it signed', () => {
     await q.publishBatches()
     await reconcilePeerSessions(a, q)
     const machineKey = createLogIdentity(), next = createLogIdentity(), store = new MemoryBytesStore()
-    const r = await LogSession.open(session(genesis, machineKey, clock, { store: new MemoryBytesStore(), orderingKey: next, signing: await journalOf(store, genesis.logId, next, { create: true }) }))
+    const r = await LogSession.open(session(genesis, machineKey, clock, { store: new MemoryBytesStore(), orderingKey: orderingKeyOf(next), signing: await journalOf(store, genesis.logId, next, { create: true }) }))
     expect(await a.submitAuthority([...admitAs(machineKey.publicKeyHex, 'reader'),
       { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(next.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
     const rounds = async (n: number) => {
