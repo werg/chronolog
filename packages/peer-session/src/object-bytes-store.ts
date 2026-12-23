@@ -18,14 +18,12 @@
  *   longer holds, and what a process left that ended in the middle of a commit is found, by `sweep`: a host
  *   runs it now and then, and after a deletion.
  */
-import { utf8 } from '@chronolog/canonical'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore } from '@chronolog/records'
+import { decodeLogValue, encodeLogValue } from './log-wire.js'
 
 export interface ObjectStorageObject {
   readonly etag?: string
   arrayBuffer(): Promise<ArrayBuffer>
-  json<T = unknown>(): Promise<T>
-  text(): Promise<string>
 }
 
 export interface ObjectStorageListedObject {
@@ -93,7 +91,7 @@ export interface ObjectLogOptions {
   readonly onStats?: (stats: ObjectStoreTransactStats) => void
 }
 
-type Value = { readonly data: string } | { readonly object: string; readonly size: number }
+type Value = { readonly data: Uint8Array } | { readonly object: string; readonly size: number }
 type Row = readonly [key: string, value: Value]
 /** A change the tree does not hold yet (null: deleted). */
 type TailRow = readonly [key: string, value: Value | null]
@@ -214,28 +212,12 @@ export function clearObjectStoreCaches(): void {
   caches = new WeakMap()
 }
 
-function decodeBase64(b64: string): Uint8Array {
-  const bin = atob(b64)
-  const out = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
-}
-
-function encodeBase64(bytes: Uint8Array): string {
-  let bin = ''
-  for (let i = 0; i < bytes.length; i += 8192) {
-    bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + 8192)))
-  }
-  return btoa(bin)
-}
-
-const base64Length = (data: string): number => data.length / 4 * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0)
-const sizeOf = (value: Value | null | undefined): number => (!value ? 0 : 'data' in value ? base64Length(value.data) : value.size)
+const sizeOf = (value: Value | null | undefined): number => (!value ? 0 : 'data' in value ? value.data.length : value.size)
 const bytesEqual = (a: Uint8Array | null, b: Uint8Array | null): boolean =>
   a === null || b === null ? a === b : a.length === b.length && a.every((v, i) => v === b[i])
 
-/** What a change costs the manifest (an upper bound of its JSON, for keys and values as this store writes them). */
-const rowCost = ([key, value]: TailRow): number => 2 * key.length + 24 + (value === null ? 0 : 'data' in value ? value.data.length : 80)
+/** What a change costs the manifest (an upper bound, for keys and values as this store writes them). */
+const rowCost = ([key, value]: TailRow): number => 2 * key.length + 48 + (value === null ? 0 : 'data' in value ? value.data.length : 80)
 
 /** The child a key belongs to: the last that starts at it or before, else the first. */
 function slot(node: readonly (readonly [string, ...unknown[]])[], key: string): number {
@@ -299,8 +281,8 @@ class Reader {
       void this.#read(pack, offset, end - offset).then(bytes => {
         for (const { part, resolve } of group) {
           const own = bytes.subarray(part[1] - offset, part[1] - offset + part[2])
-          const node = JSON.parse(new TextDecoder().decode(own)) as unknown
-          cacheOf(this.#bucket).set(Reader.partName(this.#base, part), node, 2 * own.length)
+          const node = decodeLogValue(own)
+          cacheOf(this.#bucket).set(Reader.partName(this.#base, part), node, own.length)
           resolve(node)
         }
       }).catch(error => { for (const { reject } of group) reject(error) })
@@ -323,7 +305,7 @@ class Reader {
   }
 
   async value(value: Value): Promise<Uint8Array> {
-    if ('data' in value) return decodeBase64(value.data)
+    if ('data' in value) return value.data.slice()
     const started = performance.now()
     const object = await patiently(() => this.#bucket.get(`${this.#base}b/${value.object}`))
     if (!object) throw new Error('Missing object-store value')
@@ -363,13 +345,13 @@ class Snapshot implements ObjectLogSnapshot {
     this.#root = manifest?.root ?? []
     this.#level = manifest?.level ?? 0
     this.tail = new Map(manifest?.tail ?? [])
-    this.store = this.#view()
+    this.store = this.#view(null)
   }
 
   static async open(bucket: ObjectStorageBucket, base: string, stats?: ObjectStoreTransactStats): Promise<Snapshot> {
     const started = performance.now()
     const object = await patiently(() => bucket.get(base + 'manifest'))
-    const manifest = object ? await object.json<Manifest>() : null
+    const manifest = object ? decodeLogValue(new Uint8Array(await object.arrayBuffer())) as Manifest : null
     if (stats) stats.mgetMs += performance.now() - started
     return new Snapshot(manifest, object?.etag, new Reader(bucket, base, stats))
   }
@@ -414,9 +396,9 @@ class Snapshot implements ObjectLogSnapshot {
 
   /** Run one transaction: its changes stay if it returns and what the log then holds is allowed, else they go. */
   async run<T>(fn: (snapshot: ObjectLogSnapshot) => Promise<T>, options: ObjectLogOptions): Promise<T> {
-    this.#own = new Map()
+    const own = this.#own = new Map<string, Uint8Array | null>()
     try {
-      const out = await fn(this)
+      const out = await fn({ store: this.#view(own), size: () => this.size(), lastKey: prefix => this.lastKey(prefix) })
       const { maxBytes } = options, both = new Map([...this.dirty, ...this.#own])
       if (maxBytes !== undefined && this.#own.size > 0) {
         // Counts what it replaces too: only a log near its limit is looked at closely
@@ -500,12 +482,16 @@ class Snapshot implements ObjectLogSnapshot {
     return found.filter(key => key !== undefined).sort(cmp).at(-1) ?? null
   }
 
-  #view(): BytesStore {
+  /** The log as a store. It takes writes while the transaction runs that `own` holds the changes of. */
+  #view(own: Map<string, Uint8Array | null> | null): BytesStore {
     const get = async (key: string): Promise<Uint8Array | null> => {
       const value = await this.#find(key)
       return value && this.#read(value)
     }
-    const set = (key: string, value: Uint8Array | null): void => { this.#own.set(key, value?.slice() ?? null) }
+    const set = (key: string, value: Uint8Array | null): void => {
+      if (own === null || own !== this.#own) throw new Error('OBJECT_LOG_NO_TRANSACTION: a snapshot takes writes only within ObjectLog.transact')
+      own.set(key, value?.slice() ?? null)
+    }
     const scan = this.#scan.bind(this), read = this.#read.bind(this), find = this.#find.bind(this)
     return {
       get,
@@ -653,13 +639,13 @@ class Fold {
     const written = new Set((await this.#reader.node<Row[]>(child[1])).map(([key]) => key))
     const before = child[2] ? await this.#reader.node<TailRow[]>(child[2]) : []
     const changes = [...new Map([...before, ...mine])].filter(([key, value]) => value !== null || written.has(key)).sort(([a], [b]) => cmp(a, b))
-    const json = utf8(JSON.stringify(changes))
-    if (changes.length > LEAF_ROWS / 4 || json.length > Math.min(LEAF_BYTES, 2 * child[1][2]) / 4) return null
+    const bytes = encodeLogValue(changes)
+    if (changes.length > LEAF_ROWS / 4 || bytes.length > Math.min(LEAF_BYTES, 2 * child[1][2]) / 4) return null
     this.#apply(await this.#reader.leaf(child), mine)
     this.stale += child[2]?.[2] ?? 0
     if (changes.length === 0) return [child[0], child[1]]
     const first = changes[0]![0] < child[0] ? changes[0]![0] : child[0]
-    const node = this.#write(changes, json)
+    const node = this.#write(changes, bytes)
     return changes.some(([key]) => written.has(key)) ? [first, child[1], node, 1] : [first, child[1], node]
   }
 
@@ -671,7 +657,7 @@ class Fold {
       let end = i, size = 0
       while (end < rows.length && end - i < LEAF_ROWS && (end === i || size + rowCost(rows[end]!) / 2 <= most)) size += rowCost(rows[end++]!)
       const leaf = rows.slice(i, end)
-      out.push([leaf[0]![0], this.#write(leaf, utf8(JSON.stringify(leaf)))])
+      out.push([leaf[0]![0], this.#write(leaf, encodeLogValue(leaf))])
       i = end
     }
     return out
@@ -695,9 +681,9 @@ class Fold {
       let next = child
       if (level > 0) {
         const before = held[i] as readonly Child[], after = await this.#move(level - 1, before, packs, merge, moved)
-        if (old(child) || after.some((c, j) => c !== before[j])) next = [child[0], this.#write(after, utf8(JSON.stringify(after)))]
+        if (old(child) || after.some((c, j) => c !== before[j])) next = [child[0], this.#write(after, encodeLogValue(after))]
       } else if (old(child)) {
-        next = moved.get(place(child)) ?? [child[0], this.#write(held[i], utf8(JSON.stringify(held[i])))]
+        next = moved.get(place(child)) ?? [child[0], this.#write(held[i], encodeLogValue(held[i]))]
         moved.set(place(child), next)
       }
       out.push(next)
@@ -709,7 +695,7 @@ class Fold {
     const out: Child[] = [], count = Math.ceil(children.length / CHILDREN), size = Math.ceil(children.length / count)
     for (let i = 0; i < children.length; i += size) {
       const node = children.slice(i, i + size)
-      out.push([node[0]![0], this.#write(node, utf8(JSON.stringify(node)))])
+      out.push([node[0]![0], this.#write(node, encodeLogValue(node))])
     }
     return out
   }
@@ -882,8 +868,8 @@ export class ObjectLog {
       const old = rows.get(key)
       let value: Value | null = null
       if (bytes && bytes.length <= OBJECT_STORE_INLINE_BYTES) {
-        value = { data: encodeBase64(bytes) }
-        if (old && 'data' in old && old.data === value.data) continue
+        value = { data: new Uint8Array(bytes) }
+        if (old && 'data' in old && bytesEqual(old.data, bytes)) continue
       } else if (bytes) {
         // Not one so old that a sweep may take it for a leftover before the manifest names it
         let name = [...this.#values].find(([, held]) => held.key === key && held.at > now - STAGING_MS / 4 && bytesEqual(held.bytes, bytes))?.[0]
@@ -951,13 +937,13 @@ export class ObjectLog {
 
   /** Put a manifest in the place of the snapshot's. False: another commit came first. */
   async #putManifest(manifest: Manifest, snapshot: Snapshot, until: number, stats?: ObjectStoreTransactStats): Promise<boolean> {
-    const name = this.#base + 'manifest', json = JSON.stringify(manifest), started = performance.now()
+    const name = this.#base + 'manifest', body = encodeLogValue(manifest), started = performance.now()
     const { etag } = snapshot, onlyIf = snapshot.manifest === null ? { etagDoesNotMatch: '*' } : etag !== undefined ? { etagMatches: etag } : {}
     const inForce = async (): Promise<string | undefined> => (await Snapshot.open(this.#bucket, this.#base)).manifest?.id
     let won: boolean | null = null
     while (won === null) {
       try {
-        won = await this.#bucket.put(name, json, { onlyIf }) !== null
+        won = await this.#bucket.put(name, body, { onlyIf }) !== null
         // A client that repeats a put by itself reports a conflict with the manifest it wrote
         if (!won) won = await inForce() === manifest.id
       } catch (error) {

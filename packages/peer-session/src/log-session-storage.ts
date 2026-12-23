@@ -1,6 +1,6 @@
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { RegisterRowOrder } from './authority-index.js'
-import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { decodeLogValue, encodeLogValue } from './log-wire.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 
 /** Where a log service keeps each record in its `BytesStore`. */
@@ -70,13 +70,9 @@ export type ContentMark = readonly [state: number, uses: number, kept: 0 | 1]
 
 export interface StoredRestore { readonly genesis: DomainLogGenesis }
 
-const textEncoder = new TextEncoder()
+export const encodeRecord = encodeLogValue
 
-const textDecoder = new TextDecoder()
-
-export const encodeRecord = (value: unknown): Uint8Array => textEncoder.encode(encodeLogWire(value))
-
-export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogWire(textDecoder.decode(bytes)) as T
+export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogValue(bytes) as T
 
 /** The authority's committed root and claim; its registers are stored row by row (`LogStoreKeys.authorityRow`). */
 export interface StoredAuthority {

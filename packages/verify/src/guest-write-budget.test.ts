@@ -26,6 +26,7 @@ import fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
 import { createAuthorityFact } from '@chronolog/peer-session'
+import { decodeRecord } from '../../peer-session/src/log-session-storage.js'
 import {
   connectLogService, createLog, createLogIdentity, createLogServiceHandler, credentialPart, openLogServiceHost, signHostRequest,
   type GuestLimits, type LogPrincipalIdentity, type LogService, type LogServiceApi,
@@ -160,7 +161,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   /** Whether the log keeps a node put as a root (its `ContentMark`). */
   const keptRoot = async (hash: string) => {
     const mark = await service.store.get(`content/${hash}/${logId}`)
-    return mark !== null && (JSON.parse(new TextDecoder().decode(mark)) as number[])[2] === 1
+    return mark !== null && decodeRecord<number[]>(mark)[2] === 1
   }
   /** A node a member stored for the log without keeping it: a guest's roots-only batch may have it kept. */
   const unretained = async (): Promise<string> => {

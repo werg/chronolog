@@ -148,6 +148,21 @@ describe('hosted log service', () => {
     expect(back.n).toBe(-3.5)
   })
 
+  it('stores a value with its bytes as they are behind the JSON, and gives each reader bytes of its own', () => {
+    const long = new Uint8Array(3_309).map((_, i) => i * 7)
+    const value = { 2: new Uint8Array([2]), 1: new Uint8Array(0), long, again: long, m: new Map([[new Uint8Array([9]), 1n]]), tag: { $b: [0, 5] }, u: [undefined, null] }
+    const stored = encodeRecord(value)
+    expect(stored.length).toBeLessThan(2 * long.length + 250)
+    // A store may answer with a part of a larger buffer
+    const shifted = new Uint8Array(stored.length + 5)
+    shifted.set(stored, 3)
+    const at = shifted.subarray(3, 3 + stored.length), back = decodeRecord<typeof value>(at)
+    expect(back).toEqual(value)
+    back.long.fill(0)
+    expect(decodeRecord(at)).toEqual(value)
+    for (const cut of [0, 3, 20, stored.length - 1]) expect(() => decodeRecord(stored.subarray(0, cut))).toThrow()
+  })
+
   it('checks an authority fact\'s signature once, when it arrives, not again on each later fold', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

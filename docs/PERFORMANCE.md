@@ -174,6 +174,10 @@ write, a range read, and plain put, delete and list. No database and no lock ser
   the manifest. When the tail is full, a commit moves it into the tree and writes the nodes that
   changed into one pack. Values over 64 KiB are objects of their own, written before the manifest that
   names them. A record and the content it names therefore come into force together or not at all.
+- **Bytes are stored as they are.** Records, the tree's nodes and the manifest have one form
+  (`encodeLogValue`): JSON for the structure, and behind it the keys, signatures and content it holds. A
+  leaf of the tree with 64 signed entries takes 394 KB where base64 took 671 KB, and is decoded in about a
+  tenth of the time.
 - **Commits share a put.** R2 takes one put of an object a second and answers 429 above that. What
   arrives through one `ObjectLog` while a put is under way goes together into the next one. So a busy log
   commits once a second, with everything that arrived in that second; content uploads need no puts

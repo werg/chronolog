@@ -22,6 +22,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A log service has one store.** Breaking. `casStore` is gone from `LogServiceOptions` and `parentLogSharedContentSource` (`store` there). Everything a call changes is one batch: `BytesStore.conditionalBatch(null, changes)` writes any number of keys or none, and the service needs a store that has it.
 
+- **A log service stores bytes as they are.** Breaking for stored logs. Records and the nodes of an object store had their bytes in base64, some of them twice. They now stand behind the JSON (`encodeLogValue`), which takes about 40% less room for signed entries and reads faster. A bucket adapter needs only `arrayBuffer()` of an object, no longer `json()` and `text()`.
+
 - **Entries of several domains are written together.** `submitTogether(logId, { entries, content? })` takes up to one request's worth of entries, each with its key boxes. Each is checked after the ones before it, and all are stored or none. A refusal names the entry and why (`{ ok: false, index, refusal }`). `openLog` takes a log's first entries and content the same way: `{ genesis, entries?, content? }` instead of `facts` and `lockboxes` (breaking).
 
 - **A withdrawn write reads as refused.** `factStatus` says `refused` once the withdrawal is final, `refusalOf` gives the code `withdrawn`, and `finalCommands` and `finalCommand` no longer list it (the mark `withdrawn` is gone). A hidden one stays listed, with `hidden: true` and no `input`.

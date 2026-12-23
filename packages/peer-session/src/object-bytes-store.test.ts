@@ -14,7 +14,7 @@ import {
   type ObjectStorageBucket,
 } from './log-service.js'
 import { LogApplicationSession } from './log-application.js'
-import { computeCasHash, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
+import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
 
 /** One request of a process that shares nothing between requests. */
@@ -470,6 +470,23 @@ describe('object-bytes-store', () => {
     expect(stored.reduce((sum, text) => sum + text.length, 0)).toBeLessThan(1.5 * rows)
     expect((await (await open(mem.process(), prefix)).store.keys!('c/')).length).toBe(live.size)
   }, 60_000)
+
+  it('a snapshot takes writes only while its transaction runs', async () => {
+    const { bucket } = createMemoryBucket(), log = new ObjectLog(bucket, 'p')
+    let late: BytesStore | undefined
+    await log.transact(async snapshot => {
+      late = snapshot.store
+      await snapshot.store.put('a', utf8('1'))
+    })
+    // Neither lost in silence nor taken for a write of the transaction that runs by then
+    await log.transact(async snapshot => {
+      await expect(late!.put('b', utf8('late'))).rejects.toThrow('OBJECT_LOG_NO_TRANSACTION')
+      await snapshot.store.put('c', utf8('2'))
+    })
+    await expect((await log.snapshot()).store.putMany!([{ key: 'd', value: utf8('3') }])).rejects.toThrow('OBJECT_LOG_NO_TRANSACTION')
+    expect(await log.store.keys!('')).toEqual(['a', 'c'])
+    expect(await late!.get('a')).toEqual(utf8('1'))
+  })
 
   it('keeps what a commit retired for readers of an older manifest, then deletes it', async () => {
     clearObjectStoreCaches()
