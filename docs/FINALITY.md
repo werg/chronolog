@@ -183,6 +183,24 @@ own clock before the binding arrived is folded and refused like any other write.
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
 
+### The edge of a window
+
+A fact that reaches half of the signers just before its window closes and the other half just after
+has neither quorum, votes never change, and it stays undecided for good, with everything after it.
+One author can do that on purpose. After the window therefore come `L + 1` steps of `stepMs`, `L` the
+most signers that may lie (`mostLiars`). **In step `r` an honest signer still lists a fact only if
+`r` others have signed a listing of it** (`mayList`), and hands those on with its own. In the last
+step one of them is honest, and told everybody. So the honest signers all list it, or none does, and
+what one of them had in time gets in (Dolev and Strong). A step is as long as word between honest
+signers takes, the difference between their clocks and the wait before they sign included.
+
+Whose listings a signer goes by includes those of signers that show two chains (`AnchorBook.listers`):
+one that could take its word back that way would split the honest signers in the last step.
+
+`decideDomain` closes a window after `slackMs` and these steps (`closesAfterMs`) where its policy has
+a `stepMs`. **Not wired yet:** no domain's policy can name one, the Rust verifier does not know it,
+and signers do not go by `mayList`.
+
 ### Equivocating signers
 
 A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains
