@@ -1,9 +1,9 @@
 import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeProllyNodeCached, getProllyEntrySync, rangeProllyKeysSync } from '@chronolog/prolly'
+import { decodeProllyNodeCached, getProllyValueNodeSync, rangeProllyKeysSync } from '@chronolog/prolly'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
-  type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
+  CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, decodeTreeNode, MerklePageFile, openBlobDagSync, openContentList, parseCasRef, tryDecodePackageNode,
+  type BlobDagReader, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
 } from '@chronolog/records'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
@@ -22,7 +22,7 @@ export function wasiDriveRoot(context: JsonValue | undefined): string | null {
  * (`writeFile { casRef }`), its blob stored with the answer.
  */
 export const DRIVE_INLINE_WRITE_BYTES = 16 * 1024
-/** The blob a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
+/** The text of the content list a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
 export const DRIVE_FILE_LIST_FORMAT = 'chronolog-file-list/v1'
 /** The most files one `writeTree` list holds. */
 export const DRIVE_FILE_LIST_MAX_FILES = 65_536
@@ -148,6 +148,22 @@ export function moveKeys(paths: Map<string, unknown> | Set<string>, from: string
   }
 }
 
+/**
+ * The content list `ref`, by itself: a run waits for its nodes, and never for all they link. `charge`
+ * the run for the bytes of each.
+ */
+export function readContentList(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', charge: (bytes: number) => void): ContentList {
+  return openContentList(parseCasRef(ref), hashes => {
+    const nodes = hashes.map(hash => cas.getSyncView(hash, partition))
+    const missing = hashes.filter((_, i) => nodes[i] === null)
+    if (missing.length > 0) throw new MissingContentNodesError(missing[0]!, missing)
+    return nodes.map(node => {
+      charge(node!.bytes.byteLength + 32 * node!.links.length)
+      return node!
+    })
+  })
+}
+
 /** The directories a `writeTree` of `trees` makes: every directory above one of their files. */
 export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
   const made = new Set<string>()
@@ -177,9 +193,10 @@ export function driveTreeCommands(trees: readonly DriveTree[], blobs: StagedCont
     for (let start = 0; start < sorted.length;) {
       let end = start + 1, bytes = cost(start)
       while (end < sorted.length && end - start < DRIVE_FILE_LIST_MAX_FILES && bytes + cost(end) <= MAX_DRIVE_FILE_LIST_BYTES) bytes += cost(end++)
-      const list = driveFileList(sorted.slice(start, end))
-      blobs.push(list)
-      cmds.push({ command: 'writeTree', arguments: { path: tree.path, tree: casRef(computeBlobDagHash(list)) } })
+      const files = sorted.slice(start, end), text = driveFileList(files)
+      const { root, nodes } = contentListNodes(casRef(computeBlobDagHash(text)), files)
+      blobs.push(text, nodes)
+      cmds.push({ command: 'writeTree', arguments: { path: tree.path, tree: casRef(root) } })
       start = end
     }
   }
@@ -264,8 +281,36 @@ export function getCommittedVfsEntry(
   cas: ContentAddressedStore, treeRoot: string, vfsPath: string,
   partition: CasPartition | 'any', onMissingCas: (hash: string, parent?: string) => never,
 ): VfsEntry | null {
-  const raw = getProllyEntrySync(cas, treeRoot, utf8(vfsPath), { partition, onMissingCas })
-  return raw === null ? null : JSON.parse(decodeUtf8(raw)) as VfsEntry
+  const node = getProllyValueNodeSync(cas, treeRoot, utf8(vfsPath), { partition, onMissingCas })
+  if (node === null) return null
+  let entry: VfsEntry
+  try { entry = JSON.parse(decodeUtf8(node.bytes)) as VfsEntry } catch (error) { throw new CasContentInvalidError('WASI_PROC_V3_DRIVE_ENTRY_INVALID', { cause: error }) }
+  // Its content comes with the entry that links it
+  const content = entry?.pageRoot || entry?.ref
+  if (typeof content === 'string' && CAS_REF_RE.test(content) && !node.links.includes(parseCasRef(content))) throw new CasContentInvalidError('WASI_PROC_V3_DRIVE_ENTRY_INVALID')
+  return entry
+}
+
+/** What a read set records of a part of the drive's tree that contradicts itself: such a read has an answer too, and holds only where the tree does the same. */
+export const INVALID_READ = 'invalid'
+
+/** What a read set records of `read`: the digest of what it finds. */
+export function readDigest<T>(read: () => T, digest: (found: T) => string | null): string | null {
+  try { return digest(read()) } catch (error) {
+    if (error instanceof CasContentInvalidError) return INVALID_READ
+    throw error
+  }
+}
+
+/** `read()`, its digest recorded also where it throws because the tree contradicts itself. */
+export function recordedRead<T, D extends string | null>(read: () => T, digest: (found: T) => D, record: (digest: D | string) => void): T {
+  let found: T
+  try { found = read() } catch (error) {
+    if (error instanceof CasContentInvalidError) record(INVALID_READ)
+    throw error
+  }
+  record(digest(found))
+  return found
 }
 
 export function getCommittedVfsChildren(
@@ -327,7 +372,7 @@ export async function prefetchVfsDrive(
     }
     return nodes.map((node, i) => {
       if (node === null) throw new Error(`CONTENT_MISSING:${hashes[i]}`)
-      return decodeProllyNodeCached(cas, hashes[i]!, node.bytes)
+      return decodeProllyNodeCached(cas, hashes[i]!, node)
     })
   }
   const normalizedDirs = [...new Set(dirs.map(d => (d === '' || d === '/' ? '/' : d.endsWith('/') ? d.slice(0, -1) : d)))]
@@ -575,7 +620,7 @@ export class PackageMounts {
       const hash = parseCasRef(this.#packages[name]!)
       const node = this.#cas.getSyncView(hash, this.#partition)
       if (node === null) return this.#unheldRoots(hash)
-      const pkg = tryDecodePackageNode(node.bytes)
+      const pkg = tryDecodePackageNode(node.bytes, node.links)
       const lib = pkg?.tool?.libRoot === undefined ? undefined : parseCasRef(pkg.tool.libRoot)
       idx = { files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}) }
       if (pkg !== null) {
@@ -585,7 +630,7 @@ export class PackageMounts {
         idx.files.set('/' + name + '.wasm', hash)
       } else {
         try {
-          indexFiles(idx, decodeTreeNode(node.bytes).entries)
+          indexFiles(idx, decodeTreeNode(node.bytes, node.links).entries)
         } catch {
           // Chunked executable. Validate the blob structure at first file access.
           idx.files.set('/' + name + '.wasm', hash)
@@ -596,7 +641,7 @@ export class PackageMounts {
     if (idx.libRoot !== undefined && lib) {
       const tree = this.#cas.getSyncView(idx.libRoot, this.#partition)
       if (tree === null) return this.#unheldLibraries(idx.libRoot)
-      indexFiles(idx, decodeTreeNode(tree.bytes).entries, '/lib')
+      indexFiles(idx, decodeTreeNode(tree.bytes, tree.links).entries, '/lib')
       delete idx.libRoot
     }
     return idx

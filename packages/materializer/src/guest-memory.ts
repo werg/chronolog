@@ -1,9 +1,9 @@
 /**
- * How a host call of a one-shot run reaches the program's memory. The program names the places, so a
+ * How a host call reaches the program's memory, in a one-shot run and in a resident process's step. The program names the places, so a
  * place outside its memory, or bytes that are no text where text is asked for, is its mistake and
  * never the device's: it throws a `GuestCallError` here, where that is known, and the
- * call answers it (`refusingCalls`). An error of any other class is not the program's and ends the
- * run unrecorded.
+ * call answers it (`refusingCalls`), as it answers committed content that contradicts itself
+ * (`answering`). An error of any other class is not the program's and ends the run unrecorded.
  */
 import { CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
@@ -16,6 +16,17 @@ const ERRNO_IO = 29
 const ERRNO_NAMETOOLONG = 37
 /** The longest text a call takes. An engine's own limit on strings is higher, and another one in each engine. */
 const TEXT_MAX_BYTES = 2 ** 27
+
+const FREE_ITEMS = 16
+const ITEM_FUEL = 100
+/**
+ * What a list of `count` items costs beside the call that takes it: buffers to read or write, descriptors
+ * to wait for, blocks of random bytes. The call's own cost covers the first 16. Each one after them costs
+ * 100 instructions, what a program computes in the 50 ns or so an item takes at the least.
+ */
+export function listFuel(count: number): number {
+  return Math.max(0, count - FREE_ITEMS) * ITEM_FUEL
+}
 
 /** What a program asked of a host call cannot be done with what it passed. */
 export class GuestCallError extends Error {
@@ -53,6 +64,15 @@ class GuestView extends DataView<ArrayBuffer> {
   override setBigUint64(at: number, value: bigint, little?: boolean): void { super.setBigUint64(this.#at(at, 8), value, little) }
 }
 
+/** The buffers a read or write names. */
+export interface GuestPieces {
+  /** Those with something to move, as far as it goes: `total` bytes. */
+  readonly parts: readonly Uint8Array[]
+  readonly total: number
+  /** The bytes all of them have room for. */
+  readonly asked: number
+}
+
 /** The memory of a program. One that exports none runs until a call needs it. */
 export class GuestMemory {
   /** The instance's `memory` export, whatever it is. */
@@ -68,6 +88,28 @@ export class GuestMemory {
     const from = ptr >>> 0, to = from + (length >>> 0), bytes = this.bytes()
     if (to > bytes.length) throw new GuestCallError(ERRNO_FAULT)
     return bytes.subarray(from, to)
+  }
+  /**
+   * The `count` buffers listed at `ptr` (pairs of address and length), of which a call moves at most
+   * `most` bytes. `pay` is asked for the list's price before it is walked. A buffer the call would move
+   * bytes to or from must lie within the memory; nothing has been moved when one does not.
+   */
+  pieces(ptr: number, count: number, most: number, pay: (units: number) => void): GuestPieces {
+    const memory = this.bytes(), length = (count >>> 0) * 8
+    if ((ptr >>> 0) + length > memory.length) throw new GuestCallError(ERRNO_FAULT)
+    pay(listFuel(count >>> 0))
+    const list = this.range(ptr, length), view = new DataView(list.buffer, list.byteOffset, length)
+    const parts: Uint8Array[] = []
+    let total = 0, asked = 0
+    for (let at = 0; at < length; at += 8) {
+      const base = view.getUint32(at, true), size = view.getUint32(at + 4, true), take = Math.min(size, most - total)
+      asked += size
+      if (take <= 0) continue
+      if (base + take > memory.length) throw new GuestCallError(ERRNO_FAULT)
+      parts.push(memory.subarray(base, base + take))
+      total += take
+    }
+    return { parts, total, asked }
   }
   text(ptr: number, length: number): string {
     const bytes = this.range(ptr, length)

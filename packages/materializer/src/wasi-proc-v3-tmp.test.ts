@@ -6,6 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@ch
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { PROC_TMP_FORMAT, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { linksIn } from './wasi-proc-v3-test-fixture.js'
 
 // A resident process's own /tmp (docs/WASI_PROCESSES.md#a-resident-processs-tmp): never on the drive,
 // kept in its checkpoint across slices, and held to the descriptor's memory cap.
@@ -347,7 +348,8 @@ describe('a resident process\'s /tmp', () => {
     expect(encoded.length).toBeGreaterThan(171477)
     const checkpoint = async (data: Uint8Array) => {
       const tmpRoot = casRef(await cas.put(data, [blob.hash], 'public'))
-      return casRef(await cas.put(utf8(canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue)), [], 'public'))
+      const text = canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue)
+      return casRef(await cas.put(utf8(text), linksIn(text), 'public'))
     }
     const root = await checkpoint(encoded)
     const waiting = await cold()({ checkpointRoot: root })
@@ -370,7 +372,7 @@ describe('a resident process\'s /tmp', () => {
     const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
     const forge = async (node: Record<string, JsonValue>, links = [blob.hash]) => {
       const tmpRoot = casRef(await cas.put(utf8(canonicalJson(node)), links, 'public'))
-      const root = casRef(await cas.put(utf8(canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue)), [], 'public'))
+      const text = canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue), root = casRef(await cas.put(utf8(text), linksIn(text), 'public'))
       return run({ checkpointRoot: root, deliveries: GO })
     }
     const base = { format: PROC_TMP_FORMAT, nextIno: 2 ** 30 + 2, dirs: [['/d', 2 ** 30]] }

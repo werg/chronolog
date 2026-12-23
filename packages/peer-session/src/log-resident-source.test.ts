@@ -3,11 +3,11 @@
 import { afterEach, expect, it } from 'vitest'
 import { compileWasmContinuation, putWasiProcV3Descriptor, putWasmContinuationProgram, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { bytesToBase64, utf8 } from '@chronolog/canonical'
-import { encodeGitCommitPayload, MemoryBytesStore, putBlobDag, sha1Hex } from '@chronolog/records'
+import { casRef, contentListNodes, contentListText, encodeGitCommitPayload, MemoryBytesStore, parseCasRef, putBlobDag, sha1Hex } from '@chronolog/records'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import type { BlobReference } from './content-bytes.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
@@ -42,14 +42,17 @@ const EDITOR = wat(`(module
           (call $must (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))
       (br $next))))`)
 
-interface Commit { readonly sha: string; readonly parents: readonly string[]; readonly treeRef: BlobReference; readonly files: number }
+interface Commit { readonly sha: string; readonly parents: readonly string[]; readonly treeRef: string; readonly files: number }
 
-async function page() {
+async function page(sealed = false) {
+  const group = 'a1'.repeat(32), key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc', 'source'] }] })
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc', 'source'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
+    ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}) })
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     cleanup.push(() => app.close())
+    if (sealed) app.session.setGroupKey(group, 1, key)
     await app.sync()
     return app
   }
@@ -65,19 +68,23 @@ async function page() {
   expect(await bind('source', 'source', { exportName: 'sourceRepo' })).toMatchObject({ ok: true })
   expect(await bind('proc', 'proc-tree', { config: { derive: { descriptors: [descriptor] } } })).toMatchObject({ ok: true })
   await app.sync()
-  const blob = async (bytes: Uint8Array) => ({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(app.cas, bytes, 'public')).hash, bytes: bytes.byteLength, mediaType: 'application/octet-stream' })
+  const blob = async (bytes: Uint8Array) => sealed ? await app.content.put(bytes, { visibility: 'private', group, deduplicate: true, mediaType: 'application/octet-stream' }) : ({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(app.cas, bytes, 'public')).hash, bytes: bytes.byteLength, mediaType: 'application/octet-stream' })
   /** A commit of `old/<name>` for each name. */
   const push = async (names: readonly string[], parent: string | null) => {
     const sha = (text: string) => sha1Hex(utf8(text)), text = names.join()
-    const tree = async (entries: unknown) => blob(utf8(JSON.stringify({ format: 'chronolog-source-tree/v1', entries })))
+    const tree = async (entries: unknown) => {
+      const { root, nodes } = contentListNodes(await blob(utf8(JSON.stringify({ format: 'chronolog-source-tree/v2', entries }))), entries)
+      for (const node of nodes) await app.cas.put(node.bytes, node.links, 'public')
+      return casRef(root)
+    }
     const files = await Promise.all(names.map(async name => [name, '100644', sha(name), await blob(utf8(name))]))
     const old = await tree(files), root = await tree([['old', '40000', sha(text), old]])
     const who = { name: 'Dev', email: 'dev@example.com', timestampSec: 1_700_000_000 + (parent === null ? 0 : 100), tzOffset: '+0000' }
     const raw = encodeGitCommitPayload({ treeSha: sha(text), parents: parent === null ? [] : [parent], author: who, committer: who, message: text })
     const newSha = sha1Hex(new Uint8Array([...utf8(`commit ${raw.byteLength}\0`), ...raw]))
-    await app.session.publishContent([root.hash, old.hash, ...files.map(file => (file[3] as typeof root).hash)])
+    await app.session.publishContent([parseCasRef(root)])
     const op = await app.submit({ updates: [{ topic: 'source', input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: parent, newSha,
-      commits: [{ sha: newSha, raw: bytesToBase64(raw), treeRef: root, treeHash: root.hash, files: names.length, bytes: 2 }] } }] })
+      commits: [{ sha: newSha, raw: bytesToBase64(raw), treeRef: root, files: names.length, bytes: 2 }] } }], ...(sealed ? { content: [parseCasRef(root)] } : {}) })
     expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
     return newSha
   }
@@ -95,9 +102,14 @@ async function page() {
   const start = () => step('spawn', { capabilities: { topicWrites: ['source'] } })
   const type = (data: string, at = app) => step('deliver', { data }, data === 'q', at)
   const commits = async (at = app, ref = 'refs/heads/main'): Promise<Commit[]> => (await at.query<{ commits: Commit[] }>('source', { kind: 'log', limit: 50, ref })).commits
+  const textOf = async (ref: string, at: LogApplicationSession) => {
+    const node = parseCasRef(ref)
+    if (await at.cas.get(node) === null) await at.session.fetchContent([node], undefined, { links: false })
+    return contentListText((await at.cas.get(node))!) as BlobReference
+  }
   const files = async (commit: Commit, at = app): Promise<string[]> => {
-    const list = async (ref: BlobReference, prefix: string): Promise<string[]> => {
-      const { entries } = JSON.parse(new TextDecoder().decode((await at.content.get(ref))!)) as { entries: [string, string, string, BlobReference][] }
+    const list = async (ref: string, prefix: string): Promise<string[]> => {
+      const { entries } = JSON.parse(new TextDecoder().decode((await at.content.get(await textOf(ref, at)))!)) as { entries: [string, string, string, string][] }
       return (await Promise.all(entries.map(async ([name, mode, , child]) => mode === '40000' ? list(child, `${prefix}${name}/`) : [prefix + name]))).flat()
     }
     return list(commit.treeRef, '')
@@ -107,8 +119,8 @@ async function page() {
   return { app, open, commitBeside, start, type, commits, files, refs, process }
 }
 
-it('commits what every step wrote, and reads in one what an earlier one wrote', async () => {
-  const p = await page()
+it.each([['public', false], ['private', true]])('commits what every step wrote, and reads in one what an earlier one wrote (%s)', async (_what, sealed) => {
+  const p = await page(sealed)
   await p.start()
   await p.type('1')
   await p.type('?')
@@ -122,6 +134,11 @@ it('commits what every step wrote, and reads in one what an earlier one wrote', 
   expect(await p.refs()).toEqual(['refs/heads/main'])
   expect(await p.files(last!)).toEqual(['lib/1', 'lib/2', 'lib/3', 'old/a', 'old/b'])
   expect((await p.process()).stdout).toBe('+')
+  // Another device makes the same of it
+  await p.app.sync()
+  const other = await p.open(), [same] = await p.commits(other)
+  expect(same).toEqual(last)
+  expect(await p.files(same!, other)).toEqual(await p.files(last!))
 }, 20_000)
 
 it('goes on from what an earlier step wrote on a device that ran none of them', async () => {
@@ -131,6 +148,7 @@ it('goes on from what an earlier step wrote on a device that ran none of them', 
   await p.type('2')
   // The checkpoint links all it needs, the files of `/src` among it
   await p.app.session.publishContent([(await p.process()).checkpointRoot.slice(11)])
+  await p.app.sync()
   const other = await p.open()
   await p.type('?', other)
   await p.type('q', other)

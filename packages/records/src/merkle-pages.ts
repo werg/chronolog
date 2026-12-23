@@ -227,6 +227,12 @@ function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): Ro
   }
 }
 
+/** The child an interior node's bytes name in `slot`, null for a hole. */
+function childAt(interior: Uint8Array, slot: number): string | null {
+  const hash = bytesToHex(interior.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
+  return hash === ZERO_HASH ? null : hash
+}
+
 const zeroPages = new Map<number, Uint8Array>()
 /** The one page of zeros of a size that every reader of a hole gets: never written to. */
 function zeroPage(size: number): Uint8Array {
@@ -390,6 +396,7 @@ export class MerklePageFile {
     if (options.dbRoot !== null) {
       const node = this.#getNode(options.dbRoot)
       const manifest = parseManifest(node.bytes, options.pageSize)
+      if (manifest.treeRoot !== null && !node.links.includes(manifest.treeRoot)) throw new CasContentInvalidError('MERKLE_PAGE_MANIFEST_INVALID')
       this.#pageSize = manifest.pageSize
       this.#baseTreeRoot = manifest.treeRoot
       this.#baseDepth = manifest.depth
@@ -453,12 +460,22 @@ export class MerklePageFile {
     this.#onMissingCas(hash, parent)
   }
 
-  /** An interior node's 64 child hashes, read once per file. Callers never mutate what this returns. */
+  /**
+   * An interior node's 64 child hashes, read once per file. Callers never mutate what this returns.
+   * Its links are the children it names: one they leave out would not arrive with the file, so whether
+   * it can be read, or kept in a changed file, would depend on the device.
+   */
   #interior(hash: string, parent?: string): Uint8Array {
     const cached = this.#interiorCache.get(hash)
     if (cached !== undefined) return cached
-    const bytes = this.#getNode(hash, parent).bytes
-    if (bytes.byteLength !== INTERIOR_NODE_BYTES) throw new CasContentInvalidError('MERKLE_PAGE_INTERIOR_CORRUPT')
+    const { bytes, links } = this.#getNode(hash, parent)
+    const known = new Set(links)
+    let named = bytes.byteLength === INTERIOR_NODE_BYTES
+    for (let slot = 0; named && slot < MERKLE_FANOUT; slot++) {
+      const child = childAt(bytes, slot)
+      named = child === null || known.has(child)
+    }
+    if (!named) throw new CasContentInvalidError('MERKLE_PAGE_INTERIOR_CORRUPT')
     if (this.#interiorCache.size >= MAX_CACHED_INTERIOR_NODES) {
       const oldest = this.#interiorCache.keys().next().value
       if (oldest !== undefined) this.#interiorCache.delete(oldest)
@@ -493,10 +510,9 @@ export class MerklePageFile {
     while (depth > 0 && currentHash !== null) {
       const stride = MERKLE_FANOUT ** (depth - 1)
       const slot = Math.floor(pageIndex / stride) % MERKLE_FANOUT
-      const slice = this.#interior(currentHash, parentHash).subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
-      const hex = bytesToHex(slice)
+      const child = childAt(this.#interior(currentHash, parentHash), slot)
       parentHash = currentHash
-      currentHash = hex === ZERO_HASH ? null : hex
+      currentHash = child
       depth--
     }
     // A hole takes no room here either: callers copy a page before they change it
@@ -630,16 +646,14 @@ export class MerklePageFile {
   #pruneFrom(hash: string | null, depth: number, baseIndex: number, cut: number): string | null {
     if (hash === null || cut <= baseIndex) return null
     if (depth === 0 || baseIndex + MERKLE_FANOUT ** depth <= cut) return hash
-    const node = this.#getNode(hash)
-    if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
-    const buf = node.bytes.slice()
+    const buf = this.#interior(hash).slice()
     const stride = MERKLE_FANOUT ** (depth - 1)
     let changed = false
     const links: string[] = []
     for (let slot = 0; slot < MERKLE_FANOUT; slot++) {
       const childSlice = buf.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
-      const childHex = bytesToHex(childSlice)
-      if (childHex === ZERO_HASH) continue
+      const childHex = childAt(buf, slot)
+      if (childHex === null) continue
       const next = this.#pruneFrom(childHex, depth - 1, baseIndex + slot * stride, cut)
       if (next !== childHex) {
         changed = true
@@ -690,12 +704,7 @@ export class MerklePageFile {
     }
     // Descend if tree shrank via truncate
     while (curDepth > targetDepth && startTreeRoot !== null) {
-      const node = this.#getNode(startTreeRoot)
-      if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
-        throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
-      }
-      const first = bytesToHex(node.bytes.subarray(0, HASH_BYTES))
-      startTreeRoot = first === ZERO_HASH ? null : first
+      startTreeRoot = childAt(this.#interior(startTreeRoot), 0)
       curDepth--
     }
 
@@ -747,9 +756,7 @@ export class MerklePageFile {
 
       for (const [slot, subUpdates] of bySlot) {
         const childSlice = buf.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES)
-        const childHex = bytesToHex(childSlice)
-        const existingChild = childHex === ZERO_HASH ? null : childHex
-        const nextChild = updateSubtree(existingChild, depth - 1, baseIndex + slot * stride, subUpdates)
+        const nextChild = updateSubtree(childAt(buf, slot), depth - 1, baseIndex + slot * stride, subUpdates)
         if (nextChild === null) childSlice.fill(0)
         else childSlice.set(hexToBytes(nextChild))
       }
@@ -878,7 +885,7 @@ export async function readMerklePageFile(
       for (let i = 0; i < batch.length; i++) {
         const node = nodes[i]
         if (node === null || node === undefined) return null
-        if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+        if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) throw new CasContentInvalidError('MERKLE_PAGE_INTERIOR_CORRUPT')
         seenInteriors.set(batch[i]!, node.bytes)
         readSizes.push(node.bytes.byteLength)
       }
@@ -915,7 +922,7 @@ export async function readMerklePageFile(
     for (let i = 0; i < batch.length; i++) {
       const node = nodes[i]
       if (node === null || node === undefined) return null
-      if (node.bytes.byteLength !== manifest.pageSize) throw new Error('MERKLE_PAGE_LEAF_CORRUPT')
+      if (node.bytes.byteLength !== manifest.pageSize) throw new CasContentInvalidError('MERKLE_PAGE_LEAF_CORRUPT')
       for (const pageIndex of leafByHash.get(batch[i]!)!) {
         const destOffset = pageIndex * manifest.pageSize
         const len = Math.min(manifest.pageSize, manifest.byteLength - destOffset)
@@ -1069,7 +1076,7 @@ export function diffMerklePageRoots(
     const node = readNode(nodeHash)
     if (node === null) throw new Error(`MERKLE_PAGE_MISSING_NODE:${nodeHash}`)
     if (node.bytes.byteLength !== INTERIOR_NODE_BYTES) {
-      throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+      throw new CasContentInvalidError('MERKLE_PAGE_INTERIOR_CORRUPT')
     }
     const hex = bytesToHex(node.bytes.subarray(slot * HASH_BYTES, (slot + 1) * HASH_BYTES))
     return hex === ZERO_HASH ? null : hex

@@ -2,7 +2,7 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync, contentListText } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiImage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, type ExecuteWasiProcV3Options } from './wasi-proc-v3.js'
@@ -77,10 +77,10 @@ type Ended = string | number
 /** [what, program, how a one-shot run of it ends, and one that is a child, a resident process, a child of one] */
 const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['a call that is right', () => answer('(call $random (i32.const 8) (i32.const 8))'), 0, 0, 0],
-  ['a path that is no UTF-8', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 8))', 'tmp/\\ff\\fe'), 25, 'wasi:run_failed', 'wasi:run_failed'],
-  ['a result outside memory', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 5) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const -2))', 'tmp/a'), 21, 'wasi:run_failed', 'wasi:run_failed'],
-  ['a list of buffers outside memory', () => answer('(call $write (i32.const 1) (i32.const -4) (i32.const 1) (i32.const 8))'), 21, 'wasi:run_failed', 'wasi:run_failed'],
-  ['a buffer outside memory', () => answer('(block (result i32) (i32.store (i32.const 0) (i32.const -8)) (i32.store (i32.const 4) (i32.const 4)) (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))'), 21, 0, 0],
+  ['a path that is no UTF-8', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 6) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 8))', 'tmp/\\ff\\fe'), 25, 25, 25],
+  ['a result outside memory', () => answer('(call $open (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 5) (i32.const 1) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const -2))', 'tmp/a'), 21, 21, 21],
+  ['a list of buffers outside memory', () => answer('(call $write (i32.const 1) (i32.const -4) (i32.const 1) (i32.const 8))'), 21, 21, 21],
+  ['a buffer outside memory', () => answer('(block (result i32) (i32.store (i32.const 0) (i32.const -8)) (i32.store (i32.const 4) (i32.const 4)) (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))'), 21, 21, 21],
   ['a query that is no JSON', () => answer('(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 3) (i32.const 1024) (i32.const 64))', 'vfs{x}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a query no log can record', () => answer(`(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 80) (i32.const 1024) (i32.const 64))`, `vfs${'['.repeat(40)}${']'.repeat(40)}`), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a query of 100,000 levels', () => program(`(memory.fill (i32.const 4096) (i32.const 91) (i32.const 100000)) (memory.fill (i32.const 104096) (i32.const 93) (i32.const 100000))
@@ -91,10 +91,11 @@ const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['half a character to a child', () => answer('(call $spawn (i32.const 64) (i32.const 34) (i32.const 1024) (i32.const 64))', '{"package":"p","args":["\\5cud800"]}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 'wasi:wasm_continuation_guest_trap'],
   ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a call of another type, made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start") (drop (call $c (i64.const 9)))))'), 'wasi:module_rejected', 0, 0],
-  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 0, 0, 0],
-  ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 'wasi:run_failed'],
-  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 'wasi:run_failed'],
+  ['a call of another type, made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start") (drop (call $c (i64.const 9)))))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a call that leaves out its answer', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 'wasi:module_rejected'],
+  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 'wasi:module_rejected'],
 ]
 
 describe('what a program passes wrongly', () => {
@@ -260,7 +261,8 @@ describe('a run that writes many small files', () => {
     const many = files(3000)
     const { output, cas } = await run(many, way)
     expect(output.commands).toEqual([{ command: 'writeTree', arguments: { path: '/', tree: expect.stringMatching(/^cas:sha256-/u) as unknown } }])
-    const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(output.commands![0]!.arguments.tree as string), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
+    const text = contentListText((await cas.get(parseCasRef(output.commands![0]!.arguments.tree as string), 'public'))!) as string
+    const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(text), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
     expect(list.files).toHaveLength(3000)
     expect(list.files[2999]).toEqual(['f2999', casRef(computeBlobDagHash(new Uint8Array(0))), 0])
   })

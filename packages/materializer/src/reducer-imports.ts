@@ -52,7 +52,7 @@ export async function collectReducerModuleImports(
     if (inspected.size >= maxModules) throw new Error('REDUCER_IMPORT_MODULE_LIMIT')
     const node = await cas.get(hash, partition)
     if (node === null) throw new MissingDependencyError(hash, 'module')
-    const pkg = tryDecodePackageNode(node.bytes)
+    const pkg = tryDecodePackageNode(node.bytes, node.links)
     const bytes = pkg === null && node.links.length > 0 ? await readBlobDag(cas, hash, partition, { maxBytes }) : node.bytes
     if (bytes === null) throw new MissingDependencyError(hash, 'module')
     bytesRead += bytes.length

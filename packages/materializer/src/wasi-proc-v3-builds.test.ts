@@ -82,7 +82,7 @@ describe('one-shot builds', () => {
       expect(builds.builtKeys).toEqual([key])
       // The build is the source lowered and metered, as the run compiles it.
       const lowered = lowering === 'static' ? lowerWasmExceptions(program) : program
-      const made = instrumentWasmModule(lowered, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+      const made = instrumentWasmModule(lowered, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
       const reopened = new ContentAddressedStore({ store: bytes })
       expect(await readBlobDag(reopened, builds.kept.get(key)!.slice('cas:sha256-'.length))).toEqual(made)
       expect(wasiProcV3Build(program, { maxMemoryBytes: MEMORY, lowering })).toEqual(made)
@@ -176,14 +176,14 @@ describe('one-shot builds', () => {
     // A stored build over the budget (made before the budget changed, say) is refused the same.
     cold()
     const key = wasiProcV3BuildKey(bytesToHex(sha256Sync(heavy)), { maxMemoryBytes: MEMORY, lowering: 'none' })
-    const made = instrumentWasmModule(heavy, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+    const made = instrumentWasmModule(heavy, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     builds.kept.set(key, casRef((await putBlobDag(cas, made)).hash))
     expect(await runOf(cas, heavy, { builds })).toEqual(plain)
     expect(builds.builtKeys).toEqual([])
   })
 
   it('takes a build the descriptor\'s packages pin, reads no other, and leaves the choice to the caller\'s builds', async () => {
-    const make = (program: Uint8Array) => instrumentWasmModule(program, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+    const make = (program: Uint8Array) => instrumentWasmModule(program, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     const key = wasiProcV3BuildKey(bytesToHex(sha256Sync(counter)), { maxMemoryBytes: MEMORY, lowering: 'none' })
     /** Prints `no` instead: what a pin that lies about counter's build gives. */
     const other = wasm(`(module
@@ -250,7 +250,7 @@ describe('one-shot builds', () => {
   })
 
   it('pins a build\'s bytes: a change to lowering or metering that changes them needs a new WASI_PROC_V3_BUILDER', () => {
-    const made = instrumentWasmModule(counter, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+    const made = instrumentWasmModule(counter, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     expect(bytesToHex(sha256Sync(made)), 'bump WASI_PROC_V3_BUILDER, then this digest').toBe(PINNED_BUILD)
   })
 

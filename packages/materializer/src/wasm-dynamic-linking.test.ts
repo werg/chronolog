@@ -12,6 +12,7 @@ import { compileWasmContinuation, compileWasmContinuationSide, compileWasmContin
 import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { sideBuildKey, type ProgramBuilds } from './program-builds.js'
+import { linksIn } from './wasi-proc-v3-test-fixture.js'
 import {
   clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
@@ -358,9 +359,9 @@ describe('dynamic linking', () => {
 
     // Nearest refusals. A checkpoint resumes only with builds of the modules it loaded, made with
     // the main's profile: one missing, one of other code under libb's hash, or one built otherwise.
-    const resume = async (refs: string[]) => {
-      const linkRoot = casRef(await cas.put(encodeCanonicalCbor([linkRow, refs]), [], 'public'))
-      const forged = casRef(await cas.put(utf8(canonicalJson({ ...stored, linkRoot })), [], 'public'))
+    const resume = async (refs: string[], links = linksIn(refs.join())) => {
+      const linkRoot = casRef(await cas.put(encodeCanonicalCbor([linkRow, refs]), links, 'public')), text = canonicalJson({ ...stored, linkRoot })
+      const forged = casRef(await cas.put(utf8(text), linksIn(text), 'public'))
       return run({ checkpointRoot: forged, deliveries: [{ kind: 'stdin', data: 'X' }] })
     }
     expect(await resume(libraries)).toMatchObject({
@@ -368,6 +369,7 @@ describe('dynamic linking', () => {
     })
     expect(await resume([libraries[0]!])).toEqual({ rejected: 'wasi:wasm_continuation_checkpoint_library' })
     expect(await resume(Array.from({ length: MAX_LOADED_MODULES + 1 }, () => libraries[0]!))).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+    expect(await resume(libraries, [])).toEqual({ rejected: 'wasi:invalid_checkpoint' })
     const liba = compileWasmContinuationSide(main, fixture('liba.so'))
     const libb = compileWasmContinuationSide(main, fixture('libb.so'))
     const otherCode = await putWasmContinuationProgram(cas, { ...liba, sourceHash: libb.sourceHash }, 'public')

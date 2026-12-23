@@ -61,7 +61,8 @@ function isZero(bytes: Uint8Array): boolean {
  */
 export class PagedFile {
   readonly #store: PagedFileStore
-  readonly #base: Base | null
+  /** Null once nothing of it shows, or the changed file has taken all of it (`#prepare`). */
+  #base: Base | null
   /** The base's bytes that still show: a shorter size hides those past it for good. */
   #live: number
   #size: number
@@ -88,12 +89,17 @@ export class PagedFile {
       return new PagedFile(store, { size, ref: root ? casRef(root) : null, pages, file: () => content }, size, size, size)
     }
     const file = new PagedFile(store, null, 0, size, 0)
-    for (let at = 0; at < size; at += PAGE) {
-      const page = content.subarray(at, at + PAGE)
-      if (!isZero(page)) file.#pages.set(at / PAGE, page)
-    }
-    file.#stored = file.#pages.size * PAGE
+    file.#take(content)
     return file
+  }
+
+  /** Take `bytes`, from the start on, for the file's pages where none are written. */
+  #take(bytes: Uint8Array): void {
+    for (let at = 0; at < bytes.byteLength; at += PAGE) {
+      const page = bytes.subarray(at, at + PAGE)
+      if (!this.#pages.has(at / PAGE) && !isZero(page)) this.#pages.set(at / PAGE, page)
+    }
+    this.#stored = this.#pages.size * PAGE
   }
 
   /** The file a checkpoint kept as `content`. `open` is called once something of it is read. */
@@ -105,10 +111,41 @@ export class PagedFile {
 
   get byteLength(): number { return this.#size }
 
-  /** The most a run holds of the file once it has `size` bytes, `added` pages of them new: the pages written, and a base that is a blob. */
+  /** The most a run holds of the file once it has `size` bytes, `added` pages of them new: the pages written, and what `reads` says. */
   held(size = this.#size, added = 0): number {
-    const base = this.#base === null || this.#base.pages ? 0 : this.#live
-    return Math.min(size, (this.#pages.size + added) * PAGE + base)
+    return Math.min(size, (this.#pages.size + added) * PAGE + this.reads(size))
+  }
+
+  /**
+   * How many bytes of what the file was a change that leaves it `size` bytes takes for its own: all
+   * of them, unless they are more than a blob is stored with and in pages. Those are changed in place.
+   */
+  reads(size: number): number {
+    const live = Math.min(this.#live, size)
+    return this.#base === null || (this.#base.pages && live > BLOB_FILE_MAX_BYTES) ? 0 : live
+  }
+
+  /**
+   * Make ready for a change that leaves the file `size` bytes. All that `staged` will need of the base is
+   * read here, so the call that changes a file is the one to find content that contradicts itself.
+   */
+  #prepare(size: number): void {
+    const base = this.#base
+    if (base === null) return
+    const taken = this.reads(size)
+    this.#live = Math.min(this.#live, size)
+    if (taken < this.#live) {
+      // The page tree is cut and extended along the path to its last page
+      base.file().readInto(this.#live - 1, new Uint8Array(1))
+      return
+    }
+    if (taken > 0) {
+      const bytes = new Uint8Array(taken)
+      base.file().readInto(0, bytes)
+      this.#take(bytes)
+    }
+    this.#base = null
+    this.#live = 0
   }
 
   /** The most a store takes for it then: its holes take nothing there. */
@@ -196,6 +233,8 @@ export class PagedFile {
   }
 
   write(offset: number, bytes: Uint8Array): void {
+    if (bytes.byteLength === 0) return
+    this.#prepare(this.#size)
     for (let done = 0; done < bytes.byteLength;) {
       const at = offset + done, index = Math.floor(at / PAGE), from = at % PAGE
       const part = bytes.subarray(done, Math.min(bytes.byteLength, done + PAGE - from))
@@ -214,6 +253,7 @@ export class PagedFile {
 
   truncate(size: number): void {
     if (size === this.#size) return
+    this.#prepare(size)
     if (size < this.#size) {
       const last = Math.floor(size / PAGE), from = size % PAGE
       // The last page's bytes past the end read as zeros should the file grow again
@@ -223,7 +263,6 @@ export class PagedFile {
         this.#pages.delete(index)
         this.#own.delete(index)
       }
-      this.#live = Math.min(this.#live, size)
       this.#stored = Math.min(this.#stored, Math.ceil(size / PAGE) * PAGE)
     }
     this.#size = size
@@ -243,7 +282,8 @@ export class PagedFile {
       return { ref: casRef(computeBlobDagHash(bytes)), pages: false, content: bytes }
     }
     const { cas, partition, onMissingCas } = this.#store
-    const paged = base?.pages ? base.file() as MerklePageFile : null
+    // A changed file has a base only where that is a page tree (`#prepare`)
+    const paged = base === null ? null : base.file() as MerklePageFile
     // The run has no outcome yet, so its nodes stay out of the store
     const made = new Map<string, CasNode>()
     const view = (hash: string, from?: CasPartition | 'any'): CasNode | null => made.get(hash) ?? cas.getSyncView(hash, from)
@@ -261,14 +301,6 @@ export class PagedFile {
       ...(paged === null ? { pageSize: PAGE } : {}),
     })
     if (paged !== null && this.#live < paged.byteLength) file.truncate(this.#live)
-    if (paged === null) {
-      for (let at = 0; at < this.#live; at += PAGE) {
-        if (this.#pages.has(at / PAGE)) continue
-        const part = new Uint8Array(Math.min(PAGE, this.#live - at))
-        this.#baseInto(at, part)
-        if (!isZero(part)) file.writeFrom(at, part)
-      }
-    }
     for (const [index, page] of this.#pages) file.writeFrom(index * PAGE, page.subarray(0, Math.min(PAGE, this.#size - index * PAGE)))
     file.truncate(this.#size)
     return { ref: casRef(file.commit()), pages: true, content: [...made.values()] }

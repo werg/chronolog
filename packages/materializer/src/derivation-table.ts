@@ -2,7 +2,7 @@ import { base64ToBytes, bytesToBase64, perfCount, utf8 } from '@chronolog/canoni
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
@@ -308,6 +308,8 @@ export interface DerivationTableOptions {
   readonly privateContent?: {
     readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
     readonly seal?: (bytes: Uint8Array, mediaType: string, epoch?: number) => Promise<JsonValue | null>
+    /** Store and publish the nodes of a content list, the root last. They are in clear. */
+    readonly putList?: (nodes: readonly CasNode[]) => Promise<void>
   }
   /** Envelope epoch of a fact being folded (pins private convergent sealing across epoch rotations). */
   readonly epochForFact?: (factId: string | undefined) => number | undefined
@@ -1798,6 +1800,11 @@ export class DerivationTable implements DeriveHost {
           // fault of the device (an epoch it cannot name, a key it lacks), and stops the run.
           const ref = await bridge.seal?.(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => { throw contentFault(error, 'seal', this.#options.memoScope ?? 'default', { epoch }) })
           if (ref !== undefined && ref !== null) return { value: ref }
+        }
+        if (q.action === 'list' && Array.isArray(q.nodes) && bridge.putList !== undefined) {
+          await bridge.putList((q.nodes as unknown as readonly { readonly base64: string; readonly links: readonly string[] }[])
+            .map(({ base64, links }) => ({ bytes: base64ToBytes(base64), links })))
+          return { value: null }
         }
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
       }

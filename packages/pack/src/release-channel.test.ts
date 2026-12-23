@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import { casRef, ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import {
   signQuorumRotationCert,
   admitPrincipal,
@@ -104,10 +104,9 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
       const item = {
         sha: commitSha,
         raw: b64(rawCommit),
-        treeHash: '1'.repeat(64),
         files: 1,
         bytes: 7,
-        treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: treeBlob, bytes: 7, mediaType: 'application/vnd.chronolog.source-tree+json' },
+        treeRef: casRef(treeBlob),
       }
       for (const ref of ['refs/heads/main', 'refs/proposals/p1', 'refs/notes/derivations']) {
         const pushRes = await (await sM1.submit({

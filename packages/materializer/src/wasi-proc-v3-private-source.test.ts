@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, computeBlobDagHash, putBlobDag, readBlobDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, contentListNodes, contentListText, parseCasRef, putBlobDag, readBlobDag, type CasNode } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import type { DeriveView } from './derive-bridge.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -20,25 +20,33 @@ const HEAD = '1'.repeat(40)
 const idOf = (ref: Ref): string => (ref.id ?? ref.hash)!
 const isTree = (value: string | Uint8Array | Tree): value is Tree => typeof value !== 'string' && !(value instanceof Uint8Array)
 
-/** The content of a repository: `held` is what there is of it anywhere. */
+/** The content of a repository: `held` is what there is of it anywhere, but for the `nodes` of its directories. */
 function repository(way: Way) {
-  const held = new Map<string, Uint8Array>()
+  const held = new Map<string, Uint8Array>(), nodes = new Map<string, CasNode>()
   const seal = (bytes: Uint8Array, mediaType: string): Ref => {
     const id = way.public === true ? computeBlobDagHash(bytes) : bytesToHex(sha256Sync(bytes))
     held.set(id, bytes)
-    return { ...(way.public === true ? { profile: 'chronolog-blob-v2', visibility: 'public', hash: id } : { profile: 'authored-content-v1', id, epoch: 2 }), bytes: bytes.byteLength, mediaType }
+    return { ...(way.public === true ? { profile: 'chronolog-blob-v2', visibility: 'public', hash: id } : { profile: 'authored-content-v1', applicationId: 'ab'.repeat(32), id, epoch: 2 }), bytes: bytes.byteLength, mediaType }
   }
   const sha = (text: string) => bytesToHex(sha256Sync(utf8(text))).slice(0, 40)
-  /** A `Uint8Array` stands for the directory whose content it is. */
-  const tree = (files: Tree): Ref => seal(utf8(JSON.stringify({
-    format: 'chronolog-source-tree/v1',
-    entries: Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, value]): Entry => typeof value === 'string' ? [name, '100644', sha(value), seal(utf8(value), 'application/octet-stream') as unknown as JsonValue]
-      : [name, '40000', sha(name), (isTree(value) ? tree(value) : seal(value, 'application/vnd.chronolog.source-tree+json')) as unknown as JsonValue]),
-  })), 'application/vnd.chronolog.source-tree+json')
-  const entries = (ref: Ref): Entry[] => (JSON.parse(decodeUtf8(held.get(idOf(ref))!)) as { entries: Entry[] }).entries
-  const paths = (ref: Ref, prefix = ''): string[] => entries(ref)
-    .flatMap(([name, mode, , child]) => mode === '40000' ? paths(child as unknown as Ref, `${prefix}${name}/`) : [prefix + name])
-  return { held, seal, tree, entries, paths }
+  /** The directory with the content `text`, which links what `value` names. */
+  const list = (text: Ref, value: unknown = null): string => {
+    const made = contentListNodes(text, value)
+    for (const node of made.nodes) nodes.set(node.hash, node)
+    return casRef(made.root)
+  }
+  const directory = (entries: readonly Entry[], linked = entries, more = {}): string =>
+    list({ ...seal(utf8(JSON.stringify({ format: 'chronolog-source-tree/v2', entries })), 'application/vnd.chronolog.source-tree+json'), ...more }, linked)
+  /** A `Uint8Array` stands for a directory with that content, `cas:…` for a directory made before. */
+  const tree = (files: Tree): string => directory(Object.entries(files).sort(([a], [b]) => (a < b ? -1 : 1)).map(([name, value]): Entry =>
+    typeof value !== 'string' ? [name, '40000', sha(name), isTree(value) ? tree(value) : list(seal(value, 'application/vnd.chronolog.source-tree+json'))]
+      : value.startsWith('cas:') ? [name, '40000', sha(name), value]
+        : [name, '100644', sha(value), seal(utf8(value), 'application/octet-stream') as unknown as JsonValue]))
+  const textOf = (ref: string): Ref => contentListText(nodes.get(parseCasRef(ref))!) as Ref
+  const entries = (ref: string): Entry[] => (JSON.parse(decodeUtf8(held.get(idOf(textOf(ref)))!)) as { entries: Entry[] }).entries
+  const paths = (ref: string, prefix = ''): string[] => entries(ref)
+    .flatMap(([name, mode, , child]) => mode === '40000' ? paths(child as string, `${prefix}${name}/`) : [prefix + name])
+  return { held, nodes, seal, directory, tree, textOf, entries, paths }
 }
 
 /** Writes the file `path`: ends with the errno of its first call that fails. */
@@ -65,46 +73,49 @@ async function page(program: Uint8Array, given: Tree | ((log: ReturnType<typeof 
   })
   const count = (tree: Tree): number => Object.values(tree).reduce<number>((n, v) => n + (isTree(v) ? count(v) : typeof v === 'string' ? 1 : 0), 0)
   const answers = (query: JsonValue): JsonValue => (query as { kind?: string }).kind === 'summary' ? { defaultBranch: 'main', head: HEAD }
-    : { commits: [{ sha: HEAD, treeRef: root as unknown as JsonValue, files: count(files), bytes: 0 }] }
+    : { commits: [{ sha: HEAD, treeRef: root, files: count(files), bytes: 0 }] }
   const view = { topics: { source: {} }, imports: {}, topicBindings: { source: { module: 'source' } } } as unknown as DeriveView
   /** A run on this device, which gets content with `get`. */
-  const run = async (get: (id: string) => Uint8Array | null | Promise<Uint8Array | null> = id => log.held.get(id) ?? null, { seal }: { readonly seal?: (epoch: number | undefined) => void } = {}) => {
+  const run = async (get: (id: string) => Uint8Array | null | Promise<Uint8Array | null> = id => log.held.get(id) ?? null, { seal, withoutNode }: { readonly seal?: (epoch: number | undefined) => void; readonly withoutNode?: string } = {}) => {
+    for (const [hash, node] of log.nodes) if (hash !== withoutNode) await d.cas.put(node.bytes, node.links, 'public')
     if (way.public === true) for (const [id, bytes] of log.held) if (await get(id) !== null) await putBlobDag(d.cas, bytes, 'public')
     const table = new DerivationTable({
       cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, partition, memoScope: 'default', logId: 'a'.repeat(64), epochForFact: () => 3,
       sandbox: { invoke: ({ payload }: { payload: JsonValue }) => Promise.resolve({ ok: true, value: answers(payload) }) } as never,
       ...(way.public === true ? {} : { privateContent: {
         get: async (ref: JsonValue) => get(idOf(ref as unknown as Ref)), seal: async (bytes: Uint8Array, mediaType: string, epoch: number | undefined) => { seal?.(epoch); return log.seal(bytes, mediaType) },
+        putList: async nodes => { for (const node of nodes) log.nodes.set(await d.cas.put(node.bytes, node.links, 'public'), node) },
       } }),
     })
     const request = { fn, inputs: way.resident === true ? { quantum: { entry: '_start', topicWrites: ['source'] } } : { intentId: '4'.repeat(64), writes: ['source'] }, context: {} }
     await table.resolve(request, view)
-    const output = table.known(request)!.output as { rejected?: string; exitCode?: number; writes?: { source?: { arguments: { commits: [{ treeRef: Ref; files: number }] } }[] } }
+    const output = table.known(request)!.output as { rejected?: string; exitCode?: number; writes?: { source?: { arguments: { commits: [{ treeRef: string; files: number }] } }[] } }
     const commit = output.writes?.source?.[0]?.arguments.commits[0]
     if (commit === undefined) return { outcome: output.rejected ?? output.exitCode }
     if (way.public === true) {
-      const load = async (ref: Ref): Promise<void> => {
-        const bytes = await readBlobDag(d.cas, idOf(ref), 'public')
+      const load = async (ref: string): Promise<void> => {
+        const node = await d.cas.get(parseCasRef(ref), 'public')
+        if (node === null) return
+        log.nodes.set(parseCasRef(ref), node)
+        const id = idOf(log.textOf(ref)), bytes = await readBlobDag(d.cas, id, 'public')
         if (bytes === null) return
-        log.held.set(idOf(ref), bytes)
-        for (const [, mode, , child] of log.entries(ref)) if (mode === '40000') await load(child as unknown as Ref)
+        log.held.set(id, bytes)
+        for (const [, mode, , child] of log.entries(ref)) if (mode === '40000') await load(child as string)
       }
       await load(commit.treeRef)
     }
     return { outcome: output.rejected ?? output.exitCode, files: commit.files, paths: log.paths(commit.treeRef) }
   }
-  const id = (path: string): string => {
-    let ref = root
-    for (const name of path.split('/')) ref = log.entries(ref).find(([entry]) => entry === name)![3] as unknown as Ref
-    return idOf(ref)
-  }
-  return { ...log, root, run, id }
+  /** The node of a directory, and the id of its text. */
+  const node = (name: string): string => parseCasRef(log.entries(root).find(([entry]) => entry === name)![3] as string)
+  const id = (name: string): string => idOf(log.textOf(casRef(node(name))))
+  return { ...log, root, run, node, id }
 }
 
 const FILES: Tree = { 'a.txt': 'a', lib: { 'x.txt': 'x', 'y.txt': 'y' }, 'z.txt': 'z' }
 const WAYS: [string, Way][] = [['one-shot, private', {}], ['resident, private', { resident: true }], ['one-shot, public', { public: true }], ['resident, public', { resident: true, public: true }]]
 const interrupted = (error: unknown): unknown => (error as { code?: unknown }).code
-const NOT_JSON = utf8('no tree'), DEEP = utf8(`{"format":"chronolog-source-tree/v1","entries":${'['.repeat(100_000)}${']'.repeat(100_000)}}`)
+const NOT_JSON = utf8('no tree'), DEEP = utf8(`{"format":"chronolog-source-tree/v2","entries":${'['.repeat(100_000)}${']'.repeat(100_000)}}`)
 
 describe.each(WAYS)('/src of a %s run', (_what, way) => {
   it('waits for a directory that is not here, and then commits all files', async () => {
@@ -112,6 +123,20 @@ describe.each(WAYS)('/src of a %s run', (_what, way) => {
     await expect(p.run(id => id === lib ? null : p.held.get(id) ?? null).catch(error => { throw new Error(String(interrupted(error))) }))
       .rejects.toThrow(way.public === true ? 'MISSING_DEPENDENCY' : 'FOLD_INTERRUPTED')
     expect(await p.run()).toEqual({ outcome: 0, files: 5, paths: ['a.txt', 'lib/new', 'lib/x.txt', 'lib/y.txt', 'z.txt'] })
+  })
+
+  it('waits for the node of a directory that is not here', async () => {
+    const p = await page(writes('/src/lib/new'), FILES, way), lib = p.node('lib')
+    await expect(p.run(undefined, { withoutNode: lib })).rejects.toMatchObject({ code: 'MISSING_DEPENDENCY', hash: lib })
+    expect(await p.run()).toMatchObject({ outcome: 0, files: 5 })
+  })
+
+  it('fails to write into a directory that names a file it does not link, and writes nothing', async () => {
+    const p = await page(writes('/src/lib/new'), log => {
+      const lost: Entry = ['lost', '100644', '0'.repeat(40), log.seal(utf8('lost'), 'application/octet-stream')]
+      return { lib: log.directory([lost], []) }
+    }, way)
+    expect(await p.run()).toEqual({ outcome: 29 })
   })
 
   it('needs no directory it does not change, and keeps its files', async () => {
@@ -141,10 +166,10 @@ describe('sealed content', () => {
   })
 
   it('of another group is an answer, and never read', async () => {
-    const p = await page(writes('/src/lib/new'), log => ({ lib: utf8(JSON.stringify({ format: 'chronolog-source-tree/v1', entries: [['new', '40000', '0'.repeat(40), { ...log.tree({}), group: 'other' }]] })) }))
+    const p = await page(writes('/src/lib/new'), log => ({ lib: { new: log.directory([], [], { group: 'other' }) } }))
     const asked: string[] = []
     expect(await p.run(id => { asked.push(id); return p.held.get(id) ?? null })).toEqual({ outcome: 31 })
-    const other = await page(writes('/src/lib/new/f'), log => ({ lib: utf8(JSON.stringify({ format: 'chronolog-source-tree/v1', entries: [['new', '40000', '0'.repeat(40), { ...log.tree({}), group: 'other' }]] })) }))
+    const other = await page(writes('/src/lib/new/f'), log => ({ lib: { new: log.directory([], [], { group: 'other' }) } }))
     expect(await other.run()).toEqual({ outcome: 29 })
     expect(asked).toHaveLength(2)
   })
@@ -193,7 +218,7 @@ describe('sealed content', () => {
 
   const chain = (levels: number) => (log: ReturnType<typeof repository>): Tree => {
     let tree: Tree = { f: 'f' }
-    for (let i = 1; i < levels; i++) tree = { d: log.held.get(idOf(log.tree(tree)))! }
+    for (let i = 1; i < levels; i++) tree = { d: log.tree(tree) }
     return tree
   }
   const down = (levels: number) => 'd/'.repeat(levels - 1) + 'f'
