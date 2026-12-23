@@ -56,7 +56,8 @@ kernel adds maps with what each key holds and where, so that a permission is a f
 root itself, each member of a map, each item of a list) holds a **blind** node over what stands there, be it a value, a record, a map, a list or a long text:
 
 - `salt = K_SALT(secret of the place ‖ digest)`, and `blind = K_BLIND(salt ‖ digest)`.
-- The secret of a member or an item is `K_SECRET(secret of its map or list ‖ its place or number)`, and the one of the root comes from a key that every reader has.
+- Each place has two keys. Its **secret** makes its salt and leads nowhere else. Its **inside**, if a map or list stands there, gives both keys of each place in it:
+  `K_SECRET(inside ‖ place or number)` and `K_INSIDE(inside ‖ place or number)`. Those of the root come from a key that every reader has.
 
 Everything below a blind is built as in a public state, so a public and a private tree have the same kinds of nodes, and only the places differ. Whoever shows a value
 shows its salt with it. A private state never passes for a public one or the reverse: the one's root is a `K_BLIND` node, the other's never.
@@ -70,7 +71,8 @@ What this hides, and what it does not:
 | Someone who sees two roots with paths | Which of the parts beside changed, and which went back to what they were before. A root that follows from the content alone cannot avoid it |
 | Someone shown that a key is **not** there | Often the **neighbour's place**, the hash of its key. It has no secret in it, so keys that can be guessed (names, addresses, small numbers) are found by trying. See below |
 | Someone shown a long text without its bytes, by count and digest | Enough to try a guess at the whole text. Whoever gets the path to it may read the text, so this is accepted |
-| Someone given the secret of a place | All of it, **now and later**, and nothing beside it. So it is for those who may read that place for good. Anyone else gets a witness, which shows one state |
+| Someone given both keys of a place | All of it, **now and later**, and nothing beside it. So they are for those who may read that place for good. Anyone else gets a witness, which shows one state |
+| Someone given only the secret of a place | Enough to try guesses at what stands there, **now and later**. For a map or list that says no more than whether it is empty or came back, since what is in it stays blinded. For a value it is not nothing |
 | A former reader | They still have the key, which does not change when a member leaves, since that would rewrite the tree. So they can go on trying guesses at what they are shown paths beside |
 
 **"Not there" shows a neighbour.** The path to a missing key ends in another key's leaf or in an empty part, and a checker who can compute the place of "bob" can
@@ -79,7 +81,9 @@ Do not ask outsiders to check that something is missing from a private map whose
 (What would hide it is a place that only readers can compute and anyone can check, a verifiable random function, as key directories have. It costs an
 operation on an elliptic curve for each key put in or checked, hundreds of times a hash (not measured here), and is one more thing to trust. Not taken.)
 
-**Whoever changes a private state needs the secret of the root**, because the root's own salt changes. So a judge who runs a private step again must be a reader of that domain.
+**A judge who runs one private step again need not become a reader.** The step needs the secret of each place it goes through or sets, and the inside only where it puts in a whole
+map or list, whose content the judge sees anyway. A reader makes these *keys of the edit* and hands them over. But the judge can check them only in part (§8.8): **if the root
+comes out different, that speaks against a signer only if the signer stands behind the keys**, for instance by having signed their hash with the step. Otherwise anybody could hand over a wrong key and make an honest signer look like a liar.
 
 The top map of a domain is listed in [PROVEN_LOGS.md §4.1](PROVEN_LOGS.md#41-one-state-tree-per-domain).
 
@@ -274,7 +278,8 @@ Tables in a Space, SQLite in a page and the authority's own queries are not affe
 | A host returns a wrong page | The address does not match |
 | Guessing neighbours | Blinds, except by former readers. A neighbour's *key* can be guessed from a proof that something is missing (§1) |
 | A witness that hands over the bare digest under a blind, so that short values can be tried out | It cannot be written: a place is open with all that stands there, or it is the blind's digest and nothing else (§8.7) |
-| A public state shown as a private one, so that an honest edit is refused, or the reverse | Their roots are nodes of two uses. An edit with a wrong, a missing or a needless secret is refused |
+| A public state shown as a private one, so that an honest edit is refused, or the reverse | Their roots are nodes of two uses. An edit with the wrong state key, with none, or with one for a public state is refused |
+| A wrong key handed to a judge, so that an honest step looks false | It cannot always be told from a right one. The signer has to answer for the keys (§8.8) |
 | A state so deep or so large that it has a root and no proof | One limit on depth for building, changing and reading (§8.5), and one on counts |
 | A value that fills a device's memory | An error of that device (`Memory`), never a verdict about the state. Nothing is left behind |
 
@@ -347,7 +352,8 @@ Every hash is standard BLAKE3 `keyed_hash(key, input)` with 32 bytes of output, 
 | `value` | a plain value in CBOR (§8.4) | 1 to 4,099 | `2021d1e1d7efbfd0b54f5a406269b96b49c687aa6a0f140436e07c52e4cb0a73` |
 | `piece` | one piece of a long text or byte string | 1 to 4,096 | `94132aaa0d05af389cfdf7ee196615807ad6360e21d9fd19197aa70f9d2514ce` |
 | `record` | the record | 64 | `d473ca7c1a292d625f5f933c1964ca857c390fad8c262aa4e40042f3e0ac584d` |
-| `secret` | the state key, or a secret ‖ place or number (§8.6) | 32 or 64 | `fbd6f750870c241ac1c5fa94d7db50caf52d503cb4fb9dc0b523d68c5e802f99` |
+| `inside` | the state key, or an inside ‖ place or number (§8.6) | 32 or 64 | `969058ea64de3df46859398d96d7814b539d3c34cf533be24a54ad59527b0808` |
+| `secret` | the same | 32 or 64 | `fbd6f750870c241ac1c5fa94d7db50caf52d503cb4fb9dc0b523d68c5e802f99` |
 | `salt` | secret ‖ digest | 64 | `7a78aba08534ffee4df5d56aa8efb68f8dcea7334628e560af4876970dd7e94c` |
 | `blind` | salt ‖ digest | 64 | `d470e2fa242586636b8da1197755aedb4a7539a1d574f248a990ab8fc85b0c7e` |
 | `commitment` | an unnamed member's secret | 32 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
@@ -419,19 +425,21 @@ Every value lies at most 256 steps below the root, as in the kernel's encoder. A
 
 ### 8.6 Private states
 
-The **places** of a state are its root, the value of each entry of a map, and each item of a list. In a private state each place has a secret and stands under a blind:
+The **places** of a state are its root, the value of each entry of a map, and each item of a list. In a private state each place has two keys, a secret and an inside, and stands under a blind:
 
 ```text
-secret of the root          = secret(state key)                                     the state key has 32 bytes
-secret of a map's member    = secret(secret of the map's place  ‖ place of its key)
-secret of a list's item     = secret(secret of the list's place ‖ its number as 32 bytes)
+of the root:            secret = secret(state key)           inside = inside(state key)          the state key has 32 bytes
+of a map's member:      secret = secret(I ‖ place of its key)    inside = inside(I ‖ place of its key)
+of a list's item:       secret = secret(I ‖ its number)          inside = inside(I ‖ its number)
+                        where I is the inside of the place in which the map or list stands, and the number has 32 bytes
 
 salt of a place             = salt(its secret ‖ digest of what stands there)
 what stands there, blinded  = blind(salt ‖ digest of what stands there)
 ```
 
 - "Digest of what stands there" is made as in §8.3 and §8.4, with the *blinded* digests of the members and items inside.
-- Secrets and salts have 32 bytes. An item's number has 32 bytes too, the lowest first, so that input always has 64.
+- Secrets, insides and salts have 32 bytes. An item's number has 32 bytes too, the lowest first, so that input always has 64.
+- The inside of a place is needed only if a map or list stands there.
 - The pieces of a long text are no places. They have no secret and no blind.
 - The root of a private state is the blind of its root place.
 
@@ -470,7 +478,7 @@ at level 0:       place
 9. No place lies more than 256 steps below the root.
 10. The digests made from it by §8.3 to §8.6, with the salts it brings, lead to the root that the reader has.
 
-The reader cannot check a salt without the secret. Whoever has the secret does, with each edit (§8.8). **The bare digest under a blind has no form here**: a closed place shows the blind's digest, and an open one shows the salt together
+The reader cannot check a salt without the secret of its place. Whoever has that does, with each edit (§8.8). **The bare digest under a blind has no form here**: a closed place shows the blind's digest, and an open one shows the salt together
 with what stands there. No read and no edit needs the bare digest, and with it anyone could try guesses at a short value. An edited place whose old content nobody looks at stays closed.
 
 **The witness for what somebody looked at** has these parts open and all others closed. So two implementations make the same bytes.
@@ -509,9 +517,18 @@ Nothing is below a plain value, a record or a long text. Whatever would have to 
 
 Taking away a key that a map does not have changes nothing. A set that would lie deeper than 256 steps is `Value`. No changes at all give the same state, and nothing is looked at.
 
-**Secrets.** An edit of a private state needs the secret of its root. At the root's place and at every place it goes through, `salt(secret ‖ digest)` must be the salt that stands there. A wrong secret, none, or one for a public state is refused (`Edit`).
-An edit at the empty path looks at the root before anything else, by the same rule. If the root is closed, that is `Missing`, for a public state too. So a private state stays private and a public one public. For every private state and edit, the result is
-the private form, under the same secret, of what the edit makes of the public state.
+**Keys.** An edit of a private state takes either the state key, or the *keys of the edit*:
+
+- the secret of each place it goes through, and of each it sets;
+- the inside of each place that it sets to a map or a list.
+
+Places only taken away need none. A place has the key given for its path; without one, its key comes from the inside of the place around it, if that is known. More keys than needed do no harm.
+At the root's place and at every place the edit goes through, `salt(secret ‖ digest)` must be the salt that stands there. A key that is wrong there, one that is missing anywhere, and any key for a public state are refused (`Edit`).
+An edit at the empty path looks at the root before anything else, by the same rule. If the root is closed, that is `Missing`, for a public state too. So a private state stays private and a public one public.
+
+- *With the state key* the check at the root covers all other keys, which follow from it. The result is the private form, under the same key, of what the edit makes of the public state.
+- *With the keys of the edit* it is the same if they are right. But a wrong one for a place that is new, or whose old content stays closed, **gives another root and no error**, and so does any wrong inside:
+  nothing made with that key is there to compare. So whoever draws a conclusion from the root has to know who answers for the keys.
 
 **Neighbours.** In a private state, a witness that shows neighbours is made only if the caller says that it may be (`Neighbour` otherwise). That is one for which, in some map, a key was found missing, put in or taken away
 while the map had, before, more entries than those that this read or edit asked for. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck.
@@ -522,9 +539,10 @@ while the map had, before, more entries than those that this read or edit asked 
 |---|---|---|
 | `Missing`, with the digest of the closed part | The answer lies in a part that was not handed over. An answer, neither yes nor no | Whoever brought the witness |
 | `Witness` | The bytes are no witness for this root within the limits | Whoever brought it |
-| `Edit` | The change makes no sense in this state, or the secret is not this state's | Whoever asked for the change, or gave the secret |
+| `Edit` | The change makes no sense in this state, or a key is missing or does not fit | Whoever asked for the change, or gave the key |
 | `Value` | The bytes are no state in its one spelling, or it would lie too deep | Whoever made them |
 | `Neighbour` | The witness would show other entries' places, and the caller did not allow it | The caller. The state is as it was |
 | `Memory` | This device has no room. **Never a verdict**: another device may well do it | The device |
 
-A judge gives a verdict on a step only by `Edit` and `Value`, and only with a witness that was taken and a secret that the root's salt confirms. After any error the state is as it was. If several errors apply to one call, which of them comes is not fixed.
+A judge gives a verdict on a step only by `Edit` and `Value`, and only with a witness that was taken and keys that somebody answers for (§8.8). After any error the state is as it was.
+If several errors apply to one call, which of them comes is not fixed. **So the verdict is only "refused"**: nobody may record or sign which error it was, or two honest judges would differ.

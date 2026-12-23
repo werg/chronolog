@@ -77,6 +77,10 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
 - Three to five paths, some 3 to 5 KB in all. They share a header. A right that sits on the page is found last, so the empty
   places below it are shown too.
 - `held/@anyone` has what everybody may do. Whoever relies on it also shows that their key is not `gone`.
+- **"Missing" is a usual answer here, and shows a neighbour's place** ([State tree §1](STATE_TREE.md#1-two-shapes)). For a key with a row, the neighbours are other
+  targets it or `@anyone` has rights on, and the few names in a target's row. A key *without* a row is usual only where `@anyone` may do something. There
+  Namlu sees the place of some other key in `held`, and knows that it belongs to the page if it has met that key before.
+  Rows that are always there avoid it in part: `gone`, `cut` and `private` written as `false`, and a row for each key the page knows. A true stranger has none.
 - The rows are made by the same rules that admit facts, so an answer can never say more than the kernel allows.
 - `held` has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
   written again, and a cut changes one row. What that costs has to be measured.
