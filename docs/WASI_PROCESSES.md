@@ -457,8 +457,17 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Files that are no program.** Starting one that is not a whole module, imports what no run
-  provides, or has no `_start` is `ENOEXEC`, and a path that is not UTF-8 is `EINVAL`. (Without the
-  field either ends the run.)
+  provides, or has no `_start` is `ENOEXEC` (`proc:not_executable` from `chronolog_proc.spawn`), and
+  a path that is not UTF-8 is `EINVAL`. That is decided before any of it runs: what a child does once
+  it runs is never the errno of its start. A library that is no whole module fails its `dlopen`.
+  (Without the field each of these ends the run.)
+- **Malformed requests.** A `chronolog_proc` call whose text is not UTF-8, whose JSON does not parse
+  or which no log can record is answered: -2, or `chronolog:invalid_request` (`proc:invalid_request`
+  from `spawn`) where the call answers JSON. A control file with such text is `EINVAL`. Output that
+  is not UTF-8 is recorded as a blob (`stdoutRef`, `stderrRef`). (Without the field each ends the run.)
+- **Shared fuel budgets.** When the children of a program with its own `maxFuel` use it up, the
+  program stops with `SIGXCPU` and what they wrote stays. A child still waiting when that program ends
+  stops alone.
 - **First uses.** What a host has loaded, built or compiled never shows in a run, only in its time.
   To wait for one of them a run stops and starts again, which does all it did so far again. So a
   program of up to 16 MiB is compiled where it is started, and when a second child is not at hand

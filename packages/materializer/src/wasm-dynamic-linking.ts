@@ -537,6 +537,11 @@ export interface DynamicLinkHost {
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
   /**
+   * Whether a library that cannot be read as a module (cut short, a name in it that is not UTF-8)
+   * fails its `dlopen` (`posix-processes-v1`). Without it such a library ends the run.
+   */
+  readonly refuseMalformed?: boolean
+  /**
    * A lazily resumed process (docs/LAZY_MEMORY.md, B): make a range of memory resident before the
    * linker reads or writes it.
    */
@@ -722,6 +727,7 @@ export class DynamicLinker {
         side = parseSideModule(file.bytes)
       } catch (error) {
         if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${file.path}: ${error.message}`)
+        if (this.#host.refuseMalformed === true && isMalformedModule(error)) throw new DynamicLinkError(`${file.path}: malformed module`)
         throw error
       }
       const dir = file.path.slice(0, file.path.lastIndexOf('/')) || '/'
@@ -781,7 +787,7 @@ export class DynamicLinker {
         // Only the compiler refusing this module, as every device does, fails the dlopen. Anything
         // else is the device's failure (a store not loaded yet, a host fault, the engine's stack):
         // it interrupts the step, which runs again, and is never a refused dlopen.
-        if (!isModuleRefusal(error)) throw error
+        if (!isModuleRefusal(error) && !(this.#host.refuseMalformed === true && isMalformedModule(error))) throw error
         // The instrumentation's refusal, such as a forbidden instruction.
         const reason = error instanceof Error ? error.message : String(error)
         throw new DynamicLinkError(`${p.path}: refused (${reason})`)

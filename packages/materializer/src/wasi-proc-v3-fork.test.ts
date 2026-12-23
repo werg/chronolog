@@ -1,7 +1,9 @@
+import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { perfCounters, wasmCompileCounters } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
+import type { JsonValue } from '@chronolog/protocol'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
 import {
   clearCompiledWasiProcV3Modules, executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
   WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
@@ -256,6 +258,16 @@ describe('the processes profile', () => {
     expect((await run(cas, plain)).exitCode).toBe(128)
   })
 
+  it('keeps output that is not UTF-8 as a blob; without the profile it ends the run', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const descriptor = await descriptorOf(cas, wasm(`(module ${NO_FORK} (data (i32.const 96) "caf\\e9")
+      (func (export "_start") (call $put (i32.const 1) (i32.const 96) (i32.const 4)) (call $put (i32.const 2) (i32.const 80) (i32.const 6))))`))
+    const latin1 = casRef((await putBlobDag(cas, new Uint8Array([0x63, 0x61, 0x66, 0xe9]), 'public')).hash)
+    expect(await run(cas, descriptor)).toMatchObject({ exitCode: 0, stdout: '', stdoutRef: latin1, stderr: 'parent' })
+    const { processes: _, ...plain } = descriptor
+    await expect(run(cas, plain)).rejects.toThrow()
+  })
+
   it('is part of the descriptor, refuses another value, and makes a run unprovable', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const descriptor = await descriptorOf(cas, wasm('(module (memory (export "memory") 1) (func (export "_start")))'))
@@ -306,6 +318,93 @@ describe('a program that cannot be loaded', () => {
     const named = (bytes: Uint8Array): Uint8Array => bytes.map((byte, i) => (byte === 0x7e && bytes[i + 1] === 0x7e ? 0xff : byte))
     expect((await outcome(named(wasm(`(module (memory (export "memory") 1) (func (export "~~")) ${starts}`)))).stdout).toBe('45')
     expect((await outcome(named(wasm(`(module (import "env" "~~" (func)) (memory (export "memory") 1) ${starts}`)))).stdout).toBe('45')
+  })
+
+  /**
+   * Starts /pkg/bad and prints the errno, then the status it waits for. Then a child of its own waits
+   * on a pipe until the parent has written "data " and closed it.
+   */
+  const goesOn = async (bad: Uint8Array, over: { maxFuel?: number; libraries?: Record<string, Uint8Array>; inputs?: Record<string, JsonValue> } = {}): Promise<string | undefined> => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const child = await putPackageDag(cas, { name: 'bad', runtime: 'wasi-proc-v3', 
+      tool: { bin: { bad: 'bin/bad.wasm' }, ...(over.maxFuel === undefined ? {} : { limits: { maxFuel: over.maxFuel } }) }, files: { 'bin/bad.wasm': bad } }, 'public')
+    const parent = waits(`
+      (drop (call $close (i32.load (i32.const 20))))
+      (call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
+      (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8)))`)
+      .replace('(data (i32.const 96)', `(import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+        (data (i32.const 128) "/pkg/bad") (data (i32.const 96)`)
+      .replace('(local $pid i32)', `(local $pid i32)
+        (local.set $pid (call $spawn (i32.const 128) (i32.const 8) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)))
+        (call $num (local.get $pid))
+        (if (i32.eqz (local.get $pid)) (then
+          (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
+          (call $num (i32.load (i32.const 36)))))`)
+    const lib = over.libraries === undefined ? {} : { lib: (await putTreeDag(cas, over.libraries, 'public')).ref }
+    const descriptor = await descriptorOf(cas, await compileWasmFork(wasm(parent)), { packages: { bad: child.ref, ...lib }, queriesLog: true })
+    return ((await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'], ...over.inputs }, context: { drive: null }, partition: 'public' })).output as { stdout?: string }).stdout
+  }
+  const WENT_ON = 'parent child data 00 07 '
+
+  it('leaves the processes as they were, whatever it fails on', async () => {
+    const start = '(func (export "_start"))'
+    expect(await goesOn(wasm(`(module (memory (export "memory") 1) ${start})`))).toBe(`00 00 ${WENT_ON}`)
+    expect(await goesOn(wasm('(module (memory (export "memory") 1))'))).toBe(`45 ${WENT_ON}`)
+    expect(await goesOn(wasm(`(module (memory (export "memory") 1) (data (i32.const 65535) "past") ${start})`))).toBe(`45 ${WENT_ON}`)
+    // It loads libraries, but has no table to put their functions in
+    expect(await goesOn(wasm(`(module (import "env" "dlclose" (func (param i32) (result i32))) (memory (export "memory") 1) ${start})`))).toBe(`45 ${WENT_ON}`)
+  })
+
+  it('is not one that ran: what it asks for badly is answered, and it goes on', async () => {
+    // Calls `name` with bytes that are not UTF-8, then text that is no JSON; prints "ran " and each answer
+    const asks = (name: string, args: string, params: number, answers: boolean): Uint8Array => wasm(`(module
+      (import "chronolog_proc" "${name}" (func $ask (param ${'i32 '.repeat(params)}) (result i32)))
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1) (data (i32.const 64) "ran ") (data (i32.const 80) "\\ff{") (data (i32.const 96) "db") (data (i32.const 112) "{\\22command\\22:\\22\\5cud800\\22}")
+      (func $put (param $at i32) (param $n i32)
+        (i32.store (i32.const 0) (local.get $at)) (i32.store (i32.const 4) (local.get $n))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+      (func (export "_start") (local $n i32)
+        (call $put (i32.const 64) (i32.const 4))
+        ${args.split('|').map(one => `(local.set $n (call $ask ${one.trim().split(' ').map(n => `(i32.const ${n})`).join(' ')}))
+        ${answers ? '(call $put (i32.const 300) (local.get $n))' : '(i32.store8 (i32.const 300) (i32.sub (i32.const 48) (local.get $n))) (call $put (i32.const 300) (i32.const 1))'}`).join('\n')}))`)
+    const ran = (answers: string): string => `ran ${answers}00 00 ${WENT_ON}`
+    const refused = '{"ok":false,"error":"chronolog:invalid_request"}'
+    const out = '300 200'
+    expect(await goesOn(asks('log_query', `80 1 0 0 ${out}|96 2 81 1 ${out}|96 2 112 20 ${out}`, 6, true))).toBe(ran(refused.repeat(3)))
+    expect(await goesOn(asks('sql_query', `96 2 81 1 ${out}`, 6, true))).toBe(ran(refused))
+    expect(await goesOn(asks('spawn', `81 1 ${out}|112 20 ${out}`, 4, true))).toBe(ran('{"ok":false,"code":"proc:invalid_request"}{"ok":false,"code":"proc:invalid_request"}'))
+    expect(await goesOn(asks('cas_get', `80 1 ${out}`, 4, false))).toBe(ran('2'))
+    expect(await goesOn(asks('cas_put', '64 4 81 1 300', 5, false))).toBe(ran('2'))
+    expect(await goesOn(asks('topic_write', '80 1 112 20', 4, false))).toBe(ran('2'))
+  })
+
+  it('is not one that loads a broken library: its dlopen fails', async () => {
+    const fixture = (name: string): Uint8Array => new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
+    const library = fixture('liba.so')
+    const name = library.findIndex((_, i) => new TextDecoder().decode(library.subarray(i, i + 13)) === '__memory_base')
+    // The fixture opens libunresolved.so for the `u` it reads, prints the error and goes on to `q`
+    for (const broken of [library.subarray(0, library.byteLength - 40), library.map((byte, i) => (i === name ? 0xff : byte))]) {
+      expect(await goesOn(fixture('main.wasm'), { libraries: { 'libunresolved.so': broken }, inputs: { stdin: 'uq', env: { LD_LIBRARY_PATH: '/pkg/lib' } } }))
+        .toBe(`start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: malformed module\n00 00 ${WENT_ON}`)
+    }
+  })
+
+  it('is not one that uses up the budget it shares: the program whose budget it is stops, or it alone when that has ended', async () => {
+    // Its child says so and runs on, at once or when the pipe it reads is closed, which is when the program ends
+    const spends = (child: string, parent: string): Promise<Uint8Array> => compileWasmFork(wasm(`(module ${PRELUDE}
+      (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+      (func (export "_start") (local $pid i32)
+        (drop (call $pipe (i32.const 16)))
+        (local.set $pid (call $dofork))
+        (if (i32.eqz (local.get $pid)) (then ${child} (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (loop $on (br $on))))
+        ${parent}))`))
+    const waited = '(drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0))) (call $put (i32.const 1) (i32.const 80) (i32.const 7))'
+    const forPipe = `(drop (call $close (i32.load (i32.const 20)))) (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 32))
+      (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))`
+    // SIGXCPU is 24
+    expect(await goesOn(await spends('', waited), { maxFuel: 20_000_000 })).toBe(`child 00 24 ${WENT_ON}`)
+    expect(await goesOn(await spends(forPipe, '(call $put (i32.const 1) (i32.const 80) (i32.const 7))'), { maxFuel: 20_000_000 })).toBe(`parent child 00 00 ${WENT_ON}`)
   })
 
   it('that the run built is compiled in place: the run does not start again', async () => {

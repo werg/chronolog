@@ -38,7 +38,7 @@ import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, pack
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, importsFork, isDynamicMain, isMalformedModule, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, importsFork, isDynamicMain, isMalformedModule, isModuleRefusal, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -1635,6 +1635,11 @@ class WasiExitSignal extends Error {
 
 class WasiGuestTrap extends Error {}
 
+/** A child could not be loaded: nothing of it ran (`posix-processes-v1`). Whoever starts it gets `ENOEXEC`. */
+class UnloadableChildError extends Error {
+  constructor(cause: unknown) { super('WASI_CHILD_UNLOADABLE', { cause }) }
+}
+
 /**
  * A process used its program's fuel budget. The process whose package set that budget stops; a
  * child without a budget of its own shares its parent's, so the error passes up to that process.
@@ -1652,9 +1657,14 @@ class ProgramFuelLimitError extends Error {
 interface FuelBudget {
   readonly floor: number
   readonly own: boolean
+  /**
+   * What the processes that share it have in common: whether the one it was set for has ended. A child
+   * it left stops alone when the budget is out, as there is nobody above it to stop.
+   */
+  readonly shared: { ended: boolean }
 }
 
-const RUN_BUDGET: FuelBudget = { floor: 0, own: false }
+const RUN_BUDGET: FuelBudget = { floor: 0, own: false, shared: { ended: false } }
 
 interface OpenFd extends OpenBytes {
   readonly kind: 'stdin' | 'stdout' | 'stderr' | 'preopen' | 'file' | 'dir' | 'device'
@@ -1768,6 +1778,7 @@ function markRun(shared: SharedProcState, files: Iterable<OpenFd>): Mark {
 /** Stage a write to a topic for the run's outcome. False when the run holds no more (`posix-processes-v1`). */
 function stage(shared: SharedProcState, topic: string, command: string, args: JsonValue): boolean {
   if (shared.held !== undefined) {
+    assertRecordable([command, args])
     const size = jsonBytes(args) + 2 * (command.length + topic.length)
     if (!shared.held.take(size)) return false
     shared.stagedSizes.push(size)
@@ -1830,8 +1841,8 @@ interface ResolvedProgram {
  */
 function childBudget(shared: SharedProcState, parent: FuelBudget, maxFuel: number | undefined): FuelBudget {
   return maxFuel !== undefined && maxFuel < shared.fuel.remaining - parent.floor
-    ? { floor: shared.fuel.remaining - maxFuel, own: true }
-    : { floor: parent.floor, own: false }
+    ? { floor: shared.fuel.remaining - maxFuel, own: true, shared: { ended: false } }
+    : { floor: parent.floor, own: false, shared: parent.shared }
 }
 
 interface SharedProcState {
@@ -2015,10 +2026,37 @@ function countQuery(shared: SharedProcState, key: string): void {
   if (asked.repeated > repeatedWorkLimit(shared.fuel.limit)) throw new TooManyQueriesError()
 }
 
+/** The answer to a request that is not UTF-8, not JSON, or no value a log can record. */
+const INVALID_REQUEST = { error: 'chronolog:invalid_request' } as const
+
+/** Refuse text with half a surrogate pair, which a JSON escape can name and no record can hold. */
+function assertRecordable(value: unknown): void {
+  JSON.stringify(value, (key, part: unknown) => {
+    if (/\p{Surrogate}/u.test(key) || (typeof part === 'string' && /\p{Surrogate}/u.test(part))) throw new CanonicalError('INVALID_UTF8', 'Text contains an unpaired UTF-16 surrogate')
+    return part
+  })
+}
+
+/** What a run wrote, as text: undefined when it is not UTF-8. Without `posix-processes-v1` that ends the run. */
+function recordedText(shared: SharedProcState, bytes: Uint8Array): string | undefined {
+  try { return decodeUtf8(bytes) } catch (error) {
+    if (shared.held !== undefined && error instanceof CanonicalError) return undefined
+    throw error
+  }
+}
+
 function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
   if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
   if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
-  const key = canonicalJson([topic, query])
+  let key: string
+  try {
+    if (shared.held !== undefined) assertRecordable([topic, query])
+    key = canonicalJson([topic, query])
+  } catch (error) {
+    // Too large or too deep to record, or half a surrogate pair
+    if (shared.held === undefined) throw error
+    return INVALID_REQUEST
+  }
   countQuery(shared, key)
   const ans = shared.queryCache.get(key)
   if (ans === undefined) throw new PendingProcQueryError(topic, query)
@@ -2110,6 +2148,12 @@ function runSingleWasmInstance(
   const u8 = () => new Uint8Array(runtime.memory!.buffer)
   const readMem = (ptr: number, len: number): Uint8Array => u8().subarray(ptr >>> 0, (ptr >>> 0) + (len >>> 0))
   const readStr = (ptr: number, len: number): string => decodeUtf8(readMem(ptr, len))
+  /** A request that must be an object. Without the profile whatever the JSON holds is taken. */
+  const requested = (ptr: number, len: number): Record<string, unknown> => {
+    const value = JSON.parse(readStr(ptr, len)) as unknown
+    if (posixProcesses && !isRecord(value)) throw new CanonicalError('SCHEMA_INVALID', 'The request is not an object')
+    return value as Record<string, unknown>
+  }
   const writeOut = (bytes: Uint8Array, outPtr: number, outCap: number): number => {
     lastOut = bytes
     const copyLen = Math.min(bytes.byteLength, outCap >>> 0)
@@ -2137,6 +2181,11 @@ function runSingleWasmInstance(
   const askTopic = (topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } => {
     return askSharedTopic(shared, topic, query)
   }
+  /** `stage` as a `chronolog_proc` write answers it. */
+  const staged = (topic: string, command: string, args: JsonValue): number => {
+    const held = given(() => stage(shared, topic, command, args))
+    return held === undefined ? -2 : held ? 0 : -4
+  }
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
   // One-shot runs omit `handleHttp` / `handleLink` (no `await_http` or file linking).
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
@@ -2145,7 +2194,8 @@ function runSingleWasmInstance(
       askTopic,
       canWrite: topic => shared.writesAllowed.has(topic),
       stageWrite: (topic, command, args) => {
-        return stage(shared, topic, command, args) ? null : 'chronolog:no_space'
+        const staged = given(() => stage(shared, topic, command, args))
+        return staged === undefined ? INVALID_REQUEST.error : staged ? null : 'chronolog:no_space'
       },
     }) as ChronologDeviceAnswer
   }
@@ -2178,12 +2228,29 @@ function runSingleWasmInstance(
   }
 
   const posixProcesses = shared.descriptor.processes === WASI_PROC_V3_PROCESSES_V1
-  /** A program that cannot be loaded is `ENOEXEC` to the process that starts it. Without the profile it ends the run. */
-  const loaded = <T>(load: () => T): T | number => {
-    if (!posixProcesses) return load()
+  /** Load a program, before anything of it runs. Without the profile one that cannot be loaded ends the run. */
+  const loading = <T>(load: () => T): T => {
     try { return load() } catch (error) {
-      if (!isMalformedModule(error)) throw error
-      return ERRNO_NOEXEC
+      throw posixProcesses && (isMalformedModule(error) || isModuleRefusal(error) || error instanceof DynamicLinkError) ? new UnloadableChildError(error) : error
+    }
+  }
+  /** A child that cannot be loaded is `refusal` to the process that starts it. What a child that runs throws is never that. */
+  const orRefusal = <T, R>(refusal: R, start: () => T): T | R => {
+    try { return start() } catch (error) {
+      if (error instanceof UnloadableChildError) return refusal
+      throw error
+    }
+  }
+  /**
+   * What a host call makes of the guest's bytes: undefined when they are not UTF-8 or not JSON, or hold
+   * a value that has no text or that no log can record. Under the profile that is an answer to the
+   * program; without it the run ends.
+   */
+  const given = <T>(read: () => T): T | undefined => {
+    if (!posixProcesses) return read()
+    try { return read() } catch (error) {
+      if (error instanceof CanonicalError || error instanceof SyntaxError || error instanceof TypeError) return undefined
+      throw error
     }
   }
   const mayStart = (): boolean => posixProcesses ? depth < MAX_POSIX_SPAWN_DEPTH : depth < MAX_SPAWN_DEPTH && shared.spawnCount < MAX_SPAWN_COUNT
@@ -2209,7 +2276,7 @@ function runSingleWasmInstance(
       if (!mayStart()) return 6
       const name = packageCommand(posixProcesses ? path.replace(/^(?:\/usr)?\/bin\//u, '/pkg/') : path)
       if (name !== null && !Object.hasOwn(shared.packages, name)) return ERRNO_NOENT
-      const child = loaded(() => name !== null ? shared.resolveProgram(shared.packages[name]!, name) : fileProgram(path))
+      const child = orRefusal(ERRNO_NOEXEC, () => loading(() => name !== null ? shared.resolveProgram(shared.packages[name]!, name) : fileProgram(path)))
       if (typeof child === 'number') return child
       started()
       syncFuelFromWasm()
@@ -2217,12 +2284,16 @@ function runSingleWasmInstance(
       // the parent's catch classifies, a proof reading the root's counter): it used that fuel too.
       const held = posixProcesses ? heldOutput(shared, output) : undefined
       try {
-        const result = loaded(() => runSingleWasmInstance(shared, child, {
+        const result = orRefusal(ERRNO_NOEXEC, () => runSingleWasmInstance(shared, child, {
           args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
           stdin: new Uint8Array(0), inherited, output: held?.output ?? output,
         }, depth + 1, childBudget(shared, budget, child.maxFuel)))
         held?.pass()
         return result
+      } catch (error) {
+        // Stopped with the budget it shares: what it wrote stays written
+        if (error instanceof ProgramFuelLimitError) held?.pass()
+        throw error
       } finally { syncFuelToWasm() }
     },
   })
@@ -2575,7 +2646,7 @@ function runSingleWasmInstance(
     },
     fd_close: (fd: number) => {
       chargeHost()
-      const flushRc = flushChronologControlFd(fds.get(fd), (p, d) => shared.vfs.writeFile(p, d))
+      const flushRc = given(() => flushChronologControlFd(fds.get(fd), (p, d) => shared.vfs.writeFile(p, d))) ?? ERRNO_INVAL
       const closeRc = table.close(fd)
       return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
@@ -2799,7 +2870,8 @@ function runSingleWasmInstance(
       }
     },
     cas_get: (hashPtr: number, hashLen: number, outPtr: number, outCap: number) => {
-      const rawHash = readStr(hashPtr, hashLen)
+      const rawHash = given(() => readStr(hashPtr, hashLen))
+      if (rawHash === undefined) return -2
       const hash = tryParseCasRef(rawHash) ?? rawHash
       if (!HEX64_RE.test(hash)) return -2
       if (!shared.admittedCas.has(hash)) return -3
@@ -2812,7 +2884,7 @@ function runSingleWasmInstance(
     },
     cas_put: (bytesPtr: number, bytesLen: number, linksPtr: number, linksLen: number, outHashPtr: number) => {
       const bytes = readMem(bytesPtr, bytesLen).slice()
-      const linksRaw = linksLen > 0 ? (JSON.parse(readStr(linksPtr, linksLen)) as unknown) : []
+      const linksRaw = given(() => linksLen > 0 ? (JSON.parse(readStr(linksPtr, linksLen)) as unknown) : [])
       if (!Array.isArray(linksRaw) || !linksRaw.every((l): l is string => typeof l === 'string' && HEX64_RE.test(l))) return -2
       for (const link of linksRaw) {
         if (!shared.admittedCas.has(link)) return -3
@@ -2827,7 +2899,9 @@ function runSingleWasmInstance(
       const n = nameLen >>> 0
       if (n > 0 && (namePtr >>> 0) + n > u8().byteLength) return -2
       chargeHost(n)
-      const key = userLookupKey(n > 0 ? readStr(namePtr, n) : null, uid)
+      const name = given(() => n > 0 ? readStr(namePtr, n) : null)
+      if (name === undefined) return -2
+      const key = userLookupKey(name, uid)
       const result = shared.lookupUser(key) ?? null
       const bytes = utf8(JSON.stringify({ ok: true, value: result }))
       chargeHost(bytes.byteLength)
@@ -2837,53 +2911,55 @@ function runSingleWasmInstance(
     topic_write: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
       if (topicLen <= 0 || reqLen <= 0 || (topicPtr >>> 0) + topicLen > u8().byteLength || (reqPtr >>> 0) + reqLen > u8().byteLength) return -2
       chargeHost(topicLen + reqLen)
-      const topic = readStr(topicPtr, topicLen)
+      const topic = given(() => readStr(topicPtr, topicLen))
+      if (topic === undefined) return -2
       if (!shared.writesAllowed.has(topic)) return -3
       let req: unknown
       try { req = JSON.parse(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
       if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
-      return stage(shared, topic, req['command'], req['arguments'] as JsonValue) ? 0 : -4
+      return staged(topic, req['command'], req['arguments'] as JsonValue)
     },
     log_query: (topicPtr: number, topicLen: number, qPtr: number, qLen: number, outPtr: number, outCap: number) => {
-      const topic = readStr(topicPtr, topicLen)
-      const query = qLen > 0 ? (JSON.parse(readStr(qPtr, qLen)) as JsonValue) : null
+      const asked = given(() => ({ topic: readStr(topicPtr, topicLen), query: qLen > 0 ? (JSON.parse(readStr(qPtr, qLen)) as JsonValue) : null }))
       chargeHost((topicLen >>> 0) + (qLen >>> 0))
-      const ans = askTopic(topic, query)
+      const ans = asked === undefined ? INVALID_REQUEST : askTopic(asked.topic, asked.query)
       const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
       return writeOut(bytes, outPtr, outCap)
     },
     sql_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'db'
-      if (!SQL_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'db:invalid_topic' })), outPtr, outCap)
-      const req = JSON.parse(readStr(reqPtr, reqLen)) as { sql?: string; params?: JsonValue[] }
+      const topic = given(() => readStr(topicPtr, topicLen) || 'db')
+      if (topic === undefined || !SQL_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'db:invalid_topic' })), outPtr, outCap)
+      const query = given(() => sqlTopicQuery(requested(reqPtr, reqLen) as { sql?: string; params?: JsonValue[] }))
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      const ans = askTopic(topic, sqlTopicQuery(req))
+      const ans = query === undefined ? INVALID_REQUEST : askTopic(topic, query)
       const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
       return writeOut(bytes, outPtr, outCap)
     },
     sql_exec: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'db'
-      if (!SQL_TOPIC_RE.test(topic)) return -2
+      const topic = given(() => readStr(topicPtr, topicLen) || 'db')
+      if (topic === undefined || !SQL_TOPIC_RE.test(topic)) return -2
       if (!shared.writesAllowed.has(topic)) return -3
-      const req = JSON.parse(readStr(reqPtr, reqLen)) as Record<string, JsonValue>
+      const req = given(() => requested(reqPtr, reqLen) as Record<string, JsonValue>)
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      return stage(shared, topic, 'exec', req) ? 0 : -4
+      if (req === undefined) return -2
+      return staged(topic, 'exec', req)
     },
     source_query: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'source'
-      if (!SOURCE_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'source:invalid_topic' })), outPtr, outCap)
-      const req = JSON.parse(readStr(reqPtr, reqLen)) as JsonValue
+      const topic = given(() => readStr(topicPtr, topicLen) || 'source')
+      if (topic === undefined || !SOURCE_TOPIC_RE.test(topic)) return writeOut(utf8(JSON.stringify({ ok: false, code: 'source:invalid_topic' })), outPtr, outCap)
+      const req = given(() => JSON.parse(readStr(reqPtr, reqLen)) as JsonValue)
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
-      const ans = askTopic(topic, req)
+      const ans = req === undefined ? INVALID_REQUEST : askTopic(topic, req)
       const bytes = utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null }))
       return writeOut(bytes, outPtr, outCap)
     },
     source_push: (topicPtr: number, topicLen: number, reqPtr: number, reqLen: number) => {
-      const topic = readStr(topicPtr, topicLen) || 'source'
-      if (!SOURCE_TOPIC_RE.test(topic)) return -2
+      const topic = given(() => readStr(topicPtr, topicLen) || 'source')
+      if (topic === undefined || !SOURCE_TOPIC_RE.test(topic)) return -2
       if (!shared.writesAllowed.has(topic)) return -3
-      const req = JSON.parse(readStr(reqPtr, reqLen)) as Record<string, JsonValue>
+      const req = given(() => requested(reqPtr, reqLen) as Record<string, JsonValue>)
       chargeHost((topicLen >>> 0) + (reqLen >>> 0))
+      if (req === undefined) return -2
       const action = req.action === 'deleteRef' ? 'deleteRef' : 'push'
       const args: Record<string, JsonValue> = { ...req }
       delete args.action
@@ -2893,7 +2969,7 @@ function runSingleWasmInstance(
       if (!mayStart()) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
       }
-      const req = JSON.parse(readStr(reqPtr, reqLen)) as {
+      const req = given(() => requested(reqPtr, reqLen) as {
         package?: string
         program?: string
         args?: string[]
@@ -2901,8 +2977,17 @@ function runSingleWasmInstance(
         cwd?: string
         stdinBase64?: string
         stdin?: string
-      }
+      })
       chargeHost(reqLen >>> 0)
+      const childInput = req === undefined ? undefined : given(() => {
+        if (posixProcesses) assertRecordable(req)
+        return {
+          args: Array.isArray(req.args) ? req.args.map(String) : [req.package ?? 'child'],
+          env: isRecord(req.env) ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)])) : invocation.env,
+          stdin: typeof req.stdinBase64 === 'string' ? base64ToBytes(req.stdinBase64) : typeof req.stdin === 'string' ? utf8(req.stdin) : new Uint8Array(0),
+        }
+      })
+      if (req === undefined || childInput === undefined) return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:invalid_request' })), outPtr, outCap)
       const targetRef = typeof req.package === 'string'
         ? Object.hasOwn(shared.packages, req.package) ? shared.packages[req.package] : undefined
         : typeof req.program === 'string' && shared.admittedCas.has(tryParseCasRef(req.program) ?? req.program)
@@ -2913,24 +2998,20 @@ function runSingleWasmInstance(
       }
       if (posixProcesses && ext.refused(2 * (reqLen >>> 0)) !== 0) return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
       started()
-      const childArgs = Array.isArray(req.args) ? req.args.map(String) : [req.package ?? 'child']
-      const childExec = shared.resolveProgram(targetRef, req.package ?? childArgs[0])
-      const childStdin = typeof req.stdinBase64 === 'string'
-        ? base64ToBytes(req.stdinBase64)
-        : typeof req.stdin === 'string' ? utf8(req.stdin) : new Uint8Array(0)
-      const baseEnv = isRecord(req.env)
-        ? Object.fromEntries(Object.entries(req.env).map(([k, v]) => [k, String(v)]))
-        : invocation.env
-      let childRes: ReturnType<typeof runSingleWasmInstance>
+      const notLoaded = (): number => writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:not_executable' })), outPtr, outCap)
+      const childExec = orRefusal(null, () => loading(() => shared.resolveProgram(targetRef, req.package ?? childInput.args[0])))
+      if (childExec === null) return notLoaded()
+      let childRes: ReturnType<typeof runSingleWasmInstance> | null
       // As for posix_spawn: the parent's counter holds what is left however the child ended.
       try {
-        childRes = runSingleWasmInstance(shared, childExec, {
-          args: childArgs,
-          env: { ...childExec.defaults, ...baseEnv },
+        childRes = orRefusal(null, () => runSingleWasmInstance(shared, childExec, {
+          args: childInput.args,
+          env: { ...childExec.defaults, ...childInput.env },
           cwd: typeof req.cwd === 'string' ? req.cwd : invocation.cwd,
-          stdin: childStdin,
-        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
+          stdin: childInput.stdin,
+        }, depth + 1, childBudget(shared, budget, childExec.maxFuel)))
       } finally { syncFuelToWasm() }
+      if (childRes === null) return notLoaded()
       // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
       const payload = utf8(JSON.stringify({
         ok: true,
@@ -2995,11 +3076,14 @@ function runSingleWasmInstance(
         // A copy writes the pages that hold something: an instruction's time a byte, 64 to look at one
         chargeOps(pages.length * COPY_PAGE + size / 64)
         try {
-          const ended = runSingleWasmInstance(shared, program, { ...invocation, inherited, output: held.output }, depth + 1, { floor: budget.floor, own: false }, {
+          const ended = runSingleWasmInstance(shared, program, { ...invocation, inherited, output: held.output }, depth + 1, { floor: budget.floor, own: false, shared: budget.shared }, {
             size, pages, memory, packed, globals: nowGlobals, control, pidOut, nextFd: at.nextFd, lastOut: at.lastOut, mappings: at.mappings,
           })
           held.pass()
           return ended
+        } catch (error) {
+          if (error instanceof ProgramFuelLimitError) held.pass()
+          throw error
         } finally { syncFuelToWasm() }
       }, size)
       if (typeof result === 'number') resumeFork(control, pidOut, 0, result)
@@ -3020,18 +3104,22 @@ function runSingleWasmInstance(
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.compiling), imports) : imports
+  const child = posixProcesses && depth > 0
+  const load = <T>(run: () => T): T => (child ? loading(run) : run())
+  const linked = mod.dynamic ? load(() => completeWasiImports(v3Module(mod, shared.compiling), imports)) : imports
   const instantiate = () => shared.instantiate === undefined || mod.dynamic || mod.forks
     ? instantiateWasm(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   let inst: ReturnType<typeof instantiate>
-  try { inst = instantiate() } catch (error) {
+  try { inst = load(instantiate) } catch (error) {
     // It imports what no run provides
-    if (posixProcesses && error instanceof WebAssembly.LinkError) throw new WasmModuleRejectedError('unknown_import')
+    if (posixProcesses && error instanceof WebAssembly.LinkError) load(() => { throw new WasmModuleRejectedError('unknown_import') })
+    // Its data does not fit its memory (a start function, the only code that could run here, is refused)
+    if (child && error instanceof WebAssembly.RuntimeError) load(() => { throw new WasmModuleRejectedError('segment_out_of_bounds') })
     throw error
   }
   const exports = inst.exports as Record<string, unknown>
-  if (posixProcesses && typeof exports._start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
+  if (posixProcesses && typeof exports._start !== 'function') load(() => { throw new WasmModuleRejectedError('missing_start_export') })
   runtime.memory = exports.memory as WebAssembly.Memory
   runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
   runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
@@ -3048,7 +3136,7 @@ function runSingleWasmInstance(
   syncFuelToWasm()
   runtime.depthGlobal.value = 0
   if (mod.dynamic) {
-    const linker = new DynamicLinker({
+    const linker = load(() => new DynamicLinker({
       readFile: path => {
         const st = shared.vfs.stat(path)
         if (st === null || st.kind !== 'file') return null
@@ -3063,12 +3151,14 @@ function runSingleWasmInstance(
       compile: side => compileWasiSideModule(side, program.memory, shared.builds),
       compiled: () => { throw new Error('WASI_PROC_V3_DYNAMIC_RESTORE') },
       callGuest: call => call(),
-    }, inst)
+      refuseMalformed: posixProcesses,
+    }, inst))
     dl.bind(linker)
   }
 
   let exitCode = 0
   let signal: number | undefined
+  const above = shared.chain.length
   if (posixProcesses) shared.chain.push(ext)
   try {
     try {
@@ -3081,7 +3171,7 @@ function runSingleWasmInstance(
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
       } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError || err instanceof ChildWaitsError ||
-          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof UnloadableChildError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
@@ -3092,7 +3182,6 @@ function runSingleWasmInstance(
         const remaining = runtime.fuelGlobal.value as bigint
         if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw exhausted()
         // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
-        const child = posixProcesses && depth > 0
         if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) {
           if (!child) throw new WasmStackExhaustedError()
           signal = SIGSEGV
@@ -3105,16 +3194,20 @@ function runSingleWasmInstance(
   } catch (err) {
     // This program used its own budget (or a child that shared it did): it stops with SIGXCPU and
     // its parent goes on. A budget it shares with its parent is the parent's to end.
-    if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err
+    if (!(err instanceof ProgramFuelLimitError) || !(budget.own || budget.shared.ended)) {
+      // It ends here, with whoever set its budget. One that waits is looked at first, then undone (`runOrWait`).
+      if (posixProcesses && !(err instanceof ChildWaitsError)) shared.chain.length = above
+      throw err
+    }
     signal = SIGXCPU
   }
+  if (budget.own) budget.shared.ended = true
   for (const entry of fds.values()) {
-    flushChronologControlFd(entry, (p, d) => shared.vfs.writeFile(p, d))
+    given(() => flushChronologControlFd(entry, (p, d) => shared.vfs.writeFile(p, d)))
   }
   if (posixProcesses) {
     // The children it left go on now, on what is left of the budget
-    ext.end()
-    shared.chain.pop()
+    try { ext.end() } finally { shared.chain.length = above }
   }
   if (invocation.output === undefined) shared.outputs.length = shared.outputs.lastIndexOf(captured)
   return {
@@ -3443,22 +3536,22 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }),
           }
           const cwdNode = vfs.tmpNodes.get('/.chronolog_cwd')
-          const rawCwd = cwdNode !== undefined && cwdNode.kind === 'file' ? decodeUtf8(cwdNode.bytes).trim() : ''
+          const rawCwd = cwdNode !== undefined && cwdNode.kind === 'file' ? (recordedText(shared, cwdNode.bytes) ?? '').trim() : ''
           const finalCwd = rawCwd.startsWith('/') ? (normPath(rawCwd) ?? undefined) : undefined
           let output: WasiProcV3Output = {
             exitCode: res.exitCode,
-            stdout: decodeUtf8(res.stdout),
-            stderr: decodeUtf8(res.stderr),
+            stdout: recordedText(shared, res.stdout) ?? '',
+            stderr: recordedText(shared, res.stderr) ?? '',
             ...(finalCwd !== undefined ? { cwd: finalCwd } : {}),
             commands,
             writes: shared.stagedWrites,
             usage: fuel.usage(),
           }
           options.observer?.reads?.(reads)
-          // An output over the limit records stdout, then stderr, as a blob, until it fits. A
+          // Output that is no UTF-8 text is recorded as a blob. An output over the limit records stdout, then stderr, as a blob, until it fits. A
           // stream past the capture ceiling, or an output that still does not fit, refuses the run.
           for (const stream of ['stdout', 'stderr'] as const) {
-            if (fitsWasiProcV3Output(output as unknown as JsonValue) || res[stream].byteLength === 0) continue
+            if (res[stream].byteLength === 0 || (fitsWasiProcV3Output(output as unknown as JsonValue) && recordedText(shared, res[stream]) !== undefined)) continue
             blobs.push(res[stream])
             output = { ...output, [stream]: '', [`${stream}Ref`]: casRef(computeBlobDagHash(res[stream])) }
           }
