@@ -3,7 +3,8 @@ import { bytesToHex, perfCounters, resetPerfCounters, resetWasmCompileCounters, 
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
-import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
+import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
+import { MissingDependencyError } from './sandbox-errors.js'
 import {
   clearCompiledWasiProcV3Modules,
   clearPureWasiProcV3Memo,
@@ -307,14 +308,16 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     wasm.set(header)
     for (let i = 1; i * CAS_BLOB_CHUNK_BYTES < wasm.length; i++) wasm[i * CAS_BLOB_CHUNK_BYTES] = i
     const lib = await writer.put(utf8('unrelated library'), [], 'public')
-    const pkg = await putPackageDag(writer, {
-      runtime: 'wasi-proc-v3',
-      wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
-      files: { 'bin/main.wasm': wasm },
-      fileRefs: { 'lib/data': casRef(lib) },
-    })
-    const raw = pkg.manifest.files['bin/main.wasm']!
-    for (const program of [pkg.ref, raw]) {
+    for (const form of ['package', 'blob'] as const) {
+      // Another program each time: one this process compiled needs no blob
+      wasm[wasm.length - 1] = form.length
+      const pkg = await putPackageDag(writer, {
+        runtime: 'wasi-proc-v3',
+        wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' },
+        files: { 'bin/main.wasm': wasm },
+        fileRefs: { 'lib/data': casRef(lib) },
+      })
+      const program = form === 'package' ? pkg.ref : pkg.manifest.files['bin/main.wasm']!
       const cas = new ContentAddressedStore({ store, maxCacheEntries: 32 })
       cas.markPartial()
       const ensureLoaded = cas.ensureLoaded.bind(cas)
@@ -334,6 +337,22 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       expect(cas.hasLoadedSync(lib, 'public')).toBe(false)
       expect(faults).toBe(1)
     }
+  })
+
+  it('runs a program it compiled for a private domain in a public one only where that domain holds it', async () => {
+    clearPureWasiProcV3Memo()
+    const wasm = buildHelloWasm('private'), group = 'c'.repeat(64)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const own = await putPackageDag(cas, { runtime: 'wasi-proc-v3', wasm: { entry: 'bin/main.wasm', abi: 'wasi-proc-v3' }, files: { 'bin/main.wasm': wasm } }, group)
+    const run = (partition: string) => executeWasiProcV3({ cas, partition, inputs: {}, context: {},
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: own.ref, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000 } })
+    expect((await run(group)).output).toMatchObject({ stdout: 'private', exitCode: 0 })
+    // A public package may name any hash
+    const node = (await cas.get(parseCasRef(own.ref), group))!
+    await cas.put(node.bytes, node.links, 'public')
+    await expect(run('public')).rejects.toBeInstanceOf(MissingDependencyError)
+    await cas.put(wasm, [], 'public')
+    expect((await run('public')).output).toMatchObject({ stdout: 'private', exitCode: 0 })
   })
 
   it.each([false, true])('executes host imports and a /pkg child with exceptions enabled = %s', async exceptions => {
