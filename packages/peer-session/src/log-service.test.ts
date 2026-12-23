@@ -652,7 +652,7 @@ describe('hosted log service', () => {
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
-      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, content: [], signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, state: null, signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, reader: bootAs(owner, logId, signed.issuedAtMs) })

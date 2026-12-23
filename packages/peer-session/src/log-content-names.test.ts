@@ -2,6 +2,7 @@ import { admitAs, AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion
 import { describe, expect, it } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
 import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
+import { encodeStateNode } from '@chronolog/materializer'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, encryptFactForGroup, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity } from './log-session.js'
 import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, publishCheckpointClaim, signHostRequest, type LogServiceHost } from './log-service.js'
@@ -35,6 +36,12 @@ let serial = 0
 const node = (links: readonly Node[] = [], bytes = new TextEncoder().encode(`node ${serial++}`)): Node => {
   const hashes = links.map(l => l.hash).sort()
   return { hash: computeCasHash(bytes, hashes), encoded: encodeCasNode(bytes, hashes), partition: 'public' }
+}
+
+/** A part of a state that leads to these parts and names this content. */
+const part = (content: readonly Node[], below: readonly Node[] = []): Node => {
+  const { bytes, links, prepared } = encodeStateNode({ bytes: new TextEncoder().encode(`part ${serial++}`), links: below.map(({ hash }) => ({ hash, level: 0, near: 0 })), content: content.map(n => n.hash).sort() })
+  return { hash: prepared.hash, encoded: encodeCasNode(bytes, links), partition: 'public' }
 }
 
 /** Two logs of one owner in one store, on a clock of the test's. */
@@ -119,24 +126,29 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const logId = t.ids[0]!
     const publish = async (bundle: Node, content: readonly Node[] = []) => {
       t.clock.ms++
-      await t.host.putContent(t.put([bundle], [bundle]))
+      // Each in a part of its own, and one part beside them that names nothing
+      const parts = [...content.map(one => part([one])), part([])], top = part([], parts)
+      await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
       await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
-        bundle: { refs: [bundle.hash], roots: [bundle.hash] }, content: content.map(n => n.hash) })
+        bundle: { refs: [bundle.hash], roots: [bundle.hash] }, state: top.hash })
+      return [top, ...parts]
     }
     const [first, current, next, last, picture, kept] = [node(), node(), node(), node(), node(), node()] as const
     await t.host.putContent(t.put([picture, kept], [picture, kept]))
     const entry = await t.write([picture])
     await t.write([kept])
     await publish(first, [picture, kept])
-    await publish(current, [picture, kept])
+    const state = await publish(current, [picture, kept])
     expect(await t.served([first, current, picture, kept])).toEqual([true, true, true, true])
     await t.withdraw([entry])
-    // The state of the current one still names the picture, but nobody starts from it any more
+    // The state of the current one names the picture, and nobody starts from it any more: what leads there goes, and the rest waits for the next
     expect(await t.served([first, current, picture, kept])).toEqual([false, true, false, true])
+    expect(await t.served(state)).toEqual([false, false, true, true])
+    await expect(publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: next.hash, signer: t.owner, state: state[0]!.hash })).rejects.toThrow('CHECKPOINT_STATE_UNKNOWN')
     await publish(next, [kept])
     await publish(last, [kept])
     expect(await t.served([current, next, last, kept])).toEqual([false, true, true, true])
-    expect(await t.stored([first, current, picture, next, last, kept])).toEqual([false, false, false, true, true, true])
+    expect(await t.stored([first, current, picture, next, last, kept, ...state])).toEqual([false, false, false, true, true, true, false, false, false, false])
   })
 
   it('an upload broken off is swept after a day, one taken in by a root is not', async () => {
@@ -334,10 +346,10 @@ it('a withdrawal takes no content of entries whose bodies the history let go', a
   }
   const publish = async (content: readonly Node[]) => {
     t.clock.ms++
-    const bundle = node()
-    await t.host.putContent(t.put([bundle], [bundle]))
+    const bundle = node(), parts = content.map(one => part([one])), top = part([], parts)
+    await t.host.putContent(t.put([bundle, ...parts, top], [bundle, top]))
     await publishCheckpointClaim(t.host, logId, { domain: 'app', throughMs: t.clock.ms, stateRoot: bundle.hash, signer: t.owner,
-      bundle: { refs: [bundle.hash], roots: [bundle.hash] }, content: content.map(n => n.hash) })
+      bundle: { refs: [bundle.hash], roots: [bundle.hash] }, state: top.hash })
   }
   await authority({ relation: 'history_retention', retention: { keep: 'auto', minEntries: MIN_ENTRIES, minAgeMs: DAY_MS } })
   const [mine, theirs] = [node(), node()] as const

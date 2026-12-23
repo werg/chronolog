@@ -263,8 +263,8 @@ export interface LogCheckpoint {
 /** A checkpoint as its publisher hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
   readonly domain: string
-  /** The content its state names, by root: what the service goes on handing out when the entries that brought it are gone. */
-  readonly content: readonly string[]
+  /** The top part of its state, which leads to all others and to the content they name: the service goes on handing it out when the entries that brought it are gone. Null for the authority. */
+  readonly state: string | null
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {

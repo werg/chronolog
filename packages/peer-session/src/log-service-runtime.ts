@@ -21,6 +21,7 @@ import {
   type BytesStoreEntry,
   type TransferOutcome,
 } from '@chronolog/records'
+import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
@@ -180,8 +181,6 @@ export interface ExportedViewBody {
 
 /** Most statements one `putAnchors` call takes. */
 export const PUT_ANCHORS_BATCH = 256
-/** Most roots of content one checkpoint's state may name. */
-const MAX_CHECKPOINT_CONTENT = 65_536
 
 /** The content a stored entry declares (`declaredContent`; a sealed one's rides in clear on its envelope). */
 function entryContent(entry: StoredLogEntry): readonly string[] {
@@ -1308,13 +1307,43 @@ export class LogService {
     }
     if (!forgot) return
     if (options.withdrawn === true && roots.size > 0) {
-      const state = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, contentNamer.state(domain)))
-      if (state !== null) await this.#nameContent(logId, contentNamer.state(domain), state.filter(root => !roots.has(root)))
+      const marks = await this.#getMany<ContentMark>([...roots].map(root => LogStoreKeys.content(logId, root))), namer = contentNamer.state(domain)
+      const state = marks.some(mark => mark !== null && mark[1] > 0) ? await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer)) : null
+      if (state !== null) await this.#nameContent(logId, namer, await this.#stateWithout(state, roots))
     }
     const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
     if (current === null) return
     this.#put(EntryKeys.outdatedCheckpoint(logId, domain), 1)
     await this.#dropCheckpoints(logId, domain, current.throughMs)
+  }
+
+  /**
+   * What is still to be kept of a state under `names` once nobody may have the content `gone` that its parts lead to: all but the parts that name it and those
+   * above them. Other content of the state may have lost its entries already, so the state alone still keeps it. The next state takes over what is left.
+   */
+  async #stateWithout(names: readonly string[], gone: ReadonlySet<string>): Promise<readonly string[]> {
+    const parts = new Map<string, NonNullable<ReturnType<typeof decodeStateNode>> | null>()
+    for (const next = [...names]; next.length > 0;) {
+      const batch = next.splice(0, CONTENT_DROP_PARALLEL).filter(hash => !parts.has(hash) && parts.set(hash, null) !== undefined)
+      const read = await Promise.all(batch.map(hash => this.#cas.getRaw(hash, 'public')))
+      for (const [i, hash] of batch.entries()) {
+        const encoded = read[i] ?? null, part = encoded === null ? null : decodeStateNode(decodeCasNode(encoded))
+        parts.set(hash, part)
+        for (const link of part?.links ?? []) next.push(link.hash)
+      }
+    }
+    // From the content up to the top, by who names whom
+    const above = new Map<string, string[]>()
+    for (const [hash, part] of parts) for (const { hash: below } of part?.links ?? []) above.set(below, [...above.get(below) ?? [], hash])
+    const lost = new Set([...parts].flatMap(([hash, part]) => gone.has(hash) || part?.content.some(name => gone.has(name)) === true ? [hash] : []))
+    for (const hash of lost) for (const parent of above.get(hash) ?? []) lost.add(parent)
+    const kept = new Set<string>(), way = new Set(names)
+    for (const hash of way) {
+      if (gone.has(hash)) continue
+      if (!lost.has(hash)) kept.add(hash)
+      else for (const name of [...parts.get(hash)!.links.map(link => link.hash), ...parts.get(hash)!.content]) way.add(name)
+    }
+    return [...kept]
   }
 
   /** Drop the bundles of a domain's checkpoints but for the one through `current`. */
@@ -2434,8 +2463,9 @@ export class LogService {
           if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, r)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
         }
       }
-      const content: unknown = params.content
-      if (!Array.isArray(content) || content.length > MAX_CHECKPOINT_CONTENT || content.some(r => typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r))) throw new Error('CHECKPOINT_CONTENT_INVALID')
+      const state: unknown = params.state
+      if (state !== null && (typeof state !== 'string' || !/^[0-9a-f]{64}$/u.test(state))) throw new Error('CHECKPOINT_STATE_INVALID')
+      if (state !== null && ((await this.#get<ContentMark>(LogStoreKeys.content(logId, state)))?.[0] ?? 0) < ContentState.WHOLE) throw new Error('CHECKPOINT_STATE_UNKNOWN: put the state first')
       const claim = params.claim
       const validDomain = params.domain === AUTHORITY_DOMAIN || log.genesis.domains.some(d => d.domain === params.domain)
       if (!validDomain || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
@@ -2455,7 +2485,7 @@ export class LogService {
       if (bundle !== undefined) await this.#nameContent(logId, contentNamer.checkpoint(params.domain, cp.throughMs), bundle.roots)
       if (!prev || cp.throughMs >= prev.throughMs) {
         this.#put(key, cp)
-        await this.#nameContent(logId, contentNamer.state(params.domain), params.content)
+        await this.#nameContent(logId, contentNamer.state(params.domain), params.state === null ? [] : [params.state])
         await this.#forgetHidden(log, params.domain, 0)
         const outdated = EntryKeys.outdatedCheckpoint(logId, params.domain)
         if ((await this.#get<number>(outdated)) !== null) {

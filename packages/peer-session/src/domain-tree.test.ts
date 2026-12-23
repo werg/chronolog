@@ -1,8 +1,9 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { residentValue, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
+import { decodeStateNode, encodeStateNode } from '@chronolog/materializer'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
+import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
@@ -189,4 +190,74 @@ it('a private state has another root under each key, and none without its key', 
   expect(bytesToHex(new DomainTree().root(rows))).not.toBe(ref.root)
   await expect(new DomainTree(two, kept).open(ref)).rejects.toThrow()
   await expect(new DomainTree(undefined, kept).open(ref)).rejects.toThrow()
+})
+
+describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).fill(7), 3, id(1), 'app')]] as const)('the content that a %s state names', (_name, key) => {
+  const file = (n: number): string => `cas:sha256-${id(0xf000 + n)}`, sealedAt = (hash: string): string => bytesToHex(sha256Sync(utf8(`sealed ${hash}`)))
+  const own = { profile: 'authored-content-v1', applicationId: id(5), id: id(0xe000), epoch: 1, bytes: 3, mediaType: 'text/plain' }
+  const rows = rowsOf({ files: { list: Array.from({ length: 300 }, (_, i) => ({ name: `file ${i}`, at: file(i), says: 'x'.repeat(i) })), own }, other: { again: file(3), text: `see ${file(400)}` } })
+  const names = Array.from({ length: 300 }, (_, i) => id(0xf000 + i))
+  const made = (): { readonly tree: DomainTree; readonly saved: ReturnType<DomainTree['save']> } => {
+    const tree = new DomainTree(key)
+    if (key === undefined) return { tree, saved: tree.save(rows) }
+    let lacking: readonly string[] = []
+    try { tree.save(rows) } catch (error) { if (!(error instanceof ContentPlaceMissing)) throw error; lacking = error.hashes }
+    expect([...lacking].sort()).toEqual(names)
+    expect(tree.owes).toBe(true)
+    // One of them lies open for anyone
+    tree.tell(lacking.map(hash => [hash, hash === names[7] ? hash : sealedAt(hash)]))
+    return { tree, saved: tree.save(rows) }
+  }
+  const places = [...names.map(hash => key === undefined || hash === names[7] ? hash : sealedAt(hash)), own.id].sort()
+
+  it('is what its parts lead to, and nothing else is', () => {
+    const { tree, saved: { nodes } } = made()
+    expect([...new Set(nodes.flatMap(node => decodeStateNode(node)!.content))].sort()).toEqual(places)
+    for (const node of nodes) expect(decodeStateNode(node)!.links.length + decodeStateNode(node)!.content.length).toBeGreaterThanOrEqual(node.links.length)
+    expect(tree.owes).toBe(false)
+    tree.close()
+  })
+
+  it('is found again by a device that opens the state, once it has read who names it', async () => {
+    const kept = store(), { tree, saved: { ref, nodes } } = made(), reader = new DomainTree(key, kept)
+    kept.keep(nodes)
+    const opened = await reader.open(ref)
+    await (opened.topics.raw('files') as TopicPage).hydrate()
+    if (key !== undefined) for (const hash of names) expect(reader.placeOf(hash)).toBe(hash === names[7] ? hash : sealedAt(hash))
+    // It goes on without asking where they lie
+    const topics = new TopicState(opened.topics)
+    topics.set('files', { ...opened.topics.get('files') as object, more: file(12) })
+    const next = reader.save({ ...opened, topics })
+    expect(next.nodes.length).toBeGreaterThan(0)
+    tree.close(); reader.close()
+  })
+
+  it('has to be named: a copy that leads to more, to less or to other content is a wrong one', async () => {
+    const { tree, saved: { ref, nodes } } = made()
+    const at = nodes.findIndex(node => decodeStateNode(node)!.content.length > 1), right = nodes[at]!, part = decodeStateNode(right)!
+    for (const content of [[...part.content, id(0xabc)].sort(), part.content.slice(1), [id(0xabc), ...part.content.slice(1)].sort(), []]) {
+      const kept = store(), wrong = encodeStateNode({ ...part, content })
+      kept.keep(nodes)
+      kept.nodes.set(right.hash, { hash: right.hash, bytes: wrong.bytes, links: wrong.links })
+      const reader = new DomainTree(key, kept), opened = await reader.open(ref).catch((error: unknown) => error as Error)
+      if (!(opened instanceof Error)) await expect((opened.topics.raw('files') as TopicPage).hydrate()).rejects.toThrow('DOMAIN_STATE_INVALID')
+      else expect(opened.message).toContain('DOMAIN_STATE_INVALID')
+      reader.close()
+    }
+    tree.close()
+  })
+})
+
+it('a private part is sealed under another key when its content lies elsewhere', () => {
+  const key = stateKeyOf(new Uint8Array(32).fill(7), 3, id(1), 'app'), rows = rowsOf({ files: { at: `cas:sha256-${id(0xf000)}`, says: 'x'.repeat(200) } })
+  const sealed = [id(0xf000), id(0xf001)].map(at => {
+    const tree = new DomainTree(key)
+    tree.tell([[id(0xf000), at]])
+    const node = tree.save(rows).nodes.find(node => decodeStateNode(node)!.content.length > 0)!
+    tree.close()
+    return decodeStateNode(node)!.bytes
+  })
+  // Under one key the two would differ only where the content does
+  expect(sealed[0]!.length).toBe(sealed[1]!.length)
+  expect(sealed[0]!.filter((byte, i) => byte === sealed[1]![i]).length).toBeLessThan(sealed[0]!.length / 8)
 })

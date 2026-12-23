@@ -14,9 +14,9 @@
 import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
-import type { CasNode } from '@chronolog/records'
+import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
 import { residentValue, TopicPage, TopicState, type DomainAuthorHead, type DomainRows, type TopicResults, type WriteResult } from '@chronolog/kernel'
-import { changes, type Edit, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts } from '@chronolog/state-tree'
+import { changes, type Edit, type NewPart, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 
 const damaged = (what: string): Error => new Error(`DOMAIN_STATE_INVALID: ${what}`)
 
@@ -45,8 +45,8 @@ export function stateKeyOf(epochKey: Uint8Array, epoch: number, logId: string, d
   return { epoch, secret: all.slice(0, 32), inside: all.slice(32, 64), seal: all.slice(64) }
 }
 const NONCE = new Uint8Array(12)
-/** A key for each part: its digest names its content, so none ever seals two things. */
-const partKey = (key: StateKey, digest: Uint8Array): Uint8Array => hkdfSha256(key.seal, digest, utf8('part'), 32)
+/** A key for each part and the places of the content it leads to: they say all that is sealed, so none ever seals two things. */
+const partKey = (key: StateKey, digest: Uint8Array, places: readonly string[]): Uint8Array => hkdfSha256(key.seal, digest, concatBytes(utf8('part'), ...places.map(hexToBytes)), 32)
 
 const EMPTY = { topic: {}, program: {}, write: {}, results: {}, last: {}, imported: {} }
 const NOTHING: DomainRows = { topics: new TopicState(), programs: new Map(), writes: new Map(), results: new Map(), authors: new Map(), imported: new Set() }
@@ -132,6 +132,22 @@ function apart(a: DomainRows, b: DomainRows): number {
 /** A part of a state as content, to be kept under its hash. */
 export interface StateNode extends CasNode { readonly hash: string }
 
+/**
+ * A private state names content of which it isn't known where the readers find it: sealed for them, or open for anyone. Whoever knows says so (`tell`), and
+ * then the same state is saved again.
+ */
+export class ContentPlaceMissing extends Error {
+  constructor(readonly hashes: readonly string[]) {
+    super(`STATE_CONTENT_PLACE_MISSING: ${hashes.length}`)
+    this.name = 'ContentPlaceMissing'
+  }
+}
+
+/** Parts that the tree handed out, as far as they are content nodes by now. */
+interface Batch { readonly root: string; readonly parts: readonly NewPart[]; readonly made: StatePart[] }
+
+const sameNames = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
+
 export class DomainTree {
   readonly #key: StateKey | undefined
   readonly #parts: StateParts
@@ -147,6 +163,11 @@ export class DomainTree {
   /** Where parts lie, by digest: the top ones, and by the parts that name them the others. */
   readonly #tops = new Map<string, StatePart>()
   readonly #links = new Map<string, { readonly hash: string; readonly links: readonly StatePart[] }>()
+  /** Where the content lies that a private state names: under its own hash if anyone may have it, otherwise sealed for the readers (log-sealed-content.ts). */
+  readonly #places = new Map<string, string>()
+  /** Handed out by the tree and not by `save` yet: first whole batches of parts, then what became of them. */
+  #batches: Batch[] = []
+  #ready: StateNode[] = []
   /** Trees that somebody reads from right now, and those of them to be given back after that. */
   readonly #read = new Map<number, number>()
   readonly #over = new Set<PartsTree>()
@@ -288,10 +309,33 @@ export class DomainTree {
     const part = decodeStateNode(node)
     if (part === null) throw damaged('not a part of a state')
     let bytes = part.bytes
-    try { if (this.#key !== undefined) bytes = aes256GcmOpenSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes) } catch { throw damaged('a part under another key') }
+    try { if (this.#key !== undefined) bytes = aes256GcmOpenSync(partKey(this.#key, digest, part.content), NONCE, new Uint8Array(), bytes) } catch { throw damaged('a part under another key') }
+    bytes = this.#readNames(bytes, part.content)
     this.#parts.load(digest, bytes)
     this.#links.set(bytesToHex(digest), { hash, links: part.links })
   }
+
+  /** The content that the values of a part name: a store keeps it as long as the part. */
+  #namesIn(bytes: Uint8Array): readonly string[] { return contentResourceHashes(valuesIn(bytes, this.#key !== undefined)) }
+
+  /** The part's own bytes, once it is sure that it leads to the content its values name and to nothing else: others keep whatever it leads to. */
+  #readNames(bytes: Uint8Array, places: readonly string[]): Uint8Array {
+    const own = this.#key === undefined ? bytes : bytes.subarray(places.length), names = this.#namesIn(own)
+    if (this.#key === undefined ? !sameNames(names, places) : names.length !== places.length) throw damaged('a part that leads to other content than it names')
+    if (this.#key === undefined || names.length === 0) return own
+    // Before a private part's bytes stands for each name, in order, which of the places is its own
+    const at = names.map((_, i) => places[bytes[i]!])
+    if (!sameNames([...at].sort(), places)) throw damaged('a part that leads to other content than it names')
+    const sealed = new Set(sealedContentIds(valuesIn(own, true)))
+    if (names.some((name, i) => sealed.has(name) && at[i] !== name)) throw damaged('sealed content lies under its own name')
+    names.forEach((name, i) => { this.#places.set(name, at[i]!) })
+    return own
+  }
+
+  get key(): StateKey | undefined { return this.#key }
+  /** Where the content `hash` lies that a private state names, as far as its parts were read or made here. */
+  placeOf(hash: string): string | undefined { return this.#places.get(hash) }
+  tell(places: Iterable<readonly [string, string]>): void { for (const [hash, at] of places) this.#places.set(hash, at) }
 
   #keep(point: Point): Point {
     this.#points.push(point)
@@ -336,28 +380,54 @@ export class DomainTree {
     return root
   }
 
-  /** `rows` as content: where the state lies, and its parts that were not handed out before, those that others name first. The caller keeps them. */
+  /**
+   * `rows` as content: where the state lies, and its parts that were not handed out before, those that others name first. The caller keeps them.
+   * Throws `ContentPlaceMissing` for a private state.
+   */
   save(rows: DomainRows): { readonly ref: StateRef; readonly nodes: readonly StateNode[] } {
-    const { tree } = this.#point(rows), parts = this.#parts.write(tree)
+    const { tree } = this.#point(rows), parts = this.#parts.write(tree), root = bytesToHex(tree.root)
     if ('found' in parts) throw damaged('a part of a state that changed was not loaded')
-    const made: StatePart[] = [], nodes: StateNode[] = []
-    for (const { digest, bytes, links, near } of parts) {
+    if (parts.length > 0) this.#batches.push({ root, parts, made: [] })
+    this.encodeOwed()
+    const top = this.#tops.get(root)
+    if (top === undefined) throw damaged('the top part was never written')
+    const nodes = this.#ready
+    this.#ready = []
+    return { ref: { root, hash: top.hash, level: top.level, near: top.near, ...(this.#key === undefined ? {} : { epoch: this.#key.epoch }) }, nodes }
+  }
+
+  /** Whether parts were handed out by the tree that `save` still owes. */
+  get owes(): boolean { return this.#batches.length > 0 || this.#ready.length > 0 }
+
+  /** Makes content nodes of all that `save` owes. Throws `ContentPlaceMissing` for a private state. */
+  encodeOwed(): void { for (; this.#batches.length > 0; this.#batches.shift()) this.#encode(this.#batches[0]!) }
+
+  /** Makes content nodes of the parts, as far as is known where their content lies. */
+  #encode({ root, parts, made }: Batch): void {
+    const lacking = new Set<string>()
+    for (const { digest, bytes, links, near } of parts.slice(made.length)) {
+      const names = this.#namesIn(bytes), sealed = new Set(this.#key === undefined || names.length === 0 ? [] : sealedContentIds(valuesIn(bytes, true)))
+      const lies = names.flatMap(name => {
+        const at = this.#key === undefined || sealed.has(name) ? name : this.#places.get(name)
+        if (at === undefined) lacking.add(name)
+        return at ?? []
+      }), content = [...lies].sort()
+      // Those after it may lack some too, and one answer brings all
+      if (lacking.size > 0) continue
+      const own = this.#key === undefined || names.length === 0 ? bytes : concatBytes(Uint8Array.from(lies, at => content.indexOf(at)), bytes)
       const at = links.map((link: PartLink): StatePart => {
         const part = 'made' in link ? made[link.made] : 'node' in link ? this.#links.get(bytesToHex(link.node))?.links[link.at] : this.#tops.get(bytesToHex(link.digest))
         if (part === undefined) throw damaged('a part that nobody named')
         return part
       })
-      const { bytes: content, links: names, prepared: { hash } } = encodeStateNode(this.#key === undefined ? bytes : aes256GcmSealSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes), at)
+      const node = encodeStateNode({ bytes: this.#key === undefined ? own : aes256GcmSealSync(partKey(this.#key, digest, content), NONCE, new Uint8Array(), own), links: at, content }), { hash } = node.prepared
       // The tree counts no value that lies apart in a topic; whoever loads parts below this one does
       made.push({ hash, level: at.reduce((most, part) => Math.max(most, part.level + 1), 0), near })
-      nodes.push({ hash, bytes: content, links: names })
+      this.#ready.push({ hash, bytes: node.bytes, links: node.links })
       this.#links.set(bytesToHex(digest), { hash, links: at })
     }
-    const root = bytesToHex(tree.root)
-    if (made.length > 0) this.#tops.set(root, made.at(-1)!)
-    const top = this.#tops.get(root)
-    if (top === undefined) throw damaged('the top part was never written')
-    return { ref: { root, hash: top.hash, level: top.level, near: top.near, ...(this.#key === undefined ? {} : { epoch: this.#key.epoch }) }, nodes }
+    if (lacking.size > 0) throw new ContentPlaceMissing([...lacking])
+    this.#tops.set(root, made.at(-1)!)
   }
 
   /**
@@ -367,7 +437,11 @@ export class DomainTree {
   onlyKept(rows: DomainRows): (kept: ReadonlySet<string>) => void {
     if (this.#parts.begin(this.#point(rows).tree) !== null) throw damaged('a part of a state that changed was not loaded')
     const before = [this.#tops, this.#links].map(places => [places, [...places.keys()]] as const)
-    return kept => { for (const [places, digests] of before) for (const digest of digests) if (!kept.has(places.get(digest)?.hash ?? '')) places.delete(digest) }
+    const content = [...this.#places].filter(([hash, at]) => at !== hash)
+    return kept => {
+      for (const [places, digests] of before) for (const digest of digests) if (!kept.has(places.get(digest)?.hash ?? '')) places.delete(digest)
+      for (const [hash, at] of content) if (!kept.has(at)) this.#places.delete(hash)
+    }
   }
 
   close(): void {

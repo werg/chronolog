@@ -1,7 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
 import { TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
-import type { StateRef } from './domain-tree.js'
+import { ContentPlaceMissing, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
 import { openSealedContent, sealContent } from './log-sealed-content.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
@@ -2034,7 +2034,7 @@ export class LogSession {
   /** Resolve once the session's local writes are durable. */
   async flush(): Promise<void> {
     this.#assertOpen()
-    this.#saveFolds()
+    await this.#saveFoldsWhole()
     await this.#store?.flush()
   }
 
@@ -2086,7 +2086,7 @@ export class LogSession {
         await Promise.all([...this.#domainLocks.values(), ...[...this.#runs.values()].map(r => r.over)])
       }
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
-      this.#saveFolds()
+      await this.#saveFoldsWhole()
       for (const branch of [...this.#openBranches]) branch.close()
       this.#openBranches.clear()
       this.#changeListeners.clear()
@@ -2689,6 +2689,7 @@ export class LogSession {
       return label === undefined || label === 'public' ? null : this.#authorityView?.atTime(atMs).registers.groups.get(label)?.currentEpoch ?? null
     },
     epochKey: (domain, epoch) => this.getGroupKey(domainLabel(this.#domainSpecs.get(domain)) ?? 'public', epoch)?.key,
+    placeContent: (key, hashes, known) => this.#placeContent(key, hashes, known),
     fetchNodes: async hashes => {
       // Into a store of its own: the parts are kept with the domain's others
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -4131,53 +4132,65 @@ export class LogSession {
     return this.#requested(() => this.#publishContentChecked(cas, this.host!, roots))
   }
 
-  /** Bring the parts of `domain`'s states under these hashes to the service: those it lacks. */
-  async publishStateParts(domain: string, hashes: readonly string[]): Promise<number> {
+  /** Bring the state of `domain` whose top part this is to the service: the parts it lacks, and of the content they name what it lacks. */
+  async publishState(domain: string, top: string): Promise<number> {
     this.#assertOpen()
-    const host = this.host, parts = this.#states.parts(domain)
+    const host = this.host, parts = this.#states.parts(domain), cas = this.#modulePrograms?.options.cas
     if (host === null) throw new Error('SESSION_NO_HOST')
-    return this.#requested(() => this.#publishContentChecked({
-      get: async hash => (await parts.read([hash]))[0] ?? null,
-      getTransferBodies: async asked => (await parts.read(asked)).map(node => {
-        const body = node === null ? null : encodeCasNode(node.bytes, node.links)
-        return { ok: true, value: body === null ? null : { body, plainByteLength: body.byteLength } } as const
-      }),
-    }, host, hashes))
+    if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
+    const source: ContentToSend = {
+      get: async (hash, _partition, options) => (await parts.read([hash]))[0] ?? cas.get(hash, 'public', options),
+      getTransferBodies: async (asked, encoding) => {
+        const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), bodies = others.length === 0 ? [] : [...await cas.getTransferBodies(others, encoding)]
+        return nodes.map(node => {
+          if (node === null) return bodies.shift()!
+          const body = encodeCasNode(node.bytes, node.links)
+          return { ok: true, value: { body, plainByteLength: body.byteLength } } as const
+        })
+      },
+    }
+    const asked = new Set<string>()
+    const send = (): Promise<number> => this.#requested(() => this.#publishContentChecked(source, host, [top]))
+    for (;;) {
+      try { return await send() } catch (error) {
+        // Content that this device never read: whoever has it gives it
+        const lacking = /^CONTENT_NOT_PUBLIC:([0-9a-f]{64})/u.exec(error instanceof Error ? error.message : '')?.[1]
+        if (lacking === undefined || asked.has(lacking)) throw error
+        asked.add(lacking)
+        await this.fetchContent([lacking])
+      }
+    }
   }
 
-  /** What was sealed for the readers of a domain under the key of one epoch, by content hash (log-sealed-content.ts). */
-  readonly #sealed = new Map<string, Map<string, string>>()
-
-  /** `hashes` sealed for the readers of `domain`: where each is then. What the service gives anyone who asks stays as it is and is left out. */
-  async #sealContent(domain: string, epoch: number, hashes: readonly string[]): Promise<Record<string, string>> {
+  /** Where the readers of a private domain find `hashes`. What the service gives anyone who asks stays as it is; the rest is sealed for them (log-sealed-content.ts). */
+  async #placeContent(key: StateKey, hashes: readonly string[], known: (hash: string) => string | undefined): Promise<{ readonly places: ReadonlyMap<string, string>; readonly nodes: readonly StateNode[] }> {
     const cas = this.#modulePrograms?.options.cas
-    if (hashes.length === 0 || cas === undefined) return {}
+    if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     const open: string[] = []
     for (const hash of hashes) if (await cas.getRaw(hash, 'private') === null) open.push(hash)
-    const published = new Set(open.length === 0 || this.host === null ? [] : (await this.host.holdsContent(this.logId, open)).held)
+    // Without a connection what is here is sealed too: that costs room at the service, and gives nothing away
+    const published = new Set(open.length === 0 || this.host === null ? [] : (await this.host.holdsContent(this.logId, open).catch(() => ({ held: [] }))).held)
     const lacking = hashes.filter(hash => !published.has(hash))
     const missing: string[] = []
     for (const hash of lacking) if (await cas.getRaw(hash) === null) missing.push(hash)
     if (missing.length > 0) await this.fetchContent(missing)
-    const known = this.#sealed.get(`${domain}@${epoch}`) ?? new Map<string, string>()
-    this.#sealed.set(`${domain}@${epoch}`, known)
-    const parts = this.#states.parts(domain)
-    await sealContent(cas, this.#states.key(domain, epoch), lacking, known, nodes => { parts.put(nodes) })
-    return Object.fromEntries(lacking.map(hash => [hash, known.get(hash)!]))
+    const { places, nodes } = await sealContent(cas, key, lacking, hash => { const at = known(hash); return at === hash ? undefined : at })
+    for (const hash of published) places.set(hash, hash)
+    return { places, nodes }
   }
 
-  /** Of `hashes`, those that a checkpoint names sealed are opened into `cas` with all they name. The others are the answer. */
+  /** Of `hashes`, those that a private state names sealed are opened into `cas` with all they name. The others are the answer. */
   async #openSealed(cas: ContentAddressedStore, hashes: readonly string[]): Promise<readonly string[]> {
     const rest: string[] = []
-    const byDomain = new Map<string, [string, string][]>()
+    const byDomain = new Map<string, { readonly key: StateKey; readonly roots: [string, string][] }>()
     for (const hash of hashes) {
-      const base = [...this.#checkpointBases.values()].find(b => b.sealed !== undefined && Object.hasOwn(b.sealed, hash))
-      if (base === undefined || await cas.getRaw(hash, 'private') !== null) { rest.push(hash); continue }
-      const list = byDomain.get(base.domain) ?? []
-      list.push([hash, base.sealed![hash]!])
-      byDomain.set(base.domain, list)
+      const sealed = this.#states.sealedAt(hash)
+      if (sealed === undefined || await cas.getRaw(hash, 'private') !== null) { rest.push(hash); continue }
+      const name = `${sealed.key.epoch} ${sealed.domain}`, of = byDomain.get(name) ?? { key: sealed.key, roots: [] }
+      of.roots.push([hash, sealed.at])
+      byDomain.set(name, of)
     }
-    for (const [domain, roots] of byDomain) await openSealedContent(cas, this.#states.key(domain, this.#checkpointBases.get(domain)!.state!.epoch!), roots, asked => this.#states.nodes(domain, asked))
+    for (const [name, { key, roots }] of byDomain) await openSealedContent(cas, key, roots, asked => this.#states.nodes(name.slice(name.indexOf(' ') + 1), asked))
     return rest
   }
 
@@ -9238,47 +9251,69 @@ export class LogSession {
     if (this.#foldSaveTimer !== null) { clearTimeout(this.#foldSaveTimer); this.#foldSaveTimer = null }
     const authority = this.#foldAuthority()
     for (const domain of this.#foldCaptures) {
-        this.#foldCaptures.delete(domain)
-      // Folding right now: the fold's end captures it again
-      if (this.#folding.has(domain)) continue
-      const held = this.#liveFolds.get(domain)
-      const cached = held?.settled
-      // Folded under an authority since changed for its facts: the rebuild that change causes captures again
-      if (authority === null || held === undefined || cached === undefined || this.#liveStanding(domain, held) !== held.items.length) continue
-      const from = this.#checkpointBases.get(domain)
-      const lane = this.#laneRecord(domain), cuts = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, lane.cuts[i]!]))
-      const settledItems = positioned((this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.fact.authorTime ?? 0, ...(cuts?.has(r.factId) === true ? { at: cuts.get(r.factId)! } : {}) })),
-        from === undefined ? undefined : checkpointPosition(from))
-      if (settledItems.length !== cached.applied) continue
-        const standing = !this.#interrupted.has(domain)
-        && cached.applied === (this.#settledHistory.get(domain)?.length ?? 0) && held.items.length > cached.applied
-        && settledItems.every((r, i) => held.items[i]!.id === r.id) && this.#bindingsStand(domain, positionOf(held.items[held.items.length - 1]!))
-      if (settledItems.length + (standing ? held.items.length - cached.applied : 0) < FOLD_SNAPSHOT_MIN_FACTS) continue
-      const { own, before } = this.#ownBaseFor(domain, settledItems, held, cached.engine)
-      const base = own?.base ?? from, count = settledItems.length - before
-      // An empty sync can capture the same fold again. Check its inputs before exporting
-      // and hashing either engine's entire state (including process and filesystem data).
-      const settledDigest = foldDigest(this.logId, domain, base, settledItems.slice(before), count, authority)
-      const liveDigest = standing ? foldDigest(this.logId, domain, base, held.items.slice(before), count, authority) : undefined
-      const key = `${settledDigest} ${liveDigest ?? ''}`
-      if (this.#foldSaved.get(domain) === key) continue
-      const parts = this.#states.parts(domain), finalMs = settledItems.length > 0 ? positionOf(settledItems.at(-1)!) : base === undefined ? 0 : checkpointPosition(base)
-      const gone = new Set(settledItems.slice(0, before).map(r => r.id))
-      const part = (digest: string, engine: DomainFoldEngine, count: number, atMs: number, which: 0 | 1): FoldSnapshotPart => {
-        const { nodes, made } = outcomeParts(engine.listOutcomes().filter(o => !gone.has(o.factId)), this.#keptOutcomes.get(domain)?.[which])
-        this.#keptOutcomes.set(domain, which === 0 ? [made, this.#keptOutcomes.get(domain)?.[1] ?? []] : [this.#keptOutcomes.get(domain)?.[0] ?? [], made])
-        parts.put(nodes)
-        return { count, digest, state: this.#states.save(domain, engine.rows(), atMs), outcomes: made.map(m => m.hash) }
+      this.#foldCaptures.delete(domain)
+      try { this.#saveFold(domain, authority) } catch (error) {
+        if (!(error instanceof ContentPlaceMissing)) throw error
+        // A private state names new content, which has to be sealed first: then the fold is saved as it stands by then
+        const placing = this.#states.placeContent(domain).then(() => { this.#captureFold(domain) }, () => { perfCount('session.fold-snapshot.content-missing') })
+          .finally(() => { this.#placing.delete(placing) })
+        this.#placing.add(placing)
       }
-      const settled = part(settledDigest, cached.engine, count, finalMs, 0)
-      const live = liveDigest === undefined ? undefined : part(liveDigest, held.engine, held.items.length - settledItems.length, Number.MAX_SAFE_INTEGER, 1)
-      this.#foldSaved.set(domain, key)
-      const snapshot: LogFoldSnapshot = { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, ...(own !== undefined ? { own: own.record } : {}), settled, ...(live !== undefined ? { live } : {}),
-        steps: this.#keepSteps((standing ? held.items : settledItems).slice(before)), size: parts.size }
-      this.#store?.putFoldSnapshot(domain, snapshot)
-      perfCount('session.fold-snapshot.saved')
-      this.#states.sweep(domain, cached.engine.rows(), finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain)], async () => await this.#store?.namedParts(domain) ?? [])
     }
+  }
+
+  /** Content being sealed for folds that wait to be saved (`#saveFolds`). */
+  readonly #placing = new Set<Promise<void>>()
+
+  /** The folds that can be saved, with the content that some of them wait for. */
+  async #saveFoldsWhole(): Promise<void> {
+    this.#saveFolds()
+    while (this.#placing.size > 0) {
+      await Promise.all(this.#placing)
+      this.#saveFolds()
+    }
+  }
+
+  #saveFold(domain: string, authority: ReturnType<LogSession['#foldAuthority']>): void {
+    // Folding right now: the fold's end captures it again
+    if (this.#folding.has(domain)) return
+    const held = this.#liveFolds.get(domain)
+    const cached = held?.settled
+    // Folded under an authority since changed for its facts: the rebuild that change causes captures again
+    if (authority === null || held === undefined || cached === undefined || this.#liveStanding(domain, held) !== held.items.length) return
+    const from = this.#checkpointBases.get(domain)
+    const lane = this.#laneRecord(domain), cuts = lane === undefined ? undefined : new Map(lane.order.map((id, i) => [id, lane.cuts[i]!]))
+    const settledItems = positioned((this.#settledHistory.get(domain) ?? []).slice(0, cached.applied).map(r => ({ id: r.factId, t: r.fact.authorTime ?? 0, ...(cuts?.has(r.factId) === true ? { at: cuts.get(r.factId)! } : {}) })),
+      from === undefined ? undefined : checkpointPosition(from))
+    if (settledItems.length !== cached.applied) return
+    const standing = !this.#interrupted.has(domain)
+      && cached.applied === (this.#settledHistory.get(domain)?.length ?? 0) && held.items.length > cached.applied
+      && settledItems.every((r, i) => held.items[i]!.id === r.id) && this.#bindingsStand(domain, positionOf(held.items[held.items.length - 1]!))
+    if (settledItems.length + (standing ? held.items.length - cached.applied : 0) < FOLD_SNAPSHOT_MIN_FACTS) return
+    const { own, before } = this.#ownBaseFor(domain, settledItems, held, cached.engine)
+    const base = own?.base ?? from, count = settledItems.length - before
+    // An empty sync can capture the same fold again. Check its inputs before exporting
+    // and hashing either engine's entire state (including process and filesystem data).
+    const settledDigest = foldDigest(this.logId, domain, base, settledItems.slice(before), count, authority)
+    const liveDigest = standing ? foldDigest(this.logId, domain, base, held.items.slice(before), count, authority) : undefined
+    const key = `${settledDigest} ${liveDigest ?? ''}`
+    if (this.#foldSaved.get(domain) === key) return
+    const parts = this.#states.parts(domain), finalMs = settledItems.length > 0 ? positionOf(settledItems.at(-1)!) : base === undefined ? 0 : checkpointPosition(base)
+    const gone = new Set(settledItems.slice(0, before).map(r => r.id))
+    const part = (digest: string, engine: DomainFoldEngine, count: number, atMs: number, which: 0 | 1): FoldSnapshotPart => {
+      const { nodes, made } = outcomeParts(engine.listOutcomes().filter(o => !gone.has(o.factId)), this.#keptOutcomes.get(domain)?.[which])
+      this.#keptOutcomes.set(domain, which === 0 ? [made, this.#keptOutcomes.get(domain)?.[1] ?? []] : [this.#keptOutcomes.get(domain)?.[0] ?? [], made])
+      parts.put(nodes)
+      return { count, digest, state: this.#states.save(domain, engine.rows(), atMs), outcomes: made.map(m => m.hash) }
+    }
+    const settled = part(settledDigest, cached.engine, count, finalMs, 0)
+    const live = liveDigest === undefined ? undefined : part(liveDigest, held.engine, held.items.length - settledItems.length, Number.MAX_SAFE_INTEGER, 1)
+    this.#foldSaved.set(domain, key)
+    const snapshot: LogFoldSnapshot = { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, ...(own !== undefined ? { own: own.record } : {}), settled, ...(live !== undefined ? { live } : {}),
+      steps: this.#keepSteps((standing ? held.items : settledItems).slice(before)), size: parts.size }
+    this.#store?.putFoldSnapshot(domain, snapshot)
+    perfCount('session.fold-snapshot.saved')
+    this.#states.sweep(domain, cached.engine.rows(), finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain)], async () => await this.#store?.namedParts(domain) ?? [])
   }
 
   // --- This device's own base: where it starts a domain when it opens (`OwnBase`) ---
@@ -9329,7 +9364,7 @@ export class LogSession {
     // Its signers' statements could not be read from there on: one before the cut, and no chain that names it
     if (standing.heads.length === 0 && (this.#anchors.get(domain)?.statements() ?? []).some(s => s.atMs <= throughMs)) return null
     const state = this.#states.save(domain, engine.rows(), standing.position)
-    const header = stateHeader(access, domain, throughMs, count, standing, state, this.#checkpointBases.get(domain)?.sealed ?? {}), stateRoot = checkpointStateRoot(header)
+    const header = stateHeader(access, domain, throughMs, count, standing, state), stateRoot = checkpointStateRoot(header)
     const earlier = earlierParts(facts.map(r => r.id), engine.listOutcomes(), ids => this.#keepSteps(ids.map(id => ({ id, t: 0 }))), before?.earlier)
     this.#states.parts(domain).put(earlier)
     const on = this.#publishedBase(domain)
@@ -9385,7 +9420,7 @@ export class LogSession {
   async #holdEarlierNow(domain: string, kept = true): Promise<void> {
     const started = this.#startedOwn.get(domain), store = this.#store
     if (started === undefined || store === null) return
-    if (kept) this.#saveFolds()
+    if (kept) await this.#saveFoldsWhole()
     await store.flush()
     const { published } = started, rows = await store.domainRows(domain, published && loadAfter(published)), snapshot = kept ? await store.foldSnapshot(domain) : undefined
     const entries: { readonly entry: StoredLogEntry; readonly read: { readonly fact: SignedFact; readonly factId: string } }[] = []
@@ -11382,7 +11417,6 @@ export class LogSession {
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       forgetFolds: domain => { this.#dropFolds(domain); this.#pastKept.delete(domain) },
       states: this.#states,
-      sealContent: (domain, epoch, hashes) => this.#sealContent(domain, epoch, hashes),
       checkAuthorityBase: () => this.#checkAuthorityBase(),
       coverAuthority: fromMs => this.#coverAuthority([], fromMs),
       settledHistory: this.#settledHistory,

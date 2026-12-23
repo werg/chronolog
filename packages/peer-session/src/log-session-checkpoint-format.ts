@@ -23,8 +23,6 @@ export interface LogCheckpointHeader {
   readonly entryCount: number
   /** The state's root, and where its parts are found (domain-tree.ts). Absent for the authority, whose registers stand below. */
   readonly state?: StateRef
-  /** In a private domain: the content its state names, by its own hash, and under which hash the service has it sealed (log-sealed-content.ts). */
-  readonly sealed?: Readonly<Record<string, string>>
   /** How many ids of the domain the log had withdrawn when the checkpoint was made: they are left out of it. */
   readonly withdrawn: number
   /**
@@ -89,12 +87,8 @@ export interface FirstReads {
   readonly answers: readonly { readonly topic: string; readonly input: unknown; readonly program: string; readonly result: unknown }[]
 }
 
-/** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
+/** A checkpoint ready to publish: the header, and its root, which a claim signs. Its state's parts have to be at the service before anybody can start from it. */
 export interface LogCheckpointBundle {
-  /** What has to be at the service before anybody can start from it: the state's top part, and the content it names. */
-  readonly publish: { readonly parts: readonly string[]; readonly content: readonly string[] }
-  /** The content the state names, by root, public or sealed (`PublishedCheckpoint.content`). */
-  readonly content: readonly string[]
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
   /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */

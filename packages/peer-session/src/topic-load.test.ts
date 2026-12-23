@@ -2,7 +2,7 @@
 // program first reads one of its topics: the write waits, the rest of the page works, and the
 // device ends in the state every other one has.
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -77,15 +77,15 @@ describe('a topic that is loaded when a program first reads it', () => {
     await (await add(desk, 'notes', { text: 'first' })).materialized()
     await settle(desk)
     const { header, first } = (await desk.session.exportCheckpoint('app'))!
+    await desk.publishCheckpoint('app')
     const lost = new Set<string>(), way = [header.state!.hash]
     while (way.length > 0) {
-      const hashes = way.splice(0)
-      for (const hash of hashes) lost.add(hash)
-      for (const node of await desk.session.states.nodes('app', hashes)) way.push(...node.links)
+      const hash = way.pop()!, { nodes } = await host.getContent(genesis.logId, [hash])
+      lost.add(hash)
+      way.push(...decodeCasNode(nodes.find(node => node.hash === hash)!.encoded).links.filter(link => !lost.has(link)))
     }
     for (const node of first) lost.delete(hashCasNode(node))
     expect(lost.size).toBeGreaterThan(0)
-    await desk.publishCheckpoint('app')
 
     // From here the large topic cannot be fetched
     const fetch = host.getContent.bind(host)

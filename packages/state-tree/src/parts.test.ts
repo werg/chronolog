@@ -72,7 +72,7 @@ describe.each([['public', undefined], ['private', { all: new Map([[1, secret(1)]
   })
 
   it('tells the keys of a map without loading what stands under them', () => {
-    const value = { topic: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`t${i}`, { text: 'x'.repeat(3000) }])) }
+    const value = { topic: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`t${i}`, { text: 'x'.repeat(3000), by: {} }])) }
     const writer = shelf(keys), store = new Shelf(), tree = writer.of(value), top = store.put(new Map(), made(writer.write(tree)))!
     const reader = shelf(keys), again = reader.open(tree.root), known = new Map([[hex(tree.root), top]])
     const ways = read(reader, again, ['topic'], store, known, 'keys')

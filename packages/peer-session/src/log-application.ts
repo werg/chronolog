@@ -5196,22 +5196,9 @@ export class LogApplicationSession {
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
       const bundle = await this.session.exportCheckpoint(d, isAuthority ? { throughMs: this.#authorityCut().throughMs } : { firstQueries: this.#firstQueries })
       if (bundle === null) continue
-      // Before anybody can start from it, everything it names is there: a program can make content that no input declared
-      if (bundle.publish.parts.length > 0) await this.session.publishStateParts(d, bundle.publish.parts)
-      if (bundle.publish.content.length > 0) {
-        for (let i = 0; i < bundle.publish.content.length; i += 4096) {
-          const batch = bundle.publish.content.slice(i, i + 4096)
-          try {
-            await this.session.publishContent(batch)
-          } catch (error) {
-            // Recover absent public descendants from an earlier publication.
-            // Never substitute private bytes or swallow a failed transfer.
-            if (!(error instanceof Error && error.message.startsWith('CONTENT_NOT_PUBLIC:'))) throw error
-            await this.session.fetchContent(batch)
-            await this.session.publishContent(batch)
-          }
-        }
-      }
+      // Before anybody can start from it, the state is there with everything it names: a program can make content that no input declared
+      const state = bundle.header.state?.hash ?? null
+      if (state !== null) await this.session.publishState(d, state)
       const bytes = encodeCheckpointBundle(bundle)
       const roots: string[] = []
       const refs: BlobReference[] = []
@@ -5235,7 +5222,7 @@ export class LogApplicationSession {
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
-        content: [...new Set([...bundle.publish.parts, ...bundle.content])].sort(),
+        state,
       })
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)

@@ -1,6 +1,6 @@
 /**
  * Content that a private domain's programs wrote, for others who read the domain. Its state names it by its own hash, and nobody but the readers may have it, so
- * the service keeps each node sealed under another hash. The checkpoint says where the ones are that the state names; each of them says where those below are.
+ * the service keeps each node sealed under another hash. The part of the state that names it leads to its copy (domain-tree.ts), and each copy to those below.
  */
 import { utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/crypto'
@@ -12,30 +12,34 @@ const NONCE = new Uint8Array(12)
 /** A key for each node: its hash names its content, so none ever seals two things. */
 const nodeKey = (key: StateKey, hash: string): Uint8Array => hkdfSha256(key.seal, utf8(hash), utf8('content'), 32)
 
-/** Sealed copies of all nodes under `roots`, and where each root's is. `known`: the ones made under this key before. */
-export async function sealContent(cas: ContentAddressedStore, key: StateKey, roots: readonly string[], known: Map<string, string>, keep: (nodes: readonly StateNode[]) => void): Promise<void> {
+/** Sealed copies of all nodes under `roots`, those below first, and where each is. `known`: where one lies that was made under this key before. */
+export async function sealContent(cas: ContentAddressedStore, key: StateKey, roots: readonly string[], known: (hash: string) => string | undefined): Promise<{ readonly places: Map<string, string>; readonly nodes: StateNode[] }> {
+  const places = new Map<string, string>(), nodes: StateNode[] = []
+  const placeOf = (hash: string): string | undefined => places.get(hash) ?? known(hash)
   const opened = new Map<string, { readonly encoded: Uint8Array; readonly links: readonly string[]; readonly partition: CasPartition }>()
   const way = [...roots]
   // A node comes after those it names
   while (way.length > 0) {
     const hash = way.at(-1)!
-    if (known.has(hash)) { way.pop(); continue }
+    const made = placeOf(hash)
+    if (made !== undefined) { places.set(hash, made); way.pop(); continue }
     let node = opened.get(hash)
     if (node === undefined) {
       const open = await cas.getRaw(hash, 'public'), encoded = open ?? await cas.getRaw(hash, 'private')
       if (encoded === null) throw new Error(`CONTENT_MISSING:${hash}`)
       opened.set(hash, node = { encoded, links: decodeCasNode(encoded).links, partition: open === null ? 'private' : 'public' })
-      const below = node.links.filter(link => !known.has(link))
+      const below = node.links.filter(link => placeOf(link) === undefined)
       if (below.length > 0) { way.push(...below); continue }
     }
-    const links = node.links.map(link => known.get(link)!)
+    const links = node.links.map(link => placeOf(link)!)
     const bytes = aes256GcmSealSync(nodeKey(key, hash), NONCE, new Uint8Array(), encodeKernelCbor([node.encoded, links, node.partition]))
     const at = prepareCasNode(bytes, links).hash
-    keep([{ hash: at, bytes, links }])
-    known.set(hash, at)
+    nodes.push({ hash: at, bytes, links })
+    places.set(hash, at)
     opened.delete(hash)
     way.pop()
   }
+  return { places, nodes }
 }
 
 /** The content `roots` (its own hash, and where it is sealed) with all that is below, into `cas`. `read` gives the sealed nodes, in the order asked. */

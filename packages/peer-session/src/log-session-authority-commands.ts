@@ -129,16 +129,16 @@ export async function publishCheckpointClaim(
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
     readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
-    /** The content the state names (`LogCheckpointBundle.content`). */
-    readonly content: readonly string[]
+    /** The top part of its state (`PublishedCheckpoint.state`). */
+    readonly state: string | null
   },
 ): Promise<LogCheckpoint> {
   const genesis = await service.genesisOf(logId)
   const validDomain = params.domain === AUTHORITY_DOMAIN || genesis.domains.some(d => d.domain === params.domain)
   if (!validDomain) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
-  const { domain, stateRoot, throughMs, bundle, content } = params
+  const { domain, stateRoot, throughMs, bundle, state } = params
   const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
-  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, content, ...(bundle ? { bundle } : {}) })
+  return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}) })
 }
 
 /**

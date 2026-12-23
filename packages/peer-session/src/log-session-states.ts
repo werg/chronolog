@@ -1,7 +1,7 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
 import type { DomainRows } from '@chronolog/kernel'
 import { MemoryBytesStore, type CasNode } from '@chronolog/records'
-import { DomainTree, stateKeyOf, type StateKey, type StateRef } from './domain-tree.js'
+import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
 
 export interface DomainStatesAccess {
@@ -14,6 +14,8 @@ export interface DomainStatesAccess {
   epochKey(domain: string, epoch: number): Uint8Array | undefined
   /** Parts from the service or a linked device, checked against their hashes. It throws when one is not to be had. */
   fetchNodes(hashes: readonly string[]): Promise<readonly CasNode[]>
+  /** Where the readers of a private domain find this content: each hash with its place, and the sealed copies made for it. `known`: where others are already. */
+  placeContent(key: StateKey, hashes: readonly string[], known: (hash: string) => string | undefined): Promise<{ readonly places: ReadonlyMap<string, string>; readonly nodes: readonly StateNode[] }>
 }
 
 const PUBLIC = -1
@@ -92,7 +94,39 @@ export class DomainStates {
   /** Whether the state as of `atMs` is still to be written under a new key. */
   anew(domain: string, atMs: number): boolean { return this.#trees.get(domain)?.has(this.#epoch(domain, atMs)) === false }
 
-  /** Keeps `rows` and says where they lie. */
+  /** Where the content `hash` lies sealed that a private state names, and the key it takes. Undefined for what is open for anyone, and for what no state here names. */
+  sealedAt(hash: string): { readonly domain: string; readonly key: StateKey; readonly at: string } | undefined {
+    for (const [domain, trees] of this.#trees) for (const tree of [...trees.values()].reverse()) {
+      const at = tree.placeOf(hash)
+      if (at !== undefined && at !== hash) return { domain, key: tree.key!, at }
+    }
+    return undefined
+  }
+
+  /** Like `save`, and seals before that what new content a private state names. */
+  async saveWithContent(domain: string, rows: DomainRows, atMs: number): Promise<StateRef> {
+    for (;;) {
+      try { return this.save(domain, rows, atMs) } catch (error) { if (!(error instanceof ContentPlaceMissing)) throw error }
+      await this.placeContent(domain)
+    }
+  }
+
+  /** Seals the content that kept `save` from keeping a state of `domain`. */
+  async placeContent(domain: string): Promise<void> {
+    for (const tree of this.#trees.get(domain)?.values() ?? []) while (tree.owes) {
+      try { tree.encodeOwed(); break } catch (error) {
+        if (!(error instanceof ContentPlaceMissing)) throw error
+        const { places, nodes } = await this.#at.placeContent(tree.key!, error.hashes, hash => tree.placeOf(hash))
+        const lacking = error.hashes.find(hash => !places.has(hash))
+        if (lacking !== undefined) throw new Error(`CONTENT_MISSING:${lacking}`)
+        // With nothing in between: a copy that no part names yet is one to throw away (`sweep`)
+        this.parts(domain).put(nodes)
+        tree.tell(places)
+      }
+    }
+  }
+
+  /** Keeps `rows` and says where they lie. It throws `ContentPlaceMissing` where that takes `saveWithContent`. */
   save(domain: string, rows: DomainRows, atMs: number): StateRef {
     const { ref, nodes } = this.#for(domain, rows, atMs).save(rows)
     this.parts(domain).put(nodes)
@@ -104,6 +138,8 @@ export class DomainStates {
     const parts = this.parts(domain)
     if (!parts.due) return
     const trees = this.#trees.get(domain), epoch = this.#epoch(domain, atMs)
+    // Parts that wait for their content are named by nobody yet
+    if ([...trees?.values() ?? []].some(tree => tree.owes)) return
     if (trees?.has(epoch) === true) for (const old of [...trees.keys()]) if (old < epoch) { trees.get(old)!.close(); trees.delete(old) }
     const stayed = this.#for(domain, final, atMs).onlyKept(final)
     parts.keep(tops, more, stayed)

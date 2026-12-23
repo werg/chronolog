@@ -85,7 +85,7 @@ async function log(byRoles = false) {
     if (bundle === null) return false
     const ref = await app.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' }) as { hash: string }
     await app.session.publishContent([ref.hash])
-    await publishCheckpointClaim(host, genesis.logId, { domain: AUTHORITY_DOMAIN, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, content: bundle.content, signer, bundle: { roots: [ref.hash], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { domain: AUTHORITY_DOMAIN, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, state: bundle.header.state?.hash ?? null, signer, bundle: { roots: [ref.hash], refs: [ref] } })
     return true
   }
   const finality = async (domain: Domain, slackMs: number) =>

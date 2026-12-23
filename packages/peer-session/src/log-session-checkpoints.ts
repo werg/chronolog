@@ -6,7 +6,8 @@ import type { FirstQuery, FirstReads, GuestQuotaCarried, LogCheckpointBase, LogC
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import type { DomainStates } from './log-session-states.js'
-import { contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, sealedContentIds } from '@chronolog/records'
+import { decodeStateNode } from '@chronolog/materializer'
+import { contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
 import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { PAGE } from '@chronolog/authority'
@@ -48,8 +49,6 @@ export interface LogSessionCheckpointsAccess {
   readonly modulePrograms: ModulePrograms | null
   readonly host: LogSession['host']
   readonly states: DomainStates
-  /** The content with these hashes sealed for the readers of a private domain: under which hash each is found now. */
-  sealContent(domain: string, epoch: number, hashes: readonly string[]): Promise<Record<string, string>>
   logGenesis(): Promise<DomainLogGenesis>
   readonly store: LogSessionStore | null
   /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
@@ -98,16 +97,16 @@ export function standingAt(session: Pick<LogSessionCheckpointsAccess, 'checkpoin
 }
 
 /** The header of a domain's `state` at a cut. `count`: the facts folded since the base. */
-export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'checkpointBases' | 'authorityView' | 'guestQuotaCarry'>, domain: string, throughMs: number, count: number, { heads, settled, sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef, sealed: Readonly<Record<string, string>>): LogCheckpointHeader {
+export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'checkpointBases' | 'authorityView' | 'guestQuotaCarry'>, domain: string, throughMs: number, count: number, { heads, settled, sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef): LogCheckpointHeader {
   const guestQuota = session.guestQuotaCarry(domain, throughMs)
   return { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
-    state, ...(Object.keys(sealed).length > 0 ? { sealed } : {}), throughMs, entryCount: count + (session.checkpointBases.get(domain)?.entryCount ?? 0),
+    state, throughMs, entryCount: count + (session.checkpointBases.get(domain)?.entryCount ?? 0),
     withdrawn: factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size,
     ...(guestQuota.length > 0 ? { guestQuota } : {}),
     ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
 }
 
-/** Export the final fold and referenced content at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
+/** Export the final fold at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
 export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly FirstQuery[] = []): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
@@ -159,7 +158,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
-    return { header, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [], publish: { parts: [], content: [] }, content: [] }
+    return { header, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -178,15 +177,10 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const standing = standingAt(session, domain, throughMs)
       if (standing === null) return null
       const { position } = standing, isPublic = domainLabel(spec) === 'public'
-      // Whole, for the content it names. What was loaded before costs nothing
-      await base.engine.hydrateTopics()
-      const { topics, results } = base.engine.exportState(), values = [topics.map(([, , value]) => value), results]
-      const state = session.states.save(domain, base.engine.rows(), position), parts = session.states.parts(domain)
+      const state = await session.states.saveWithContent(domain, base.engine.rows(), position), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null
-      const named = contentResourceHashes(values)
-      const sealed = isPublic ? {} : await session.sealContent(domain, state.epoch!, named.filter(hash => !sealedContentIds(values).includes(hash)))
-      const header = stateHeader(session, domain, throughMs, rows.length, standing, state, sealed)
+      const header = stateHeader(session, domain, throughMs, rows.length, standing, state)
       // What the page asks first, then from the top down as much as there is room for
       const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, position, firstQueries) : { parts: [], answers: [] }
       const first = new Map<string, Uint8Array>()
@@ -201,7 +195,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
             bytes += encoded.length
             first.set(hash, encoded)
           }
-          below.push(...node.links)
+          below.push(...decodeStateNode(node)?.links.map(link => link.hash) ?? [])
         })
         return below
       }
@@ -209,8 +203,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) next = await take(next)
       const cas = session.modulePrograms?.options.cas
       const programs = cas === undefined ? [] : await programsOf(session, domain, position, hash => cas.getRaw(hash, 'public'))
-      const content = [...new Set([...isPublic ? named : [], ...Object.values(sealed), ...sealedContentIds(values)])].sort()
-      return { header, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header), content, publish: { parts: [state.hash, ...Object.values(sealed)], content: isPublic ? named : [] } }
+      return { header, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header) }
   })
 }
 
@@ -247,9 +240,8 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if (!(header.withdrawn >= factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size)) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
   if (metadataHiddenAt(session.authorityView!, domain, header.throughMs) ? !validSettledTail(header.settled) : header.settled !== undefined) throw new Error('CHECKPOINT_HEADS_INVALID')
-  const { state, sealed = {} } = header, isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
-  if (state === undefined || !HASH.test(state.root) || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))
-    || (isPublic && header.sealed !== undefined) || Object.entries(sealed).some(pair => !pair.every(hash => HASH.test(hash)))) throw new Error('CHECKPOINT_STATE_INVALID')
+  const { state } = header, isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
+  if (state === undefined || !HASH.test(state.root) || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))) throw new Error('CHECKPOINT_STATE_INVALID')
   if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
   return { domain, header, first, programs, headerText, claim }
 }

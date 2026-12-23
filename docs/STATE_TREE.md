@@ -215,9 +215,13 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
   everybody loads the same parts, whoever served them. **No root depends on the cut.**
 - **A part has two names.** The tree calls it by its digest, and the store by the SHA-256 of its bytes, like any content. `state-node.ts` keeps the store's names of the
   parts below beside the bytes. So the service follows them as links of content, and knows what is still needed. Two versions of a state share every part that did not change.
+- **A part also leads to the content that its own values name,** such as a file: to all of it and to nothing else, or it is a wrong part. So whoever keeps a state's top part keeps
+  what the state needs, and no list of it stands anywhere else. A reference is a text, or an object with at most 16 plain fields and 1,024 characters in them. Such an object is
+  never cut in two. When content is withdrawn, the parts that lead to it go from the service with it, and the rest of the state waits for the next one.
 - **Who checks:** the store, that the bytes are those of the name asked for. The reader, that the digests made from them lead to the one above. A part that fails is
   fetched once more from elsewhere. It is a bad copy, and never says anything about an entry.
-- **In a private domain** each part is sealed by itself, under a key that follows from the group's key and the part's digest. The host sees how many parts there are, how large
+- **In a private domain** each part is sealed by itself, under a key that follows from the group's key, the part's digest and where its content lies. Content that a program wrote
+  there lies at the service as a sealed copy, and only inside the part it says which copy belongs to which name. The host sees how many parts and copies there are, how large
   they are, which one names which, and which are read. A state is written under the group's key of its time. After a new key all of it is written once more, and until a
   device holds that key or has loaded all of the state, it goes on under the key before and signs no root.
   With 200 small topics that is 50 KB in 20 parts, with 100,000 it is 25 MB in 8,578 parts and 5.5 to 6.7 s of work (Node on dgx, two cores). That's nothing for a page. In a public

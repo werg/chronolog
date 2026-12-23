@@ -1032,7 +1032,7 @@ describe('host actions need signed facts or signed requests', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const { nowMs: throughMs } = host.info()
     const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64) }
-    const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, content: [], claim: signCheckpointClaim(signer, cut) })
+    const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, state: null, claim: signCheckpointClaim(signer, cut) })
     for (const signer of [writer, outsider]) {
       await expect(host.publishCheckpoint(genesis.logId, checkpoint(signer))).rejects.toThrow(/UNAUTHORIZED/u)
     }

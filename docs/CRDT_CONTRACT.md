@@ -109,7 +109,7 @@ On a page log (`LogSession`, `LogApplicationSession`), a reader starts each doma
 
 The state itself is a tree ([state tree](STATE_TREE.md)) whose parts lie at the service one by one, each under its hash. The publisher puts there what is new since the last one. A reader opens the state from its root: it loads the names of the topics and what it needs to judge the next fact, and a topic's state when somebody reads or changes it. Every part is checked against the root.
 
-Content that a state names is not part of the checkpoint. In a public domain the publisher puts it on the log first, and a reader fetches a node when something reads it. In a private domain, what the service has open for all members stays as it is. What a program wrote there lies at the service sealed node by node, and the header says where (`sealed`).
+Content that a state names is not part of the checkpoint. Each part of the state leads to the content its own values name, as it does to the parts below it. So the claim names only the top part, and the service knows what a state needs without knowing what it says. The publisher brings what the service lacks, and a reader fetches a node when something reads it. In a private domain, what the service has open for all members stays as it is. What a program wrote there lies at the service sealed node by node, and the part leads to the sealed copy. Only who opens the part learns which name belongs to which copy.
 
 Its root, `checkpointStateRoot`, is the hash of the header, and the claim signs that root (`signCheckpointClaim`). A reader (`installCheckpoints`) accepts the checkpoint only if all of these hold:
 - the domain statement is in the sequencer's chain at the claimed height and position;

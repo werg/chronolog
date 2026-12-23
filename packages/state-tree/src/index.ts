@@ -241,6 +241,7 @@ export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceE
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }): StateParts => new StateParts(host.load(), keys)
 
+export { valuesIn } from './values-in.js'
 export type { PlaceKey } from './exports.js'
 export type { NewPart, PartLink, PartPlace, PartsTree, StateParts, WholeAnswer } from './parts.js'
 export type { Path, Plain, Step } from './value.js'
