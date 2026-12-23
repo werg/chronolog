@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import type { JsonValue, TopicUpdate } from '@chronolog/protocol'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, readBlobDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, readBlobDag, contentListText } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { PagedFile, putStagedContent } from './paged-file.js'
 import { seedStandardModules } from './std-modules.js'
@@ -229,7 +229,8 @@ describe('a file written before a move and again after it, through the same desc
     const stored = (ref: unknown) => readBlobDag(d.cas, parseCasRef(ref as string), 'public')
     expect(await stored(commands[0]!.arguments.casRef)).toEqual(new Uint8Array(length).fill(1))
     const last = commands[2]!.arguments
-    const ref = more.length === 0 ? last.casRef : (JSON.parse(new TextDecoder().decode((await stored(last.tree))!)) as { files: [string, string, number][] }).files.find(([path]) => path === 'disk.img')![1]
+    const list = async (tree: unknown) => stored(contentListText((await d.cas.get(parseCasRef(tree as string), 'public'))!))
+    const ref = more.length === 0 ? last.casRef : (JSON.parse(new TextDecoder().decode((await list(last.tree))!)) as { files: [string, string, number][] }).files.find(([path]) => path === 'disk.img')![1]
     expect(await stored(ref)).toEqual(new Uint8Array(length).fill(2))
   })
 })

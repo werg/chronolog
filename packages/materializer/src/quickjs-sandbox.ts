@@ -42,6 +42,7 @@ import {
   diffMerklePageRoots,
   MerklePageFile,
   openBlobDagSync,
+  openContentList,
   parseCasRef,
   readBlobDagSync,
   readMerklePageFile,
@@ -52,6 +53,7 @@ import {
   type ChronologBuiltinName,
   type ChronologPackageNode,
   type ContentAddressedStore,
+  type ContentList,
   type MerklePageSize,
 } from '@chronolog/records'
 import {
@@ -77,7 +79,7 @@ import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type Deriv
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
-import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -1213,7 +1215,9 @@ export class QuickJsSandbox {
             // Absent from local disk: ask the session to fetch the page file's whole closure in one pass
             throw new MissingDependencyError(err.pageFileRoot, 'cas')
           }
-          if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
+          if (err instanceof MissingDependencyError && await (err instanceof MissingContentNodesError
+            ? input.cas.ensureLoadedMany(err.nodes, readPartition).then(held => held.every(Boolean))
+            : input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent }))) {
             if (faulted.has(err.hash)) repeats++
             faulted.add(err.hash)
             continue
@@ -2525,11 +2529,25 @@ export class QuickJsSandbox {
               const listHash = parseCasRef(spec.tree)
               admitContent(listHash)
               reportRootRead(listHash)
-              let listRaw: Uint8Array
+              let listRaw: Uint8Array, list: ContentList
               try {
+                list = metered.run(meterNodes, () => openContentList(listHash, hashes => {
+                  const missing = hashes.filter(hash => cas.getSyncView(hash, readPartition) === null)
+                  if (missing.length > 0) {
+                    const absent = new MissingContentNodesError(missing[0]!, missing)
+                    interruption ??= absent
+                    throw absent
+                  }
+                  return hashes.map(hash => {
+                    const node = metered.cas.getSyncView(hash, readPartition)!
+                    if (contentScope !== undefined) for (const link of node.links) linkedContent.add(link)
+                    return node
+                  })
+                }))
+                const textHash = parseCasRef(list.text as string)
                 listRaw = metered.run(meterNodes, () => readBlobDagSync(
                   metered.cas,
-                  listHash,
+                  textHash,
                   readPartition,
                   (h, parent) => tripMissing(h, 'cas', parent),
                 ))
@@ -2600,6 +2618,8 @@ export class QuickJsSandbox {
                 previous = rel
                 files.push([rel, blobRef, size])
               }
+              // A file the list does not link never came with it
+              try { list.check(files.map(([, ref]) => parseCasRef(ref))) } catch { return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' })) }
 
               const beneath = (p: string, prefix: string): boolean => prefix === '/' || p === prefix || p.startsWith(prefix + '/')
               const adminPrefixes = Array.isArray(spec.adminPrefixes) ? spec.adminPrefixes : []

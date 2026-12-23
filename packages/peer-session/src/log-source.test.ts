@@ -1,13 +1,12 @@
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
-import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
+import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
-const hex64 = (n: number): string => n.toString(16).padStart(64, '0')
 
 /** A service that anchors its logs with a short window, so writes turn final within a second (docs/FINALITY.md). */
 function anchoringService() {
@@ -19,19 +18,21 @@ function anchoringService() {
 }
 
 /**
- * A raw Git commit and the push item naming its tree blob, put in `cas`: a write declares the
- * content it names, so the blob goes on the log (`publishContent`) before the push settles.
+ * A raw Git commit and the push item naming its directory, a content list that links `files`, put in
+ * `cas`: a write declares the content it names, so all of the list goes on the log
+ * (`publishContent`) before the push settles.
  */
-async function commit(cas: ContentAddressedStore, parents: readonly string[], timestampSec: number, message: string) {
-  const tree = await cas.put(new TextEncoder().encode(`tree:${message}`), [], 'public')
+async function commit(cas: ContentAddressedStore, parents: readonly string[], timestampSec: number, message: string, files: readonly string[] = []) {
+  const text = await cas.put(new TextEncoder().encode(`tree:${message}`), [], 'public')
+  const { root: tree, nodes } = contentListNodes(casRef(text), files.map(casRef))
+  for (const node of nodes) await cas.put(node.bytes, node.links, 'public')
   const who = { name: 'Dev', email: 'dev@example.com', timestampSec, tzOffset: '+0000' }
   const raw = encodeGitCommitPayload({ treeSha: sha1Hex(new TextEncoder().encode(`tree:${message}`)), parents, author: who, committer: who, message })
   const sha = sha1Hex(new Uint8Array([...new TextEncoder().encode(`commit ${raw.byteLength}\0`), ...raw]))
   return {
     sha,
     item: {
-      sha, raw: b64(raw), treeHash: hex64(timestampSec), files: 1, bytes: 10,
-      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: tree, bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' },
+      sha, raw: b64(raw), files: 1, bytes: 10, treeRef: casRef(tree),
     },
     tree,
   }
@@ -258,3 +259,49 @@ it('protects main against direct writes and merges only the reviewed branch once
     expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: next.sha })
   } finally { await app.close() }
 }, 30000)
+
+it('refuses a push whose directory links a file nobody stored, and one that names no content list', async () => {
+  const { host, finality } = anchoringService(), owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    await app.sync()
+    const imports = await seedStandardModules(app.cas)
+    expect((await app.session.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+    const push = async (c: Awaited<ReturnType<typeof commit>>, item: object = c.item) => {
+      const op = await app.write('source', 'do', { action: 'push', ref: 'refs/heads/main', expectedOldSha: null, newSha: c.sha, commits: [item] })
+      await app.sync()
+      return op
+    }
+    const lost = await commit(app.cas, [], 1_700_000_000, 'Lost', ['c0'.repeat(32)])
+    await app.session.publishContent([lost.tree]).catch(() => undefined)
+    expect(app.session.refusalOf((await push(lost)).id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
+    const stored = await commit(app.cas, [], 1_700_000_100, 'Stored', [await app.cas.put(new TextEncoder().encode('file'), [], 'public')])
+    await app.session.publishContent([stored.tree])
+    const blob = { profile: 'chronolog-blob-v2', visibility: 'public', hash: stored.tree, bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' }
+    expect(await (await push(stored, { ...stored.item, treeRef: blob })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringMatching(/^source:tree_not_a_list.*push again/u) })
+    expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toBeNull()
+    expect(await (await push(stored)).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toMatchObject({ sha: stored.sha })
+
+    // A stored commit in another form: not there for a client that asks what to push, and stored anew by its push
+    const other = casRef(await app.cas.put(new TextEncoder().encode(`import { openDb } from 'chronolog:sqlite';
+export default {
+  reduce(state) {
+    const db = openDb(state.dbRoot);
+    db.exec("UPDATE commits SET tree_ref = '{}'", [], { mode: 'admin' });
+    return { ok: true, state: { ...state, dbRoot: db.commit() } };
+  },
+};`), [], 'public'))
+    const has = async () => (await app.query<{ present: string[] }>('source', { kind: 'has', shas: [stored.sha] })).present
+    expect(await has()).toEqual([stored.sha])
+    await app.rebindTopic({ topic: 'source', module: other })
+    expect(await (await app.write('source', 'do', {})).materialized()).toMatchObject({ outcome: 'accepted' })
+    await app.rebindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })
+    expect(await has()).toEqual([])
+    const again = await app.write('source', 'do', { action: 'push', ref: 'refs/heads/main', expectedOldSha: stored.sha, newSha: stored.sha, commits: [stored.item] })
+    expect(await again.materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await has()).toEqual([stored.sha])
+    expect(await app.query('source', { kind: 'commits', shas: [stored.sha] })).toMatchObject({ commits: [{ treeRef: casRef(stored.tree) }] })
+  } finally { await app.close() }
+}, 30_000)

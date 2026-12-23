@@ -1,22 +1,24 @@
 import { base64ToBytes, bytesToBase64, CanonicalError, decodeUtf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
+import { CasContentInvalidError, casRef, contentHash, contentListNodes, contentListText, tryParseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { parseJson } from './guest-memory.js'
 import { digestStr } from './wasi-proc-v3-vfs.js'
 import type { RepeatedQueries } from './repeated-queries.js'
 import type { TopicAnswer } from './queries-ahead.js'
 import { PendingProcQueryError } from './wasi-chronolog-device.js'
 
-const HEX64 = /^[0-9a-f]{64}$/u
-export const SOURCE_TREE_FORMAT = 'chronolog-source-tree/v1'
+export const SOURCE_TREE_FORMAT = 'chronolog-source-tree/v2'
 
-/** What `/src` of a private domain asks: sealed content by reference, or bytes of the run sealed. */
-export type ContentQuery = { readonly action: 'get'; readonly ref: JsonValue } | { readonly action: 'seal'; readonly base64: string; readonly mediaType: string }
+/**
+ * What `/src` of a private domain asks: sealed content by reference, bytes of the run sealed, or the
+ * nodes of a content list stored, which are in clear and link sealed content.
+ */
+export type ContentQuery = { readonly action: 'get'; readonly ref: JsonValue } | { readonly action: 'seal'; readonly base64: string; readonly mediaType: string } |
+  { readonly action: 'list'; readonly nodes: readonly { readonly base64: string; readonly links: readonly string[] }[] }
 
 /** The id of the sealed content a reference is for. */
 export function sealedContentId(ref: JsonValue | undefined): string | undefined {
-  if (ref === null || typeof ref !== 'object' || Array.isArray(ref)) return undefined
-  const { id } = ref as Readonly<Record<string, JsonValue>>
-  return typeof id === 'string' && HEX64.test(id) ? id : undefined
+  return ref !== null && typeof ref === 'object' && 'profile' in ref && ref.profile === 'authored-content-v1' ? contentHash(ref) ?? undefined : undefined
 }
 
 /** The references in `value`, in the order they are written. `value` is no deeper than JSON of the log. */
@@ -31,15 +33,19 @@ function sealedContentRefs(value: JsonValue | undefined): JsonValue[] {
   return refs
 }
 
-/** The references of a source tree. Other content names none. */
+/** What a name is known by: the id of sealed content, or the root node of the content list a directory is. */
+const nameId = (ref: JsonValue): string | undefined => sealedContentId(ref) ?? (typeof ref === 'string' ? tryParseCasRef(ref) ?? undefined : undefined)
+
+/** The files and directories a source tree names. Other content names none. */
 function refsInContent(answer: TopicAnswer): JsonValue[] {
   if (typeof answer.value !== 'string') return []
   try {
     const bytes = base64ToBytes(answer.value)
     // `{`: a file of another kind is not decoded
     if (bytes[0] !== 0x7b) return []
-    const value = parseJson(decodeUtf8(bytes)) as Readonly<Record<string, JsonValue>>
-    return value.format === SOURCE_TREE_FORMAT ? sealedContentRefs(value) : []
+    const { format, entries } = parseJson(decodeUtf8(bytes)) as Readonly<Record<string, JsonValue>>
+    if (format !== SOURCE_TREE_FORMAT || !Array.isArray(entries)) return []
+    return (entries as readonly JsonValue[]).flatMap(entry => Array.isArray(entry) && nameId(entry[3] as JsonValue) !== undefined ? [entry[3] as JsonValue] : [])
   } catch (error) {
     if (error instanceof SyntaxError || error instanceof CanonicalError) return []
     throw error
@@ -60,7 +66,7 @@ class ContentNames {
   readonly #read = new Set<string>()
   #level = 0
   #atLevel = 0
-  /** The references named, in order. */
+  /** The files and directories named, in order. */
   readonly refs: JsonValue[] = []
   /** The stops counted. */
   stops = 0
@@ -70,7 +76,7 @@ class ContentNames {
   add(refs: readonly JsonValue[], of?: string): void {
     const level = (of === undefined ? this.#level : this.#levels.get(of) ?? this.#level) + 1
     for (const ref of refs) {
-      const id = sealedContentId(ref)!
+      const id = nameId(ref)!
       if (this.#levels.has(id)) continue
       this.#levels.set(id, level)
       this.refs.push(ref)
@@ -105,6 +111,8 @@ export class ContentAhead {
   #read = 0
   #stops = 0
 
+  constructor(private readonly cas: ContentAddressedStore) {}
+
   /** The answer held to the query with `key`, now that the run asks for it. */
   held(key: string): TopicAnswer | undefined {
     const answer = this.#answers.get(key)
@@ -120,8 +128,22 @@ export class ContentAhead {
     return refs
   }
 
-  /** Get the content of `ref`, and more of what `names` has. */
-  async fetch(ref: JsonValue, names: ContentNames, ask: (query: ContentQuery) => Promise<TopicAnswer>): Promise<void> {
+  /** The sealed content of a name: a file's own, or a directory's text once the node that names it is here. */
+  async #contentOf(name: JsonValue): Promise<JsonValue | undefined> {
+    if (typeof name !== 'string') return name
+    const node = await this.cas.get(nameId(name)!)
+    if (node === null) return undefined
+    try {
+      const text = contentListText(node) as JsonValue
+      return sealedContentId(text) === undefined ? undefined : text
+    } catch (error) {
+      if (error instanceof CasContentInvalidError) return undefined
+      throw error
+    }
+  }
+
+  /** Get the content `ref` of the name `id`, and more of what `names` has. */
+  async fetch(ref: JsonValue, id: string | undefined, names: ContentNames, ask: (query: ContentQuery) => Promise<TopicAnswer>): Promise<void> {
     const wanted = contentKey({ action: 'get', ref })
     const answer = await ask({ action: 'get', ref })
     this.set(wanted, answer)
@@ -130,7 +152,7 @@ export class ContentAhead {
     let room = (AHEAD_UNREAD + this.#read) * 2 ** Math.min(more, 30) - this.#unread.size
     const until = performance.now() + AHEAD_MS * 2 ** Math.min(more, 10)
     // What `ref` names, then what was named after it, then the rest: the order a walk of a tree reads in
-    const at = names.refs.findIndex(named => sealedContentId(named) === sealedContentId(ref))
+    const at = names.refs.findIndex(named => nameId(named) === id)
     const next: JsonValue[] = []
     const first = (refs: readonly JsonValue[]): void => { for (let i = refs.length; i-- > 0;) next.push(refs[i]!) }
     first(names.refs.slice(0, Math.max(0, at)))
@@ -140,7 +162,9 @@ export class ContentAhead {
     while (next.length > 0 && room > 0 && performance.now() < until) {
       const batch: { readonly key: string; readonly query: ContentQuery }[] = []
       while (next.length > 0 && batch.length < Math.min(AT_ONCE, room)) {
-        const query: ContentQuery = { action: 'get', ref: next.pop()! }, key = contentKey(query)
+        const content = await this.#contentOf(next.pop()!)
+        if (content === undefined) continue
+        const query: ContentQuery = { action: 'get', ref: content }, key = contentKey(query)
         if (seen.has(key)) continue
         seen.add(key)
         const held = this.#answers.get(key)
@@ -182,12 +206,15 @@ export class RunContent {
   /** `value`, an answer of the log, may name content. */
   named(value: JsonValue | undefined): void { this.#names.add(sealedContentRefs(value)) }
 
-  /** The bytes of `ref` in base64, or the error every device gets for it. */
-  get(ref: JsonValue): TopicAnswer {
-    const query: ContentQuery = { action: 'get', ref }, key = contentKey(query), id = sealedContentId(ref)
+  /** The log named the directory `list`, a content list. */
+  namedList(list: string): void { this.#names.add([list]) }
+
+  /** The bytes of `ref`, the text of `list` if it is one's, in base64, or the error every device gets for it. */
+  get(ref: JsonValue, list?: string): TopicAnswer {
+    const query: ContentQuery = { action: 'get', ref }, key = contentKey(query), id = nameId(list ?? ref)
     if (id !== undefined) this.#names.read(id)
     const held = this.ahead.held(key)
-    if (held === undefined) throw new PendingContentError(ref, () => this.ahead.fetch(ref, this.#names, this.query))
+    if (held === undefined) throw new PendingContentError(ref, () => this.ahead.fetch(ref, id, this.#names, this.query))
     this.#names.add(this.ahead.refsOf(key, held), id)
     return held
   }
@@ -198,5 +225,13 @@ export class RunContent {
     if (value === undefined) throw new Error(`PRIVATE_CONTENT_SEAL:${error}`)
     this.named(value)
     return value
+  }
+
+  /** The content list with `text`, the JSON of `value`, sealed. */
+  async sealList(text: Uint8Array, value: JsonValue, mediaType: string): Promise<string> {
+    const { root, nodes } = contentListNodes(await this.seal(text, mediaType), value)
+    const { error } = await this.query({ action: 'list', nodes: nodes.map(({ bytes, links }) => ({ base64: bytesToBase64(bytes), links })) })
+    if (error !== undefined) throw new Error(`PRIVATE_CONTENT_LIST:${error}`)
+    return casRef(root)
   }
 }

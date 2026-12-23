@@ -2,7 +2,7 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync, contentListText } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiImage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, type ExecuteWasiProcV3Options } from './wasi-proc-v3.js'
@@ -260,7 +260,8 @@ describe('a run that writes many small files', () => {
     const many = files(3000)
     const { output, cas } = await run(many, way)
     expect(output.commands).toEqual([{ command: 'writeTree', arguments: { path: '/', tree: expect.stringMatching(/^cas:sha256-/u) as unknown } }])
-    const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(output.commands![0]!.arguments.tree as string), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
+    const text = contentListText((await cas.get(parseCasRef(output.commands![0]!.arguments.tree as string), 'public'))!) as string
+    const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(text), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
     expect(list.files).toHaveLength(3000)
     expect(list.files[2999]).toEqual(['f2999', casRef(computeBlobDagHash(new Uint8Array(0))), 0])
   })

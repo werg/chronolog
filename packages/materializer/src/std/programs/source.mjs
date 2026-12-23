@@ -11,10 +11,10 @@ import { withDb } from './shared/sqlite-db.mjs';
  * (the caller's operation id): a retry of a recorded push or ref deletion changes nothing, and the
  * `request` query answers the first outcome.
  *
- * File bytes never enter the log: a commit names its root tree's content reference (`treeRef`,
- * a public `chronolog-blob-v2` blob or a private `authored-content-v1` reference). Readers verify
- * each tree and blob against the Git SHAs in the commit, so the reducer only bounds the declared
- * tree size.
+ * File bytes never enter the log: a commit names its root directory (`treeRef`, `cas:sha256-…`), a
+ * content list, as each directory below it is. The list links all it names, so a commit is taken
+ * only once all its files are stored. Readers verify each directory and file against the Git SHAs in
+ * the commit, so the reducer only bounds the declared tree size.
  *
  * A push always stores its commits; only the ref moves. When a ref moved since the pusher read it
  * (a concurrent push ordered earlier) and the push is not a fast-forward of the new tip, or its
@@ -29,7 +29,7 @@ import { withDb } from './shared/sqlite-db.mjs';
 
 const FORMAT = 'chronolog-source/v2';
 const SHA1_HEX = /^[0-9a-f]{40}$/;
-const HEX64 = /^[0-9a-f]{64}$/;
+const LIST_REF = /^cas:sha256-([0-9a-f]{64})$/;
 const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
 // A push of this many commits stays well inside one page-log write's fuel (1,000,000; about 5,000 a commit)
 const MAX_COMMITS_PER_PUSH = 64;
@@ -246,27 +246,6 @@ function parseTag(raw) {
   return { sha, targetSha: obj[1], targetType: type[1] };
 }
 
-/** A content reference naming a tree: public blob (hash) or private authored content (id). */
-function cleanTreeRef(ref) {
-  if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null;
-  const keys = Object.keys(ref).sort().join(',');
-  const okBytes = Number.isSafeInteger(ref.bytes) && ref.bytes > 0 && ref.bytes <= 16 * 1024 * 1024;
-  const okType = typeof ref.mediaType === 'string' && ref.mediaType.length > 0 && ref.mediaType.length <= 256;
-  if (ref.profile === 'chronolog-blob-v2' && keys === 'bytes,hash,mediaType,profile,visibility' &&
-      ref.visibility === 'public' && HEX64.test(ref.hash) && okBytes && okType) {
-    return { profile: ref.profile, visibility: 'public', hash: ref.hash, bytes: ref.bytes, mediaType: ref.mediaType };
-  }
-  const hasGroup = ref.group !== undefined;
-  const okPrivateKeys = hasGroup
-    ? keys === 'applicationId,bytes,epoch,group,id,mediaType,profile' && typeof ref.group === 'string' && HEX64.test(ref.group)
-    : keys === 'applicationId,bytes,epoch,id,mediaType,profile';
-  if (ref.profile === 'authored-content-v1' && okPrivateKeys &&
-      HEX64.test(ref.applicationId) && HEX64.test(ref.id) && Number.isSafeInteger(ref.epoch) && ref.epoch >= 0 && okBytes && okType) {
-    return { profile: ref.profile, applicationId: ref.applicationId, id: ref.id, epoch: ref.epoch, ...(hasGroup ? { group: ref.group } : {}), bytes: ref.bytes, mediaType: ref.mediaType };
-  }
-  return null;
-}
-
 // ---- SQL ----------------------------------------------------------------------------------------
 
 function ensureSchema(db) {
@@ -328,6 +307,8 @@ function rootOf(state) {
 const one = (db, sql, params) => { const r = db.query(sql, params); return r.rows.length ? r.rows[0] : null; };
 const setting = (db, key) => { const row = one(db, 'SELECT value FROM settings WHERE key = ?', [key]); return row ? row[0] : null; };
 const refSha = (db, name) => { const row = one(db, 'SELECT sha FROM refs WHERE name = ?', [name]); return row ? row[0] : null; };
+/** Whether `sha` is a stored commit whose root directory is a content list. One without is stored anew when it is pushed. */
+const hasDirectories = (db, sha) => one(db, `SELECT 1 FROM commits WHERE sha = ? AND tree_ref LIKE '"cas:%'`, [sha]) !== null;
 const generationOf = (db, sha) => { const row = one(db, 'SELECT generation FROM commits WHERE sha = ?', [sha]); return row ? row[0] : null; };
 const tagRowOf = (db, sha) => one(db, 'SELECT sha, raw, target_sha, target_type FROM tags WHERE sha = ?', [sha]);
 const objectExists = (db, sha) => generationOf(db, sha) !== null || tagRowOf(db, sha) !== null;
@@ -392,21 +373,23 @@ function push(db, ctx, tx, input) {
     const parsed = raw && parseCommit(raw);
     if (!parsed) return { ok: false, code: 'source:invalid_commit' };
     if (item.sha !== undefined && item.sha !== parsed.sha) return { ok: false, code: 'source:commit_hash_mismatch', detail: parsed.sha };
-    const treeRef = cleanTreeRef(item.treeRef);
-    if (!treeRef) return { ok: false, code: 'source:invalid_tree_ref', detail: parsed.sha };
-    if (typeof item.treeHash !== 'string' || !HEX64.test(item.treeHash)) return { ok: false, code: 'source:invalid_tree_ref', detail: parsed.sha };
+    if (item.treeRef && typeof item.treeRef === 'object') {
+      return { ok: false, code: 'source:tree_not_a_list', detail: `Commit ${parsed.sha} names its directories in a form that is not read here. Update the tool that pushed it, then push again.` };
+    }
+    const tree = LIST_REF.exec(typeof item.treeRef === 'string' ? item.treeRef : '');
+    if (!tree) return { ok: false, code: 'source:invalid_tree_ref', detail: parsed.sha };
     if (!Number.isSafeInteger(item.files) || item.files < 0 || item.files > MAX_TREE_FILES) return { ok: false, code: 'source:tree_too_large', detail: parsed.sha };
     if (!Number.isSafeInteger(item.bytes) || item.bytes < 0 || item.bytes > MAX_TREE_BYTES) return { ok: false, code: 'source:tree_too_large', detail: parsed.sha };
-    if (one(db, 'SELECT 1 FROM commits WHERE sha = ?', [parsed.sha])) continue;
+    if (hasDirectories(db, parsed.sha)) continue;
     let generation = 1;
     for (const p of parsed.parents) {
       const g = generationOf(db, p);
       if (g === null) return { ok: false, code: 'source:missing_parent', detail: p };
       if (g + 1 > generation) generation = g + 1;
     }
-    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(treeRef), item.treeHash, item.files, item.bytes, parsed.committedAt, generation, tx.opId], { mode: 'admin' });
-    parsed.parents.forEach((p, idx) => db.exec('INSERT INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
+    db.exec('INSERT OR REPLACE INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(item.treeRef), tree[1], item.files, item.bytes, parsed.committedAt, generation, tx.opId], { mode: 'admin' });
+    parsed.parents.forEach((p, idx) => db.exec('INSERT OR REPLACE INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
     added.push(parsed.sha);
   }
 
@@ -596,6 +579,8 @@ export const sourceRepo = {
         return { ok: true, state };
       }
       let events;
+      // The directories of the commits pushed: what an answer names, the write has to declare
+      let content = [];
       const policy = protection(db);
       if (policy && (action === 'setDefaultBranch' || ((action === 'push' || action === 'deleteRef') && input.ref === MAIN))) {
         return { ok: false, code: 'source:approval_required' };
@@ -624,6 +609,7 @@ export const sourceRepo = {
         if (!result.ok) return result;
         if (ctx.config?.releaseTopic && result.outcome === 'conflict' && ctx.topic(ctx.config.releaseTopic)?.staged?.opId === tx.opId) return { ok: false, code: 'source:release_conflict' };
         recordRequest(db, tx, result);
+        content = (input.commits ?? []).map(commit => commit.treeRef);
         events = [{ topic: 'source.push', payload: { ref: result.ref, oldSha: result.oldSha, newSha: result.sha, outcome: result.outcome, conflictRef: result.conflictRef, added: result.added.length } }];
       } else if (action === 'deleteRef') {
         const ref = input.ref;
@@ -651,7 +637,7 @@ export const sourceRepo = {
         } else db.exec('DELETE FROM settings WHERE key = ?', ['mirror'], { mode: 'admin' });
         events = [{ topic: 'source.mirror', payload: mirror }];
       }
-      return { ok: true, state: { format: FORMAT, dbRoot: db.commit() }, events };
+      return { ok: true, state: { format: FORMAT, dbRoot: db.commit() }, events, content };
     });
   },
 
@@ -735,7 +721,7 @@ export const sourceRepo = {
       }
       if (kind === 'has') {
         const shas = Array.isArray(q.shas) ? q.shas.filter(s => typeof s === 'string' && SHA1_HEX.test(s)).slice(0, MAX_LIST) : [];
-        return { present: shas.filter(sha => objectExists(db, sha)) };
+        return { present: shas.filter(sha => hasDirectories(db, sha) || tagRowOf(db, sha)) };
       }
       if (kind === 'request') {
         if (typeof q.author !== 'string' || typeof q.operationId !== 'string') return null;

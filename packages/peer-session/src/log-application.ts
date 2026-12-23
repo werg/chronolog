@@ -1336,6 +1336,11 @@ export class LogApplicationSession {
         })
         return JSON.parse(JSON.stringify(ref)) as JsonValue
       },
+      putList: async nodes => {
+        let root = ''
+        for (const { bytes, links } of nodes) root = await cas.put(bytes, links, 'public')
+        await publish(root)
+      },
     })
     this.genesis = options.genesis
     this.identity = options.identity

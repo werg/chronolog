@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, ContentAddressedStore, encodeTreeNode, MemoryBytesStore, MerklePageFile, putBlobDag, readBlobDag,
+  CasContentInvalidError, casRef, ContentAddressedStore, contentListNodes, contentListText, parseCasRef, encodeTreeNode, MemoryBytesStore, MerklePageFile, putBlobDag, readBlobDag,
 } from '@chronolog/records'
 import { parseJson } from './guest-memory.js'
 import { chronologDeviceWrite, type ChronologDeviceFd } from './wasi-chronolog-device.js'
+import { putStagedContent, type StagedContent } from './paged-file.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { executeWasiProcV3, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 
@@ -13,28 +14,25 @@ function createMemoryCas(): ContentAddressedStore {
   return new ContentAddressedStore({ store: new MemoryBytesStore() })
 }
 
+const publicRef = async (cas: ContentAddressedStore, bytes: Uint8Array): Promise<JsonValue> =>
+  ({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(cas, bytes, 'public')).hash, bytes: bytes.byteLength, mediaType: 'x/y' })
+/** The directory with the content `text`, which links what `value` names. */
+const putDirectory = async (cas: ContentAddressedStore, text: string, value: unknown = null): Promise<string> => {
+  const { root, nodes } = contentListNodes(await publicRef(cas, utf8(text)), value)
+  await putStagedContent(cas, nodes, 'public')
+  return casRef(root)
+}
+const putTree = async (cas: ContentAddressedStore, entries: readonly JsonValue[]): Promise<string> => putDirectory(cas, JSON.stringify({ format: 'chronolog-source-tree/v2', entries }), entries)
+const readDirectory = async (cas: ContentAddressedStore, ref: string): Promise<{ format: string; entries: [name: string, mode: string, sha: string, ref: JsonValue][] }> => {
+  const text = contentListText((await cas.get(parseCasRef(ref), 'public'))!) as { hash: string }
+  return JSON.parse(decodeUtf8((await readBlobDag(cas, text.hash, 'public'))!)) as never
+}
+
 describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
   it('mounts /src read-write and flushes deterministic Git commits compatible with chronolog/source', async () => {
     const cas = createMemoryCas()
     const helloBytes = utf8('console.log("v1")\n')
-    const helloBlob = await putBlobDag(cas, helloBytes, 'public')
-    // Build a valid chronolog-source-tree/v1 root tree
-    const initialTreeJson = utf8(JSON.stringify({
-      format: 'chronolog-source-tree/v1',
-      entries: [[
-        'index.mjs',
-        '100644',
-        'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
-        {
-          profile: 'chronolog-blob-v2',
-          visibility: 'public',
-          hash: helloBlob.hash,
-          bytes: helloBytes.byteLength,
-          mediaType: 'application/octet-stream',
-        },
-      ]],
-    }))
-    const initialTreeBlob = await putBlobDag(cas, initialTreeJson, 'public')
+    const root = await putTree(cas, [['index.mjs', '100644', 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391', await publicRef(cas, helloBytes)]])
     const headSha = '1'.repeat(40)
 
     const staged: Record<string, { command: string; arguments: JsonValue }[]> = {}
@@ -56,14 +54,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
                   sha: headSha,
                   files: 1,
                   bytes: helloBytes.byteLength,
-                  treeHash: initialTreeBlob.hash,
-                  treeRef: {
-                    profile: 'chronolog-blob-v2',
-                    visibility: 'public',
-                    hash: initialTreeBlob.hash,
-                    bytes: initialTreeJson.byteLength,
-                    mediaType: 'application/vnd.chronolog.source-tree+json',
-                  },
+                  treeRef: root,
                 }],
               },
             }
@@ -94,7 +85,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(fs.writeFile('/src/lib/util.mjs', utf8('export const x = 42;\n'))).toBe(0)
     expect(fs.writeFile('/src/index.mjs', utf8('import { x } from "./lib/util.mjs"; console.log(x);\n'))).toBe(0)
 
-    const blobs: Uint8Array[] = []
+    const blobs: StagedContent[] = []
     await fs.flushWrites(blobs)
     expect(staged['source']?.length).toBe(1)
     const push = staged['source']![0]!
@@ -107,10 +98,9 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(commits[0]!.files).toBe(2)
     expect(decodeUtf8(base64ToBytes(commits[0]!.raw as string))).toContain(`parent ${headSha}\n`)
     // Store emitted blobs into CAS and verify the new root tree decodes cleanly
-    for (const b of blobs) await putBlobDag(cas, b, 'public')
-    const newRootBytes = await readBlobDag(cas, commits[0]!.treeHash as string, 'public')
-    const newRoot = JSON.parse(decodeUtf8(newRootBytes!))
-    expect(newRoot.format).toBe('chronolog-source-tree/v1')
+    for (const b of blobs) await putStagedContent(cas, b, 'public')
+    const newRoot = await readDirectory(cas, commits[0]!.treeRef as string)
+    expect(newRoot.format).toBe('chronolog-source-tree/v2')
     expect(newRoot.entries.map((e: unknown[]) => e[0])).toEqual(['index.mjs', 'lib'])
   })
 
@@ -378,14 +368,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
   it('treats same-path rename as a POSIX no-op and skips no-op /src flush commits', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const helloBytes = utf8('hello world\n')
-    const helloBlob = await putBlobDag(cas, helloBytes, 'public')
-    const treeJson = utf8(JSON.stringify({
-      format: 'chronolog-source-tree/v1',
-      entries: [['hello.txt', '100644', '3b18e512dba79e4c8300dd08aeb37f8e728b8dad', {
-        profile: 'chronolog-blob-v2', visibility: 'public', hash: helloBlob.hash, bytes: helloBytes.byteLength, mediaType: 'application/octet-stream',
-      }]],
-    }))
-    const treeBlob = await putBlobDag(cas, treeJson, 'public')
+    const treeRef = await putTree(cas, [['hello.txt', '100644', '3b18e512dba79e4c8300dd08aeb37f8e728b8dad', await publicRef(cas, helloBytes)]])
     const headSha = '1'.repeat(40)
     const staged: { topic: string; command: string; args: JsonValue }[] = []
     const fs = new ChronologFs({
@@ -397,7 +380,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         if (topic === '$topics') return { value: ['source'] }
         const q = query as { kind?: string }
         if (topic === 'source' && q?.kind === 'summary') return { value: { defaultBranch: 'main', head: headSha } }
-        if (topic === 'source' && q?.kind === 'commits') return { value: { commits: [{ sha: headSha, treeHash: treeBlob.hash }] } }
+        if (topic === 'source' && q?.kind === 'commits') return { value: { commits: [{ sha: headSha, treeRef }] } }
         return { value: null }
       },
       canWrite: topic => topic === 'source',
@@ -413,7 +396,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     // Create + unlink temporary file leaves tree identical to base -> flushWrites skips no-op commit
     expect(fs.writeFile('/src/temp.txt', utf8('scratch'))).toBe(0)
     expect(fs.unlink('/src/temp.txt')).toBe(0)
-    const blobs: Uint8Array[] = []
+    const blobs: StagedContent[] = []
     await fs.flushWrites(blobs)
     expect(staged).toHaveLength(0)
     expect(blobs).toHaveLength(0)
@@ -423,11 +406,10 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
 describe('a repository in /src', () => {
   const HEAD = '1'.repeat(40)
   type Entry = [name: string, mode: string, sha: string, ref: JsonValue]
-  const open = async (make: (put: (bytes: Uint8Array) => Promise<JsonValue>, tree: (entries: Entry[]) => Promise<JsonValue>) => Promise<JsonValue>, files = 0) => {
+  const open = async (make: (put: (bytes: Uint8Array) => Promise<JsonValue>, tree: (entries: Entry[]) => Promise<JsonValue>, dir: (text: string, value?: unknown) => Promise<JsonValue>) => Promise<JsonValue>, files = 0) => {
     const cas = createMemoryCas()
-    const put = async (bytes: Uint8Array): Promise<JsonValue> => ({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(cas, bytes, 'public')).hash, bytes: bytes.byteLength, mediaType: 'x/y' })
-    const treeRef = await make(put, entries => put(utf8(JSON.stringify({ format: 'chronolog-source-tree/v1', entries }))))
-    const pushes: { commits: [{ treeRef: { hash: string }; files: number; bytes: number }] }[] = []
+    const treeRef = await make(bytes => publicRef(cas, bytes), entries => putTree(cas, entries), (text, value) => putDirectory(cas, text, value))
+    const pushes: { commits: [{ treeRef: string; files: number; bytes: number }] }[] = []
     let charged = 0
     const fs = new ChronologFs({
       cas, partition: 'public', timeMs: 0, queriesLog: true, charge: bytes => { charged += bytes }, canWrite: () => true, isAdmittedCas: () => false,
@@ -436,15 +418,15 @@ describe('a repository in /src', () => {
     })
     /** The commit of what was written: its totals, and the entries of each of its directories that is a tree. */
     const commit = async () => {
-      const blobs: Uint8Array[] = []
+      const blobs: StagedContent[] = []
       await fs.flushWrites(blobs)
-      for (const blob of blobs) await putBlobDag(cas, blob, 'public')
+      for (const blob of blobs) await putStagedContent(cas, blob, 'public')
       const made = pushes.pop()?.commits[0]
       if (made === undefined) return undefined
       const dirs: Record<string, Entry[]> = {}
-      const walk = async (ref: { hash: string }, path: string): Promise<void> => {
-        dirs[path] = (JSON.parse(decodeUtf8((await readBlobDag(cas, ref.hash, 'public'))!)) as { entries: Entry[] }).entries
-        for (const [name, mode, , child] of dirs[path]) if (mode === '40000') await walk(child as { hash: string }, `${path}${name}/`)
+      const walk = async (ref: string, path: string): Promise<void> => {
+        dirs[path] = (await readDirectory(cas, ref)).entries
+        for (const [name, mode, , child] of dirs[path]) if (mode === '40000') await walk(child as string, `${path}${name}/`)
       }
       await walk(made.treeRef, '/')
       return { files: made.files, bytes: made.bytes, dirs, stored: blobs.length }
@@ -479,14 +461,15 @@ describe('a repository in /src', () => {
     const read = charged()
     expect(fs.writeFile('/src/d7/deep/g', utf8('g'))).toBe(0)
     const made = (await commit())!
-    // The file, and /, /d7 and /d7/deep
-    expect([made.files, made.stored, charged()]).toEqual([51, 4, read])
+    // The file, and the text and the node of /, /d7 and /d7/deep
+    expect([made.files, made.stored, charged()]).toEqual([51, 7, read])
   })
 
   it('a directory that contradicts itself fails to be read, and can be removed and made again', async () => {
-    for (const bad of ['no tree', '{"format":"other"}', `{"format":"chronolog-source-tree/v1","entries":[["..","100644","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`,
-      `{"format":"chronolog-source-tree/v1","entries":[["a","100644","${SHA}",null]]}`, `{"format":"chronolog-source-tree/v1","entries":[["a","040000","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`]) {
-      const { fs, commit } = await open(async (put, tree) => tree([['bad', '40000', SHA, await put(utf8(bad))], ['good', '100644', SHA, await put(utf8('ok'))]]), 1)
+    for (const bad of ['no tree', '{"format":"other"}', `{"format":"chronolog-source-tree/v2","entries":[["..","100644","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`,
+      `{"format":"chronolog-source-tree/v2","entries":[["a","100644","${SHA}",null]]}`, `{"format":"chronolog-source-tree/v2","entries":[["a","40000","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`, `{"format":"chronolog-source-tree/v2","entries":[["a","100644","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`,
+      `{"format":"chronolog-source-tree/v2","entries":[["a","100644","${SHA}",{"profile":"chronolog-blob-v2","hash":"${'0'.repeat(64)}"}]]}`]) {
+      const { fs, commit } = await open(async (put, tree, dir) => tree([['bad', '40000', SHA, await dir(bad)], ['good', '100644', SHA, await put(utf8('ok'))]]), 1)
       expect(() => fs.readdir('/src/bad')).toThrow(CasContentInvalidError)
       expect(() => fs.stat('/src/bad/a')).toThrow(CasContentInvalidError)
       expect(fs.readdir('/src')!.map(e => e.name)).toContain('good')
@@ -495,6 +478,26 @@ describe('a repository in /src', () => {
       expect(fs.writeFile('/src/bad/again', utf8('now'))).toBe(0)
       const { dirs } = (await commit())!
       expect(Object.entries(dirs).map(([dir, entries]) => [dir, entries.map(([name, mode]) => `${mode} ${name}`)])).toEqual([['/', ['40000 bad', '100644 good']], ['/bad/', ['100644 again']]])
+    }
+  })
+
+  it('a directory of many files is read and changed as one of a few', async () => {
+    const names = Array.from({ length: 300 }, (_, i) => `f${i}`)
+    const { fs, commit } = await open(async (put, tree) => tree(await Promise.all(names.map(async (name): Promise<Entry> => [name, '100644', SHA, await put(utf8(name))]))), 300)
+    expect(fs.readdir('/src')!.filter(e => e.name.startsWith('f'))).toHaveLength(300)
+    expect(fs.writeFile('/src/new', utf8('new'))).toBe(0)
+    const { dirs, files } = (await commit())!
+    expect([files, dirs['/']!.length]).toEqual([301, 301])
+  })
+
+  it('a directory with a file it does not link cannot be read, however many it links', async () => {
+    for (const more of [0, 300]) {
+      const { fs } = await open(async (put, tree, dir) => {
+        const entries = await Promise.all(Array.from({ length: more }, async (_, i): Promise<Entry> => [`f${i}`, '100644', SHA, await put(utf8(`${i}`))]))
+        return tree([['lib', '40000', SHA, await dir(JSON.stringify({ format: 'chronolog-source-tree/v2', entries: [...entries, ['lost', '100644', SHA, await put(utf8('lost'))]] }), entries)]])
+      }, more + 1)
+      expect(fs.readdir('/src')!.map(e => e.name)).toContain('lib')
+      expect(() => fs.readdir('/src/lib')).toThrow(CasContentInvalidError)
     }
   })
 

@@ -1286,7 +1286,9 @@ export function isInlineWasiProcV3Output(output: JsonValue): boolean {
   if (!isRecord(output) || !Array.isArray(output.commands)) return true
   let inline = 0
   for (const c of output.commands) {
-    if (!isRecord(c) || c.command !== 'writeFile' || !isRecord(c.arguments)) continue
+    if (!isRecord(c) || !isRecord(c.arguments)) continue
+    if (c.command === 'writeTree') return false
+    if (c.command !== 'writeFile') continue
     if (typeof c.arguments.base64 !== 'string') return false
     inline += base64ToBytes(c.arguments.base64).byteLength
     if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES) return false
@@ -2685,7 +2687,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     : undefined
   if (memoKey !== undefined && auditMode !== true) {
     const memo = lookupPureWasiProcV3Memo(memoKey)
-    if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
+    // The run may have been another session's, and what it stored is not in this one's store: then this one runs it too
+    const held = memo === undefined ? [] : await Promise.all(contentResourceHashes([memo.output]).map(hash => cas.get(hash, readPart, { cache: false })))
+    if (memo !== undefined && !held.includes(null)) { perfCount('wasi-proc-v3.memo-hit'); return memo }
   }
 
   if (!isRecord(inputs)) {
@@ -2774,7 +2778,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // The program runs (a jet's engine or the canonical one): counted on the thread that runs it
     perfCount(instantiate === undefined ? 'wasi-proc-v3.run.canonical' : 'wasi-proc-v3.run.engine')
     const queries = new QueriesAhead()
-    const contentAhead = new ContentAhead()
+    const contentAhead = new ContentAhead(cas)
     let attempt = queries.attempt(false)
     const treeRoot = wasiDriveRoot(context)
 

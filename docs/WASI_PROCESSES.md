@@ -500,8 +500,9 @@ of its own:
   `wasi:too_many_queries`. The same holds for a resident process's step. Sealed content that `/src`
   of a private domain reads counts once for each directory in a directory, and for many files of one
   a few times more: tens of thousands of files, or directories 1,000 deep, are no question of it.
-- **Source that contradicts itself cannot be read.** A directory in `/src` that is no source tree, or
-  content that is not what its reference says, answers `IO` (29); `rmdir` removes such a directory.
+- **Source that contradicts itself cannot be read.** A directory in `/src` that is no source tree or
+  names content its [list](#content-lists) does not link, or content that is not what its reference
+  says, answers `IO` (29); `rmdir` removes such a directory.
   Content that is not on the device yet is no such thing: the run waits for it.
 - **JSON deeper than the log takes (32 levels in a value) is no JSON,** wherever a program passes it.
 
@@ -548,13 +549,13 @@ stages one command. Where an output does not fit with small files inline, every 
 reference. A proc-tree process can also put a whole package directory on the drive without copying
 it: the `/dev/chronolog` call `link` (below) makes every file below a `/pkg` directory a file below
 a drive directory, holding the same blob, and the step stages them as a `writeTree` too. `tree` is a
-`chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size], …]}` with the
+[content list](#content-lists) whose text is a `chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size], …]}` with the
 paths relative, normalized and strictly increasing, and no file also another's directory, at most
 65,536 files and 8 MiB (a run splits a longer one); the output links it. The drive writes each file as `writeFile { ref, size }`
 would, makes the directories they need, and replaces what stands at their paths: a file where a
 directory goes, a directory and everything below it where a file goes. Each path must pass the
-drive's policy, and under a size bound each blob is checked against it. A list that is none answers
-`vfs:invalid_tree`; nothing is written unless every file is.
+drive's policy, and under a size bound each blob is checked against it. A list that is none, or that
+does not link a file it names, answers `vfs:invalid_tree`; nothing is written unless every file is.
 
 **A file may be far larger than what a run holds.** A run keeps a file in pages of 64 KiB, and a page
 never written, or written with zeros only, takes no room: `truncate -s 10G disk.img`, a few MB written
@@ -614,6 +615,47 @@ the output is recorded, so it is the same however a file or stream is recorded.
 A `posix/v1` process proof records every write and stream inline, so a run whose output names a
 blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
 runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+
+### Content lists
+
+A directory of a source repository and the file list of a `writeTree` are texts that name other
+content. What stores or moves content follows the links of CAS nodes and reads no text, so each such
+text stands behind a node that links it and all it names (`contentListNodes` and `openContentList` in
+`@chronolog/records`). The service takes a write that names the node only when it holds everything
+the node links, at any depth.
+
+- **The root node.** Its bytes are the JSON `{"format":"chronolog-content-list/v1","text":…}`, with
+  `text` the reference of the text: a `cas:` reference, a public blob reference or a sealed one. It
+  links the text (a blob's root, a sealed content's `id`) and each content the text names, without
+  repeats, in ascending order.
+- **Groups.** When the text names more than 64 different contents, the node does not link them itself
+  but groups of them: one for each value of the first hex digit of their hashes. `groups`, the third
+  field, lists the groups' hashes in ascending order, and the node links those and the text. A group
+  is a node with the bytes `{"format":"chronolog-content-list/v1"}` that links its contents, or, if it
+  has more than 64, has `groups` by the next digit. A list may name any number of contents.
+- **A source tree.** The text of a directory is the JSON `{"format":"chronolog-source-tree/v2","entries":[[name, mode, sha, ref], …]}`
+  in Git's order. `ref` is the content reference of a file, the root node of a directory
+  (`"cas:sha256-…"`) or null for a submodule. In a commit pushed to `chronolog/source`, `treeRef` is
+  the root node of its root directory (`"cas:sha256-…"`).
+- **In a private domain** the text and the files are sealed and the nodes are in clear. They show how
+  many pieces there are and which ids belong together, and no names. A sealed write declares the
+  root node of its commit by name (`submit({ updates, content: [root] })`).
+
+Store the files, the texts and the nodes first, then submit. What is refused:
+
+| What | Answer |
+| --- | --- |
+| A write that names a list of which the service lacks a part | `CONTENT_UNAVAILABLE` |
+| A sealed write that does not declare the root node | `content:undeclared` |
+| A commit whose `treeRef` is a content reference and no node | `source:tree_not_a_list`: update the tool that pushed it, then push again |
+| Any other `treeRef` that is no `cas:` reference | `source:invalid_tree_ref` |
+| Reading a directory whose node is no list, or that names content its list does not link | `IO` (29) in `/src` |
+| A `writeTree` with such a list | `vfs:invalid_tree` |
+
+A commit stored in another form is not `present` for `has`, and is stored anew when it is pushed.
+
+The last two answers are the same on every device: a reader compares all names with all links at once, and
+asks the store for no name.
 
 ### A resident process's /tmp
 

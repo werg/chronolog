@@ -9,7 +9,7 @@ import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, Me
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { digestStr, driveFileList } from './wasi-proc-v3-vfs.js'
+import { digestStr, driveTreeCommands, type DriveTree } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
 import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
@@ -23,6 +23,8 @@ const SLACK_MS = 2_500
 const open = (path: number, length: number, flags = 0) =>
   `(call $open (i32.const 3) (i32.const 0) (i32.const ${path}) (i32.const ${length}) (i32.const ${flags}) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 0))`
 const fd = '(i32.load (i32.const 0))'
+/** The command that puts `files` below `/note/site`. */
+const writeTree = (files: DriveTree['files']) => driveTreeCommands([{ path: '/note/site', files }], [])[0]!
 const check = (call: string, errno = 0) => `(if (i32.ne ${call} (i32.const ${errno})) (then (unreachable)))`
 const wait = '(loop $wait (br_if $wait (i32.eqz (call $wait (i32.const 0)))))'
 const read = `${check(open(64, 11))}
@@ -204,9 +206,9 @@ it('stages many written files as one writeTree of the directory they share, and 
   const { cas, drive } = await fixture('')
   const d = await deviceDescriptors(cas, bytes)
   const file = (fill: number) => new Uint8Array(10_000).fill(fill)
-  const list = driveFileList([['pkg/b', casRef(computeBlobDagHash(file(3))), 10_000], ['z', casRef(computeBlobDagHash(file(4))), 10_000]])
+  const list = writeTree([['pkg/b', casRef(computeBlobDagHash(file(3))), 10_000], ['z', casRef(computeBlobDagHash(file(4))), 10_000]])
   const expected = [
-    { command: 'writeTree', arguments: { path: '/note/site', tree: casRef(computeBlobDagHash(list)) } },
+    list,
     { command: 'writeFile', arguments: { path: '/note/site/pkg/a', base64: bytesToBase64(file(2)), mode: 0o644 } },
   ]
   for (const vfsAllow of [undefined, ['/mnt/note']]) {
@@ -221,7 +223,7 @@ it('stages many written files as one writeTree of the directory they share, and 
   const once = (await executeWasiProcV3({ cas, descriptor: d.oneShot, inputs: {}, context: { drive: drive('A') }, partition: 'public' })).output
   expect(once).toMatchObject({ exitCode: 0 })
   expect((once as { commands: unknown }).commands).toEqual(expected)
-  expect(await cas.get(computeBlobDagHash(list), 'public')).not.toBeNull()
+  expect(await cas.get(parseCasRef(list.arguments.tree as string), 'public')).not.toBeNull()
   expect(await cas.get(computeBlobDagHash(file(4)), 'public')).not.toBeNull()
 })
 
@@ -806,13 +808,12 @@ it('links a package directory onto the drive by reference: readable at once, sta
       inputs: { quantum: { entry: '_start', quantumFuel: 50_000, ...(vfsAllow === undefined ? {} : { vfsAllow }) } },
     })).output as { status?: string; stdout?: string; commands?: unknown[] }
   }
-  const files = driveFileList([['a.py', casRef(computeBlobDagHash(utf8('print(1)'))), 8], ['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
-  const list = computeBlobDagHash(files)
+  const command = writeTree([['a.py', casRef(computeBlobDagHash(utf8('print(1)'))), 8], ['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
   const linked = await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])
   expect(linked).toMatchObject({ status: 'suspended', stdout: '{"value":{"files":2}}\nprint(1)',
-    commands: [{ command: 'writeTree', arguments: { path: '/note/site', tree: casRef(list) } }] })
+    commands: [command] })
   // The list the command names is stored with the answer, and a replay stages the same.
-  expect(await cas.get(list, 'public')).not.toBeNull()
+  expect(await cas.get(parseCasRef(command.arguments.tree as string), 'public')).not.toBeNull()
   expect(await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])).toEqual(linked)
 
   // Nearest refusals stage nothing: a target outside the process's scope, a source that is no
@@ -852,11 +853,11 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
   const stat = (at: number, length: number) => `(call $stat (i32.const 3) (i32.const 0) (i32.const ${at}) (i32.const ${length}) (i32.const 512))`
   // The renamed file leaves the link's tree; the directory holding only a linked file is not empty.
   // A directory's rename then stages the link before it, once
-  const files = driveFileList([['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
+  const command = writeTree([['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
   const moveSub = '(call $rename (i32.const 3) (i32.const 360) (i32.const 17) (i32.const 3) (i32.const 420) (i32.const 18))'
   expect(await step({ data, after: `(call $ok ${rename}) (call $is ${rmdir(360, 17)} (i32.const 55)) (call $is ${stat(300, 18)} (i32.const 44)) (call $ok ${moveSub})` }))
     .toMatchObject({ status: 'suspended', commands: [
-      { command: 'writeTree', arguments: { path: '/note/site', tree: casRef(computeBlobDagHash(files)) } },
+      command,
       { command: 'writeFile', arguments: { path: '/note/site/RECORD', base64: bytesToBase64(utf8('print(1)')), mode: 0o644 } },
       { command: 'move', arguments: { from: '/note/site/sub', to: '/note/site/sub2' } },
     ] })

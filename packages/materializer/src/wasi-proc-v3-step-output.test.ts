@@ -4,7 +4,7 @@
 import { expect, it } from 'vitest'
 import { sha256Sync, bytesToHex, utf8, decodeUtf8, base64ToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { parseCasRef, readBlobDag } from '@chronolog/records'
+import { contentListText, parseCasRef, readBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -227,7 +227,7 @@ it('a step that writes a thousand small files names them as one tree, also those
   for (const { command, arguments: args } of out.commands!) {
     if (command !== 'writeTree') continue
     const ref = Object.values(args).find((v): v is string => typeof v === 'string' && v.startsWith('cas:'))!
-    const list = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(ref), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { files: [string, string, number][] }
+    const list = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(contentListText((await d.cas.get(parseCasRef(ref), 'public'))!) as string), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { files: [string, string, number][] }
     files += list.files.length
     for (const [, file] of list.files) expect(await d.cas.get(parseCasRef(file), 'public')).not.toBeNull()
   }

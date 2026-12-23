@@ -24,14 +24,14 @@
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, compareBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
+  CasContentInvalidError, casRef, computeBlobDagHash, contentHash, contentListNodes, contentListText, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
   type CasPartition, type ContentAddressedStore,
 } from '@chronolog/records'
 import { sealedContentId, SOURCE_TREE_FORMAT, type RunContent } from './content-names.js'
 import { parseJson } from './guest-memory.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StoredContent, type StoredFile } from './paged-file.js'
-import { digestStr, keptFile, missingInTree } from './wasi-proc-v3-vfs.js'
-import { MissingDependencyError } from './sandbox-errors.js'
+import { digestStr, keptFile, missingInTree, readContentList } from './wasi-proc-v3-vfs.js'
+import { MissingContentNodesError, MissingDependencyError } from './sandbox-errors.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -229,7 +229,7 @@ export interface ChronologFsHost {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition | 'any'
   /** The sealed content of a private domain, where all of `/src` is. */
-  readonly content?: Pick<RunContent, 'get' | 'seal'> | undefined
+  readonly content?: Pick<RunContent, 'get' | 'namedList' | 'seal' | 'sealList'> | undefined
   /** Charge the run for `bytes` of a source tree read for it. */
   readonly charge: (bytes: number) => void
   readonly timeMs: number
@@ -250,7 +250,7 @@ interface SourceTreeEntry {
   readonly name: string
   readonly mode: string
   readonly sha: string
-  /** Null for a submodule, whose content is not here. */
+  /** A file's content, or the content list a directory is (`cas:`). Null for a submodule, whose content is not here. */
   readonly ref: JsonValue
 }
 
@@ -266,6 +266,8 @@ export class SourceTreeInvalidError extends CasContentInvalidError {
   }
 }
 
+/** Nodes of directories one fault loads. */
+const DIRECTORIES_AT_ONCE = 256
 /** The most of one directory, some 250,000 names: its size is only what its author says, and it is held whole. */
 const MAX_TREE_BYTES = 64 * 1024 * 1024
 
@@ -285,12 +287,14 @@ function sourceTree(raw: Uint8Array): ReadonlyMap<string, SourceTreeEntry> {
     if (typeof name !== 'string' || name === '' || name === '.' || name === '..' || /[/\0\p{Surrogate}]/u.test(name) || out.has(name)) throw new SourceTreeInvalidError('name')
     if (typeof mode !== 'string' || !MODE_RE.test(mode)) throw new SourceTreeInvalidError('mode')
     if (typeof sha !== 'string' || !SHA1_RE.test(sha)) throw new SourceTreeInvalidError('sha')
-    if (mode === GITLINK_MODE ? ref !== null : !isRecord(ref) || (sealedContentId(ref) ?? extractCasHash(ref)) === null) throw new SourceTreeInvalidError('ref')
+    if (mode === GITLINK_MODE ? ref !== null : mode === TREE_MODE ? !isListRef(ref) : !isRecord(ref) || contentHash(ref) === null) throw new SourceTreeInvalidError('ref')
     out.set(name, { name, mode, sha, ref: ref as JsonValue })
   }
   return out
 }
 
+/** The reference of a directory: a content list. */
+const isListRef = (ref: unknown): ref is string => typeof ref === 'string' && CAS_REF_RE.test(ref)
 const refBytes = (ref: JsonValue): number => isRecord(ref) && Number.isSafeInteger(ref.bytes) ? Math.max(0, ref.bytes as number) : 0
 const sameEntry = (a: SourceTreeEntry | undefined, b: SourceTreeEntry): boolean =>
   a !== undefined && (a === b || (a.mode === b.mode && a.sha === b.sha && JSON.stringify(a.ref) === JSON.stringify(b.ref)))
@@ -323,7 +327,8 @@ interface SrcBase {
   readonly topic: string
   readonly branch: string
   readonly head: string | null
-  readonly treeRef: JsonValue
+  /** The root directory. Null without a commit. */
+  readonly treeRef: string | null
   /** The files of the commit, and their bytes. */
   readonly files: number
   readonly bytes: number
@@ -349,6 +354,8 @@ export class ChronologFs {
   #sourceTopicCache: string | null | undefined = undefined
   readonly #sourceTrees = new Map<string, ReadonlyMap<string, SourceTreeEntry>>()
   readonly #sealedFiles = new Map<string, StoredFile>()
+  /** The directories named so far, by their root nodes. */
+  readonly #sourceLists = new Set<string>()
   #wwwIndexCache = new Map<string, { files: Map<string, string>; dirs: Set<string> }>()
   #dbTopicsCache: string[] | null = null
   #dbSchemaCache = new Map<string, Record<string, JsonValue> | null>()
@@ -450,42 +457,74 @@ export class ChronologFs {
     if (sha === null || !SHA1_RE.test(sha)) return null
     const ans = this.#askSource(topic, { kind: 'commits', shas: [sha] })
     const commit: unknown = isRecord(ans) && Array.isArray(ans.commits) ? (ans.commits as unknown[])[0] : undefined
-    // The topic names it as a branch's
-    const treeRef: JsonValue = isRecord(commit) ? commit.treeRef ?? commit.treeHash ?? null : null
-    if (!isRecord(commit) || treeRef === null) throw new SourceTreeInvalidError('commit')
+    // The topic names it as a branch's. A commit whose directories are no content lists cannot be read
+    const treeRef = isRecord(commit) ? commit.treeRef : undefined
+    if (!isRecord(commit) || !isListRef(treeRef)) throw new SourceTreeInvalidError('commit')
+    this.#sourceLists.add(parseCasRef(treeRef))
+    this.#host.content?.namedList(treeRef)
     const count = (n: JsonValue | undefined): number => Number.isSafeInteger(n) ? Math.max(0, n as number) : 0
     return { treeRef, files: count(commit.files), bytes: count(commit.bytes) }
   }
 
-  #openSourceReader(ref: JsonValue): StoredFile {
+  /** The content of a file, or the text of the directory `list`. */
+  #openSourceReader(ref: JsonValue, list?: string): StoredFile {
     if (sealedContentId(ref) !== undefined) {
       if (this.#host.content === undefined) throw new SourceTreeInvalidError('ref')
       const key = JSON.stringify(ref)
       let file = this.#sealedFiles.get(key)
       if (file === undefined) {
-        const { value } = this.#host.content.get(ref)
+        const { value } = this.#host.content.get(ref, list)
         if (typeof value !== 'string') throw new SourceTreeInvalidError('content')
         this.#sealedFiles.set(key, file = bytesReader(base64ToBytes(value)))
       }
       return file
     }
-    const hash = extractCasHash(ref)
-    if (!hash) throw new SourceTreeInvalidError('ref')
+    const hash = contentHash(ref)
+    if (hash === null) throw new SourceTreeInvalidError('ref')
     return openBlobDagSync(this.#host.cas, hash, this.#host.partition, missingInTree(hash))
   }
 
-  /** The directory `treeRef`. An empty one when there is none. */
+  /** `hash` is of a directory and not here. A walk goes on to the others named, so what is next of them comes with it. */
+  #missingDirectories(hash: string): MissingContentNodesError {
+    const { cas, partition } = this.#host, nodes: string[] = []
+    for (const root of this.#sourceLists) {
+      if (nodes.length === DIRECTORIES_AT_ONCE) break
+      const node = cas.getSyncView(root, partition)
+      if (node === null) { nodes.push(root); continue }
+      try {
+        const text = contentListText(node) as JsonValue, textRoot = sealedContentId(text) === undefined ? contentHash(text) : null
+        if (textRoot !== null && cas.getSyncView(textRoot, partition) === null) nodes.push(textRoot)
+      } catch (error) {
+        // The walk may never read it
+        if (!(error instanceof CasContentInvalidError)) throw error
+      }
+    }
+    return new MissingContentNodesError(hash, nodes)
+  }
+
+  /**
+   * The directory `treeRef`, a content list. An empty one when there is none. An entry whose content
+   * the list does not link never came with the commit, so a directory with one is broken.
+   */
   #readSourceTree(treeRef: JsonValue): ReadonlyMap<string, SourceTreeEntry> {
     if (treeRef === null) return NO_ENTRIES
-    const key = JSON.stringify(treeRef)
-    let tree = this.#sourceTrees.get(key)
+    if (!isListRef(treeRef)) throw new SourceTreeInvalidError('ref')
+    let tree = this.#sourceTrees.get(treeRef)
     if (tree === undefined) {
-      const reader = this.#openSourceReader(treeRef)
+      const { cas, partition } = this.#host, root = parseCasRef(treeRef)
+      if (cas.getSyncView(root, partition) === null) throw this.#missingDirectories(root)
+      const list = readContentList(cas, treeRef, partition, bytes => this.#host.charge(bytes))
+      const text = list.text as JsonValue, textRoot = contentHash(text)
+      if (sealedContentId(text) === undefined && textRoot !== null && cas.getSyncView(textRoot, partition) === null) throw this.#missingDirectories(textRoot)
+      const reader = this.#openSourceReader(text, treeRef)
       if (reader.byteLength > MAX_TREE_BYTES) throw new SourceTreeInvalidError('size')
       this.#host.charge(reader.byteLength)
       const raw = new Uint8Array(reader.byteLength)
       reader.readInto(0, raw)
-      this.#sourceTrees.set(key, tree = sourceTree(raw))
+      tree = sourceTree(raw)
+      list.check([...tree.values()].flatMap(entry => contentHash(entry.ref) ?? []))
+      this.#sourceTrees.set(treeRef, tree)
+      for (const entry of tree.values()) if (isListRef(entry.ref)) this.#sourceLists.add(parseCasRef(entry.ref))
     }
     return tree
   }
@@ -1259,7 +1298,7 @@ export class ChronologFs {
       if (this.#readdirSrc(s.sub)?.length) return ERRNO_NOTEMPTY
     } catch (error) {
       // One that cannot be read holds nothing: removing it is how such source is repaired
-      if (!(error instanceof SourceTreeInvalidError)) throw error
+      if (!(error instanceof CasContentInvalidError)) throw error
     }
     this.#srcDirs.delete(s.sub)
     this.#srcDeleted.add(s.sub)
@@ -1294,11 +1333,19 @@ export class ChronologFs {
     if (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0) return
     const base = this.#ensureSrcBase()
     if (base === null || !this.#host.canWrite(base.topic)) return
-    const written: Uint8Array[] = []
+    const written: StagedContent[] = []
     const { content } = this.#host
-    const store = async (bytes: Uint8Array, mediaType: string): Promise<JsonValue> => {
-      if (content !== undefined) return content.seal(bytes, mediaType)
+    const publicRef = (bytes: Uint8Array, mediaType: string): JsonValue => {
+      written.push(bytes)
       return { profile: 'chronolog-blob-v2', visibility: 'public', hash: computeBlobDagHash(bytes), bytes: bytes.byteLength, mediaType }
+    }
+    const store = (bytes: Uint8Array): Promise<JsonValue> => content?.seal(bytes, 'application/octet-stream') ?? Promise.resolve(publicRef(bytes, 'application/octet-stream'))
+    const storeTree = async (tree: JsonValue): Promise<string> => {
+      const bytes = utf8(JSON.stringify(tree))
+      if (content !== undefined) return content.sealList(bytes, tree, SOURCE_TREE_MEDIA_TYPE)
+      const { root, nodes } = contentListNodes(publicRef(bytes, SOURCE_TREE_MEDIA_TYPE), tree)
+      written.push(nodes)
+      return casRef(root)
     }
 
     // What changed in each directory: an entry, or null for one that is gone
@@ -1313,8 +1360,7 @@ export class ChronologFs {
       const name = nameOf(path)
       if (!(file.content instanceof PagedFile)) { changes(parentPath(path)).set(name, { ...file.content, name }); return }
       const bytes = file.content.bytes()
-      changes(parentPath(path)).set(name, { name, mode: file.mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', bytes), ref: await store(bytes, 'application/octet-stream') })
-      if (content === undefined) written.push(bytes)
+      changes(parentPath(path)).set(name, { name, mode: file.mode & 0o111 ? '100755' : '100644', sha: gitObjectSha('blob', bytes), ref: await store(bytes) })
     })
 
     let { files, bytes } = base
@@ -1335,9 +1381,7 @@ export class ChronologFs {
       // Git has no empty directory, but for the root
       if (after.size === 0 && dir !== '/') { changes(parentPath(dir)).set(name, null); return }
       const entries = inGitOrder(after.values())
-      const json = utf8(JSON.stringify({ format: SOURCE_TREE_FORMAT, entries: entries.map(e => [e.name, e.mode, e.sha, e.ref]) }))
-      if (content === undefined) written.push(json)
-      const entry: SourceTreeEntry = { name, mode: TREE_MODE, sha: gitObjectSha('tree', encodeGitTree(entries)), ref: await store(json, SOURCE_TREE_MEDIA_TYPE) }
+      const entry: SourceTreeEntry = { name, mode: TREE_MODE, sha: gitObjectSha('tree', encodeGitTree(entries)), ref: await storeTree({ format: SOURCE_TREE_FORMAT, entries: entries.map(e => [e.name, e.mode, e.sha, e.ref]) }) }
       if (dir === '/') root = entry
       else changes(parentPath(dir)).set(name, entry)
     }
@@ -1368,7 +1412,6 @@ export class ChronologFs {
         sha: commitSha,
         raw: bytesToBase64(commitRaw),
         treeRef: root.ref,
-        treeHash: sealedContentId(root.ref) ?? extractCasHash(root.ref),
         files: Math.max(0, files),
         bytes: Math.max(0, bytes),
       }],
@@ -1381,7 +1424,7 @@ export class ChronologFs {
       const hit = this.#lookupInSourceTree(base.treeRef, dir)
       return hit?.kind === 'dir' ? this.#readSourceTree(hit.treeRef) : NO_ENTRIES
     } catch (error) {
-      if (error instanceof SourceTreeInvalidError && this.#srcDeletedAnc(dir)) return NO_ENTRIES
+      if (error instanceof CasContentInvalidError && this.#srcDeletedAnc(dir)) return NO_ENTRIES
       throw error
     }
   }

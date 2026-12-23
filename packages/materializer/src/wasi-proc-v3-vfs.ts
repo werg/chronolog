@@ -2,8 +2,8 @@ import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chrono
 import { decodeProllyNodeCached, getProllyEntrySync, rangeProllyKeysSync } from '@chronolog/prolly'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
-  type BlobDagReader, type CasPartition, type ContentAddressedStore, type MerklePageSize,
+  CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, decodeTreeNode, MerklePageFile, openBlobDagSync, openContentList, parseCasRef, tryDecodePackageNode,
+  type BlobDagReader, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
 } from '@chronolog/records'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
@@ -22,7 +22,7 @@ export function wasiDriveRoot(context: JsonValue | undefined): string | null {
  * (`writeFile { casRef }`), its blob stored with the answer.
  */
 export const DRIVE_INLINE_WRITE_BYTES = 16 * 1024
-/** The blob a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
+/** The text of the content list a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
 export const DRIVE_FILE_LIST_FORMAT = 'chronolog-file-list/v1'
 /** The most files one `writeTree` list holds. */
 export const DRIVE_FILE_LIST_MAX_FILES = 65_536
@@ -148,6 +148,22 @@ export function moveKeys(paths: Map<string, unknown> | Set<string>, from: string
   }
 }
 
+/**
+ * The content list `ref`, by itself: a run waits for its nodes, and never for all they link. `charge`
+ * the run for the bytes of each.
+ */
+export function readContentList(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', charge: (bytes: number) => void): ContentList {
+  return openContentList(parseCasRef(ref), hashes => {
+    const nodes = hashes.map(hash => cas.getSyncView(hash, partition))
+    const missing = hashes.filter((_, i) => nodes[i] === null)
+    if (missing.length > 0) throw new MissingContentNodesError(missing[0]!, missing)
+    return nodes.map(node => {
+      charge(node!.bytes.byteLength + 32 * node!.links.length)
+      return node!
+    })
+  })
+}
+
 /** The directories a `writeTree` of `trees` makes: every directory above one of their files. */
 export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
   const made = new Set<string>()
@@ -177,9 +193,10 @@ export function driveTreeCommands(trees: readonly DriveTree[], blobs: StagedCont
     for (let start = 0; start < sorted.length;) {
       let end = start + 1, bytes = cost(start)
       while (end < sorted.length && end - start < DRIVE_FILE_LIST_MAX_FILES && bytes + cost(end) <= MAX_DRIVE_FILE_LIST_BYTES) bytes += cost(end++)
-      const list = driveFileList(sorted.slice(start, end))
-      blobs.push(list)
-      cmds.push({ command: 'writeTree', arguments: { path: tree.path, tree: casRef(computeBlobDagHash(list)) } })
+      const files = sorted.slice(start, end), text = driveFileList(files)
+      const { root, nodes } = contentListNodes(casRef(computeBlobDagHash(text)), files)
+      blobs.push(text, nodes)
+      cmds.push({ command: 'writeTree', arguments: { path: tree.path, tree: casRef(root) } })
       start = end
     }
   }

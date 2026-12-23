@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, equalBytes, utf8 } from '@chronolog/canonical'
 import { computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, contentListNodes, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
@@ -10,6 +10,14 @@ import { STANDARD_MODULE_SOURCES } from './std-modules.js'
 import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 
 const LOG = 'a'.repeat(64)
+
+type Files = readonly (readonly [string, string, number])[]
+/** The content list a `writeTree` names, which links the files of `linked`. */
+async function putFileList(cas: ContentAddressedStore, files: Files, linked = files, text = driveFileList(files)): Promise<string> {
+  const { root, nodes } = contentListNodes(casRef((await putBlobDag(cas, text, 'public')).hash), linked)
+  for (const node of nodes) await cas.put(node.bytes, node.links, 'public')
+  return casRef(root)
+}
 
 /** A `chronolog/vfs` topic driven straight through the sandbox, one invocation per command. */
 async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: ContentAddressedStore; readonly state?: JsonValue; readonly policy?: JsonValue; readonly topics?: Record<string, JsonValue>; readonly administrator?: boolean } = {}) {
@@ -295,7 +303,7 @@ it('protects generated VFS conflict targets and permits authorized administrator
 it('writes a tree of files by reference in one command, replacing what stands at its paths', async () => {
   const h = await vfsHarness({ maxFuel: 2_000_000 })
   const blob = async (text: string) => casRef((await putBlobDag(h.cas, utf8(text), 'public')).hash)
-  const list = async (files: readonly (readonly [string, string, number])[]) => casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash)
+  const list = (files: Files, linked = files) => putFileList(h.cas, files, linked)
   const alpha = await blob('alpha'), beta = await blob('beta')
   expect(await h.run('writeFile', { path: '/venv/pkg/__init__.py', text: 'old' })).toMatchObject({ ok: true })
   expect(await h.run('mkdir', { path: '/venv/pkg/sub.py/deep' })).toMatchObject({ ok: true })
@@ -316,8 +324,11 @@ it('writes a tree of files by reference in one command, replacing what stands at
   for (const files of [[['b', alpha, 5], ['a', alpha, 5]], [['a', alpha, 5], ['a/b', alpha, 5]], [['../up', alpha, 5]]] as const) {
     expect(await h.run('writeTree', { path: '/venv', tree: await list(files) }), JSON.stringify(files)).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
   }
-  const raw = casRef((await putBlobDag(h.cas, utf8(JSON.stringify({ format: 'chronolog-file-list/v1', files: [['\u00e9', alpha, 5]] })), 'public')).hash)
+  const raw = await putFileList(h.cas, [['\u00e9', alpha, 5]], undefined, utf8(JSON.stringify({ format: 'chronolog-file-list/v1', files: [['\u00e9', alpha, 5]] })))
   expect(await h.run('writeTree', { path: '/venv', tree: raw })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  // A file the list does not link, and the text of a list without its node
+  expect(await h.run('writeTree', { path: '/venv', tree: await list([['a', alpha, 5], ['b', beta, 4]], [['a', alpha, 5]]) })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
+  expect(await h.run('writeTree', { path: '/venv', tree: casRef((await putBlobDag(h.cas, driveFileList([['a', alpha, 5]]), 'public')).hash) })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
   expect(await h.run('writeTree', { path: '/venv', tree: alpha })).toMatchObject({ ok: false, code: 'vfs:invalid_tree' })
   expect(h.state()).toEqual(state)
   const bounded = await vfsHarness({ policy: vfsPolicy, topics: vfsTopics, cas: h.cas })
@@ -333,6 +344,18 @@ it('writes a tree of files by reference in one command, replacing what stands at
   expect(await sub.query('stat', { path: '/v/ok.txt' })).toBeNull()
 })
 
+it('writes 1,200 files of different content within the default fuel', async () => {
+  const h = await vfsHarness()
+  try {
+    const files: [string, string, number][] = []
+    for (let i = 0; i < 1200; i++) files.push([`f${String(i).padStart(4, '0')}`, casRef((await putBlobDag(h.cas, utf8(String(i)), 'public')).hash), String(i).length])
+    const written = await h.run('writeTree', { path: '/many', tree: await putFileList(h.cas, files) })
+    expect(written).toMatchObject({ ok: true })
+    expect(computeTotalFuel(written.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(850_000)
+    expect(await h.query('stat', { path: '/many/f1199' })).toMatchObject({ kind: 'file', ref: files[1199]![1], size: 4 })
+  } finally { h.sandbox.dispose() }
+})
+
 it('writes a 300-file nested tree well within the default QuickJS fuel budget', async () => {
   const h = await vfsHarness()
   try {
@@ -343,7 +366,7 @@ it('writes a 300-file nested tree well within the default QuickJS fuel budget', 
       files.push([`${dir}/file-${String(i).padStart(3, '0')}.mjs`, blob, 7])
     }
     files.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    const tree = casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash)
+    const tree = await putFileList(h.cas, files)
     const first = await h.run('writeTree', { path: '/dist', tree })
     expect(first).toMatchObject({ ok: true })
     expect(computeTotalFuel(first.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(650_000)
@@ -363,7 +386,7 @@ it('splices a 1,200-file flat package tree (lodash-scale) in 1 fact with O(log N
     for (let i = 0; i < 1200; i++) {
       files.push([`fn_${String(i).padStart(4, '0')}.js`, blob, 19])
     }
-    const tree = casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash)
+    const tree = await putFileList(h.cas, files)
     const t0 = performance.now()
     const first = await h.run('writeTree', { path: '/node_modules/lodash', tree })
     const firstMs = performance.now() - t0
@@ -373,7 +396,7 @@ it('splices a 1,200-file flat package tree (lodash-scale) in 1 fact with O(log N
     expect(await h.query('stat', { path: '/node_modules/lodash/fn_0000.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
     expect(await h.query('stat', { path: '/node_modules/lodash/fn_1199.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
     // Overwriting a 600-file slice in-place also stays cleanly under the default 1M fuel budget!
-    const halfTree = casRef((await putBlobDag(h.cas, driveFileList(files.slice(0, 600)), 'public')).hash)
+    const halfTree = await putFileList(h.cas, files.slice(0, 600))
     const second = await h.run('writeTree', { path: '/node_modules/lodash', tree: halfTree })
     expect(second).toMatchObject({ ok: true })
     expect(computeTotalFuel(second.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(950_000)

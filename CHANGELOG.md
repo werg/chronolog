@@ -23,6 +23,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **Breaking: directories of a source repository and the file lists of `writeTree` are content lists,** nodes that link all they name. A write that names one is taken only once everything in it is stored. The pushing side has to be updated: `treeRef` is the root node of the root directory, a commit in another form is refused (`source:tree_not_a_list`), and sources pushed in another form have to be pushed again. The form is in [WASI_PROCESSES.md](docs/WASI_PROCESSES.md#content-lists).
+
 ## [0.3.6] - 2026-12-23
 
 ### Outer shell

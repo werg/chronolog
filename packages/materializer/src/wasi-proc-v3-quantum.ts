@@ -1660,7 +1660,7 @@ function buildQuantumWasiHost(init: {
   readonly flushOpenFiles: () => void
   readonly flushChronologWrites: (blobs: StagedContent[]) => Promise<void>
   /** The drive writes of this step, with the blobs they name that the answer stores. */
-  readonly stagedCommands: (source: readonly Uint8Array[]) => StagedStep
+  readonly stagedCommands: (source: readonly StagedContent[]) => StagedStep
   readonly streams: { readonly stdout: StepStream; readonly stderr: StepStream }
   /** The process's output as text (`terminalText`): all of it, and what this step added to stdout. */
   readonly outputText: (ended: boolean) => { readonly stdout: string; readonly stdoutDelta: string; readonly stderr: string }
@@ -3637,7 +3637,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   const { queryTopic } = options
   const queries: StepQueries & { readonly answers: Map<string, TopicAnswer> } = {
     allowed: options.queriesLog === true, answers: new Map(),
-    ...(partition === 'public' || queryTopic === undefined ? {} : { content: { ahead: new ContentAhead(), ask: async (query: ContentQuery) => queryTopic('$content', query) } }),
+    ...(partition === 'public' || queryTopic === undefined ? {} : { content: { ahead: new ContentAhead(cas), ask: async (query: ContentQuery) => queryTopic('$content', query) } }),
   }
   const attempts: QuantumAttempts = { lazyRestarts: 0 }
   try {
@@ -4219,7 +4219,7 @@ async function runQuantum(
   }
 
   wasiHost?.flushOpenFiles()
-  const source: Uint8Array[] = []
+  const source: StagedContent[] = []
   await wasiHost?.flushChronologWrites(source)
   const staged = wasiHost?.stagedCommands(source)
   const commands = staged?.commands ?? []
