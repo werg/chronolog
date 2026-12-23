@@ -39,6 +39,8 @@ export const LogStoreKeys = {
   contentHolders: (hash: string) => `content/${hash}/`,
   /** The content roots an entry or a checkpoint names, by who names them (`contentNamer`). */
   contentNames: (logId: string, namer: string) => `log/${logId}/n/${namer}`,
+  /** Content nodes of the log whose bytes a read found missing, until a device sends them again. */
+  lostContent: (logId: string) => `log/${logId}/lost`,
   /** Nodes put ahead of the root that takes them in, by when: what is still loose a day later goes (`sweepContent`). */
   looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
   /** A log's exported views (their trees and values), apart from its content: nobody fetches them by hash. */

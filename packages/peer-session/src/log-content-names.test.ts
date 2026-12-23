@@ -7,6 +7,7 @@ import { createLog, createLogIdentity, encryptFactForGroup, generateEpochKey, gr
 import { createSqlLogStorage, LOG_STORAGE_SCHEMA_SQL, openLogServiceHost, publishCheckpointClaim, signHostRequest, type LogServiceHost } from './log-service.js'
 import { clearObjectStoreCaches, ObjectLog, type ObjectStorageBucket } from './object-bytes-store.js'
 import { LogApplicationSession } from './log-application.js'
+import { LogStoreKeys } from './log-session-storage.js'
 import { createMemoryBucket } from './memory-bucket.fixture.js'
 import type { DomainLogGenesis, JointEntry } from './log-session-types.js'
 
@@ -95,6 +96,36 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.served(all)).toEqual([true, true, true, true, true])
     await t.withdraw([again, third])
     expect(await t.stored(all)).toEqual([false, false, false, false, false])
+  })
+
+  it('a node the store lost is asked for again, and who names what stays as it was', async () => {
+    const store = STORES[kind]!(), t = await setup(store), logId = t.ids[0]!
+    const lost = node(), leaf = node(), middle = node([lost, leaf]), root = node([middle]), all = [lost, leaf, middle, root]
+    await t.host.putContent(t.put(all, [root]))
+    const first = await t.write([root]), held = async (host = t.host) => (await host.holdsContent(logId, all.map(n => n.hash))).held
+    expect(await held()).toHaveLength(4)
+    const get = store.get.bind(store)
+    // A store that fails says nothing about what it holds
+    store.get = key => (key === `cas/pub/${lost.hash}` ? Promise.reject(new Error('unavailable')) : get(key))
+    await t.open().getContent(logId, [lost.hash]).catch(() => undefined)
+    store.get = get
+    expect(await held(t.open())).toHaveLength(4)
+
+    await store.delete!(`cas/pub/${lost.hash}`)
+    clearObjectStoreCaches()
+    const host = t.open()
+    expect((await host.getContent(logId, all.map(n => n.hash))).absent).toEqual([lost.hash])
+    // A device asks from the top down what it need not send
+    for (const h of [host, t.open()]) expect(await held(h)).toEqual([leaf.hash])
+    await expect(host.putContent(t.put([], [root]))).rejects.toThrow(`CONTENT_UNAVAILABLE:${lost.hash}`)
+    await host.putContent(t.put([lost, middle, root], [root]))
+    for (const h of [host, t.open()]) expect(await held(h)).toHaveLength(4)
+    expect((await t.open().getContent(logId, all.map(n => n.hash))).absent).toEqual([])
+    // Withdrawn, it all goes: nothing was counted twice
+    t.clock.ms++
+    expect(await host.submitAuthorityFact(logId, createAuthorityFact({ logId, author: t.owner, authorTimeMs: t.clock.ms, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [first] }] }))).toMatchObject({ ok: true })
+    expect(await t.stored(all)).toEqual([false, false, false, false])
+    expect(await store.get(LogStoreKeys.lostContent(logId))).toBeNull()
   })
 
   it('another log of the store keeps its own, whichever goes first', async () => {
