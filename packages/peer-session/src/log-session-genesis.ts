@@ -71,7 +71,7 @@ export function groupEpoch(
 
 /**
  * A log's creator must hold an ML-DSA-65 key (1952 bytes, hex): the log is post-quantum from its
- * genesis, so a classical or malformed key is refused when the log is built and when a service opens it.
+ * genesis, so a classical or malformed key is refused when the log is built. The genesis names it by its id.
  */
 export function assertCreatorKey(hex: unknown): void {
   if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw new Error('GENESIS_CREATOR_KEY_INVALID: the creator key must be an ML-DSA-65 public key')
@@ -120,7 +120,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
   let own = AUTHORITY_GENESES.get(genesis)
   if (own === undefined) AUTHORITY_GENESES.set(genesis, own = {
     logId: genesis.logId,
-    creatorPublicKeyHex: genesis.creatorPublicKeyHex,
+    creator: genesis.creator,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
     authorityRules: genesis.authorityRules,
     roles: genesis.roles,

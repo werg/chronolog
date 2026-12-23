@@ -199,7 +199,7 @@ export interface GenesisGrant {
 /** The parts of a log's genesis that its authority rules read. */
 export interface AuthorityGenesis {
   readonly logId: string
-  readonly creatorPublicKeyHex: string
+  readonly creator: PrincipalId
   readonly creatorAccountId?: string
   /** The rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
   readonly authorityRules: string
@@ -790,7 +790,7 @@ export type AuthorityAssertion =
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      /** The source log's genesis (`{ logId, creatorPublicKeyHex, ... }`); required to declare. */
+      /** The source log's genesis (`{ logId, creator, ... }`); required to declare. */
       readonly sourceGenesis?: DomainLogGenesis
       readonly cut: ExportedViewCut
       /**
@@ -2541,7 +2541,7 @@ export class AuthorityRegisters {
   /** The registers a genesis seeds: its creator's key, role definitions and grants. */
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
-    const creator = deviceSubjectOf(genesis.creatorPublicKeyHex)
+    const creator = deviceSubjectOf(genesis.creator)
     r.devices.add(principalOfSubject(creator))
     if (genesis.creatorAccountId !== undefined) r.accounts.set(principalOfSubject(creator), genesis.creatorAccountId)
     for (const role of genesisRoles(genesis)) r.roleDefs.set(role.name, role)
@@ -3491,7 +3491,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const next = regs.clone()
   next.timeMs = nowMs
   next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(entry.id)))
-  const creatorKey = principalOf(genesis.creatorPublicKeyHex), creator = deviceSubjectOf(creatorKey)
+  const creatorKey = genesis.creator, creator = deviceSubjectOf(creatorKey)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
   const rotated = new Set<string>()

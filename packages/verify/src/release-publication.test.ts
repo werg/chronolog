@@ -6,7 +6,7 @@ it('a valid release signature still requires publication authority', async () =>
   const owner = createLogIdentity(), signer = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const { logId } = await createLog(host, { creator: owner,
-    finality: { signers: { keys: [signer.publicKeyHex] }, quorum: 1, slackMs: 5000, intervalMs: 0 },
+    finality: { signers: { keys: [signer.id] }, quorum: 1, slackMs: 5000, intervalMs: 0 },
     domains: [{ domain: 'release', isDefaultDomain: true, topics: ['releases'] }] })
   await admitPrincipal(host, logId, { admitter: owner, principalHex: signer.id, role: 'writer' })
   const viewName = 'channel/production'

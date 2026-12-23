@@ -18,7 +18,7 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   const host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const laptop = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
+    finality: notaryPolicy(host.info().voterId, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
     trustedIssuers: [service.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const open = async (identity: LogPrincipalIdentity, on: LogService = host) => {
@@ -261,7 +261,7 @@ describe('a list other pages follow', () => {
       return submit(...args)
     }
     await phone.removeDevice(l, { views: [viewName] })
-    expect([between, principalOf(h.home.genesis.creatorPublicKeyHex)]).toEqual([[l, p, t].sort(), l])
+    expect([between, h.home.genesis.creator]).toEqual([[l, p, t].sort(), l])
     expect((await h.home.host.readExportedView(h.home.genesis.logId, viewName, { limit: 1 })).quorumState!.signers).toEqual([p, t].sort())
     expect(await h.follow()).toEqual([ADA])
     const { authoritySeq } = h.signers()

@@ -45,7 +45,7 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   p.clock.t += 10
   const { factId } = await writer.session.authorCommand({ domain, topic: domain === 'open' ? 'a' : 'b', command: 'add', input: { text: 'x'.repeat(2_000) } })
   await writer.session.syncWithHost()
-  const size = writer.session.heldEntries(domain)![0]!.entry.length, sent = writer.calls.filter(c => c.method === 'submitEntries' && keysAndDomain(c.asked) === domain), pulled = writer.calls.filter(c => c.method === 'pullAfter')
+  const size = writer.session.heldEntries(domain)![0]!.entry.length, sent = writer.calls.filter(c => c.method === 'submitEntries' && (c.asked as [string, { domain: string }])[1].domain === domain), pulled = writer.calls.filter(c => c.method === 'pullAfter')
   expect(size).toBeGreaterThan(5_000)
   // Up: the entry's bytes, its author's key since it is their first, and little else (`keys-beside.test.ts`)
   expect(sent).toHaveLength(1)

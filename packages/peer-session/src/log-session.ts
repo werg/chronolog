@@ -32,7 +32,7 @@ import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
-import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf, keysNamedBy } from './log-anchors.js'
+import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, SequenceCut, GivenEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -1544,7 +1544,7 @@ export class LogSession {
       // This device's writes fold as `own` work on a pooled host
       localAuthor: this.identity.id,
       batch: new BatchSource(modules.cas, {
-        creator: async () => hexToBytes((await this.#logGenesis()).creatorPublicKeyHex),
+        creator: async () => hexToBytes((await this.#logGenesis()).creator),
         label: domain => domainLabel(this.#domainSpecs.get(domain)) ?? 'public',
         topics: domain => this.#states.topics(domain),
         parts: (domain, hashes) => this.#states.nodes(domain, hashes),
@@ -2253,8 +2253,6 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      // The creator may be named before anything of theirs is here
-      this.keys.add(hexToBytes(genesis.creatorPublicKeyHex))
       this.#authorityView = new LogAuthorityView(genesis)
       // Folds made without the log's authority are redone under it
       this.#dropFolds()
@@ -11247,13 +11245,13 @@ export class LogSession {
 
   #policyKeysOf = -1
 
-  /** Whoever a policy names by the key itself need not be a device of the log, so nobody could be asked for that key: it stands here with the policy. */
+  /** Whoever orders a domain is named by the key itself, and need not be a device of the log, so nobody could be asked for that key: it stands here with the policy. */
   #learnPolicyKeys(): void {
     const version = this.#authorityView?.version ?? -1
     if (this.#genesis === null || this.#policyKeysOf === version) return
     this.#policyKeysOf = version
     for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) for (const { verifier } of this.#finalityBindings(domain)) {
-      for (const key of isSequencePolicy(verifier.policy) ? sequenceMembers(verifier.policy).map(m => m.key) : keysNamedBy(verifier)) this.keys.add(hexToBytes(key))
+      if (isSequencePolicy(verifier.policy)) for (const { key } of sequenceMembers(verifier.policy)) this.keys.add(hexToBytes(key))
     }
   }
 

@@ -127,32 +127,17 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 
 ## Key ids
 
-- **Signal frames.** A signed frame's author field is the id of the key when the sender's own
-  authority lists it, else the whole key (a guest of an open log). The signature covers the frame
-  as sent, id included. A receiver takes the key from those it keeps for the log and checks that it
-  hashes to the id, so a lookup is never trusted to hash. A frame whose key it lacks is held
-  unverified (bounded, like an unauthorized frame) while it asks for the key, and dropped at its
-  expiry. The service relay refuses an id whose key it doesn't have (`SIGNAL_AUTHOR_UNKNOWN`), and
-  the sender sends that frame once more with the whole key.
-- **Fact lane.** Per link and direction (`LinkKeyIds`), a fact's or envelope's author and a
-  statement's signer go whole the first time the link carries them and as the 32-byte id after.
-  The other end's own key goes as its id from the start (the rendezvous named it). The lane
-  is reliable and ordered, so both ends agree on what was carried. A message that fails to encode
-  carries nothing, and both ends stop at 1,024 keys, after which keys go whole. The receiver puts
-  each key back before anything reads the message, so what is checked, stored and re-shared is the
-  fact as signed. An id the link never carried is a violation and closes the link.
-- **Facts** as stored and as the service carries them keep the whole key: the fact id and its
-  signature cover it. The service wire sends a repeated key once per message (`$B`/`$r`).
-- Tests: `log-key-ids.test.ts` covers:
-  - the sender's choice between id and key;
-  - resolution;
-  - held-then-taken and expired-while-held frames;
-  - a resolver returning another key;
-  - another key signing under a listed id;
-  - the relay's refusal;
-  - the fact lane's uncarried id and unsent message.
+One rule for everything signed, in ENTRY_FORMAT.md §4: a signature names its signer by the 32-byte id of the key, and the whole key, 1,952 bytes, travels
+beside it only where the other side lacks it. Whoever lacks one asks by id, and hashes what comes against the id it asked for.
 
-  `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
+- **Signal frames** are held unverified while their author's key is asked for (bounded, like an unauthorized frame), and dropped at their expiry. The
+  service relay refuses an id whose key it doesn't have (`SIGNAL_AUTHOR_UNKNOWN`), and the sender sends the same frame again with the key beside it. The
+  relay keeps no key of somebody who may not signal.
+- **Entries and votes** are stored without keys. A log has each key once, with the place of the first entry it signed, so an answer brings a key exactly
+  to those who haven't read that far.
+- Tests: `keys-beside.test.ts` (each key up once and down once to each reader, a service put back from an older copy, a reader that lost a key, two devices
+  without a service, what a stranger learns), `log-key-ids.test.ts` (frames held and taken, held and expired, another key under a listed id, the relay's
+  refusal), `log-keys.test.ts`. `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
 
 ## Presence hash chains
 
@@ -176,9 +161,8 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   resistance, post-quantum at 128 bits). A relay or neighbour can delay, drop or replay one, but
   cannot extend presence past what its owner revealed, plus the skew. Anyone who saw the tick can
   replay it, as with any signed frame.
-- Pushed signals name sender and recipient by key id (`RelayedSignal`). An addressed frame names a
-  listed recipient by key id on its way up as well (`relaySignalFrame`'s `to`, resolved by the relay
-  against the authority; an unlisted recipient goes by its key).
+- Pushed signals name sender and recipient by key id (`RelayedSignal`), and so does an addressed frame
+  on its way up (`relaySignalFrame`'s `to`).
 - Tests: `log-presence-chain.test.ts` covers:
   - ticks keeping presence for four TTLs on one signature;
   - loss and reorder;

@@ -37,7 +37,7 @@ import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
-import { rootNamed, signersOf } from './signed-root.js'
+import { checkpointBeside, rootNamed, signersOf } from './signed-root.js'
 import { checkRoot, type ShownEntry } from '@chronolog/state-tree/path-check'
 import { MAX_SIGNERS } from '@chronolog/authority'
 import { isSeatGroup } from './authority-seats.js'
@@ -47,14 +47,14 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
-import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
+import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
 import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
@@ -970,11 +970,11 @@ export class LogService {
 
   /**
    * The service clock (a hint: nothing is judged by it), the key it votes with when a log's
-   * settlement policy names it (`notaryPolicy(voterKeyHex)`), and the key it signs guest join
+   * settlement policy names it (`notaryPolicy(voterId)`), and the key it signs guest join
    * attestations with (a log's default `trustedIssuers`).
    */
-  info(): LogServiceInfo & { readonly voterKeyHex: string; readonly issuerPublicKeyHex: string } {
-    return { nowMs: this.#now(), voterKeyHex: this.identity.publicKeyHex, issuerPublicKeyHex: this.identity.publicKeyHex }
+  info(): LogServiceInfo & { readonly voterId: string; readonly issuerPublicKeyHex: string } {
+    return { nowMs: this.#now(), voterId: this.identity.id, issuerPublicKeyHex: this.identity.publicKeyHex }
   }
 
   /**
@@ -989,7 +989,6 @@ export class LogService {
 
   async #openLog(params: OpenLogParams): Promise<DomainLogGenesis> {
     const genesis = asRead(params.genesis)
-    assertCreatorKey(genesis.creatorPublicKeyHex)
     // Every domain record valid (lane, finality, privacy, fuel), names distinct, a standard rule set
     assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
     assertForkBaseBeforeGenesis(genesis)
@@ -1338,10 +1337,9 @@ export class LogService {
     for (const id of ids) { const known = this.#knownKeys.get(LogStoreKeys.key(logId, id)); if (known === undefined) missing.push(id); else out.set(id, known) }
     const found = missing.length === 0 ? [] : await this.#getMany<StoredKey>(missing.map(id => LogStoreKeys.key(logId, id)))
     for (const [i, id] of missing.entries()) {
-      const place = LogStoreKeys.key(logId, id), row = found[i] ?? null, creator = this.#logs.get(logId)?.genesis.creatorPublicKeyHex
-      // The creator's stands in the genesis, before they signed anything
-      const known = row !== null ? { key: row[1], first: row[2], stored: true } : creator !== undefined && principalOf(creator) === id ? { key: hexToBytes(creator), first: null, stored: false } : null
-      if (known === null) continue
+      const place = LogStoreKeys.key(logId, id), row = found[i] ?? null
+      if (row === null) continue
+      const known = { key: row[1], first: row[2], stored: true }
       out.set(id, known)
       // One that is being stored counts once it is
       if (this.#tx?.has(place) !== true && !this.#knownKeys.has(place)) this.#rememberKey(place, known)
@@ -2032,7 +2030,7 @@ export class LogService {
         groupEpochs[gName] = { currentEpoch: gState.currentEpoch, minWriteEpoch: gState.minWriteEpoch }
       }
 
-      const bestCheckpoints: Record<string, LogCheckpoint | null> = {}
+      const bestCheckpoints: Record<string, OfferedCheckpoint | null> = {}
       const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
       const cursors: Record<string, string> = {}
       const votes: Record<string, readonly StoredLogEntry[]> = {}
@@ -2069,7 +2067,7 @@ export class LogService {
       // Without it the device asks for the same, one round later
       const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
       for (const { domain, best, known, page, voted } of domainResults) {
-        bestCheckpoints[domain] = best
+        bestCheckpoints[domain] = best === null || known !== undefined ? best : checkpointBeside(best, voted.entries)
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
         if (known === undefined) { votes[domain] = voted.entries; voteCursors[domain] = voted.next }

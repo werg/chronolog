@@ -244,7 +244,7 @@ describe('a service that lies', () => {
       'signed with its own key beside the right votes': beside({ ...right, picture: forged, votes: [...own.votes, ...right.votes] }, undefined, service),
       'the other way around': beside({ ...right, picture: forged, votes: [...right.votes, ...own.votes] }, undefined, service),
       'and called itself one who signs': beside(own, { steps: [await ownStep(p, service)] }, service),
-      'for a page of its own under this name': answer => ({ ...beside(own, undefined, service)(answer), genesis: { ...answer.genesis, creatorPublicKeyHex: service.publicKeyHex } }),
+      'for a page of its own under this name': answer => ({ ...beside(own, undefined, service)(answer), genesis: { ...answer.genesis, creator: service.id } }),
       'as the picture of another domain': answer => ({ ...answer, bestCheckpoints: { ...answer.bestCheckpoints, app: { ...answer.bestCheckpoints['app']!, domain: 'authority', votes: answer.bestCheckpoints['authority']!.votes, picture: forged } } }),
     }
     for (const [name, lie] of Object.entries(lies)) {

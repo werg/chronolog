@@ -2,13 +2,14 @@
 import { KEY_SCHEME, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { admitAs } from './datalog-authority.js'
-import { sealed, written } from './entries.fixture.js'
+import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { give, sealed, written } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
-import { addGroupPseudonyms, createLog, createLogIdentity, createPseudonym, groupEpoch, LogSession, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { addGroupPseudonyms, buildLogGenesis, createLog, createLogIdentity, createPseudonym, groupEpoch, LogSession, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
 import { LogStoreKeys } from './log-session-storage.js'
 import { decodeLogValue } from './log-wire.js'
 import type { WholeKey } from './log-keys.js'
+import { said } from './votes.fixture.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
 interface Call { readonly method: string; readonly up: number; readonly down: number; readonly asked: unknown; readonly answer: unknown }
@@ -138,6 +139,29 @@ describe('without a key', () => {
     expect(b.knownFact('notes', factId)).toBeUndefined()
     b.takeKeys([[KEY_SCHEME, p.member.publicKey]])
     await expect.poll(() => b.knownFact('notes', factId)).toBeDefined()
+  })
+
+  it('a voter names no entry whose signer it can\'t check, goes on with the others, and takes it up when the key comes', async () => {
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), late = createLogIdentity(), known = createLogIdentity(), policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 } as const
+    const { genesis, entries } = buildLogGenesis({
+      creator: owner, createdAtMs: clock.t, finality: policy, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['a'], finality: policy }],
+      initialAuthority: [...admitAs(late.id, 'writer'), ...admitAs(known.id, 'writer')],
+    })
+    const voter = new LogSession({ logId: genesis.logId, identity: owner, genesis, domains: genesis.domains, now: () => clock.t })
+    onTestFinished(() => voter.close())
+    await give(voter, AUTHORITY_DOMAIN, entries)
+    clock.t += 10
+    const by = (who: LogPrincipalIdentity) => written(who, { logId: genesis.logId, domain: 'notes', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] })
+    const [mine, theirs] = [by(known), by(late)], listed = () => voter.votesOn('notes').flatMap(v => said(v).list.map(l => bytesToHex(l.copy))).sort()
+    await give(voter, 'notes', [mine])
+    expect(await voter.ingestPeerEntries('notes', [theirs.entry])).toMatchObject({ rejected: 0 })
+    clock.t += 10
+    await voter.publishVotes()
+    expect(listed()).toEqual([mine.said.id])
+    voter.takeKeys([[KEY_SCHEME, late.publicKey]])
+    await expect.poll(() => voter.knownFact('notes', theirs.said.id)).toBeDefined()
+    for (let i = 0; i < 4; i++) { clock.t += 60; await voter.publishVotes() }
+    expect(listed()).toEqual([mine.said.id, theirs.said.id].sort())
   })
 
   it('the service tells a stranger nothing of whose key it has', async () => {

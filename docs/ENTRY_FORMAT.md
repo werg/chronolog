@@ -88,7 +88,7 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 
 | Part | Holds |
 |---|---|
-| `creator` | The public key that made the log |
+| `creator` | The id of the key that made the log |
 | `account` | The account it signed in as |
 | `created` | The date in ms |
 | `rules`, `roles` | The hashes of the rules and of the roles it starts with |
@@ -245,21 +245,29 @@ command's place in the entry (`do/n`), `slot` the name its program gives it.
 ## 4. The author's id and key
 
 `by = SHA-256("chronolog/principal/v2" ‖ CBOR([scheme, key]))`, with the scheme's name, today `ml-dsa-65`. So one id can never stand for two kinds of
-signature. Today only the key's bytes are hashed.
+signature.
 
-**The authority names people by id too,** in every relation (section 12). Whole keys stand only where a signature has to be checked before anybody can look
-one up: in the genesis, in a policy given to a pure verifier (sequencer, committee), beside the signatures under another log's view, and in an invitation,
-whose key signs once and belongs to nobody.
+**Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
+its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
+members of an ordering policy (a pure verifier checks their batches, whose certificates name them by their place there), and an invitation, whose key signs
+once and belongs to nobody.
 
-**Keys travel beside entries and not in them.** Whoever sends entries adds the keys of those authors whose keys they haven't sent on this connection.
-The receiver hashes a key, compares it with `by`, and keeps it once for the log. An entry shown to somebody outside carries its key along.
+**Keys travel beside, each once.** Whoever sends something signed adds a list of whole keys, `[scheme, key]`: those the other side lacks as far as the
+sender knows. The receiver hashes each one, so a wrong one is as good as none, and keeps it once for the log.
 
-**If the key is missing:**
+- *A device to the service:* a key goes along with the first thing it signed. If the service lacks one after all, for example since it was put back from an
+  older copy, it answers `KEY_NEEDED`, and the device sends that entry again with its keys. It says so only to who may know that the entry's author is on
+  the log. To anybody else it answers what it answers a stranger.
+- *The service to a device:* an answer brings the keys whose first entry lies after the asker's cursor. Whoever read on from there has the others.
+- *Over a link:* the first message that needs a key brings it, and later ones don't.
+- *Shown to somebody outside:* a path, a certificate or an export has one list `keys` with exactly the signers in it.
 
-- *The authority knows the id:* the entry waits like one whose content is missing, and the key is asked for. Only members can cause that, and their
-  limits hold.
-- *It doesn't:* **nothing is held.** The entry is dropped and not remembered as seen, so the next comparison offers it again, and the answer to the
-  sender says which key was missing. Newcomers and guests always send their key along.
+**Whoever lacks a key asks for it by id,** with `keys(logId, ids)` at the service and the same question over every link, whatever was signed. Until it comes
+the entry or vote waits like one whose content is missing. Nothing is refused for that, and nobody votes for what they can't check. Who a key belongs to
+is asked of the service only where that tells it nothing: on a log with hidden authors a device asks for all members' keys at once.
+
+**An entry by somebody the authority doesn't know** isn't held without its key. It is dropped and not remembered as seen, so the next comparison offers it
+again.
 
 **Who keeps the keys:** whoever keeps something signed by a key, or a checkpoint that names its id, keeps the key as long, removed devices included.
 
@@ -367,7 +375,7 @@ be a second list that can contradict the first.
 ## 9. What it costs
 
 Bytes for each entry, stored or sent. Today: measured with 6b74d1a0. Afterwards: the form above, filled with made-up values and encoded. The key, 1,952
-bytes, comes once for each author on top.
+bytes, comes on top once for each author and reader (§4).
 
 | | Today, 1 part | Afterwards | Today, 10 parts | Afterwards |
 |---|---:|---:|---:|---:|

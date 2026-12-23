@@ -149,7 +149,7 @@ export interface DomainLogGenesis {
   readonly logId: string
   /** 32 random bytes (hex) that the parts' salts are made of: whoever is shown one part learns nothing of the others. */
   readonly seed: string
-  readonly creatorPublicKeyHex: string
+  readonly creator: PrincipalId
   readonly createdAtMs: number
   /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
   readonly authorityRules: string
@@ -294,6 +294,10 @@ export interface PublishedCheckpoint extends LogCheckpoint {
   readonly state: string | null
 }
 export type BootCheckpoint = LogCheckpoint
+/** A checkpoint in an answer that has votes of its domain as well: those that are in both stand there, whole, and only their copies' names here (`checkpointWhole`). */
+export interface OfferedCheckpoint extends LogCheckpoint {
+  readonly among?: readonly string[]
+}
 export interface BootResponse {
   /** The whole keys of who signed the entries and votes here, each once. */
   readonly keys: readonly WholeKey[]
@@ -313,7 +317,7 @@ export interface BootResponse {
    */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>
-  readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
+  readonly bestCheckpoints: Readonly<Record<string, OfferedCheckpoint | null>>
   /** The content those checkpoints consist of, as `getContent` answers for it, for the domains a device has no cursor in: it starts from them without asking again. What is missing here is fetched as any content. */
   readonly content: readonly TransferredCasNode[]
   readonly authenticated: boolean
@@ -467,7 +471,7 @@ export interface RelayedSignal {
 export interface LogServiceInfo {
   readonly nowMs: number
   /** The key the service votes with, for logs whose settlement policy lists it (`notaryPolicy`). */
-  readonly voterKeyHex?: string
+  readonly voterId?: string
   /** The key the service signs guest join attestations with (a log's default `trustedIssuers`). */
   readonly issuerPublicKeyHex?: string
 }

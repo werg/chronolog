@@ -1,3 +1,4 @@
+import { checkpointWhole } from './signed-root.js'
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { genesisRecordOf } from './log-session-genesis.js'
@@ -155,7 +156,9 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     })
   }
   // What came along is kept in the store and not with the answer
-  const { content, ...answer } = await session.withHostClock(bootOnce), response: BootResponse = { ...answer, content: [] }
+  const { content, ...answer } = await session.withHostClock(bootOnce)
+  const bestCheckpoints = Object.fromEntries(Object.entries(answer.bestCheckpoints).map(([domain, cp]) => [domain, cp === null ? null : checkpointWhole(cp, answer.votes[domain] ?? [])]))
+  const response: BootResponse = { ...answer, bestCheckpoints, content: [] }
   session.lastBootResponse = response
   // Anonymous boot answers can spend minutes in an edge cache. Keep the
   // current clock estimate until a fresh signed boot or clock sync updates it.
