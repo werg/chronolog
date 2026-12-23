@@ -219,6 +219,40 @@ describe('hidden content', () => {
       expect(listed(a)).toEqual([[x, true, 'accepted', undefined], [y, false, 'accepted', 'yy']])
       expect(a.session.authority!.latest().registers.hidden.get(domainFactKey('notes', x))).toBe(a.session.settledHeight('notes', [x]))
     }
+    await settle(w)
+    for (const a of [app, w]) {
+      const { hidden, withdrawn } = a.session.takenBack('notes')
+      expect([hidden.has(x), hidden.has(y), withdrawn.size]).toEqual([true, false, 0])
+    }
     await Promise.all([app.close(), w.close()])
+  }, 60_000)
+
+  it('a copy that was away learns from one list which of its rows are to go, once that is final', async () => {
+    const { writer, open, app, settle, write, state, listed } = await page('authored')
+    const copy = await open(writer)
+    const x = await write(app, 'x'), y = await write(app, 'yy')
+    await settle(copy)
+    expect(listed(copy).map(c => c[0])).toEqual([x, y])
+    // While the copy is away: one withdrawn, and more written since
+    await app.withdraw([x])
+    expect(app.session.takenBack('notes').withdrawn.size).toBe(0)
+    const seen: number[] = [], stop = app.session.onChange(() => { seen.push(app.session.takenBack('notes').withdrawn.size) })
+    const z = await write(app, 'zzz')
+    await settle()
+    stop()
+    // Whoever asks on each change misses none
+    expect(seen.at(-1)).toBe(1)
+    await copy.sync()
+    // A device that starts from the checkpoint made since never held the withdrawn fact, and names it too
+    const fresh = await open(writer)
+    await fresh.caughtUp()
+    for (const a of [app, copy]) expect(listed(a).map(c => c[0])).toEqual([y, z])
+    expect(state(fresh)).toEqual([2, 3])
+    for (const a of [app, copy, fresh]) {
+      expect([...a.session.takenBack('notes').withdrawn]).toEqual([x])
+      expect(a.session.takenBack('notes').hidden.size).toBe(0)
+    }
+    expect(() => app.session.takenBack('nowhere')).toThrow(/SESSION_UNKNOWN_DOMAIN/u)
+    await Promise.all([app.close(), copy.close(), fresh.close()])
   }, 60_000)
 })

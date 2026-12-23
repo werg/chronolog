@@ -9,7 +9,7 @@ import type { BatchVerdict, MemberEquivocation, SequenceCommitteeOptions, Sequen
 import { SequenceRuntime, type SequenceBinding } from './sequence-runtime.js'
 import {
   sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
-  type bftPolicy, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy,
+  type BatchState, type bftPolicy, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy,
 } from './settled-sequence.js'
 
 export const LOG = 'a'.repeat(64), DOMAIN = 'pay'
@@ -68,6 +68,13 @@ export interface Member<D extends Driver> {
 /** The state every member that computes it right gets at a height. */
 export const stateAt = (height: number) => (0xa000 + height).toString(16).padStart(64, '0')
 
+/** What every test's domain runs, and the authority's state. */
+export const PROGRAMS = 'c'.repeat(64), AUTHORITY = 'd'.repeat(64)
+export const stateNamed = (root: string, format = 'test/state/v1'): BatchState => ({ format, root, key: 0, authority: AUTHORITY })
+/** The next batch over `chain`. */
+export const batchOver = (chain: Pick<SequenceChain, 'height' | 'head'>, batch: Pick<SequenceBatch, 'atMs' | 'ids'> & Partial<SequenceBatch>): SequenceBatch =>
+  ({ height: chain.height + 1, prev: chain.head, recovery: 0, authorityMs: batch.atMs, programs: PROGRAMS, ...batch })
+
 /** A committee over a network that loses whatever `cut` says, with every member's chain kept as a session would. */
 export class Network<D extends Driver> {
   readonly clock = new Clock()
@@ -93,9 +100,11 @@ export class Network<D extends Driver> {
       host: {
         chain: () => m.chain,
         propose: chain => {
+          const root = this.policy.stateBefore === undefined ? undefined : m.appState(chain.height)
           const open = [...m.facts].filter(id => !m.settled.some(b => b.ids.includes(id))).sort()
           const atMs = Math.max(chain.atMs + 1, this.clock.now() + m.skew + m.ahead)
-          return open.length === 0 ? null : { height: chain.height + 1, prev: chain.head, atMs, authorityMs: atMs, ids: open }
+          if (open.length === 0) return null
+          return root === null ? 'app-state' : batchOver(chain, { atMs, ids: open, ...(root === undefined ? {} : { stateBefore: stateNamed(root, this.policy.stateBefore) }) })
         },
         appState: chain => m.appState(chain.height),
         validate: (batch): BatchVerdict => batch.ids.every(id => m.facts.has(id)) ? 'valid' : 'wait',
@@ -114,7 +123,7 @@ export class Network<D extends Driver> {
     if (!m.certificates.some(x => x.batch.height === c.batch.height)) m.certificates.push(c)
     if (c.batch.height !== m.chain.height + 1) return
     expect(c.batch.prev).toBe(m.chain.head)
-    m.chain = { height: c.batch.height, head: sequenceBatchDigest(LOG, DOMAIN, c.batch), atMs: c.batch.atMs, authorityMs: c.batch.authorityMs, floorMs: 0 }
+    m.chain = { height: c.batch.height, head: sequenceBatchDigest(LOG, DOMAIN, c.batch), atMs: c.batch.atMs, authorityMs: c.batch.authorityMs, floorMs: 0, stateKey: c.batch.stateBefore?.key ?? m.chain.stateKey }
     m.settled.push(c.batch)
     m.driver?.poke()
   }
@@ -141,6 +150,6 @@ export class Network<D extends Driver> {
 
 /** The pinned verifier's answer: nothing the driver says about itself counts. */
 export async function verified(net: { readonly policy: SequencePolicy }, c: SequenceCertificate): Promise<boolean> {
-  const binding: SequenceBinding = { from: 0, policy: net.policy, program: SEQUENCE_PROGRAM }
+  const binding: SequenceBinding = { from: 0, policy: net.policy, program: SEQUENCE_PROGRAM, recovery: 0 }
   return await new SequenceRuntime({ logId: LOG }).take(c, [binding]) === 'added'
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { authorityRoot, programsRoot } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact } from './datalog-authority.js'
 import { certifyDomain, verifyFinalityCertificate } from './finality-certificate.js'
 import type { SettlementPolicy } from './log-anchors.js'
@@ -13,7 +14,7 @@ import { checkpointStateRoot } from './log-session-checkpoint-format.js'
 import { signCheckpointClaim } from './log-signatures.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { sequenceBatchDigest, sequencerPolicy, signSequencerCertificate, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
+import { sequenceBatchDigest, sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
 
 /**
  * A domain on the `settled-sequence` lane in a log session (docs/SOVEREIGN_DOMAINS.md §2, §3, §7):
@@ -28,7 +29,14 @@ const LIST: DomainProgram = {
 const SLACK = 200
 const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const WINDOW = 1_000
-const TIMING = { windowMs: WINDOW, intervalMs: 0 } as const
+const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
+
+/** The next batch over what `s` holds of the chain, without a fact, as its sequencer would make it at `atMs`. */
+function emptyBatch(s: LogSession, atMs: number, domain = 'notes'): SequenceBatch {
+  const { height, head } = s.finality(domain).sequence!, authorityMs = atMs - SLACK - 10
+  return { height: height + 1, prev: head, recovery: 0, atMs, authorityMs, programs: programsRoot(s.authority!.bindings(authorityMs), domain), ids: [] }
+}
+const stateNamed = (s: LogSession, batch: SequenceBatch, root: string, key = 0): BatchState => ({ format: FORMAT, root, key, authority: authorityRoot(s.authority!.registersAt(batch.authorityMs)) })
 
 const FORMAT = 'test/list/v1'
 const stateOf = (list: unknown, format = FORMAT) => bytesToHex(sha256Sync(utf8(JSON.stringify(format === FORMAT ? list : [format, list]))))
@@ -401,11 +409,11 @@ describe('a certificate over changes of the certifying key', () => {
 })
 
 describe('a domain whose batches name the application’s state', () => {
-  const withState = async () => {
+  const withState = async (timing: Partial<SequencePolicy> = {}) => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), sequencer = createLogIdentity(), store = new MemoryBytesStore()
     const { genesis, facts } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, stateBefore: FORMAT }) }],
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, ...timing, stateBefore: FORMAT }) }],
       initialAuthority: [...admitAs(sequencer.publicKeyHex, 'reader')],
     })
     const a = open(genesis, owner, clock), q = open(genesis, sequencer, clock, { store })
@@ -437,6 +445,31 @@ describe('a domain whose batches name the application’s state', () => {
     expect(batches().slice(2)).toEqual([[1, stateOf(['x'])], [0, stateOf(['x', 'y'])]])
     host.detach()
     expect(q.finality('notes').sequence!.waiting).toEqual({ kind: 'app-state' })
+  }, 120_000)
+
+  it('makes a batch without facts only once the domain was quiet for a while, and one more when the authority changes', async () => {
+    // The window is longer, so that the batch that closes it does not come first
+    const { clock, a, q } = await withState({ quietMs: 1_000, windowMs: 3 * WINDOW }), host = namesState(q, 'notes')
+    const counts = () => a.sequenceCertificates('notes').map(c => c.batch.ids.length)
+    // Busy: every batch names the state after the one before
+    for (const text of ['x', 'y', 'z']) { await write(a, text); await gossip(a, q); await settle(clock, SLACK + 10, a, q) }
+    expect(counts()).toEqual([1, 1, 1])
+    const last = a.finality('notes').sequence!.atMs!
+    expect(q.sequenceHost('notes').dueAt()).toBe(last + 1_000)
+    clock.t = last + 999
+    await settle(clock, 0, a, q)
+    expect(counts()).toEqual([1, 1, 1])
+    await settle(clock, 1, a, q)
+    expect(counts()).toEqual([1, 1, 1, 0])
+    for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
+    const quiet = counts().length, named = () => a.sequenceCertificates('notes').at(-1)!.batch.stateBefore!
+    expect(q.sequenceHost('notes').dueAt()).toBeNull()
+    const before = named()
+    expect(await a.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))).toMatchObject({ ok: true })
+    for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
+    expect(counts()).toHaveLength(quiet + 1)
+    expect([named().root === before.root, named().authority === before.authority]).toEqual([true, false])
+    host.detach()
   }, 120_000)
 
   it('goes on after a reopen, once the state is known again', async () => {
@@ -498,11 +531,11 @@ describe('a domain whose batches name the application’s state', () => {
     clock.t += SLACK + 10
     await a.publishAnchors()
     await gossip(a, q)
-    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain())!
+    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
     expect([quiet.ids.length, next.ids.length]).toEqual([0, 1])
     // The state before the next batch is the one the quiet batch began with, whatever this member's own host says
-    expect(host.validate({ ...next, stateBefore: quiet.stateBefore! }, host.chain())).toBe('valid')
-    expect(host.validate({ ...next, stateBefore: { format: FORMAT, root: stateOf(['other']) } }, host.chain())).toBe('invalid')
+    expect(host.validate({ ...next, stateBefore: { ...quiet.stateBefore!, authority: next.stateBefore!.authority } }, host.chain())).toBe('valid')
+    expect(host.validate({ ...next, stateBefore: { ...next.stateBefore!, root: stateOf(['other']) } }, host.chain())).toBe('invalid')
     await q.flush()
     await q.close()
     const again = await LogSession.open(options(genesis, sequencer, clock, { store })), height = a.sequenceCertificates('notes').length
@@ -515,7 +548,7 @@ describe('a domain whose batches name the application’s state', () => {
     for (let i = 0; i < 4; i++) await settle(clock, 10, a, again)
     const batches = a.sequenceCertificates('notes').map(c => c.batch)
     expect(finalTexts(a)).toEqual(['x', 'y'])
-    for (const [i, b] of batches.entries()) if (b.ids.length === 0 && i + 1 < batches.length) expect(batches[i + 1]!.stateBefore).toEqual(b.stateBefore)
+    for (const [i, b] of batches.entries()) if (b.ids.length === 0 && i + 1 < batches.length) expect(batches[i + 1]!.stateBefore!.root).toBe(b.stateBefore!.root)
   }, 120_000)
 
   it('keeps out what was withdrawn before the domain had an order', async () => {
@@ -535,19 +568,19 @@ describe('a domain whose batches name the application’s state', () => {
     q.attachAppState('notes', () => stateOf(live(q)))
     await gossip(a, q)
     for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
-    expect(a.sequenceCertificates('notes').at(-1)!.batch.stateBefore).toEqual({ format: FORMAT, root: stateOf(['y']) })
+    expect(a.sequenceCertificates('notes').at(-1)!.batch.stateBefore).toMatchObject({ format: FORMAT, root: stateOf(['y']) })
     expect([live(a), live(q)]).toEqual([['y'], ['y']])
   }, 120_000)
 
   it('takes no batch that leaves it out, though the sequencer signed it, and none that names one unasked', async () => {
     const { clock, genesis, sequencer, a } = await withState()
     await settle(clock, SLACK + 10, a)
-    const batch: SequenceBatch = { height: 1, prev: a.finality('notes').sequence!.head, atMs: clock.t, authorityMs: clock.t - SLACK - 10, ids: [] }
+    const batch = emptyBatch(a, clock.t)
     expect((await a.ingestCertificates([signSequencerCertificate(sequencer, genesis.logId, 'notes', batch)])).accepted).toEqual([])
-    expect((await a.ingestCertificates([signSequencerCertificate(sequencer, genesis.logId, 'notes', { ...batch, stateBefore: { format: FORMAT, root: stateOf([]) } })])).accepted).toHaveLength(1)
+    expect((await a.ingestCertificates([signSequencerCertificate(sequencer, genesis.logId, 'notes', { ...batch, stateBefore: stateNamed(a, batch, stateOf([])) })])).accepted).toHaveLength(1)
     const plain = await sequencedLog()
     await settle(plain.clock, SLACK + 10, plain.a)
-    const bare: SequenceBatch = { ...batch, prev: plain.a.finality('notes').sequence!.head, atMs: plain.clock.t, authorityMs: plain.clock.t - SLACK - 10, stateBefore: { format: FORMAT, root: stateOf([]) } }
+    const next = emptyBatch(plain.a, plain.clock.t), bare = { ...next, stateBefore: stateNamed(plain.a, next, stateOf([])) }
     expect((await plain.a.ingestCertificates([signSequencerCertificate(plain.sequencer, plain.genesis.logId, 'notes', bare)])).accepted).toEqual([])
   }, 120_000)
 })
@@ -652,8 +685,7 @@ describe('certificates from elsewhere', () => {
     await write(a, 'x')
     await gossip(a, w, q)
     await settle(clock, SLACK + 10, a)
-    const { sequence } = a.finality('notes')
-    const batch: SequenceBatch = { height: 1, prev: sequence!.head, atMs: clock.t, authorityMs: clock.t - SLACK - 10, ids: [] }
+    const batch = emptyBatch(a, clock.t)
     const mine = signSequencerCertificate(sequencer, genesis.logId, 'notes', batch)
     const stranger = signSequencerCertificate(createLogIdentity(), genesis.logId, 'notes', batch)
     expect(await a.ingestCertificates([stranger])).toEqual({ accepted: [], rejected: 0 })

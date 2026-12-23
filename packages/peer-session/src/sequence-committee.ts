@@ -55,15 +55,24 @@ export interface MemberEquivocation {
 export interface SequenceCommitteeHost {
   /** Where the chain this device settled stands. */
   chain(): SequenceChain
-  /** The batch to propose over `chain` (the driver adds the application's state), or null while there is nothing to settle. Members with nothing to settle stay quiet. */
-  propose(chain: SequenceChain): SequenceBatch | null | Promise<SequenceBatch | null>
+  /**
+   * The whole batch to propose over `chain`: null while there is nothing to settle, `app-state` while the application's
+   * state it has to name is not known here (`appState`). Members with nothing to settle stay quiet.
+   * `agreed`: whether enough members hold a new state key, where the driver knows (`stateKeys`).
+   */
+  propose(chain: SequenceChain, agreed?: (key: number) => boolean): SequenceBatch | 'app-state' | null | Promise<SequenceBatch | 'app-state' | null>
   /**
    * The application's state over everything final at `chain`, or null while this device does not know
-   * it. One value for one chain head, for good. Asked only under a policy with `stateBefore`.
+   * it. One value for one chain head, for good; before a private domain's first batch, for the `key` that batch names.
+   * Asked only under a policy with `stateBefore`.
    */
-  appState?(chain: SequenceChain, format: string): string | null
-  /** Judge a peer's batch over `chain`. Its height, `prev`, times, form and application state are checked already. */
+  appState?(chain: SequenceChain, format: string, key?: number): string | null
+  /** Judge a peer's batch over `chain`. Its height, `prev`, times, form and the application's state are checked already. */
   validate(batch: SequenceBatch, chain: SequenceChain): BatchVerdict | Promise<BatchVerdict>
+  /** The new state keys this member holds, for a driver whose members tell each other. */
+  stateKeys?(): readonly number[]
+  /** This member puts `batch` to the vote (what `propose` gave). */
+  proposed?(batch: SequenceBatch): void
   /** A height is decided: keep the certificate, publish it, settle it and `poke`. May be called again after a restart. */
   decided(certificate: SequenceCertificate): void | Promise<void>
   /** Send a frame to one peer (the `from` of a frame it sent) or to every other member. */
@@ -210,16 +219,17 @@ function readRound(r: ByteReader): number {
 
 /** A batch in a frame, whose head states the height. */
 export function writeBatch(w: ByteWriter, b: SequenceBatch): ByteWriter {
-  w.id(b.prev).time(b.atMs).time(b.authorityMs).u32(b.ids.length)
+  const s = b.stateBefore
+  w.id(b.prev).u32(b.recovery).time(b.atMs).time(b.authorityMs).id(b.programs).u32(b.ids.length)
   for (const id of b.ids) w.id(id)
-  return b.stateBefore === undefined ? w.u8(0) : w.u8(1).bytes(utf8(b.stateBefore.format)).id(b.stateBefore.root)
+  return s === undefined ? w.u8(0) : w.u8(1).bytes(utf8(s.format)).id(s.root).u32(s.key).id(s.authority)
 }
 export function readBatch(r: ByteReader, height: number): SequenceBatch {
-  const prev = r.id(), atMs = r.time(), authorityMs = r.time()
+  const prev = r.id(), recovery = r.u32(), atMs = r.time(), authorityMs = r.time(), programs = r.id()
   const ids = Array.from({ length: r.count(32) }, () => r.id())
   const flag = r.u8()
   if (flag > 1) throw new Error('COMMITTEE_FRAME_INVALID: batch')
-  return { height, prev, atMs, authorityMs, ids, ...(flag === 1 ? { stateBefore: { format: new TextDecoder().decode(r.bytes()), root: r.id() } } : {}) }
+  return { height, prev, recovery, atMs, authorityMs, programs, ids, ...(flag === 1 ? { stateBefore: { format: new TextDecoder().decode(r.bytes()), root: r.id(), key: r.u32(), authority: r.id() } } : {}) }
 }
 
 /** Decode a frame of `committee` (its signature unchecked), or throw. */
@@ -334,23 +344,14 @@ export async function enterHeight(journal: ProtocolStepJournal, committee: strin
 }
 
 /** The application's state here at `chain`; null while it is not known. */
-export function ownAppState({ host, policy }: SequenceCommitteeOptions, chain: SequenceChain): string | null {
-  return policy.stateBefore === undefined ? null : host.appState?.(chain, policy.stateBefore) ?? null
+export function ownAppState({ host, policy }: SequenceCommitteeOptions, chain: SequenceChain, batch?: SequenceBatch): string | null {
+  return policy.stateBefore === undefined ? null : host.appState?.(chain, policy.stateBefore, batch?.stateBefore?.key) ?? null
 }
 
 /** What `batch` over `chain` names where this member knows another state; null while they agree or it knows none. */
 export function otherAppState(options: SequenceCommitteeOptions, chain: SequenceChain, batch: SequenceBatch): AppStateMismatch | null {
-  const own = batch.stateBefore === undefined ? null : ownAppState(options, chain)
+  const own = batch.stateBefore === undefined ? null : ownAppState(options, chain, batch)
   return own === null || own === batch.stateBefore!.root ? null : { height: batch.height, own, proposed: batch.stateBefore!.root }
-}
-
-/** This member's own batch over `chain`: null with nothing to settle, `app-state` while it does not know the state to name. */
-export async function ownBatch(options: SequenceCommitteeOptions, chain: SequenceChain): Promise<SequenceBatch | 'app-state' | null> {
-  const batch = await options.host.propose(chain)
-  const format = options.policy.stateBefore
-  if (batch === null || format === undefined) return batch
-  const root = ownAppState(options, chain)
-  return root === null ? 'app-state' : { ...batch, stateBefore: { format, root } }
 }
 
 /**
@@ -360,7 +361,7 @@ export async function ownBatch(options: SequenceCommitteeOptions, chain: Sequenc
 export async function beginsIn(options: SequenceCommitteeOptions, now: number, retryMs: number, chain: SequenceChain): Promise<number | null> {
   const due = chain.atMs + Math.max(1, options.policy.intervalMs) - now
   if (due > 0) return due
-  const batch = await ownBatch(options, chain)
+  const batch = await options.host.propose(chain)
   // The host may say sooner that it knows the state
   return batch === null ? null : batch === 'app-state' ? retryMs : 0
 }
@@ -383,7 +384,7 @@ export async function batchVerdict(options: SequenceCommitteeOptions, now: numbe
   if (early > 0) { seen.early?.(early); return 'wait' }
   if (batch.stateBefore !== undefined) {
     // Not known yet is no mismatch: `invalid` could give up a batch this member would certify in a moment
-    if (ownAppState(options, chain) === null) return 'wait'
+    if (ownAppState(options, chain, batch) === null) return 'wait'
     const other = otherAppState(options, chain, batch)
     if (other !== null) { seen.mismatch(other); return 'invalid' }
   }
@@ -735,11 +736,12 @@ export class SequenceCommittee {
   }
 
   async #propose(d: Deciding, round: number): Promise<void> {
-    const batch = await ownBatch(this.#options, d.chain)
+    const batch = await this.#options.host.propose(d.chain)
     // Nothing to propose, or not yet: the round times out
     if (batch === null || batch === 'app-state' || this.#deciding !== d || await this.#verdict(d, batch) !== 'valid') return
     const digest = sequenceBatchDigest(this.#options.logId, this.#options.domain, batch)
     await this.#saveBatch(d, digest, batch)
+    this.#host.proposed?.(batch)
     d.inputs.push({ method: 'propose', params: { round, value: { id: digest } } })
   }
 

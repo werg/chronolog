@@ -94,7 +94,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
       signer: { key: session.identity.publicKeyHex, signingSeed: session.identity.signingSeed },
       ...(create ? { create: true as const } : {}), ...(options.timing !== undefined ? { timing: options.timing } : {}),
       host: {
-        chain: side.chain, propose: side.propose, appState: side.appState, validate: side.validate, decided: side.decided, send: frames.send,
+        chain: side.chain, propose: side.propose, proposed: side.proposed, stateKeys: side.stateKeys, appState: side.appState, validate: side.validate, decided: side.decided, send: frames.send,
         ...(options.onEquivocation !== undefined ? { equivocation: options.onEquivocation } : {}),
       },
     })

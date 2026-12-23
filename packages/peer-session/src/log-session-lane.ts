@@ -46,6 +46,8 @@ export interface CheckpointSequence {
   readonly atMs: number | null
   readonly authorityMs: number | null
   readonly floorMs: number | null
+  /** The number of the key its last batch with a state wrote under (`BatchState.key`). */
+  readonly stateKey: number
   /** The binding in force at that height (`sequenceBindingRef`); null while none is. */
   readonly bindingRef: string | null
   /** The bindings' position the fold reached: the latest author time it folded. */
@@ -65,7 +67,7 @@ export function validCheckpointSequence(s: unknown): s is CheckpointSequence {
   if (s === null || typeof s !== 'object') return false
   const c = s as CheckpointSequence
   return Number.isSafeInteger(c.height) && c.height >= 0 && typeof c.head === 'string' && HASH.test(c.head) &&
-    time(c.atMs) && time(c.authorityMs) && time(c.floorMs) && (c.height === 0) === (c.atMs === null) && (c.atMs === null) === (c.authorityMs === null) &&
+    time(c.atMs) && time(c.authorityMs) && time(c.floorMs) && (c.height === 0) === (c.atMs === null) && (c.atMs === null) === (c.authorityMs === null) && Number.isSafeInteger(c.stateKey) && c.stateKey >= 0 &&
     (c.bindingRef === null || HASH.test(c.bindingRef)) && Number.isSafeInteger(c.positionMs) &&
     Array.isArray(c.settled) && c.settled.length <= MAX_CHECKPOINT_SETTLED && c.settled.every((id, i) => typeof id === 'string' && HASH.test(id) && (i === 0 || c.settled[i - 1]! < id))
 }
@@ -74,13 +76,15 @@ const orNull = (t: number): number | null => Number.isFinite(t) ? t : null
 const orNever = (t: number | null): number => t ?? Number.NEGATIVE_INFINITY
 
 export function checkpointChain(s: CheckpointSequence): SequenceChain {
-  return { height: s.height, head: s.head, atMs: orNever(s.atMs), authorityMs: orNever(s.authorityMs), floorMs: orNever(s.floorMs) }
+  return { height: s.height, head: s.head, atMs: orNever(s.atMs), authorityMs: orNever(s.authorityMs), floorMs: orNever(s.floorMs), stateKey: s.stateKey }
 }
 
 /** A domain's decisions on its lanes. */
 export interface LaneRecord extends DomainDecisions {
   /** Every final fact past the base, in the order it folds. */
   readonly order: readonly string[]
+  /** For each of them the position its topics' bindings are read at: the authority cut of its batch, or its author time where it settled in authored order. */
+  readonly cuts: readonly number[]
   readonly chain: SequenceChain
   /** Why the chain does not advance now; null while the domain is in authored order. */
   readonly waiting: SequenceWait | null
@@ -89,6 +93,8 @@ export interface LaneRecord extends DomainDecisions {
   readonly policy: SequencePolicy | null
   /** The position of that policy's binding (what its committee's votes name). */
   readonly epoch: number | null
+  /** The recovery that binding stands after (`SequenceBinding.recovery`). */
+  readonly recovery: number
 }
 
 export interface LaneInput {
@@ -154,7 +160,7 @@ export class SessionLanes {
   #certifying(segment: LaneSegment, resolve: ResolveRegistry): readonly SequenceBinding[] {
     return segment.bindings.flatMap(b => {
       const { verifier, policy } = b.verifier
-      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)) }] : []
+      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), recovery: 0 }] : []
     })
   }
 
@@ -167,7 +173,7 @@ export class SessionLanes {
   /** Decide `domain` over its lane segments, in order: each only once the one before it is decided whole. */
   decide(domain: string, input: LaneInput): LaneRecord {
     const decisions = new Map<string, FactDecision>()
-    const order: string[] = []
+    const order: string[] = [], cuts: number[] = []
     const base = input.base
     let through: number | null = base?.throughMs ?? null
     let last: SequenceRecord | null = null
@@ -194,7 +200,7 @@ export class SessionLanes {
           if (d !== undefined) decisions.set(f.id, d)
           if (d === 'accepted' && cut !== null && f.t <= cut) final.push(f)
         }
-        order.push(...final.sort(compareAuthored).map(f => f.id))
+        for (const f of final.sort(compareAuthored)) { order.push(f.id); cuts.push(f.t) }
         waitingOn = decided?.waitingOn ?? []
         if (cut !== null) through = Math.max(through ?? cut, Math.min(cut, segment.until))
         if (cut === null || cut < segment.until) break
@@ -202,6 +208,7 @@ export class SessionLanes {
         const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: this.#certifying(segment, input.resolve) }, held, ceiling: input.ceiling, isVoid: input.isVoid })
         const end = record.ends.get(segment.until)
         const settled = record.order.slice(taken, end)
+        cuts.push(...record.cuts.slice(taken, end))
         taken = end ?? record.order.length
         order.push(...settled)
         for (const id of settled) decisions.set(id, 'accepted')
@@ -216,8 +223,8 @@ export class SessionLanes {
       }
     }
     const record: LaneRecord = {
-      decisions, finalThroughMs: through, waitingOn, order, chain: this.runtime.position(domain).chain,
-      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null,
+      decisions, finalThroughMs: through, waitingOn, order, cuts, chain: this.runtime.position(domain).chain,
+      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, recovery: last?.active?.recovery ?? 0,
     }
     this.#records.set(domain, record)
     return record
@@ -228,7 +235,7 @@ export class SessionLanes {
     if (settled.length > MAX_CHECKPOINT_SETTLED) return null
     const { chain, bindingRef } = this.runtime.position(domain)
     return {
-      height: chain.height, head: chain.head, atMs: orNull(chain.atMs), authorityMs: orNull(chain.authorityMs), floorMs: orNull(chain.floorMs),
+      height: chain.height, head: chain.head, atMs: orNull(chain.atMs), authorityMs: orNull(chain.authorityMs), floorMs: orNull(chain.floorMs), stateKey: chain.stateKey,
       bindingRef, positionMs, settled: [...new Set(settled)].sort(),
     }
   }

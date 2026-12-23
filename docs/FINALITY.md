@@ -180,7 +180,8 @@ command it carries ([forks](FORKS.md#fork-families-following-and-merging)).
 A command dated before its topic's first on-log binding is **refused** by the fold
 (`TOPIC_UNBOUND_AT_TIME:<topic>`). Each fold knows the binding's author time from the authority
 timeline, so the answer is the same whether the fold already holds the binding (a live fold, bound
-at the newest time) or has not reached it yet (a settled fold, bound at each fact's time). The fold
+at the newest time) or has not reached it yet (a settled fold, bound at each fact's time, or in a
+domain with an order at the authority cut of the batch that settled it). The fold
 goes on past the refused command, and the facts after it can still become final. Treating the
 command as a fault of the device would stop the settled fold for good. A session will not author
 such a command at an explicit time (`AUTHOR_TIME_BEFORE_BINDING`). A write dated by the device's
@@ -372,6 +373,10 @@ after the domain went back to authored order. `hide` takes only the content away
 place, its outcome and what it did to the state stay the same on every device, and lists show it with
 `hidden: true` and no `input`. It works once a batch has settled the fact, so nobody who runs a log
 can keep a write out with it. `withdrawBy` hides in such a domain what it would withdraw in others.
+
+Whoever keeps a copy of the final commands (a table fed from `finalCommands`) asks
+`session.takenBack(domain)` after each sync: the ids of all withdrawn and all hidden facts, once final.
+The list is complete however long the copy was away, so nobody has to ask for each row.
 
 What goes, for both:
 
