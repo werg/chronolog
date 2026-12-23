@@ -213,7 +213,7 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 39 KB of Chronolog and its worker with 698 KB (gzip). `page-size.check.ts` holds
+A page's tab starts with 39 KB of Chronolog and its worker with 700 KB (gzip). `page-size.check.ts` holds
 both to a limit and fails when something meant for later is in them:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
