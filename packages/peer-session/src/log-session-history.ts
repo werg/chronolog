@@ -1,16 +1,16 @@
 import { domainLabel } from './domain-records.js'
 import { validLogEntry } from './log-entries.js'
-import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
+import { entryHolds, entryRow, votedOn } from './entry-log.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
-import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
+import { computeFactId, decodeAnyEntry, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { decryptFactFromGroup } from './log-session-identity.js'
 import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
 import { requestIdOf } from './log-session-derivations.js'
-import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
+import type { DomainLogGenesis, GivenEntry, StoredLogEntry } from './log-session-types.js'
 import { errorMessage } from './log-session-wire-limits.js'
 
-export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v2' as const
+export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v3' as const
 
 /** Maximum entries in a domain-range export. */
 export const LOG_HISTORY_MAX_ENTRIES = 256
@@ -47,8 +47,8 @@ export interface LogHistoryExport {
   /** One run per domain (the authority's under `authority`). */
   readonly runs: readonly LogHistoryRun[]
   readonly facts: readonly LogHistoryFact[]
-  /** The anchor statements the device holds for the exported domains, so a reader can decide finality itself. */
-  readonly anchors?: readonly AnchorStatement[]
+  /** The votes the device holds on the exported domains, so a reader can decide finality itself. */
+  readonly votes?: readonly GivenEntry[]
 }
 
 /** An entry whose body and signature check. */
@@ -89,8 +89,8 @@ export interface VerifiedLogHistory {
   readonly genesis: DomainLogGenesis
   readonly entries: readonly VerifiedLogEntry[]
   readonly facts: readonly VerifiedLogFact[]
-  /** The export's anchor statements whose signatures check, for this log. */
-  readonly anchors: readonly AnchorStatement[]
+  /** The export's votes whose signatures hold, for this log. Whether somebody may vote is for who counts them. */
+  readonly votes: readonly StoredLogEntry[]
 }
 
 /** The codes `exportHistory` and `verifyLogHistory` fail with (`error.code`). */
@@ -242,12 +242,25 @@ export async function verifyLogHistory(
     })
   }
 
-  const anchors = (isList(h.anchors) ? h.anchors : []).filter(a => a !== null && typeof a === 'object' && a.logId === logId && verifyAnchorStatement(a))
+  const votes = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote) ?? [])
   return {
     logId,
     genesis,
     entries: verified,
     facts,
-    anchors,
+    votes,
+  }
+}
+
+/** The row of a vote given with its voter's key, or null for anything else. */
+function givenVote(genesis: DomainLogGenesis, given: GivenEntry): StoredLogEntry | null {
+  try {
+    const { entry, key } = given, { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : genesisRecordOf(genesis, domain)
+    if (record === undefined) return null
+    const { row, outer } = entryRow(genesis.logId, record, entry)
+    return entryHolds(outer, key) ? row : null
+  } catch (err) {
+    throwHostFault(err)
+    return null
   }
 }

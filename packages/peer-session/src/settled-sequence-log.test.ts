@@ -622,7 +622,7 @@ describe('a domain whose batches name the application’s state', () => {
 describe('a sequencer and a service that stores and relays', () => {
   it('brings a fresh device the certificates, and a sequencer that lost its store the heights it used', async () => {
     const clock = { t: 1_700_000_000_000 }
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity(), sequencer = createLogIdentity()
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,

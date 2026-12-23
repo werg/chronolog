@@ -82,7 +82,7 @@ it('on a service that signs: an entry has the same rows read and statements hash
     if (key === 'iteratePrefix') return async function* (...a: unknown[]) { for await (const row of call(...a) as AsyncIterable<unknown>) { reads++; yield row } }
     return call
   } })
-  const wake = () => new LogService({ identity, store: counting, now: () => clock.t, autoAnchor: false })
+  const wake = () => new LogService({ identity, store: counting, now: () => clock.t, autoVote: false })
   let host = wake()
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [DOMAIN] })
   let closings = 0
@@ -91,7 +91,7 @@ it('on a service that signs: an entry has the same rows read and statements hash
     const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: clock.t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
       parts: [{ kind: 'command', topic: 'd', command: 'add', input: 1 }] }, owner.signingSeed)
     expect(await host.submitEntry(genesis.logId, { domain: 'd', publicFact })).toMatchObject({ ok: true })
-    for (let i = 0; i < 3; i++) { closings += (await host.anchor(genesis.logId)).length; clock.t += 20 }
+    for (let i = 0; i < 3; i++) { closings += (await host.vote(genesis.logId)).length; clock.t += 20 }
   }
   const cost = async () => { reads = 0; const [hashed, checked] = await counted(entry); return { reads, hashed, checked } }
   const measure = async () => { const awake = await cost(); host = wake(); return { awake, woken: await cost() } }

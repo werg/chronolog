@@ -30,7 +30,7 @@ type Privacy = 'public' | 'sealed'
 async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const notary = createLogIdentity(), owner = createLogIdentity(), admins = [createLogIdentity(), createLogIdentity()], writer = createLogIdentity()
   const clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const groupId = 'b2'.repeat(32), key = generateEpochKey(), pseudonym = createPseudonym(), sealed = privacy === 'sealed'
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t,
@@ -104,9 +104,9 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     const all = [owned, ...others, ...apps]
     for (const app of all) await app.caughtUp()
-    if (signers === 'one') await host.anchor()
+    if (signers === 'one') await host.vote()
     clock.t += SLACK + 1
-    for (let i = 0; i < 2; i++) { if (signers === 'one') await host.anchor(); for (const app of all) await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { if (signers === 'one') await host.vote(); for (const app of all) await app.caughtUp() }
   }
   return { host, pruning, quiet, link, read, owned, writer, open, settle, clock, genesis }
 }
@@ -394,7 +394,7 @@ it.each(['visible', 'hidden'] as const)('a device behind dropped history asks le
 
 it('of two domains that wait for their own writes, the one whose time has passed does not hide when the other\'s ends', async () => {
   const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity()
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'one', isDefaultDomain: true, topics: ['one'] }, { domain: 'two', topics: ['two'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

@@ -404,7 +404,7 @@ describe('signals on the mesh and the relay', () => {
   }, 120_000)
 
   it('linked members that sign no statements take the service\'s statements: a write on a page the service anchors becomes final on both', async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
     const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     expect(writer.session.signsAnchors || reader.session.signsAnchors).toBe(false)
@@ -419,7 +419,7 @@ describe('signals on the mesh and the relay', () => {
 
   it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
     // The service anchors the log, so no member owes it a sync for its statements
-    const page = await meshPage(3, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(3, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await page.apps[2]!.close()
     // A writer outside the mesh (the agentic case: a member no link of the reader reaches)
     const outside = await page.open(2, false)

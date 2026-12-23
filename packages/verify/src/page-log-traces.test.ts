@@ -171,7 +171,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
     const service = createLogIdentity()
-    const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity(), writer = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
@@ -183,9 +183,9 @@ describe('live page-log traces against the TLA+ specifications', () => {
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const settle = async (...apps: readonly LogApplicationSession[]) => {
       for (const app of apps) await app.sync()
-      await host.anchor()
+      await host.vote()
       clock.offsetMs += SLACK + 1
-      await host.anchor()
+      await host.vote()
       for (const app of apps) { await app.sync(); await app.sync() }
     }
     const open = async (identity: LogPrincipalIdentity) => {
@@ -296,7 +296,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     }, 'public')
     let ms = Date.now()
     const now = () => ms
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const identity = createLogIdentity()
     const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [{ domain: 'd', isDefaultDomain: true, topics: ['calc'] }] })
@@ -308,9 +308,9 @@ describe('live page-log traces against the TLA+ specifications', () => {
     expect((await author.bindTopic({ domain: 'd', topic: 'calc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
     await author.authorCommand({ domain: 'd', topic: 'calc', command: 'run', input: {}, attest: true })
     await author.syncWithHost()
-    await host.anchor(logId)
+    await host.vote(logId)
     ms += 2 * SLACK_MS
-    await host.anchor(logId)
+    await host.vote(logId)
 
     const truster = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
       modules: { cas, sandbox: trusterBox, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 } } } })

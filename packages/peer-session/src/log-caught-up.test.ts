@@ -12,7 +12,7 @@ const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: [...
 /** A reader whose reductions wait for `step`, and a writer whose `facts` only a link brings it. */
 async function page(writes: number, options: { readonly step: () => Promise<void> | void; readonly known?: boolean }) {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })

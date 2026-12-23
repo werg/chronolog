@@ -8,7 +8,7 @@ import { notaryPolicy } from './log-anchors.js'
 
 /** The test log's settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 const final = (op: LogOperation): Promise<LogMaterialized> => op.finalized({ signal: AbortSignal.timeout(4 * SLACK_MS) })
 
 type Proc = { readonly owner: string; readonly inbox: readonly { readonly data: string }[] }

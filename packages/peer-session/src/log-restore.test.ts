@@ -210,7 +210,7 @@ describe('restoring a log onto its service', () => {
   }, 300_000)
 
   it('a restored service that signs anchors goes on with its own chain, never equivocating', async () => {
-    const first = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const first = new LogService({ identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     // The service is the log's only settlement signer (docs/FINALITY.md)
     const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
@@ -221,9 +221,9 @@ describe('restoring a log onto its service', () => {
       clock.ms += 10
       await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: text })
       await device.syncWithHost()
-      await first.anchor(g.logId)
+      await first.vote(g.logId)
       clock.ms += 1_001
-      await first.anchor(g.logId)
+      await first.vote(g.logId)
       await device.syncWithHost()
     }
     for (const text of ['one', 'two']) await write(text)
@@ -233,24 +233,24 @@ describe('restoring a log onto its service', () => {
     expect(device.finality('feed').finalCount).toBe(2)
 
     // The service loses its store and is given the log back by the device
-    const replacement = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const replacement = new LogService({ identity: sequencer, now, autoVote: false })
     host.use(replacement)
     expect((await device.restoreHost()).restored).toBe(true)
     clock.ms += 10
     await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
     await device.syncWithHost()
-    const signed = await replacement.anchor(g.logId)
+    const signed = await replacement.vote(g.logId)
     // Its next statement follows its last one: no position is signed twice
     expect(signed.find(a => a.domain === 'feed')!.seq).toBe(head + 1)
     clock.ms += 1_001
-    await replacement.anchor(g.logId)
+    await replacement.vote(g.logId)
     await device.syncWithHost()
     expect(device.finality('feed').equivocations).toEqual([])
     expect(device.finality('feed').finalCount).toBe(3)
   })
 
   it('a device holding later statements than the restoring one hands the service its chain head back', async () => {
-    const first = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const first = new LogService({ identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
@@ -261,23 +261,23 @@ describe('restoring a log onto its service', () => {
     clock.ms += 10
     await stale.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
     await stale.syncWithHost()
-    await first.anchor(g.logId)
+    await first.vote(g.logId)
     clock.ms += 1_001
-    await first.anchor(g.logId)
+    await first.vote(g.logId)
     await stale.syncWithHost()
     // Statements the restoring device never saw
     clock.ms += 10
     await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
     await later.syncWithHost()
-    await first.anchor(g.logId)
+    await first.vote(g.logId)
     clock.ms += 1_001
-    await first.anchor(g.logId)
+    await first.vote(g.logId)
     await later.syncWithHost()
     await later.flush()
     const ownHead = (s: LogSession) => Math.max(...s.anchorStatements('feed').filter(a => a.signer === sequencer.publicKeyHex).map(a => a.seq))
     expect(ownHead(later)).toBeGreaterThan(ownHead(stale))
 
-    const replacement = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const replacement = new LogService({ identity: sequencer, now, autoVote: false })
     host.use(replacement)
     expect((await stale.restoreHost()).restored).toBe(true)
     // The device with the later statements comes back and boots
@@ -287,16 +287,16 @@ describe('restoring a log onto its service', () => {
     clock.ms += 10
     await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
     await later.syncWithHost()
-    const signed = await replacement.anchor(g.logId)
+    const signed = await replacement.vote(g.logId)
     expect(signed.find(a => a.domain === 'feed')!.seq).toBe(ownHead(later) + 1)
     clock.ms += 1_001
-    await replacement.anchor(g.logId)
+    await replacement.vote(g.logId)
     await later.syncWithHost()
     expect(later.finality('feed').equivocations).toEqual([])
   })
 
   it('a signing device that lost its store signs nothing before it read its statements back', async () => {
-    const service = new LogService({ identity: sequencer, now, autoAnchor: false })
+    const service = new LogService({ identity: sequencer, now, autoVote: false })
     const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })

@@ -18,7 +18,7 @@ const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), m
 async function tree(context: { onTestFinished(fn: () => unknown): void }) {
   // A writer close does not cancel the host’s anchor timer. Its signatures would
   // count as synchronous hashing during the isolated WebCrypto measurement.
-  const host = new LogService({ autoAnchor: false, identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const host = new LogService({ autoVote: false, identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { creator: identity })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

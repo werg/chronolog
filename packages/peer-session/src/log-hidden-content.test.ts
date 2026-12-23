@@ -27,7 +27,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   const sealed = domain !== 'authored' && domain.privacy !== undefined
   const clock = { ms: 1_700_000_000_000 }, now = () => clock.ms
   const owner = createLogIdentity(), writer = createLogIdentity()
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis: DomainLogGenesis = await createLog(service, {
     creator: owner, creatorAccountId: 'acct:owner', createdAtMs: clock.ms, finality: FINALITY,
     initialAuthority: admitAs(writer.publicKeyHex, 'writer'),

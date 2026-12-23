@@ -15,7 +15,7 @@ closePagesAfterEach()
 describe('the peer mesh of a page log', () => {
   it('links every pair of five members, carries facts over the links while the service pull is paused, and agrees after reopening', async () => {
     // The service anchors the log alone, with a short window, so the writes become final within the test
-    const page = await meshPage(5, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(5, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(expectedLinks(page, [0, 1, 2, 3, 4]))
     // The page's ICE input reaches every connection
     for (let i = 0; i < 5; i++) expect(page.network.configurations.get(String(i))?.[0]?.iceServers).toEqual([{ urls: 'stun:stun.example.test' }])
@@ -127,7 +127,7 @@ describe('the peer mesh of a page log', () => {
 
   it('a member sends no anchor statement back over the link it came by', async () => {
     // The service signs the statements: neither member is their signer
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
     const [owner, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     // The transport can report a link before both peer sessions register it.
@@ -198,7 +198,7 @@ describe('the peer mesh of a page log', () => {
   it('a member a link makes a writer hears it at once and takes its key group\'s key over the link, with no service request on any side', async () => {
     // 0 owner (holds the secret group), 1 reader, 2 an admin the owner admits: the three link
     // The service anchors the log, so no member owes it a sync for its statements
-    const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     expect(page.apps.some(app => app.session.signsAnchors)).toBe(false)
     const [owner, member, admin] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     await owner.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })

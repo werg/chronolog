@@ -31,13 +31,13 @@ function setupAnchoring() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => 1_700_000_000_000 + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 5_000
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   return { host, now, settlement, settle, clock }

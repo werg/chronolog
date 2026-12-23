@@ -17,7 +17,7 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
   const host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const laptop = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
     trustedIssuers: [service.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const open = async (identity: LogPrincipalIdentity, on: LogService = host) => {
@@ -369,7 +369,7 @@ describe('a list other pages follow', () => {
     const opened = async () => {
       await owner.sync()
       await new Promise(resolve => { setTimeout(resolve, 2_500) })
-      await host.anchor()
+      await host.vote()
       await owner.sync()
       expect((await owner.publishCheckpoint()).length).toBeGreaterThan(0)
       let bytes = 0, history = 0

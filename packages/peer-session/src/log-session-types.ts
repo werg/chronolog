@@ -96,7 +96,7 @@ export interface DomainOptions {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain?: boolean
-  /** Who anchors the domain, or certifies its order; default the log's `finality`. */
+  /** Who votes on the domain, or certifies its order; default the log's `finality`. */
   readonly finality?: SettlementPolicy | SequencePolicy
   /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
   readonly privacy?: Partial<DomainPrivacy>
@@ -170,7 +170,7 @@ export interface DomainLogGenesis {
 
 export interface CreateDomainLogOptions {
   /**
-   * Who anchors the authority domain and every domain that names no `finality` of its own
+   * Who votes on the authority domain and every domain that names no `finality` of its own
    * (default `DEFAULT_SETTLEMENT`: the log's owners and admins, a majority).
    */
   readonly finality?: SettlementPolicy
@@ -423,11 +423,11 @@ export interface RelayedSignal {
   readonly sentAtMs: number
 }
 
-/** What a service offers a log creator: its clock, its anchoring key and its guest-attestation issuer key, when it has them. */
+/** What a service offers a log creator: its clock, the key it votes with and its guest-attestation issuer key, when it has them. */
 export interface LogServiceInfo {
   readonly nowMs: number
-  /** The key the service signs anchors with, for logs whose settlement policy lists it (`notaryPolicy`). */
-  readonly anchorKeyHex?: string
+  /** The key the service votes with, for logs whose settlement policy lists it (`notaryPolicy`). */
+  readonly voterKeyHex?: string
   /** The key the service signs guest join attestations with (a log's default `trustedIssuers`). */
   readonly issuerPublicKeyHex?: string
 }
@@ -540,7 +540,7 @@ export interface DomainReadEvidence {
   /**
    * `local-replay`: this device folded every fact itself (with the derivation answers and claims its
    * replica policy takes). `checkpoint-trusted`: it started from a checkpoint whose claim a principal
-   * entitled to anchor the domain signed, and folded the facts after it.
+   * entitled to vote on the domain signed, and folded the facts after it.
    */
   readonly computation:
     | { readonly kind: 'local-replay' }

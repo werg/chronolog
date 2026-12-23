@@ -45,7 +45,7 @@ async function makePage(before: number) {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => Date.now() + clock.offsetMs
-  const service = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const service = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const reader = createLogIdentity()
   const genesis = await createLog(service, {
@@ -64,9 +64,9 @@ async function makePage(before: number) {
   /** Let the open windows pass and close them: what the service holds turns final. */
   const settle = async () => {
     await app.sync()
-    await service.anchor()
+    await service.vote()
     clock.offsetMs += SLACK + 1
-    await service.anchor()
+    await service.vote()
     await app.sync(); await app.sync()
   }
   for (let i = 0; i < before; i++) await app.write('counter', 'inc', { i })

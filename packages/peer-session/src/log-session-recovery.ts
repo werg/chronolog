@@ -1,17 +1,18 @@
+import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { declaredContent } from './log-programs.js'
-import type { SignedFact } from '@chronolog/kernel'
+import { decodeAnyEntry, type SignedFact } from '@chronolog/kernel'
 import { domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
-import type { AnchorStatement } from './log-anchors.js'
+import { votesDomain, type KeptEntry } from './entry-log.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import {signHostRequest} from './datalog-authority.js'
-import {RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
+import {SUBMIT_BATCH_ENTRIES,RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
 import type {LogServiceApi} from './log-service-runtime.js'
-import type {RestoreStep,StoredLogEntry} from './log-session-types.js'
+import type {GivenEntry,RestoreStep,StoredLogEntry} from './log-session-types.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
@@ -19,6 +20,8 @@ import type { LogSession } from './log-session.js'
 export interface LogSessionRecoveryAccess {
   /** The envelope ids each private fact is known by. */
   aliases(domain: string, factId: string): readonly string[]
+  /** The whole key of who votes on `domain` under this id, or null. */
+  voterKey(domain: string, by: Uint8Array): Uint8Array | null
   readonly store: LogSessionStore | null
   readonly genesis: DomainLogGenesis | null
   readonly host: LogSession['host']
@@ -43,15 +46,21 @@ export interface LogSessionRecoveryAccess {
   readonly holdFact: LogSession['holdFact']
 }
 
-/** All entries and statements in the store, whatever state this device starts from. */
-async function wholeLog(store: LogSessionStore): Promise<{ readonly received: readonly StoredLogEntry[]; readonly anchors: readonly AnchorStatement[] } | null> {
+/** All entries and votes in the store, whatever state this device starts from. */
+async function wholeLog(session: LogSessionRecoveryAccess, store: LogSessionStore): Promise<{ readonly received: readonly StoredLogEntry[]; readonly votes: ReadonlyMap<string, readonly GivenEntry[]> } | null> {
   const loaded = await store.load(() => undefined)
   if (loaded === null) return null
-  const domains = [...loaded.domains.values()]
-  return { received: domains.flatMap(d => d.received), anchors: domains.flatMap(d => d.anchors) }
+  const given = (domain: string, { entry, unchecked }: KeptEntry): readonly GivenEntry[] => {
+    const key = unchecked === true || entry === undefined ? null : session.voterKey(domain, decodeAnyEntry(entry).head.by)
+    return key === null ? [] : [{ entry: entry!, key }]
+  }
+  return {
+    received: [...loaded.domains.values()].flatMap(d => d.received),
+    votes: new Map([...loaded.domains].map(([domain, { votes }]) => [domain, [...votes].sort((a, b) => a.authorTime - b.authorTime).flatMap(v => given(domain, v))])),
+  }
 }
 
-/** Export the locally held entries and anchor statements, by author-time range or fact id, without those the log withdrew or hid. Sealed facts named by id disclose their plaintext. */
+/** Export the locally held entries and the votes on their domains, by author-time range or fact id, without those the log withdrew or hid. Sealed facts named by id disclose their plaintext. */
 export async function exportHistory(session: LogSessionRecoveryAccess, request: LogHistoryRequest): Promise<LogHistoryExport> {
   const store = session.store
   if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
@@ -60,9 +69,9 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   if (genesis === null && session.host !== null) genesis = await session.logGenesis().catch(() => null)
   if (genesis === null) throw historyFailure('notHeld', 'this device holds no genesis of the log yet: sync with its service first')
   await store.flush()
-  const loaded = await wholeLog(store)
+  const loaded = await wholeLog(session, store)
   if (!loaded) throw historyFailure('notHeld','no local history')
-  const {anchors: heldAnchors} = loaded, received = loaded.received.filter(e => !session.contentGone(e.domain, e.factId))
+  const received = loaded.received.filter(e => !session.contentGone(e.domain, e.factId))
   const facts: LogHistoryFact[] = []
   let entries: readonly StoredLogEntry[]
   if ('factIds' in request) {
@@ -90,11 +99,11 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
     if (entries.length > LOG_HISTORY_MAX_ENTRIES) throw historyFailure('request','select a narrower time range')
   }
   const domains = new Set(entries.map(e=>e.domain))
-  const anchors = heldAnchors.filter(a => domains.has(a.domain) || a.domain === AUTHORITY_DOMAIN)
-  return {format:LOG_HISTORY_FORMAT,genesis,facts,runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain)})),...(anchors.length > 0 ? {anchors} : {})}
+  const votes = [...new Set([AUTHORITY_DOMAIN, ...domains])].flatMap(d => loaded.votes.get(d) ?? [])
+  return {format:LOG_HISTORY_FORMAT,genesis,facts,runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain)})),...(votes.length > 0 ? {votes} : {})}
 }
 
-export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; readonly anchors?: readonly AnchorStatement[] }
+export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; /** The votes on each domain, the earliest first. */ readonly votes?: ReadonlyMap<string, readonly GivenEntry[]> }
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
   const {logId} = history.genesis
@@ -104,20 +113,18 @@ export async function restoreLog(params:{service:LogServiceApi; history:LogHisto
     const rows = history.entries.filter(e=>e.domain===domain)
     for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId,{domain,entries:rows.slice(i,i+RESTORE_PAGE_ENTRIES)},await req('records'))
   }
-  // Each signer's latest statement per domain goes with the opening, before the service signs
-  // anything: a service that signs for the log resumes its own chain after it (never at a position
-  // it used before it lost its store). The rest follow once the log is open.
-  const anchors = history.anchors ?? []
-  const heads = new Map<string, AnchorStatement>()
-  for (const a of anchors) {
-    const key = `${a.domain}\u0000${a.signer}`
-    const held = heads.get(key)
-    if (held === undefined || a.seq > held.seq) heads.set(key, a)
-  }
-  const opening = [...heads.values()].slice(0, 256) // PUT_ANCHORS_BATCH
+  // Each voter's last vote on a domain goes with the opening, before the service signs anything: one
+  // that votes itself goes on after its own, which it no longer knows of. The rest follow.
+  const votes = [...history.votes ?? []].map(([domain, given]) => {
+    const last = new Map(given.map(vote => [bytesToHex(vote.key), vote]))
+    return { domain, last: [...last.values()], rest: given.filter(vote => last.get(bytesToHex(vote.key)) !== vote) }
+  })
+  const opening = votes.flatMap(v => v.last).slice(0, SUBMIT_BATCH_ENTRIES), sent = new Set(opening)
   await service.completeRestore(logId, await req('complete'), opening)
-  const rest = anchors.filter(a => !opening.includes(a))
-  for (let i = 0; i < rest.length; i += 64) await service.putAnchors(logId, rest.slice(i, i + 64))
+  for (const { domain, last, rest } of votes) {
+    const items = [...rest, ...last.filter(vote => !sent.has(vote))]
+    for (let i = 0; i < items.length; i += 64) await service.submitEntries(logId, { domain: votesDomain(domain), items: items.slice(i, i + 64) })
+  }
   return {entries:history.entries.length}
 }
 
@@ -146,7 +153,7 @@ async function restoreDeclaredContent(session: LogSessionRecoveryAccess, entries
   }
 }
 
-/** Restore the locally held entries and anchor statements onto a service, as an owner or admin of the log. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
+/** Restore the locally held entries and votes onto a service, as an owner or admin of the log. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
 export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
   const host = session.host
   if (host === null) throw new Error('SESSION_NO_HOST')
@@ -160,14 +167,14 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   if (why !== null) throw new Error(`RESTORE_HISTORY_INCOMPLETE: ${why}`)
   const store = session.store!
   await store.flush()
-  const loaded = (await wholeLog(store))!
+  const loaded = (await wholeLog(session, store))!
   // What the log withdrew or hid goes back without its body
   const entries = loaded.received.map(e => {
     if (!session.contentGone(e.domain, e.factId)) return e
     const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = e
     return stub
   })
-  const history: LogHistorySource = {genesis:session.genesis!,entries,anchors:loaded.anchors}
+  const history: LogHistorySource = {genesis:session.genesis!,entries,votes:loaded.votes}
   await session.syncClock()
   const res = await session.withHostClock(() => restoreLog({ service: host, history, signer: session.identity, now: () => session.hostNow() }))
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.

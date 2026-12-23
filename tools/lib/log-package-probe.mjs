@@ -16,10 +16,10 @@ await rm(directory, { recursive: true, force: true })
 await mkdir(directory)
 let clock = 1_700_000_000_000
 const now = () => clock
-const host = new LogService({ now, autoAnchor: false })
+const host = new LogService({ now, autoVote: false })
 const identity = createLogIdentity()
 const genesis = await createLog(host, {
-  creator: identity, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1000, intervalMs: 0 }),
+  creator: identity, finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 1000, intervalMs: 0 }),
   domains: [{ domain: 'app', isDefaultDomain: true, topics: ['items', 'effects'] }],
 })
 const source = `import { openDb } from 'chronolog:sqlite'
@@ -75,9 +75,9 @@ try {
       assert.equal((await effects.release(item.id)).kind, 'pending')
       const request = await effects.request({ effectId: item.id, payloadDigest: effectPayloadDigest(item.payload), destination: 'audit' })
       await session.sync()
-      await host.anchor()
+      await host.vote()
       clock += 2_000
-      await host.anchor()
+      await host.vote()
       await session.sync()
       await session.sync()
       assert.equal((await request.finalized({ signal: globalThis.AbortSignal.timeout(15000) })).outcome, 'accepted')
@@ -95,7 +95,7 @@ try {
       const statements = session.session.anchorStatements('app')
       const decision = statements.find(s => s.covers.some(([id]) => id === request.id))
       assert.ok(decision)
-      assert.equal(decision.signer, host.info().anchorKeyHex)
+      assert.equal(decision.signer, host.info().voterKeyHex)
       assert.equal(verifyAnchorStatement(decision), true)
       assert.equal(verifyAnchorStatement({ ...decision, domain: 'other' }), false)
       const [checkpoint] = await session.publishCheckpoint('app')

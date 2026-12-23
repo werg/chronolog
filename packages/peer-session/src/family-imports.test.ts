@@ -38,13 +38,13 @@ function anchoringHost() {
   const clock = { t: 1_000_000 }
   const now = () => clock.t++
   const identity = createLogIdentity()
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   /** List what the service holds of `logId`, let the window pass, and close it: what it holds is final. */
   const finalize = async (logId: string) => {
-    await host.anchor(logId)
+    await host.vote(logId)
     clock.t += SLACK + 1
-    await host.anchor(logId)
+    await host.vote(logId)
   }
   return { host, now, settlement, finalize, clock }
 }
@@ -296,7 +296,7 @@ describe('a copy and the base facts its genesis names', () => {
       // unless the test moves it, so a write and the copy's genesis can share a millisecond
       const clock = { t: 1_000_000 }
       const serviceNow = () => clock.t
-      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: serviceNow, autoAnchor: false })
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: serviceNow, autoVote: false })
       const owner = createLogIdentity()
       const parentGenesis = await createLog(host, { creator: owner, domains: DOMAINS })
       clock.t += 10
@@ -463,9 +463,9 @@ describe('following a parent after the copy has written', () => {
     let anchoredBetween = 0
     host.submitAuthorityFact = async (...args) => {
       const res = await submitAuthorityFact(...args)
-      await host.anchor(childGenesis.logId)
+      await host.vote(childGenesis.logId)
       clock.t += SLACK + 1
-      await host.anchor(childGenesis.logId)
+      await host.vote(childGenesis.logId)
       anchoredBetween++
       return res
     }

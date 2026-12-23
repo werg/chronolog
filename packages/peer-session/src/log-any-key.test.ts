@@ -51,7 +51,7 @@ it('rows with a column of any name are compared by their own values', () => {
 
 async function page() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: Date.now() }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'db', 'constructor'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -69,7 +69,7 @@ async function page() {
   }
   const settle = async (app: LogApplicationSession) => {
     await app.sync()
-    for (let i = 0; i < 2; i++) { await host.anchor(); clock.t += 2_000; await host.anchor(); await app.caughtUp() }
+    for (let i = 0; i < 2; i++) { await host.vote(); clock.t += 2_000; await host.vote(); await app.caughtUp() }
   }
   return { open, settle, clock }
 }

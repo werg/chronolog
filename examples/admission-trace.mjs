@@ -7,8 +7,8 @@ import { initializeSeats, reserveSeat, seatHolder, seatTopics } from './seat-log
 // A controlled clock makes the service close the window only when we ask it to.
 let clock = 1_000
 const now = () => clock
-const host = new LogService({ now, autoAnchor: false })
-const finality = notaryPolicy(host.info().anchorKeyHex, { slackMs: 10, intervalMs: 0 })
+const host = new LogService({ now, autoVote: false })
+const finality = notaryPolicy(host.info().voterKeyHex, { slackMs: 10, intervalMs: 0 })
 const peers = await openLocalLog({ topics: seatTopics, host, now, finality }, 3)
 const [alice, bob, reader] = peers
 try {
@@ -28,9 +28,9 @@ try {
   clock += 20
   alice.setOnline(true)
   await alice.sync()
-  await host.anchor(alice.logId)
+  await host.vote(alice.logId)
   clock += 100
-  await host.anchor(alice.logId)
+  await host.vote(alice.logId)
   reader.setOnline(true)
   await reader.sync()
   assert.equal(reader.session.factStatus('app', later.id), 'final')

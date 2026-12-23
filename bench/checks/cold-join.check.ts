@@ -62,7 +62,7 @@ async function join(page: Page, trust?: 'none') {
 
 describe('a peers-only cold join', () => {
   it(`starts from a linked peer's checkpoint and folds only the tail (${FACTS} facts, tail ${TAIL})`, async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
     const owner = page.apps[0]!
     await write(owner, FACTS - TAIL, 'before')
     await finalAt(owner, FACTS - TAIL)

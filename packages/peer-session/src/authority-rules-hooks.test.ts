@@ -244,7 +244,7 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       // The same times in both runs, so their folds compare byte for byte
       let t = base
       const now = () => (t += 1)
-      const host = new LogService({ identity: service, store: new MemoryBytesStore(), autoAnchor: false, now })
+      const host = new LogService({ identity: service, store: new MemoryBytesStore(), autoVote: false, now })
       const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
       const open = async (who: typeof owner) => {
         const session = new LogSession({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() }, now })

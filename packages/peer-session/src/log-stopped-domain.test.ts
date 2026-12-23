@@ -54,7 +54,7 @@ export default {
 it('folds the writes a failing engine stopped at, once it works: later writes are accepted and final, retained, reopened and on a new device', async () => {
   let ms = Date.now()
   const now = () => ms
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner',
     finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
@@ -97,7 +97,7 @@ it('folds the writes a failing engine stopped at, once it works: later writes ar
   }
   const settle = async (...sessions: LogSession[]) => {
     ms += 2 * SLACK_MS
-    await host.anchor(logId)
+    await host.vote(logId)
     for (const session of sessions) await session.syncWithHost()
   }
 

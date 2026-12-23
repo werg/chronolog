@@ -444,7 +444,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   // (log-application.ts #recipients): delivery never waits for finality. The log uses the
   // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
-    creator: owner, finality: notaryPolicy(service.info().anchorKeyHex),
+    creator: owner, finality: notaryPolicy(service.info().voterKeyHex),
     domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -572,11 +572,11 @@ function checkNegentropyO1PrefixFingerprints(): Record<string, number> {
 async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> {
   let clock = 1_700_000_000_000
   const now = () => clock
-  const host = new LogService({ now, autoAnchor: false })
+  const host = new LogService({ now, autoVote: false })
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }
@@ -588,9 +588,9 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
       await writer.write('kv', 'set', { k: 'value', v: i + 1 })
     }
     await writer.sync()
-    await host.anchor()
+    await host.vote()
     clock += 1_001
-    await host.anchor()
+    await host.vote()
     await writer.sync()
     await writer.sync()
   }

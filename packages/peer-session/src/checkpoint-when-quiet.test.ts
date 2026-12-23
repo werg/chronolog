@@ -16,7 +16,7 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
 async function page(programs: Readonly<Record<string, string>> = { notes: LIST }) {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
@@ -30,7 +30,7 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
   const settle = async (...apps: LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
     clock.t += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) await app.sync()
   }
   const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.claim))

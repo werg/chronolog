@@ -163,7 +163,7 @@ it('replicas agree whatever order the rotation, later writes and statements reac
 
 it('through a service that only stores and relays: the replaced signers\' closing statements reach everyone', async () => {
   const clock = { t: 1_000_000 }, owner = createLogIdentity(), old = people(4), young = people(4)
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
   const genesis = await createLog(service, {
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
@@ -190,7 +190,7 @@ it('a service that is the notary closes its segment and hands over; one named by
   const clock = { t: 1_700_000_000_000 }, owner = createLogIdentity()
   for (const starts of [true, false]) {
     const notary = createLogIdentity(), device = createLogIdentity()
-    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const from = starts ? notary : device, to = starts ? device : notary
     const genesis = await createLog(service, {
       creator: owner, createdAtMs: clock.t, finality: policyOf([from]), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
@@ -201,7 +201,7 @@ it('a service that is the notary closes its segment and hands over; one named by
       clock.t += SLACK + 10
       for (let i = 0; i < 3; i++) {
         await signer!.syncWithHost(); await signer!.publishAnchors(); await signer!.syncWithHost()
-        await service.anchor()
+        await service.vote()
         await own!.syncWithHost()
       }
     }
@@ -353,7 +353,7 @@ it('a log whose replaced signer was away waits at the rotation, and goes on when
 
 it('a late rotation through a service that is the notary is refused by every device, and the service goes on signing', async () => {
   const clock = { t: 1_700_000_000_000 }, owner = createLogIdentity(), notary = createLogIdentity(), young = createLogIdentity()
-  const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+  const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
   const genesis = await createLog(service, {
     creator: owner, createdAtMs: clock.t, finality: policyOf([notary]), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: admitAs(young.publicKeyHex, 'writer'),
@@ -364,7 +364,7 @@ it('a late rotation through a service that is the notary is refused by every dev
     clock.t += SLACK + 10
     for (let i = 0; i < 3; i++) {
       for (const s of sessions) { await s.syncWithHost(); await s.publishAnchors(); await s.syncWithHost() }
-      await service.anchor()
+      await service.vote()
     }
     for (const s of sessions) await s.syncWithHost()
   }

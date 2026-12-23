@@ -49,7 +49,7 @@ const part = (content: readonly Node[], below: readonly Node[] = []): Node => {
 async function setup(store: BytesStore, logs = 1) {
   const clock = { ms: Date.UTC(2026, 0, 1) }
   const owner = createLogIdentity(), identity = createLogIdentity()
-  const open = (): LogServiceHost => openLogServiceHost({ identity, store, now: () => clock.ms, autoAnchor: false })
+  const open = (): LogServiceHost => openLogServiceHost({ identity, store, now: () => clock.ms, autoVote: false })
   const host = open()
   const genesis: DomainLogGenesis[] = []
   for (let i = 0; i < logs; i++) genesis.push(await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] }))
@@ -346,7 +346,7 @@ describe('two processes on one bucket', () => {
     let tries = 0
     const request = (bucket: ObjectStorageBucket, call: keyof typeof calls) => new ObjectLog(bucket, 'p').transact(snapshot => {
       if (call === loses) tries++
-      return calls[call](openLogServiceHost({ identity: t.identity, store: snapshot.store, now: () => t.clock.ms, autoAnchor: false }))
+      return calls[call](openLogServiceHost({ identity: t.identity, store: snapshot.store, now: () => t.clock.ms, autoVote: false }))
     })
     // The other's whole request comes between what the loser read and its commit
     const slow = memory.process(), put = slow.put.bind(slow)
@@ -360,7 +360,7 @@ describe('two processes on one bucket', () => {
     }
     expect(await request(slow, loses)).toMatchObject({ ok: true })
     expect([met, tries]).toEqual([true, 2])
-    const fresh = openLogServiceHost({ identity: t.identity, store: new ObjectLog(memory.process(), 'p').store, now: () => t.clock.ms, autoAnchor: false })
+    const fresh = openLogServiceHost({ identity: t.identity, store: new ObjectLog(memory.process(), 'p').store, now: () => t.clock.ms, autoVote: false })
     const { nodes: got, absent } = await fresh.getContent(logId, nodes.map(n => n.hash))
     expect(absent).toEqual([])
     expect(got.map(n => n.hash).sort()).toEqual(nodes.map(n => n.hash).sort())

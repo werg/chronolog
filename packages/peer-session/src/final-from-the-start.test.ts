@@ -132,7 +132,7 @@ describe('an ordered domain before its first batch', () => {
 
   it('asks its service first', async () => {
     const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, TIMING) }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
     const open = () => new LogSession({ logId: genesis.logId, genesis, identity: owner, orderingKey: orderingKeyOf(owner), host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })

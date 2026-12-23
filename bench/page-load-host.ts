@@ -5,7 +5,7 @@
  *
  *   pnpm tsx bench/page-load-host.ts [--port 0] [--delay-ms 0]
  *
- * Prints one line, `READY <port> <anchorKeyHex>`, once it serves. `--delay-ms` holds each answer
+ * Prints one line, `READY <port> <voterKeyHex>`, once it serves. `--delay-ms` holds each answer
  * that long (a round trip to an edge, say). `GET /control/counters` answers the service's perf
  * counters; `POST /control/anchor` anchors every log it holds now.
  */
@@ -52,7 +52,7 @@ async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
   }
   if (req.url === '/control/reset') { resetPerfCounters(); res.writeHead(204).end(); return }
   if (req.url === '/control/anchor') {
-    const anchored = await host.anchor()
+    const anchored = await host.vote()
     res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ anchored: anchored.length }))
     return
   }
@@ -76,5 +76,5 @@ server.keepAliveTimeout = 60_000
 server.listen(Number(arg('port') ?? 0), '127.0.0.1', () => {
   const address = server.address()
   const port = typeof address === 'object' && address !== null ? address.port : 0
-  console.log(`READY ${port} ${host.info().anchorKeyHex}`)
+  console.log(`READY ${port} ${host.info().voterKeyHex}`)
 })
