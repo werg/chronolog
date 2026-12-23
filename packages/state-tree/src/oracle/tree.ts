@@ -3,10 +3,10 @@
  * long text or byte string a list of pieces, and anything else a plain value. There is
  * no size below which an object stays whole, so a path to one member shows no other.
  */
-import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, utf8 } from '@chronolog/canonical'
+import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes } from '@chronolog/canonical'
 import type { Digest } from './blake3.js'
 import {
-  type Kind, KIND, keyBytes, memberSalted, type Path, PIECE_BYTES, pieceDigest, placeOf, recordDigest, type Salted, type Step, topDigest, valueDigest,
+  type Kind, KIND, keyBytes, memberSalted, type Path, PIECE_BYTES, pieceDigest, placeOf, recordDigest, type Salted, type Step, topDigest, utf8, valueDigest,
 } from './layout.js'
 import { EMPTY_LIST, type List, type ListChange, listGet, listRoot, listWith } from './list.js'
 import { type MapChange, mapGet, type MapNode, mapRoot, mapWith, open, type Seen, type Stub } from './map.js'
@@ -93,17 +93,27 @@ export function plainBytes(value: unknown): Uint8Array {
     double.setFloat64(1, value)
     return new Uint8Array(double.buffer)
   }
-  if (typeof value === 'string') keyBytes(value)
-  else if (typeof value !== 'boolean' && typeof value !== 'bigint' && !(value instanceof Uint8Array)) throw new Error(`STATE_TREE_VALUE: ${typeof value} is no value`)
+  if (typeof value === 'string') {
+    keyBytes(value)
+    // A text is written as its bytes are, under another major type (3 for 2)
+    const bytes = encodeCanonicalCbor(utf8(value)).slice()
+    bytes[0]! ^= 0x20
+    return bytes
+  }
+  if (typeof value !== 'boolean' && typeof value !== 'bigint' && !(value instanceof Uint8Array)) throw new Error(`STATE_TREE_VALUE: ${typeof value} is no value`)
   return encodeCanonicalCbor(value)
 }
 
 export type Plain = null | boolean | number | bigint | string | Uint8Array
 
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+/** The text in an item of major type 3, whatever its head: `plainOf` writes it again and compares. */
+const textOf = (bytes: Uint8Array): string => decoder.decode(bytes.subarray((bytes[0]! & 31) < 24 ? 1 : 1 + (1 << (bytes[0]! & 31) - 24)))
+
 /** The plain value `bytes` spell, or undefined when `treeOf` would not have written them. */
 export function plainOf(bytes: Uint8Array): Plain | undefined {
   try {
-    let value: unknown = bytes[0] === 0xfb ? new DataView(bytes.buffer, bytes.byteOffset).getFloat64(1) : decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+    let value: unknown = bytes[0] === 0xfb ? new DataView(bytes.buffer, bytes.byteOffset).getFloat64(1) : bytes[0]! >> 5 === 3 ? textOf(bytes) : decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
     if (typeof value === 'bigint' && Number.isSafeInteger(Number(value))) value = Number(value)
     const node = plainNode(value, undefined)
     return node.type === 'value' && equalBytes(node.bytes, bytes) ? value as Plain : undefined
@@ -171,7 +181,7 @@ function apply(part: TreeNode | undefined, c: Change, salted: Salted | undefined
     return closeMap(root, node.count + added, salted?.salt)
   }
   if (node?.type === 'list') {
-    if (!steps.every(s => typeof s.step === 'number' || typeof s.step === 'bigint')) throw new Error('STATE_TREE_EDIT: an item of a list has a number')
+    if (!steps.every(s => (typeof s.step === 'number' || typeof s.step === 'bigint') && s.step >= 0)) throw new Error('STATE_TREE_EDIT: an item of a list has a number')
     const items = steps.map(s => [Number(s.step), s.change] as const).sort((a, b) => a[0] - b[0])
     const gone = items.filter(i => i[1] === null).map(i => i[0])
     const count = gone[0] ?? items.reduce((n, [index]) => Math.max(n, index + 1), node.list.count)

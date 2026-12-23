@@ -121,6 +121,21 @@ fn states_changes_and_refusals() {
         assert!(matches!(store.get(tree, &path(&r["path"])), Err(Error::Missing(_))), "{}", r["why"]);
         store.release(tree);
     }
+    for s in list(&v["shown"]) {
+        let tree = store.open_witness(&digest(&s["root"]), &hex(&s["proof"]), WIDE).unwrap();
+        assert!(matches!(store.get(tree, &path(&s["path"])), Ok(Answer::Value(_, b)) if b == hex(&s["value"])), "{}", s["why"]);
+        store.release(tree);
+    }
+    for r in list(&v["refusedEdits"]) {
+        let tree = store.build(&hex(&r["state"]), None).unwrap();
+        let nodes = store.nodes();
+        let paths: Vec<_> = list(&r["edits"]).iter().map(|e| path(&e["path"])).collect();
+        let values: Vec<_> = list(&r["edits"]).iter().map(|e| e.get("state").map(hex)).collect();
+        let edits: Vec<Edit> = paths.iter().zip(&values).map(|(path, v)| Edit { path, what: v.as_ref().map_or(What::Gone, |v| What::Value(v)) }).collect();
+        assert!(matches!(store.edit(tree, &edits, None), Err(Error::Edit(_))), "{}", r["why"]);
+        assert_eq!(store.nodes(), nodes);
+        store.release(tree);
+    }
     for c in list(&v["changes"]) {
         let salts = (c["salted"] == true).then_some(&salted);
         let paths: Vec<_> = list(&c["edits"]).iter().map(|e| path(&e["path"])).collect();

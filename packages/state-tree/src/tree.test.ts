@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { changes, check, checkWhole, type Edit, saltsOf, Tree, treeNodes } from './index.js'
@@ -156,6 +157,8 @@ describe('the wrapper', () => {
       proofs: { root: string; path: object[]; proof: string; answer: false | { found: string; digest: string } }[]
       refused: { why: string; root: string; path: object[]; proof: string }[]
       missing: { why: string; root: string; path: object[]; proof: string }[]
+      shown: { why: string; root: string; path: object[]; proof: string; value: string }[]
+      refusedEdits: { why: string; state: string; edits: { path: object[]; gone?: true; state?: string }[] }[]
     }
     const bytes = (h: string): Uint8Array => new Uint8Array(Buffer.from(h, 'hex'))
     const pathOf = (steps: object[]): Path => steps.map(s => ('text' in s ? s.text as string : 'number' in s ? BigInt(s.number as string) : bytes((s as { bytes: string }).bytes)))
@@ -164,5 +167,12 @@ describe('the wrapper', () => {
       expect(answer.found === false ? false : { found: answer.found, digest: hex(answer.digest) }).toEqual(p.answer && { found: p.answer.found, digest: p.answer.digest })
     }
     for (const r of [...v.refused, ...v.missing]) expect(() => checkAlone(bytes(r.root), pathOf(r.path), bytes(r.proof)), r.why).toThrow('STATE_TREE_WITNESS')
+    for (const s of v.shown) for (const read of [check, checkAlone]) expect(read(bytes(s.root), pathOf(s.path), bytes(s.proof)), s.why).toMatchObject({ found: 'value', value: decodePlain(bytes(s.value)) })
+    for (const r of v.refusedEdits) {
+      const tree = Tree.of(decodeCanonicalCbor(bytes(r.state), DEFAULT_DECODE_LIMITS))
+      const edits = r.edits.map((e): Edit => ({ path: pathOf(e.path), ...(e.gone ? { gone: true } : { value: decodeCanonicalCbor(bytes(e.state!), DEFAULT_DECODE_LIMITS) }) }))
+      expect(() => tree.with(edits), r.why).toThrow('STATE_TREE_EDIT')
+      tree.release()
+    }
   })
 })

@@ -3,8 +3,11 @@
  * node of one use never passes for one of another. Other implementations build the same roots: `vectors/tree-v1.json`.
  */
 import { blake3 } from '@noble/hashes/blake3'
-import { utf8 } from '@chronolog/canonical'
 import { type Digest, digestOf, hashBytes, hashPair } from './blake3.js'
+
+const encoder = new TextEncoder()
+/** The model's own, so that nothing here depends on whether a decoder keeps a mark (U+FEFF) at the start of a text. */
+export const utf8 = (text: string): Uint8Array => encoder.encode(text)
 
 /** The format's name, as a header names it beside the root. Every key below is `BLAKE3(TREE_FORMAT ‖ '/' ‖ use)`. */
 export const TREE_FORMAT = 'chronolog/state-tree/v1'

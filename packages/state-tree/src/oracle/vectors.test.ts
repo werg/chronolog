@@ -4,8 +4,9 @@ import { EMPTY, emptyList, keyBytes, KIND, type Path, placeOf, rootSalted, type 
 import { EMPTY_LIST, type List, listRoot, listWith } from './list.js'
 import { type Hashed, mapInnerDigest, mapLeafDigest, mapRoot, mapWith } from './map.js'
 import { modelDigest, modelList, modelMap, modelSalts } from './model.test-support.js'
-import { check, prove, recordWitness, type StateView } from './witness.js'
-import { plainBytes, recordNode, treeOf } from './tree.js'
+import { check, prove, recordWitness, StateView } from './witness.js'
+import { type Edit, plainBytes, plainOf, recordNode, treeOf } from './tree.js'
+import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
 import { encodeValue } from '../value.js'
 
 const hex = (d: Digest | Uint8Array): string => Buffer.from(d instanceof Int32Array ? digestBytes(d) : d).toString('hex')
@@ -13,6 +14,8 @@ const stateKey = Uint8Array.from({ length: 32 }, (_, i) => i)
 const salts = rootSalted(stateKey)
 
 const stepOf = (s: Step): object => (typeof s === 'string' ? { text: s } : s instanceof Uint8Array ? { bytes: hex(s) } : { number: String(s) })
+const editOf = (e: { readonly path: Path } & ({ readonly value: unknown } | { readonly gone: true })): object =>
+  ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : { state: hex(encodeValue(e.value)) }) })
 /** Two places with `bits` in common, the way someone would look for them. */
 const pair = (bits: number): [Digest, Digest] => {
   const a = digestBytes(placeOf('pair'))
@@ -21,6 +24,9 @@ const pair = (bits: number): [Digest, Digest] => {
   return [digestOf(a), digestOf(b)]
 }
 const u64 = (n: number): number[] => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return [...b] }
+
+/** A text that begins with U+FEFF. Many decoders drop it. */
+const MARKED = '\ufeffa'
 
 /** What every implementation of the tree must build and refuse. `vitest run -u` writes the file after a change of the format. */
 function vectors(): object {
@@ -36,7 +42,7 @@ function vectors(): object {
     title: 'Räder', paid: { p1: { to: 'shop', amount: 5 }, 'p1/note': { to: 'me', amount: 0.5 } }, list: ['a', 'b', 'c', 'd', 'e'], none: null, empty: {}, no: [],
     big: 12345678901234567890n, minus: -7, raw: Uint8Array.of(1, 2, 3), long: 'é'.repeat(5000), blob: new Uint8Array(4097).fill(9), many: Object.fromEntries(numbered(30).map((_, i) => [`k${i}`, i])),
   }
-  const states = [null, true, 0, -1, 1.5, 'x'.repeat(4096), 'x'.repeat(4097), {}, [], [[]], { a: undefined, b: 1 }, new Map<Step, unknown>([[1, 'one'], ['1', 'text'], [Uint8Array.of(1), 'bytes']]), state]
+  const states = [null, true, 0, -1, 1.5, MARKED, 'x'.repeat(4096), 'x'.repeat(4097), {}, [], [[]], { a: undefined, b: 1 }, new Map<Step, unknown>([[1, 'one'], ['1', 'text'], [Uint8Array.of(1), 'bytes']]), state]
   const proofs: object[] = []
   const paths: Path[] = [
     [], ['title'], ['title', 'x'], ['paid', 'p1', 'amount'], ['paid', 'p1/note'], ['paid', 'p1', 'note'], ['list', 0], ['list', 4], ['list', 5], ['list', -1], ['list', '0'],
@@ -67,7 +73,7 @@ function vectors(): object {
     note: 'Digests, keys and proofs are in hex. A state is in canonical CBOR, with doubles. Written by packages/state-tree/src/oracle/vectors.test.ts',
     uses: Object.fromEntries(Object.entries(USES).map(([name, key]) => [name, hex(key)])),
     empty: { map: hex(EMPTY), list: [0, 1, 2, 3, 20].map(level => ({ level, root: hex(emptyList(level)) })) },
-    keys: ['', 'a', '1', 'é', 1, 0, -1, Number.MAX_SAFE_INTEGER, -(2n ** 63n), Uint8Array.of(0x31), new Uint8Array(0)].map(k => ({ key: stepOf(k), bytes: hex(keyBytes(k)), place: hex(placeOf(k)) })),
+    keys: ['', 'a', '1', 'é', 1, 0, -1, Number.MAX_SAFE_INTEGER, -(2n ** 63n), Uint8Array.of(0x31), new Uint8Array(0), MARKED].map(k => ({ key: stepOf(k), bytes: hex(keyBytes(k)), place: hex(placeOf(k)) })),
     maps: [[], numbered(1), numbered(2), numbered(3), numbered(100), pair(1).map((p, i) => [p, digest(i)] as const), pair(64).map((p, i) => [p, digest(i)] as const), pair(255).map((p, i) => [p, digest(i)] as const)].map(map),
     lists: [0, 1, 2, 3, 4, 5, 8, 9, 33].map(items),
     tops: ([[EMPTY, KIND.map, 0], [EMPTY, KIND.list, 0], [leaf, KIND.map, 1], [leaf, KIND.list, 2 ** 40 + 1], [leaf, KIND.text, 5000], [leaf, KIND.bytes, 5000]] as const)
@@ -86,9 +92,30 @@ function vectors(): object {
       const witness = recordWitness(tree, w => { after = (w.with(edits) as StateView).root }, s)
       return {
         salted: s !== undefined, root: hex(tree.digest), witness: hex(witness), after: hex(after),
-        edits: edits.map(e => ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : { state: hex(encodeValue(e.value)) }) })),
+        edits: edits.map(editOf),
       }
     }),
+    /** Witnesses that are taken, and the plain value they show. */
+    shown: [undefined, salts].map(s => {
+      const tree = treeOf(MARKED, s)
+      return { why: 'a text that begins with U+FEFF', root: hex(tree.digest), path: [], proof: hex(prove(tree, [], s)), value: hex(plainBytes(MARKED)) }
+    }),
+    /** Edits that every implementation refuses, on the whole state. */
+    refusedEdits: ([
+      ['item -1 goes from an empty list', [], [{ path: [-1], gone: true }]],
+      ['the same inside a state', { l: [] }, [{ path: ['l', -1], gone: true }]],
+      ['items -1 and -2 go', [], [{ path: [-2], gone: true }, { path: [-1], gone: true }]],
+      ['the last item goes with item -1', [1], [{ path: [0], gone: true }, { path: [-1], gone: true }]],
+      ['item -1 is set', [1], [{ path: [-1], value: 2 }]],
+      ['an edit inside item -1', [[1]], [{ path: [-1, 0], value: 2 }]],
+      ['the item past the end goes', [1], [{ path: [1], gone: true }]],
+      ['the last item goes with the one past the end', [1], [{ path: [0], gone: true }, { path: [1], gone: true }]],
+      ['an item 2^32 past another goes', [1], [{ path: [2 ** 32], gone: true }]],
+      ['an item is put past a gap', [1], [{ path: [2], value: 2 }]],
+      ['an item is put 2^32 past the end', [1], [{ path: [2 ** 32 + 1], value: 2 }]],
+      ['the greatest number there is', [1], [{ path: [2n ** 63n - 1n], value: 2 }]],
+      ['the least', [1], [{ path: [-(2n ** 63n)], gone: true }]],
+    ] as const satisfies readonly (readonly [string, unknown, readonly Edit[]])[]).map(([why, from, edits]) => ({ why, state: hex(encodeValue(from)), edits: edits.map(editOf) })),
     /** They lead to their root, and do not show what is asked for. */
     missing: [
       refuse('a map not opened on the way', one.digest, ['a'], [0, 3, ...u64(1), 0, ...digestBytes(leaf)]),
@@ -124,6 +151,8 @@ it('keeps the format: the vectors other implementations read are the ones this o
     maps: { entries: [string, string][]; root: string }[]; lists: { items: string[]; root: string }[]
     refused: { why: string; root: string; path: object[]; proof: string }[]
     missing: { why: string; root: string; path: object[]; proof: string }[]
+    shown: { why: string; root: string; proof: string; value: string }[]
+    refusedEdits: { why: string; state: string; edits: { path: { text?: string; number?: string }[]; gone?: true; state?: string }[] }[]
   }
   await expect(`${JSON.stringify(v, null, 1)}\n`).toMatchFileSnapshot('../../vectors/tree-v1.json')
   const bytes = (h: string): Uint8Array => new Uint8Array(Buffer.from(h, 'hex'))
@@ -133,6 +162,11 @@ it('keeps the format: the vectors other implementations read are the ones this o
   for (const r of [...v.refused, ...v.missing]) {
     const path = r.path.map(s => ('text' in s ? s.text as string : Number((s as { number: string }).number)))
     expect(() => check(digestOf(bytes(r.root)), path, bytes(r.proof)), r.why).toThrow('STATE_TREE_WITNESS')
+  }
+  for (const s of v.shown) expect(check(digestOf(bytes(s.root)), [], bytes(s.proof)), s.why).toMatchObject({ found: 'value', value: plainOf(bytes(s.value)) })
+  for (const r of v.refusedEdits) {
+    const edits = r.edits.map((e): Edit => ({ path: e.path.map(s => s.text ?? BigInt(s.number!)), ...(e.gone ? { gone: true } : { value: decodeCanonicalCbor(bytes(e.state!), DEFAULT_DECODE_LIMITS) }) }))
+    expect(() => new StateView(treeOf(decodeCanonicalCbor(bytes(r.state), DEFAULT_DECODE_LIMITS))).with(edits), r.why).toThrow(/STATE_TREE_(EDIT|GAP|INDEX)/u)
   }
   const sample = { a: [1, { b: 'x'.repeat(5000) }] }
   expect(hex(treeOf(sample, salts).digest)).toBe(hex(modelDigest(sample, modelSalts(stateKey))))
