@@ -1,12 +1,15 @@
 // A reducer worker remembers pure runs for every session it serves. Another session's store gets the
 // content of a remembered answer through the worker's reply, as it gets a run's
 // (materializer/src/wasi-proc-v3-shared-memo.test.ts has the rest).
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { expect, it, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, readBlobDag } from '@chronolog/records'
 import { DerivationTable } from '../../materializer/src/derivation-table.js'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
+import { createNodeReducerHostAt } from '../../peer-session/src/reducer-host-node.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
 const program = wat(`(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -15,9 +18,18 @@ const program = wat(`(module (import "wasi_snapshot_preview1" "fd_write" (func $
       (i32.store (i32.const 0) (i32.const 1024)) (i32.store (i32.const 4) (i32.const 300000))
       (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
 
+/** A host whose worker keeps no node in memory: what it does not write it asks the page for. */
+function forgetfulHost() {
+  const tsx = pathToFileURL(createRequire(import.meta.url).resolve('tsx/esm/api')).href
+  const entry = new URL('../../materializer/src/reducer-worker.ts', import.meta.url).href
+  return createNodeReducerHostAt({ maxWorkers: 1, eval: true, workerUrl: `import(${JSON.stringify(tsx)}).then(m => m.register())
+    .then(() => Promise.all([import(${JSON.stringify(entry)}), import('node:worker_threads')]))
+    .then(([{ serveReducerWorker }, { parentPort }]) => serveReducerWorker({
+      postMessage: (message, transfer) => parentPort.postMessage(message, transfer ?? []), onMessage: listener => parentPort.on('message', listener) }, { cacheBytes: 0 }))` })
+}
+
 /** `count` sessions on one worker, each with its own store; `ask` runs the program for one of them. */
-async function sessions(context: TestContext, count: number) {
-  const host = createSourceReducerHost({ maxWorkers: 1 })
+async function sessions(context: TestContext, count: number, host = createSourceReducerHost({ maxWorkers: 1 })) {
   const all = Array.from({ length: count }, () => {
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), sandbox = host.sandbox({})
     /** The blob of its long stdout, how often the program ran, and how often its answer was remembered. */
@@ -83,6 +95,19 @@ it.for(['long', 'the same output again'])('content another tab deletes after the
   // Once more only where content was deleted
   expect(await a!.ask('undisturbed')).toMatchObject({ blob, ran: 1, remembered: 0 })
 })
+
+it('a worker that has the content no more either runs the program again', async context => {
+  const [a] = await sessions(context, 1, forgetfulHost())
+  const { blob } = await a!.ask()
+  expect(await a!.ask()).toEqual({ blob, ran: 0, remembered: 1 })
+  const { links } = (await a!.cas.get(blob, 'public'))!
+  await new ContentAddressedStore({ store: a!.store }).deleteNodes([blob, ...links], 'public')
+  expect(await a!.read(blob)).toBeNull()
+  const again = await a!.ask()
+  expect(again.blob).toBe(blob)
+  expect(again.ran).toBeGreaterThan(0)
+  expect(await a!.read(blob)).toEqual(long)
+}, 60_000)
 
 it('a store that gave up a batch is a new one to the workers, one that kept it is not', async context => {
   const host = createSourceReducerHost({ maxWorkers: 1 })
