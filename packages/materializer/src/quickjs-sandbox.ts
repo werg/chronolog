@@ -1078,7 +1078,7 @@ export class QuickJsSandbox {
     }
     const node = cas.getSync(hash, readPartition)
     if (node === null) onMissing(hash)
-    const pkg = tryDecodePackageNode(node.bytes)
+    const pkg = tryDecodePackageNode(node.bytes, node.links)
     let entry: DecodedCasModule
     if (pkg !== null) {
       entry = { kind: 'package', pkg }

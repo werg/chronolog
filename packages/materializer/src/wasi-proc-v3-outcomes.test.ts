@@ -4,6 +4,7 @@
 // records is what version 0.3.5 recorded there, except for the bound on tables, which is new.
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
+import { linksIn } from './wasi-proc-v3-test-fixture.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { encodeU32 } from './wasm-instrumentation.js'
 import { encodeCanonicalCbor } from '@chronolog/canonical'
@@ -130,8 +131,8 @@ it('shows what a resident process writes that is no text as a terminal does, the
       (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', ...quantum } } })).output as unknown as Step
     const [stdout, stderr] = fd === 1 ? [shown, ''] : ['', shown]
     expect(await step({})).toMatchObject({ status: 'exited', stdout, stdoutDelta: stdout, stderr })
-    const steps = [await step({ quantumFuel: 20 })]
-    for (let last = steps[0]!; last.status === 'suspended'; last = steps.at(-1)!) steps.push(await step({ quantumFuel: 20, checkpointRoot: last.checkpointRoot! }))
+    const steps = [await step({ quantumFuel: 50 })]
+    for (let last = steps[0]!; last.status === 'suspended'; last = steps.at(-1)!) steps.push(await step({ quantumFuel: 50, checkpointRoot: last.checkpointRoot! }))
     expect(steps.at(-1)).toMatchObject({ status: 'exited', stdout, stderr })
     // What each step added makes the whole. A process stopped inside the character shows one U+FFFD for it.
     expect(steps.map(s => s.stdoutDelta).join('')).toBe(stdout)
@@ -173,7 +174,7 @@ const file = async (cas: ContentAddressedStore, bytes: Uint8Array) => casRef((aw
 const manifest = async (cas: ContentAddressedStore, files: Readonly<Record<string, string>>, entry?: string) => casRef(await cas.put(encodeCanonicalCbor(new Map<string, unknown>([
   ['format', 'chronolog-pkg/v1'], ['name', 'p'], ['version', '1'], ['runtime', 'wasi-proc-v3'], ['files', new Map(Object.entries(files))], ['exports', new Map()], ['dependencies', new Map()], ['builtins', []],
   ...(entry === undefined ? [] : [['wasm', new Map([['entry', entry], ['abi', 'wasi-proc-v3']])] as const]),
-]) as Parameters<typeof encodeCanonicalCbor>[0]), [], 'public'))
+]) as Parameters<typeof encodeCanonicalCbor>[0]), linksIn(Object.values(files).join()), 'public'))
 
 /** `ref`, which `cas` holds as far as it does, run as the program and as a child in each way. */
 async function reference(cas: ContentAddressedStore, ref: string) {

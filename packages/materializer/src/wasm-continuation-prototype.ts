@@ -191,7 +191,7 @@ function span(length: number, start?: number, end?: number): [number, number] {
  * is an ordinary one over bytes already resident. Anything else (the buffer itself) makes the whole
  * memory resident: slow, never wrong.
  */
-export function residentBytes(bytes: Uint8Array, residency: ContinuationResidency): Uint8Array {
+export function residentBytes<T extends Uint8Array>(bytes: T, residency: ContinuationResidency): T {
   const whole = (): void => residency.touch(0, bytes.length)
   return new Proxy(bytes, {
     get(target, key) {
@@ -228,7 +228,7 @@ export function residentBytes(bytes: Uint8Array, residency: ContinuationResidenc
   })
 }
 /** `residentBytes` for a `DataView` over the memory: each read or write touches its own bytes. */
-export function residentDataView(view: DataView, residency: ContinuationResidency): DataView {
+export function residentDataView<T extends DataView>(view: T, residency: ContinuationResidency): T {
   return new Proxy(view, {
     get(target, key) {
       const access = typeof key === 'string' ? VIEW_ACCESS.exec(key) : null

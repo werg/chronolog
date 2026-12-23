@@ -489,7 +489,7 @@ export function emptyDynamicLinkState(): DynamicLinkState {
 
 /** What a host gives the linker. */
 export interface DynamicLinkHost {
-  /** The bytes of an absolute path in the process's file view, or null. The host records the read. */
+  /** The bytes of an absolute path in the process's file view, or null. The host records the read, and charges for it first. */
   readonly readFile: (path: string) => Uint8Array | null
   readonly cwd: () => string
   /** The directories of `LD_LIBRARY_PATH`, in order. */
@@ -684,7 +684,6 @@ export class DynamicLinker {
       if (known >= 0) return known
       if (visiting.has(file.path)) throw new DynamicLinkError(`${file.path}: circular dependency`)
       visiting.add(file.path)
-      this.#host.charge(file.bytes.length)
       let side: SideModule
       try {
         side = parseSideModule(file.bytes)

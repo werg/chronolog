@@ -806,7 +806,7 @@ export class ChronologFs {
     if (cached !== undefined) return cached
     const node = this.#host.cas.getSyncView(hash, this.#host.partition)
     if (node === null) return missingInTree(hash)(hash)
-    const decoded = decodeTreeNode(node.bytes)
+    const decoded = decodeTreeNode(node.bytes, node.links)
     const files = new Map<string, string>()
     const dirs = new Set<string>(['/'])
     for (const [path, ref] of Object.entries(decoded.entries)) {

@@ -223,7 +223,8 @@ interface ExtHost<F extends FileDescription> {
   readonly memory: () => Uint8Array
   /** A view of the same memory for words (by default one over `memory().buffer`). */
   readonly dataView?: () => DataView
-  readonly charge: (bytes?: number) => void
+  /** Pay for a call, for `bytes` it moves and for a list of `items` it walks: before it does. */
+  readonly charge: (bytes?: number, items?: number) => void
   /**
    * Run `path`: a package's command (`packageCommand`) or the program file at that absolute path.
    * A child stopped by a signal (`SIGXCPU` when it used its program's fuel budget) reports it.
@@ -471,7 +472,7 @@ export class WasiExt<F extends FileDescription> {
   // One writev is one datagram. Validate every iovec before consuming any bytes, even if a
   // read overlaps its own iovec array. Partial stream transfers leave the rest in the ring.
   transfer(fd: number, ptr: number, count: number, out: number, write: boolean): number {
-    this.host.charge()
+    this.host.charge(0, count > 1024 ? 0 : count)
     const ep = this.endpoint(fd)!
     if (write ? ep.kind === 'read' : ep.kind === 'write') return BADF
     if (count < 0 || count > 1024) return INVAL
@@ -694,7 +695,7 @@ export class WasiExt<F extends FileDescription> {
     this.host.charge()
     if (count <= 0 || count > MAX_FDS) return { rc: INVAL }
     if (!this.valid(inPtr, count * 48) || !this.valid(outPtr, count * 32) || !this.valid(neventsPtr, 4)) return { rc: FAULT }
-    this.host.charge(count * 48)
+    this.host.charge(count * 48, count)
     const view = this.view()
     const events: { userdata: bigint; error: number; type: number; nbytes: bigint; hangup: boolean }[] = []
     let deadline: bigint | null = null
@@ -816,7 +817,6 @@ export class WasiExt<F extends FileDescription> {
       const size = m.shared.content?.byteLength ?? 0
       if (m.offset >= size) return 0
       const length = Math.min(size - m.offset, len)
-      this.host.charge(length)
       return this.host.write(m.shared, m.offset, this.host.memory().subarray(m.addr, m.addr + length))
     },
     /** Read the terminal's mode and size as a `chronolog-tty/v1` record. ENOTTY for any other file. */
@@ -891,7 +891,7 @@ export class WasiExt<F extends FileDescription> {
       this.host.charge()
       if (count < 0 || count > MAX_FDS) return INVAL
       if (!this.valid(ptr, count * 8) || !this.valid(out, 4)) return FAULT
-      this.host.charge(count * 8)
+      this.host.charge(count * 8, count)
       const view = this.view()
       let ready = 0
       for (let i = 0; i < count; i++) {

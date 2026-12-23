@@ -145,14 +145,6 @@ function requestAnswer(line: Uint8Array, answer: (request: ChronologDeviceReques
   return 'error' in request ? request : answer(request)
 }
 
-/** Read the answer into `out`: the bytes copied, 0 once it has all been read. */
-export function chronologDeviceRead(fd: ChronologDeviceFd, out: Uint8Array): number {
-  const take = Math.min(out.byteLength, Math.max(0, fd.data.byteLength - fd.offset))
-  out.set(fd.data.subarray(fd.offset, fd.offset + take))
-  fd.offset += take
-  return take
-}
-
 /** The largest response body an `http` answer carries, as the gateway's response limit. */
 export const CHRONOLOG_DEVICE_HTTP_MAX_BYTES = 8 * 1024 * 1024
 

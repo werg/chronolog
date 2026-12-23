@@ -115,13 +115,13 @@ it('restores a large open file from a linked checkpoint after the drive changes'
   const changed = drive('B')
   const second = await run(changed, resume)
   expect(second.output).toMatchObject({ status: 'exited', stdout: 'A', commands: [] })
-  // One that does not link the state it names or the open file's content is refused
+  // One that does not link the state, the memory or the stack it names, or the open file's content, is refused
   const state = JSON.parse(decodeUtf8((await readBlobDag(cas, parseCasRef(checkpoint.wasiStateRoot), 'public'))!))
   const content = parseCasRef(state.openFds.find((fd: { path: string }) => fd.path === '/mnt/note/a').content.pageRoot)
   expect(node.links).toContain(content)
   for (const [bytes, links] of [
     [utf8(JSON.stringify({ ...checkpoint, wasiStateRoot: 'bad' })), node.links],
-    [node.bytes, node.links.filter(link => link !== content)],
+    ...[content, parseCasRef(checkpoint.memoryRoot), parseCasRef(checkpoint.stackRoot)].map(left => [node.bytes, node.links.filter(link => link !== left)] as const),
   ] as const) {
     const bad = await cas.put(bytes, links, 'public')
     expect((await run(changed, { ...resume, checkpointRoot: casRef(bad) })).output).toMatchObject({ rejected: 'wasi:invalid_checkpoint' })
