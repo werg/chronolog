@@ -49,7 +49,13 @@ async function harness(context: TestContext) {
   const proc = (pid: string) => (state as unknown as { procs: Record<string, Row> }).procs[pid]!
   /** What the last step was given. */
   const delivered = () => (inputs.at(-1)!.quantum as Row).deliveries as Row[]
-  return { run, proc, delivered, digest: () => createHash('sha256').update(canonicalJson(state, { maxDepth: 64, maxBytes: 1 << 24, maxNodes: 1 << 20 })).digest('hex') }
+  /** As a state that another program left. */
+  const edit = (change: (row: Row) => void) => {
+    const next = structuredClone(state) as unknown as { procs: { p: Row } }
+    change(next.procs.p)
+    state = next
+  }
+  return { run, proc, delivered, edit, digest: () => createHash('sha256').update(canonicalJson(state, { maxDepth: 64, maxBytes: 1 << 24, maxNodes: 1 << 20 })).digest('hex') }
 }
 const FIELDS = ['stdoutBytes', 'stderrBytes', 'stdoutDeltaBytes', 'stdoutDeltaRef'] as const
 const lengths = (row: Row) => Object.fromEntries(FIELDS.filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]]))
@@ -153,35 +159,80 @@ it('of steps whose output was not cut it keeps what it kept before', async conte
   expect(digest()).toBe('b6927598f289e432f8170a27c3b735fe0033a3474655030dc92931580e974374')
 })
 
-it('a parent whose children wrote more than a step takes goes on, with the end of it', async context => {
+it('a parent takes what its children wrote over as many steps as it needs, in order, and counts what is not kept', async context => {
   const { run, proc, delivered } = await harness(context)
   await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, spawned: [{ ...child.spawned[0]!, maxFuel: 500_000 }], stdout: '', stdoutDelta: '' }, { stdout: '', stdoutDelta: '', stderr: '' })
   const prints = (text: string, err = '') => run('step', { pid: 'p.2' }, { stdout: '', stdoutDelta: text, stderr: err })
   const goesOn = () => run('step', { pid: 'p' }, { waitReason: 'child', waitPid: 2 })
-  const output = (data: string, fd = 1) => ({ kind: 'output', fd, data })
+  /** What the steps are given until nothing waits. */
+  const drain = async () => {
+    const steps: Row[][] = []
+    while ((proc('p').inbox as Row[]).length > 0) {
+      await goesOn()
+      steps.push(delivered())
+      expect(steps.length).toBeLessThan(20)
+    }
+    return steps
+  }
+  const text = (steps: Row[][], fd = 1) => steps.flat().filter(d => d.kind === 'output' && d.fd === fd).map(d => d.data as string).join('')
   // What fits goes to it whole.
   for (const digit of '0123') await prints(digit.repeat(15_000))
-  await goesOn()
-  expect(delivered()).toEqual([output([...'0123'].map(digit => digit.repeat(15_000)).join(''))])
-  // Of more, the last 32,768 units, 32 of them for the delivery. The signal stays.
+  expect(await drain()).toEqual([[{ kind: 'output', fd: 1, data: [...'0123'].map(digit => digit.repeat(15_000)).join('') }]])
+  // 64 KiB do not, beside the rest of the step's inputs: two steps. The signal goes first.
   await run('signal', { pid: 'p', signal: 'SIGUSR1' })
-  for (const digit of '45678') await prints(digit.repeat(15_000))
-  // No step could be given more than this.
-  expect((proc('p').inbox as Row[]).map(d => (d.data as string | undefined)?.length)).toEqual([undefined, 65_504])
-  await goesOn()
-  expect(delivered()).toEqual([expect.objectContaining({ kind: 'signal' }), output('6'.repeat(2_736) + '7'.repeat(15_000) + '8'.repeat(15_000))])
-  expect(proc('p').inbox).toEqual([])
-  // Characters of two units and four bytes: none is halved.
-  for (let i = 0; i < 3; i++) await prints('\u{1f600}'.repeat(8_000))
-  await prints('9')
-  await goesOn()
-  expect(delivered()).toEqual([output('\u{1f600}'.repeat(8_175) + '9')])
-  // Characters JSON writes as six.
+  for (const digit of '4567') await prints(digit.repeat(16_300))
+  const two = await drain()
+  expect([two.length, two[0]![0]!.kind]).toEqual([2, 'signal'])
+  expect(text(two)).toBe([...'4567'].map(digit => digit.repeat(16_300)).join(''))
+  // Characters of two units and four bytes, and ones JSON writes as six: none halved, none lost.
+  await prints('9' + '\u{1f600}'.repeat(12_000))
   for (let i = 0; i < 4; i++) await prints('\u0001'.repeat(5_000))
-  await goesOn()
-  expect(delivered()).toEqual([output('\u0001'.repeat(8_160))])
-  // Both streams in turn: the oldest goes first.
-  for (let i = 0; i < 12; i++) await prints(i % 2 === 0 ? 'o'.repeat(6_000) : '', i % 2 === 0 ? '' : 'e'.repeat(6_000))
-  await goesOn()
-  expect(delivered()).toEqual([output('o'.repeat(2_576)), ...[2, 1, 2, 1, 2].map(fd => output((fd === 1 ? 'o' : 'e').repeat(6_000), fd))])
+  const wide = await drain()
+  expect(text(wide)).toBe('9' + '\u{1f600}'.repeat(12_000) + '\u0001'.repeat(20_000))
+  for (const step of wide) for (const d of step) expect(Buffer.from(d.data as string).toString()).toBe(d.data)
+  // Both streams in turn keep their order.
+  const turns = Array.from({ length: 10 }, (_, i) => (i % 2 === 0 ? 'o' : 'e').repeat(6_500))
+  for (const [i, data] of turns.entries()) await prints(i % 2 === 0 ? data : '', i % 2 === 0 ? '' : data)
+  const both = await drain()
+  expect(both.length).toBeGreaterThan(1)
+  expect(both.flat().map(d => d.data as string).join('')).toBe(turns.join(''))
+  expect(proc('p').childBytesSkipped).toBeUndefined()
+  // Of more than 64 KiB that nothing took yet the last stays, and what went is counted; so is what a cut child's step lacks.
+  for (const digit of '01234') await prints(digit.repeat(15_000))
+  expect(proc('p').childBytesSkipped).toBe(75_000 - 65_504)
+  expect(text(await drain())).toBe('0'.repeat(5_504) + [...'1234'].map(digit => digit.repeat(15_000)).join(''))
+  await run('step', { pid: 'p.2' }, { stdout: '', stdoutDelta: 'end', stdoutDeltaBytes: 100_003, stdoutDeltaRef: ROOT(9), stderr: 'tail', stderrBytes: 50_004 })
+  expect(proc('p').childBytesSkipped).toBe(75_000 - 65_504 + 100_000 + 50_000)
+})
+
+it('input that no longer fits a step beside what waits is refused, and what an earlier program let in goes over several', async context => {
+  const { run, proc, delivered, edit } = await harness(context)
+  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { waitReason: 'stdin', stdout: '', stdoutDelta: '' })
+  const type = (data: string, more: Row = {}) => run('deliver', { pid: 'p', kind: 'stdin', data, ...more }, { waitReason: 'stdin' })
+  const waiting = () => (proc('p').inbox as Row[]).map(d => (d.data as string).length)
+  const step = async () => { await run('step', { pid: 'p' }, { waitReason: 'stdin' }); return delivered().map(d => d.data as string) }
+  await type('a'.repeat(40_000))
+  await expect(type('b'.repeat(40_000))).rejects.toThrow('proc:inbox_full')
+  await expect(type('b'.repeat(40_000), { step: true })).rejects.toThrow('proc:inbox_full')
+  // Bytes count, not characters: each of these takes six.
+  await expect(type('\u0001'.repeat(5_000))).rejects.toThrow('proc:inbox_full')
+  await type('b'.repeat(20_000))
+  expect(await step()).toEqual(['a'.repeat(40_000), 'b'.repeat(20_000)])
+  await type('c'.repeat(40_000), { step: true })
+  expect([delivered().length, waiting()]).toEqual([1, []])
+  await expect(type('d'.repeat(70_000))).rejects.toThrow('proc:inbox_full')
+  await expect(run('deliver', { pid: 'p', kind: 'message', data: 'd'.repeat(70_000), step: true })).rejects.toThrow('proc:inbox_full')
+
+  // What the program before this one let in: whole pieces, as many as fit; one that fits no step in
+  // parts; a message like that, which nothing can take, is left out and named.
+  const piece = (letter: string, length: number, kind = 'stdin') => ({ kind, data: letter.repeat(length), author: OWNER, opId: letter.repeat(64), timestampMs: 1 })
+  edit(p => { p.inbox = [piece('a', 40_000), piece('b', 40_000), piece('c', 10_000), piece('d', 150_000), piece('e', 70_000, 'message'), piece('f', 5)] })
+  await expect(type('x')).rejects.toThrow('proc:inbox_full')
+  expect(await step()).toEqual(['a'.repeat(40_000)])
+  const [b, c, ...parts] = await step()
+  expect([b, c]).toEqual(['b'.repeat(40_000), 'c'.repeat(10_000)])
+  while ((proc('p').inbox as Row[]).length > 0) parts.push(...await step())
+  expect(parts.join('')).toBe('d'.repeat(150_000) + 'f'.repeat(5))
+  await type('x', { step: true })
+  expect(delivered()).toHaveLength(1)
 })

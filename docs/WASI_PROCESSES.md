@@ -532,10 +532,18 @@ and beside a cut `stdoutDelta` the blob of the bytes the step wrote (`stdoutDelt
 of each stream. A step that still does not fit is refused as below, and the process stays at the
 step before; the same step would be refused again. `chronolog/proc-tree` keeps the four fields in the
 process's record beside the texts (of several steps in one fact, the blob of the last one cut), and
-shows a child's in the processes above it. A parent reads in
-its next step what its children wrote; of a cut text, its end. Where that makes the step's inputs too
-long for a derivation (64 KiB of canonical JSON), it gets the last 32,768 units of it, then half as
-many, and so on until they fit; the lengths in its own record count what it was given.
+shows a child's in the processes above it. What a child writes to the standard output or error it
+shares with its parent joins the parent's streams at the parent's next step; of a cut text, its end.
+This is for people to read: no program can read it. What one program reads of another goes
+through a pipe or a file, which lose nothing. At most the last 64 KiB of it wait in the parent's
+inbox. `childBytesSkipped` in the parent's record is how many bytes its streams lack.
+
+A step takes from the inbox, in order, what its inputs hold beside the rest (64 KiB of canonical
+JSON); the rest waits for the next step. Children's output is taken in parts, input
+whole. A `deliver` that would not fit in one step with the input that waits is refused
+(`proc:inbox_full`), as is one past 128 deliveries. An older program let such input in: text for
+stdin that fits no step is then taken in parts, and a message that fits none is left out and named
+in the step's event (`undelivered`).
 The step history keeps the last 8,192 units of `stdout` and, where that is not all, `stdoutBytes`,
 so a fork of an earlier step says that it shows the end.
 A stream past `WASI_PROC_V3_MAX_STDIO_BYTES` (4 MiB), or an output that still does not fit, refuses

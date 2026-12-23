@@ -157,7 +157,7 @@
       "superseded": []
     },
     "chronolog/proc-tree": {
-      "current": "cas:sha256-477b137951fb13ba12b1ab057af4aff924ff69eebdaac655e495f829c180919c",
+      "current": "cas:sha256-51e532691466db847e6c44c4f00e07c9b74dbc64b84160033815b5030b48cf35",
       "superseded": [
         "cas:sha256-887bd9a2b1d4c4cbe1acac3e7e474018dfed45be4e9a4f171b99ed8c5637fffd",
         "cas:sha256-a3ad57f04eb2f41a7c46029ee1353df2771ea7498f9d7df3e90485dd81970bd4",
