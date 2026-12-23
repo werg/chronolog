@@ -97,7 +97,9 @@ class Mesh {
     const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.identity.id })
     for (const [s, link] of [[a, la], [b, lb]] as const) {
       const off = s.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) })
-      stop.signal.addEventListener('abort', off)
+      // Certificates, too
+      const quiet = s.onEvidence((domains, from) => { if (from !== link) for (const d of domains) link.pushEvidence(d) })
+      stop.signal.addEventListener('abort', () => { off(); quiet() })
     }
     la.start()
     lb.start()

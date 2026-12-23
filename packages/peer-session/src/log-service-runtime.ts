@@ -64,6 +64,8 @@ type HeldGuestFact = Omit<GuestQuotaItem, 'limits' | 'decided'> & { readonly dom
 
 interface HostLogState {
   readonly genesis: DomainLogGenesis
+  /** `StoredLogMeta.store`. */
+  readonly store: string
   /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
   authority: AuthorityRegisters
   authorityEval: ReferenceResult
@@ -237,8 +239,9 @@ const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): bool
 /** Nodes read together while content is dropped. */
 const CONTENT_DROP_PARALLEL = 32
 
-const SEQ_CURSOR = /^s(\d{15})$/u
-const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
+/** Where a reader stands: the store that said so (`StoredLogMeta.store`), and a place in the order things were stored, or first in the order of their times. */
+const CURSOR = /^([0-9a-f]{8})\.(?:s(\d{15})|t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~)))$/u
+const newStoreName = (): string => bytesToHex(crypto.getRandomValues(new Uint8Array(4)))
 /** Why `req` is not this `action` on this log, signed by who it names; null when it is. Whether it is fresh and its signer may, the log says. */
 function requestProblem(req: SignedHostRequest, action: HostRequestAction, logId: string): 'REQUEST_MISMATCH' | 'REQUEST_SIGNATURE_INVALID' | null {
   if (req.action !== action || req.logId !== logId) return 'REQUEST_MISMATCH'
@@ -702,7 +705,7 @@ export class LogService {
   }
 
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: log.genesis, deleted: log.deleted }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: log.genesis, store: log.store, deleted: log.deleted }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -877,6 +880,7 @@ export class LogService {
     const genesis = meta.genesis
     const log: HostLogState = {
       genesis,
+      store: meta.store,
       authority,
       // The evaluation the latest authority statement settled, at its time
       authorityEval,
@@ -971,7 +975,7 @@ export class LogService {
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
-      genesis, authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
+      genesis, store: newStoreName(), authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
       authorityVersion: '', ingressEvents: [], deleted: false,
     }
     this.#touched.add(logId)
@@ -1647,16 +1651,18 @@ export class LogService {
     return bytes === null ? null : decodeRecord<T>(bytes)
   }
 
-  async #entryPage(logId: string, domain: string, cursor: string, limit: number, committedOnly = false): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
+  /** The entries after `cursor`. One of an earlier store of the log is as good as none: what a restore brought back is read from the start. */
+  async #entryPage({ genesis: { logId }, store }: HostLogState, domain: string, cursor: string, limit: number, committedOnly = false): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
+    const at = CURSOR.exec(cursor)
+    if (cursor !== '' && at === null) throw new Error('PULL_CURSOR_INVALID')
+    const [, , seq, timeSeq, timeKey] = at?.[1] === store ? at : []
     const entries: StoredLogEntry[] = []
     let size = 0
     const full = (bytes: number) => entries.length >= limit || (entries.length > 0 && size + bytes > LOG_BATCH_BYTES)
-    let seqCursor = cursor
-    const time = TIME_CURSOR.exec(cursor)
-    if (time !== null) {
+    if (timeSeq !== undefined) {
       const prefix = EntryKeys.byTime(logId, domain)
-      const after = prefix + time[2]!
-      let last = time[2]!
+      const after = prefix + timeKey!
+      let last = timeKey!
       const rows: BytesStoreEntry[] = []
       for await (const row of this.store.iteratePrefix(prefix, { after, limit: limit + 2 })) {
         if (row.key > after) rows.push(row)
@@ -1671,25 +1677,23 @@ export class LogService {
         for (const [key, entry] of read) {
           if (entry === null) continue
           const bytes = encodeRecord(entry).length
-          if (full(bytes)) return { entries, more: true, next: `t${time[1]}.${last}` }
+          if (full(bytes)) return { entries, more: true, next: `${store}.t${timeSeq}.${last}` }
           entries.push(entry)
           size += bytes
           last = key.slice(prefix.length)
         }
       }
-      seqCursor = `s${time[1]}`
-    } else if (cursor !== '' && !SEQ_CURSOR.test(cursor)) {
-      throw new Error('PULL_CURSOR_INVALID')
     }
+    const from = timeSeq ?? seq ?? ''
     const prefix = EntryKeys.entries(logId, domain)
-    const after = prefix + seqCursor.slice(1)
-    let next = seqCursor
+    const after = prefix + from
+    let next = from === '' ? '' : `${store}.s${from}`
     for await (const row of this.store.iteratePrefix(prefix, { after, limit: limit - entries.length + 1 })) {
       if (row.key <= after) continue // A BytesStore may ignore the range hint.
       if (full(row.value.length)) return { entries, more: true, next }
       entries.push(decodeRecord<StoredLogEntry>(row.value))
       size += row.value.length
-      next = `s${row.key.slice(prefix.length)}`
+      next = `${store}.s${row.key.slice(prefix.length)}`
     }
     return { entries, more: false, next }
   }
@@ -1936,11 +1940,12 @@ export class LogService {
             ? null : this.#standing(log, await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain)))
           // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
           // dated past its cut, then everything stored since this answer; any other replays from the start
-          const known = request.cursors?.[domain]
-          const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
+          // One of a store before this one is as good as none
+          const at = request.cursors?.[domain], known = at === undefined || at === '' || at.startsWith(log.store) ? at : undefined
+          const cursor = known ?? (best !== null ? `${log.store}.t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
           // Read independent indexes together from committed storage without holding the write queue
           const [page, voted] = await readTogether(
-            this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES, true),
+            this.#entryPage(log, domain, cursor, BOOT_DELTA_ENTRIES, true),
             // As the entries: past the checkpoint's cut. A device that holds a cursor pulls them from its own
             this.#votePage(log, domain, known === undefined ? cursor : undefined, BOOT_DELTA_ENTRIES, true),
           )
@@ -2661,9 +2666,9 @@ export class LogService {
     committedOnly: boolean,
   ): Promise<PullAfterResponse> {
     if (typeof cursor !== 'string' || !['undefined', 'string'].includes(typeof options?.votesAfter)) throw new Error('PULL_CURSOR_INVALID')
-    const logId = log.genesis.logId, limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
+    const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
     const [page, votes] = await readTogether(
-      this.#entryPage(logId, domain, cursor, limit, committedOnly),
+      this.#entryPage(log, domain, cursor, limit, committedOnly),
       this.#votePage(log, domain, options?.votesAfter, limit, committedOnly),
     )
     return { entries: page.entries, votes: votes.entries, more: page.more || votes.more, next: page.next, nextVotes: votes.next }
@@ -2672,7 +2677,7 @@ export class LogService {
   /** The votes on `domain` after a cursor of their own. Nothing is read where nobody was asked for them, or nobody ever votes. */
   #votePage(log: HostLogState, domain: string, cursor: string | undefined, limit: number, committedOnly: boolean): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
     if (cursor === undefined || (log.authority.domainFinality.get(domain) ?? []).length === 0) return Promise.resolve({ entries: [], more: false, next: cursor ?? '' })
-    return this.#entryPage(log.genesis.logId, votesDomain(domain), cursor, limit, committedOnly)
+    return this.#entryPage(log, votesDomain(domain), cursor, limit, committedOnly)
   }
 
   pullAfter(
@@ -3513,7 +3518,7 @@ export class LogService {
         }
       }
       await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
-      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis, deleted: false } satisfies StoredLogMeta)
+      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis, store: newStoreName(), deleted: false } satisfies StoredLogMeta)
       this.#putAuthority(logId, null, state.registers)
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))

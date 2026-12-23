@@ -6466,6 +6466,8 @@ export class LogSession {
   /** The entries and votes a boot answer carried for `domain` and where they end: the pull goes on from there. */
   async #takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void> {
     if (this.#heldForCheckpoint.has(domain)) return
+    // The service has the log from a restore and doesn't know this device's cursor: the pull reads it from the start
+    if (from === 'cursor' && response.votes[domain] !== undefined) return
     // Past a checkpoint only from that checkpoint's installed state: one refused, or another state at the same cut, never moves the cursor
     if (from !== 'cursor' && from !== null) {
       const base = this.#publishedBase(domain)

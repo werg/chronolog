@@ -32,7 +32,7 @@ const orderingKeyOf = ({ publicKeyHex, signingSeed }: Identity): OrderingKey => 
 type Start = { create?: true | 'lost'; fromLog?: true }
 
 const session = (genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { store?: MemoryBytesStore; orderingKey?: OrderingKey; signing?: ProtocolStepJournal } = {}) => ({
-  logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
+  logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], gatherMs: 0,
   initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t, ...extra,
 })
 const write = (s: LogSession, text: string) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })
