@@ -3,7 +3,7 @@ import { voteParts, type EntryPart, type Vote as VoteParts } from '@chronolog/ke
 import { describe, expect, it } from 'vitest'
 import { withStops } from './log-anchors.js'
 import { decideVotes, VoteChains, type HeldCopy, type Listing, type VoteEvidence, type VoteQuestion } from './vote-decision.js'
-import { MAX_LISTED, provesLie, settledVotesAt, validVote, validVoteHeads, VoteBook, voteHeadsAt, voteOf, type Vote, type VoteHead } from './vote-book.js'
+import { MAX_LISTED, validVote, VoteBook, voteOf, type Vote } from './vote-book.js'
 
 const id = (n: number) => n.toString(16).padStart(64, '0')
 const [alice, bob, carol] = [id(0xa), id(0xb), id(0xc)]
@@ -19,7 +19,6 @@ function history(by: string) {
   const out: Vote[] = []
   return { out, next: (atMs: number, lists?: readonly Listing[], closed?: number | null, also?: readonly Vote[]) => { const v = vote(by, out.at(-1) ?? null, atMs, lists, closed, also); out.push(v); return v } }
 }
-const headAt = (v: Vote, carried: readonly Listing[] = []): VoteHead => ({ by: v.by, id: v.id, atMs: v.atMs, closed: v.closed, carried })
 const filled = (votes: Iterable<Vote>, book = new VoteBook()) => { for (const v of votes) book.add(v); return book }
 
 const fact = (n: number, t: number): HeldCopy => ({ id: id(n), t })
@@ -40,7 +39,7 @@ function random(seed: number) {
 describe('a voter\'s history', () => {
   it('links votes in whatever order they come; two after the same one end it there, with the proof', () => {
     const a = history(alice), [v0, v1, v2] = [a.next(10, [[id(1), 1]]), a.next(20), a.next(30, [[id(2), 25]])]
-    const fed: VoteEvidence[] = [], book = new VoteBook(e => fed.push(e))
+    const fed: VoteEvidence[] = [], book = new VoteBook({ onEvidence: e => fed.push(e) })
     expect([book.add(v2), book.add(v2), book.add(v0)]).toEqual(['waiting', 'known', 'added'])
     expect(book.tip(alice)?.atMs).toBe(10)
     expect([book.add(v1), book.add(v1)]).toEqual(['added', 'known'])
@@ -58,8 +57,9 @@ describe('a voter\'s history', () => {
   })
 
   it('a vote dated no later than the one it follows ends the history too, also when an honest one follows the same vote', () => {
-    const a = history(alice), [v0, v1] = [a.next(10), a.next(20)], back = vote(alice, v0, 10)
-    for (const order of [[v0, back, v1], [v0, v1, back], [back, v1, v0], [v1, back, v0]]) {
+    const a = history(alice), [v0, v1, v2] = [a.next(10), a.next(20), a.next(30)], back = vote(alice, v1, 15)
+    // From the date it went back to
+    for (const order of orders([v0, v1, v2, back])) {
       const book = filled(order)
       expect(book.tip(alice)).toEqual(v0)
       expect(book.forks[0]!.by).toBe(alice)
@@ -83,7 +83,7 @@ describe('a voter\'s history', () => {
       const c = history(carol)
       for (let i = 0; i < 6; i++) c.next(8 * (i + 1), rand() < 0.3 ? [[id(1 + int(6)), int(40)]] : [], undefined, rand() < 0.03 ? [vote(alice, null, 1)] : rand() < 0.5 ? [votes[int(votes.length)]!] : [])
       votes.push(...c.out)
-      const state = (book: VoteBook) => [alice, bob, carol].map(by => [book.tip(by)?.id, book.forks.some(f => f.by === by), [1, 2, 3, 4, 5, 6].map(n => [book.vote(by, id(n), 20), book.vetoesThrough(by, id(n))])])
+      const state = (book: VoteBook) => [alice, bob, carol].map(by => [book.tip(by)?.id, book.forks.some(f => f.by === by), [1, 2, 3, 4, 5, 6].map(n => [book.vote(by, id(n), 20), book.vetoesThrough(by, id(n), Number.NEGATIVE_INFINITY), book.vetoesThrough(by, id(n), 20)])])
       const wanted = filled(votes)
       if (wanted.forks.length > 0) lied++
       for (let k = 0; k < 4; k++) expect(state(filled(shuffled(votes)))).toEqual(state(wanted))
@@ -140,7 +140,7 @@ describe('a voter\'s history', () => {
 
   it('a listing counts up to the vote that closes the entry\'s time, and not after it; a vote that closes nothing changes nothing', () => {
     const a = history(alice)
-    a.next(100, [], 50); a.next(199, [[id(1), 100]], null); a.next(200, [[id(2), 100]], 100); a.next(201, [], 60); a.next(300, [[id(3), 100], [id(4), 250], [id(5), 999]], 200)
+    a.next(100, [], 50); a.next(199, [[id(1), 100]], null); a.next(200, [[id(2), 100]], 100); a.next(201, [], 60); a.next(300, [[id(3), 100], [id(4), 250], [id(5), 299]], 200)
     const book = filled(a.out)
     expect([1, 2, 3, 6].map(n => book.vote(alice, id(n), 100))).toEqual(['accept', 'accept', 'veto', 'veto'])
     // Not closed yet: listed is listed, and not listed says nothing. Another time than the entry's is no listing
@@ -148,14 +148,28 @@ describe('a voter\'s history', () => {
     expect(filled(a.out.slice(0, 4)).closedThrough(alice)).toBe(100)
     expect(book.closedThrough(bob)).toBe(Number.NEGATIVE_INFINITY)
   })
+
+  it('a vote says nothing about what is dated later than itself, not by a millisecond', () => {
+    const a = history(alice), X = id(1), H = id(2)
+    a.next(100, [[X, 101], [H, null]], 50)
+    const at = (book: VoteBook) => [VoteChains.of(book.evidence()), book].map(b => [b.vote(alice, X, 101), b.vote(alice, H, 101), b.vote(alice, H, 100), b.listed().get(X), b.vetoesThrough(alice, H, 101)])
+    const once = filled(a.out)
+    expect(at(once)).toEqual(Array(2).fill([null, null, 'accept', undefined, 50]))
+    // Its own listing counts again once its date allows it, until it has closed that time
+    a.next(101, [[X, 101], [H, null]], null)
+    expect(at(filled(a.out))).toEqual(Array(2).fill(['accept', 'accept', 'accept', new Set([101]), 50]))
+    const late = history(alice)
+    late.next(100, [[X, 101], [H, null]], 50); late.next(200, [], 150)
+    expect(at(filled(late.out))).toEqual(Array(2).fill(['veto', 'veto', 'accept', undefined, 150]))
+  })
 })
 
 const orders = <T>(list: readonly T[]): T[][] => list.length < 2 ? [[...list]] : list.flatMap((x, i) => orders([...list.slice(0, i), ...list.slice(i + 1)]).map(rest => [x, ...rest]))
 
 describe('listings taken over from another vote', () => {
-  const X = id(1), Y = id(2), T = 100
+  const X = id(1), Y = id(2), T = 30
   it('count as its own once that vote is here; until then it waits whole, and never says no', () => {
-    const v = vote(alice, null, 50, [[X, T]], null), w = vote(bob, null, 60, [[Y, T]], T + 50, [v]), w2 = vote(bob, w, 70, [[id(3), T], [id(4), T + 99]], T + 60)
+    const v = vote(alice, null, 50, [[X, T]], null), w = vote(bob, null, 60, [[Y, T]], T + 20, [v]), w2 = vote(bob, w, 70, [[id(3), T], [id(4), T + 39]], T + 30)
     for (const order of orders([v, w, w2])) {
       const book = new VoteBook()
       for (const next of order) {
@@ -163,8 +177,8 @@ describe('listings taken over from another vote', () => {
         expect(book.vote(bob, X, T)).not.toBe('veto')
         if (!order.slice(0, order.indexOf(next) + 1).includes(v)) expect([book.closedThrough(bob), book.vote(bob, Y, T)]).toEqual([Number.NEGATIVE_INFINITY, null])
       }
-      expect([X, Y, id(3), id(4)].map((i, n) => book.vote(bob, i, n === 3 ? T + 99 : T))).toEqual(['accept', 'accept', 'veto', 'accept'])
-      expect(book.closedThrough(bob)).toBe(T + 60)
+      expect([X, Y, id(3), id(4)].map((i, n) => book.vote(bob, i, n === 3 ? T + 39 : T))).toEqual(['accept', 'accept', 'veto', 'accept'])
+      expect(book.closedThrough(bob)).toBe(T + 30)
       expect(VoteChains.of(book.evidence()).vote(bob, X, T)).toBe('accept')
     }
   })
@@ -219,183 +233,84 @@ describe('listings taken over from another vote', () => {
       }
     }
   })
-
-  it('a vote from before a head is kept as long as another names it', () => {
-    const a = history(alice), v = a.next(50, [[X, T]], null), w = vote(bob, null, 60, [], T, [v]), book = new VoteBook()
-    book.startAt(headAt(a.next(400, [], 90)))
-    expect(book.add(v)).toBe('known')
-    book.settle()
-    // It went, so Bob's vote waits until it comes again, and then it stays
-    book.add(w)
-    expect(book.vote(bob, X, T)).toBeNull()
-    book.add(v)
-    book.settle()
-    expect([book.vote(bob, X, T), book.closedThrough(bob), book.add(v)]).toEqual(['accept', T, 'known'])
-  })
 })
 
-describe('from a checkpoint', () => {
-  it('a history begun at a head links on from it without the vote itself, and takes what is behind as known', () => {
-    const a = history(alice), v = [a.next(10, [[id(1), 5]]), a.next(20, [[id(2), 25]]), a.next(30), a.next(40, [[id(3), 35]])] as const
-    const begun = (...votes: Vote[]) => { const book = new VoteBook(); expect(book.startAt(headAt(v[2], [[id(2), 25]]))).toBe(true); return filled(votes, book) }
-    expect(begun().tip(alice)?.atMs).toBe(30)
-    for (const order of [[v[3], v[2]], [v[0], v[2], v[1], v[3]]]) {
-      const book = begun(...order)
-      expect(book.tip(alice)).toEqual(v[3])
-      expect(book.vote(alice, id(2), 25)).toBe('accept')
-      expect(book.evidence()[0]).toEqual({ kind: 'vote', by: alice, place: 0, closed: 20, lists: [[id(2), 25]] })
-      expect([book.add(v[0]), book.add(v[1]), book.add(v[2]), book.forks.length]).toEqual(['known', 'known', 'known', 0])
-    }
-    // Two votes after the head, and one dated before it: whatever the order, the head still counts
-    const rival = vote(alice, v[2], 41), back = vote(alice, v[3], 25), next = vote(alice, v[3], 50)
-    for (const order of [[v[3], rival], [rival, v[3]]]) expect(begun(...order).tip(alice)).toMatchObject({ id: v[2].id })
-    const ended = begun()
-    expect(ended.addFork({ by: alice, a: v[3], b: back })).toBe(true)
-    expect(filled([next], ended).tip(alice)).toEqual(v[3])
-    // Shown to have lied before the head, nothing of it counts, and no later checkpoint brings it back
-    for (const lie of [{ a: v[2], b: vote(alice, v[1], 45) }, { a: v[1], b: vote(alice, v[1], 20) }, { a: v[0], b: vote(alice, null, 60) }]) {
-      const book = begun(v[3])
-      expect(book.addFork({ by: alice, ...lie })).toBe(true)
-      expect(book.tip(alice)).toBeUndefined()
-      expect(book.startAt(headAt(v[3]))).toBe(false)
+describe('a book that starts at a cut', () => {
+  it('needs of each voter the last vote dated up to it, those that prove a lie and those that later ones name', () => {
+    const [a, b, c] = [history(alice), history(bob), history(carol)]
+    const [, a2, a3] = [a.next(10), a.next(30), a.next(60)], [b1] = [b.next(20, [[id(1), 5]]), b.next(40)], [c1, c2] = [c.next(15), c.next(35)]
+    c.next(55, [], null, [b1])
+    const rival = vote(carol, c1, 36), all = [...a.out, ...b.out, ...c.out, rival], whole = filled(all)
+    expect(whole.startAt(50)).toEqual([a2.id, b1.id, b.out[1]!.id, c2.id, rival.id].sort())
+    // A book that started itself names the same to the next one
+    const votes = new Map(all.map(v => [v.id, v])), later = all.filter(v => v.atMs > 50), given = whole.startAt(50).map(i => votes.get(i)!)
+    for (const order of [[...given, ...later], [...later, ...given]]) {
+      const begun = filled(order, new VoteBook({ from: 50 }))
+      // Bob's last vote before the cut is where Bob goes on
+      expect([begun.tip(alice), begun.tip(bob), begun.tip(carol), begun.forks.map(f => f.by)]).toEqual([a3, b.out[1], undefined, [carol]])
+      expect([begun.newestClosed(), begun.closedThrough(bob)]).toEqual([50, Number.NEGATIVE_INFINITY])
+      expect(begun.startAt(50)).toEqual(whole.startAt(50))
+      expect(begun.wanted()).toEqual([])
     }
   })
 
-  it('begins again at a later head with what it holds from there on', () => {
-    const a = history(alice)
-    for (const at of [10, 20, 30, 40]) a.next(at)
-    const late = vote(alice, vote(alice, a.out[3]!, 50), 60), book = filled([...a.out, late])
-    expect(book.startAt(headAt(a.out[2]!))).toBe(true)
-    expect(book.histories().map(c => c.votes.map(v => v.id))).toEqual([a.out.slice(2).map(v => v.id)])
-    book.add(vote(alice, a.out[3]!, 50))
-    expect(book.tip(alice)).toEqual(late)
+  it('misses a vote that was kept back, or given an older one in its place, and says which', () => {
+    const a = history(alice), [, v1, v2, v3] = [a.next(10), a.next(20), a.next(60, [], 55), a.next(70, [], 65)]
+    for (const given of [[], [a.out[0]!]]) {
+      const book = filled([...given, v3, v2], new VoteBook({ from: 50 }))
+      expect([book.tip(alice), book.wanted()]).toEqual([given[0], [v1.id]])
+      book.add(v1)
+      expect([book.tip(alice), book.wanted()]).toEqual([v3, []])
+    }
+    const named = filled([v1, vote(bob, null, 60, [], null, [a.out[0]!])], new VoteBook({ from: 50 }))
+    expect(named.wanted()).toEqual([a.out[0]!.id])
   })
 
-  it('who starts from a checkpoint counts the same as who wrote it, about liars too (random histories)', () => {
-    const { rand, int, shuffled } = random(99), voters = [alice, bob, carol], floor = 40
-    let lies = 0
-    for (let round = 0; round < 500; round++) {
-      const dated = Array.from({ length: 12 }, () => 1 + int(80)), votes = voters.flatMap(by => {
-        const own: Vote[] = []
-        for (let i = 0; i < 10; i++) {
-          const before = own.length === 0 ? null : rand() < 0.93 ? own.at(-1)! : own[int(own.length)]!, n = int(12)
-          own.push(vote(by, before, (before?.atMs ?? 1) + (rand() < 0.97 ? 1 + int(12) : -int(2)), rand() < 0.6 ? [[id(1 + n), rand() < 0.9 ? dated[n]! : null]] : []))
-        }
-        return own
-      })
-      const cut = votes.filter(v => v.atMs <= floor + SLACK), writer = filled(shuffled(cut)), placed = new Map(dated.map((t, n) => [id(1 + n), t]))
-      writer.settle()
-      const heads = voteHeadsAt(writer, floor, i => placed.get(i)), begun = new VoteBook()
-      for (const h of heads) expect(begun.startAt(h)).toBe(true)
-      for (const f of writer.forks) expect(begun.addFork(f)).toBe(true)
-      expect(begun.forks.map(f => f.by).sort()).toEqual(writer.forks.map(f => f.by).sort())
-      lies += writer.forks.length
-      // And on from there, whatever comes in whatever order, old votes included
-      filled(shuffled(votes), writer)
-      filled(shuffled(votes), begun)
+  it('two votes past it that follow different ones from before it, or an older one than there is, are a lie', () => {
+    const a = history(alice), [v0, v1, v2] = [a.next(10), a.next(20), a.next(60)]
+    for (const lie of [vote(alice, v0, 61), vote(alice, null, 61), vote(alice, v1, 61), vote(alice, v2, 45), vote(alice, v0, 20, [], null)]) for (const order of orders([v0, v1, v2, lie])) {
+      expect((filled(order, new VoteBook({ from: 50 })).tip(alice)?.atMs ?? 0) <= 50).toBe(true)
+    }
+    expect(filled(a.out, new VoteBook({ from: 50 })).tip(alice)).toEqual(v2)
+  })
+
+  it('decides everything past it as the whole history does, liars, hidden dates and clocks that differ included (random histories, any cut, any order)', () => {
+    const { rand, int, shuffled } = random(0x9e3779b9), voters = [alice, bob, carol, id(0xd)]
+    let compared = 0, lies = 0, cuts = 0, spared = 0, ahead = 0
+    for (let round = 0; round < 3000; round++) {
+      const facts = Array.from({ length: 10 }, (_, i) => ({ n: 100 + i, t: 1 + int(120) })), all: Vote[] = [], own = new Map(voters.map(by => [by, [] as Vote[]]))
+      const honest = rand() < 0.6
+      for (let k = 0, at = 1 + int(10); k < 24; k++, at += 1 + int(8)) {
+        const by = voters[int(4)]!, mine = own.get(by)!, before = mine.length === 0 ? null : honest || rand() < 0.9 ? mine.at(-1)! : mine[int(mine.length)]!
+        // Each voter's clock differs from the others'
+        const date = Math.max(1, before === null ? 1 : before.atMs + 1, at + voters.indexOf(by) * 3), dated = honest || rand() < 0.95 ? date : 1 + int(date)
+        const lists = new Map<string, number | null>()
+        for (const f of facts) if (rand() < 0.25) { const r = rand(); lists.set(id(f.n), r < 0.85 ? f.t : r < 0.95 ? null : 1 + int(120)) }
+        ahead += [...lists.values()].filter(t => t !== null && t > dated).length
+        // Nobody names a vote that its own chain would wait for in vain
+        const v = vote(by, before, dated, [...lists], rand() < 0.2 ? null : undefined, all.filter(() => rand() < 0.04))
+        if (all.some(w => w.id === v.id)) continue
+        mine.push(v)
+        all.push(v)
+      }
+      const F = 10 + int(100), whole = filled(shuffled(all)), votes = new Map(all.map(v => [v.id, v])), needed = whole.startAt(F)
+      const begun = filled(shuffled([...needed.map(i => votes.get(i)!), ...all.filter(v => v.atMs > F)]), new VoteBook({ from: F }))
+      spared += all.filter(v => v.atMs <= F).length - needed.length
+      lies += whole.forks.length
+      expect(begun.wanted()).toEqual([])
+      const past = facts.filter(f => f.t > F).map(f => fact(f.n, f.t))
       for (const by of voters) {
-        const known = writer.forks.find(f => f.by === by)
-        // A lie from before a head shows only to who holds what came before it
-        if (known !== undefined && !begun.forks.some(f => f.by === by)) continue
-        expect(begun.closedThrough(by) > floor ? begun.closedThrough(by) : 0).toBe(writer.closedThrough(by) > floor ? writer.closedThrough(by) : 0)
-        for (const [i, t] of placed) if (t > floor) expect(begun.vote(by, i, t)).toBe(writer.vote(by, i, t))
+        expect(Math.max(begun.closedThrough(by), F)).toBe(Math.max(whole.closedThrough(by), F))
+        for (const f of past) { compared++; expect(begun.vote(by, f.id, f.t)).toBe(whole.vote(by, f.id, f.t)) }
       }
+      // A few past the cut are held by nobody here. What is dated up to it is held in the one book, and asked for in the other where a listing hides its date
+      const held = past.filter(() => rand() < 0.9), old = new Set(facts.filter(f => f.t <= F).map(f => id(f.n)))
+      const input = { policy: { quorum: 'majority', equivocators: null } as const, segments: one(voters), signersKnownThrough: Number.POSITIVE_INFINITY, floor: F, facts: held, decidedElsewhere: old }
+      const r = decide({ ...input, votes: whole })
+      expect(decide({ ...input, votes: begun })).toEqual(r)
+      if ((r.finalThroughMs ?? 0) > F) cuts++
     }
-    expect(lies).toBeGreaterThan(50)
-  })
-
-  it('needs no vote dated up to the cut, as long as voters name none dated up to what they close', () => {
-    // Whoever names an older one makes everybody wait who began later: that one went with the checkpoint
-    const run = (keeps: boolean) => {
-      const { rand, int, shuffled } = random(0x51ed), voters = [alice, bob, carol]
-      let differ = 0, named = 0, past = 0
-      for (let round = 0; round < 400; round++) {
-        const chains = voters.map(history), all: Vote[] = [], dated = Array.from({ length: 12 }, () => 1 + int(100))
-        for (let at = 5; at < 130; at += 1 + int(6)) {
-          const h = chains[int(3)]!, before = h.out.at(-1)
-          if (before !== undefined && before.atMs >= at) continue
-          const closed = Math.max(before?.closed ?? 0, at - SLACK - int(20), 0), also = all.filter(v => v.by !== h.out[0]?.by && (keeps ? v.atMs > closed : true) && rand() < 0.15), n = int(12)
-          all.push(h.next(at, dated[n]! > closed && rand() < 0.7 ? [[id(1 + n), dated[n]!]] : [], closed, also))
-        }
-        const floor = 20 + int(80), placed = new Map(dated.map((t, n) => [id(1 + n), t])), whole = filled(all), begun = new VoteBook()
-        for (const h of voteHeadsAt(whole, floor, i => placed.get(i))) begun.startAt(h)
-        filled(shuffled(all.filter(v => v.atMs > floor)), begun)
-        named += all.filter(v => v.also.length > 0 && v.closed! > floor).length
-        for (const by of voters) for (const [i, t] of placed) if (t > floor) { past++; if (begun.vote(by, i, t) !== whole.vote(by, i, t)) differ++ }
-      }
-      expect([named > 1_000, past > 1_000]).toEqual([true, true])
-      return differ
-    }
-    expect(run(true)).toBe(0)
-    expect(run(false)).toBeGreaterThan(50)
-  })
-
-  it('names each voter\'s last vote by the cut that counts, with the earlier listings it does not settle', () => {
-    const [a, b] = [history(alice), history(bob)]
-    a.next(10, [[id(1), 5], [id(2), 40], [id(7), null]]); a.next(60); a.next(70, [[id(2), 55]])
-    b.next(70, [[id(2), 55]])
-    const placed = new Map([[id(1), 5], [id(2), 55]]), book = filled([...a.out, ...b.out])
-    const heads = voteHeadsAt(book, 50, i => placed.get(i))
-    expect(heads).toEqual([headAt(a.out[1]!, [[id(2), 40], [id(7), null]])])
-    expect(validVoteHeads(heads, 50)).toBe(true)
-    // It must not close anything past the cut
-    expect(validVoteHeads(heads, 49)).toBe(false)
-    for (const bad of [[{ ...heads[0]!, carried: [...heads[0]!.carried].reverse() }], [heads[0], heads[0]], [{ ...heads[0]!, id: undefined }], [null], {}]) expect(validVoteHeads(bad, 50)).toBe(false)
-    expect(book.countBetween(0, 50, 10)).toBe(1)
-    // One that lied after its first vote
-    book.add(vote(alice, a.out[0]!, 61))
-    expect(voteHeadsAt(book, 50, i => placed.get(i))).toEqual([headAt(a.out[0]!, [[id(2), 40], [id(7), null]])])
-    const [lie] = book.forks
-    expect([provesLie(lie!), provesLie({ ...lie!, by: bob }), provesLie({ by: alice, a: a.out[0]!, b: a.out[1]! }), provesLie({ ...lie!, b: lie!.a })]).toEqual([true, false, false, false])
-  })
-
-  it('decides every fact past the cut as with the whole history (random histories: skewed, late, hidden, mistimed)', () => {
-    const { rand, int, shuffled } = random(0x9e3779b9), voters = [alice, bob, carol], floor = 50
-    let compared = 0, carried = 0, cuts = 0, tails = 0
-    for (let round = 0; round < 2000; round++) {
-      const facts = Array.from({ length: 10 }, (_, i) => ({ n: 100 + i, t: 1 + int(100) }))
-      // Some past the cut are listed and held by nobody here
-      const unheld = new Set(facts.filter(f => f.t > floor && rand() < 0.1).map(f => f.n))
-      const votes = voters.flatMap(by => {
-        const h = history(by)
-        for (let k = 3 + int(7), at = 1 + int(10); k > 0; k--) {
-          at += 1 + int(20)
-          const lists = new Map<string, number | null>()
-          for (const f of facts) if (rand() < 0.4) { const r = rand(); lists.set(id(f.n), r < 0.9 ? f.t : r < 0.95 ? null : 1 + int(100)) }
-          if (rand() < 0.03) lists.set(id(900 + int(5)), rand() < 0.5 ? null : 1 + int(100))
-          h.next(at, [...lists], rand() < 0.2 ? null : undefined)
-        }
-        return h.out
-      })
-      const all = filled(votes), held = facts.filter(f => !unheld.has(f.n)).map(f => fact(f.n, f.t)), placed = new Map(held.map(f => [f.id, f.t]))
-      const heads = voteHeadsAt(all, floor, i => placed.get(i)), from = new VoteBook()
-      carried += heads.reduce((n, h) => n + h.carried.length, 0)
-      for (const h of heads) from.startAt(h)
-      filled(shuffled(votes), from)
-      for (const by of voters) {
-        expect(from.closedThrough(by)).toBe(all.closedThrough(by))
-        for (const f of facts.filter(x => x.t > floor)) expect(from.vote(by, id(f.n), f.t)).toBe(all.vote(by, id(f.n), f.t))
-      }
-      const input = { policy: { quorum: 'majority', equivocators: null } as const, segments: one(voters), signersKnownThrough: Number.POSITIVE_INFINITY }
-      const tail = new Set(settledVotesAt(all, heads, held.filter(f => f.t <= floor)) ?? [])
-      const whole = decide({ ...input, votes: all, facts: held }), past = held.filter(f => f.t > floor)
-      const begun = decide({ ...input, votes: from, facts: past, floor, decidedElsewhere: tail })
-      for (const f of past) { expect(begun.decisions.get(f.id)).toBe(whole.decisions.get(f.id)); compared++ }
-      // The cut is compared unless a voter lists a settled fact again past its head, with a hidden or a wrong time, that it could no longer list
-      const listsSettled = (named: boolean) => votes.some(v => {
-        const head = heads.find(h => h.by === v.by)
-        return (head === undefined || v.atMs > head.atMs) && v.lists.some(([i, t]) => (placed.get(i) ?? floor + 1) <= floor && (t === null || t > floor) && tail.has(i) === named)
-      })
-      if (!listsSettled(false) && whole.finalThroughMs !== null && whole.finalThroughMs >= floor) {
-        expect(begun.finalThroughMs).toBe(whole.finalThroughMs)
-        cuts++
-        if (listsSettled(true)) tails++
-      }
-    }
-    expect(compared).toBeGreaterThan(500)
-    expect(carried).toBeGreaterThan(50)
-    expect(cuts).toBeGreaterThan(50)
-    expect(tails).toBeGreaterThan(10)
+    expect([compared > 50_000, lies > 500, cuts > 500, spared > 5_000, ahead > 1_000]).toEqual(Array(5).fill(true))
   })
 })
 

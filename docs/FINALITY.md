@@ -276,6 +276,10 @@ A consensus engine decides, and a closing is one question to it, however many fa
   The one before voting only saves an answer that nobody could use yet.
 - **One that names a vote or a copy not held here** waits for it, and says which (`judgeClosing`). Some honest voter has it.
 
+**Starting at a cut.** No vote says anything about an entry dated later than itself. So a device with the state at a cut needs only the votes dated after it,
+and of those before it each voter's last one, those that prove a lie and those that later ones name (`VoteBook.startAt`, and `from` for the book made of
+them). It decides everything after the cut like a device that holds all votes, and takes nobody's word for it ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11).
+
 **Who holds back:** if voters weighing more than `e` stay away, neither part goes on until one is back.
 Nobody ever decides differently.
 
