@@ -140,9 +140,8 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             bytes += size
             batch.push(item)
           }
-          // A write nobody was given yet, made before a rotation this device knows of, goes out under the new key at once.
-          // One the service may have goes as it went: it answers for that copy, or asks for one under the new key
-          await session.sealForNow(batch.filter(({ row }) => row.entry === undefined || row.unsent === true))
+          // One made before a rotation this device knows of goes out under the new key at once
+          await session.sealForNow(batch)
           // Without a key it goes nowhere yet, and can still be moved
           const sendable = batch.filter(item => item.row.entry !== undefined)
           const moved = await session.handOut(domain, sendable.map(item => item.factId)), chunk = sendable.filter(item => !moved.has(item.factId))

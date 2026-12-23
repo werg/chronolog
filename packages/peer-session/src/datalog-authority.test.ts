@@ -747,7 +747,7 @@ describe('host intake of encrypted envelopes', () => {
   it('refuses an entry in clear for a private domain', async () => {
     const { host, writer, genesis } = await privateLog()
     const entry = written(writer, { logId: genesis.logId, domain: 'private', at: 5, commands: [{ topic: 'notes', command: 'add', input: {} }] })
-    expect(await host.submitEntry(genesis.logId, { domain: 'private', ...entry })).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
+    expect(await host.submitEntry(genesis.logId, { domain: 'private', ...entry })).toMatchObject({ ok: false, code: 'ENTRY_INVALID' })
   })
 })
 

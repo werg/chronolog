@@ -4738,12 +4738,12 @@ export class LogSession {
   async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
-    const { entry, keys } = createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    const made = createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
     const host = this.host
     return this.#trackAuthorityWrite((async () => {
       const catchUp = this.#authorityCursor()
-      const res = await host.submitAuthorityEntry(this.logId, { entry, keys }, { catchUp })
-      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, { entry, keys }, res)
+      const res = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp })
+      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, made, res)
       return res
     })())
   }
@@ -5025,11 +5025,11 @@ export class LogSession {
   /** Waiting writes that are being sealed for a new key: none of them is sent meanwhile. */
   #sealing: Promise<void> = Promise.resolve()
 
-  /** A key of `group` came. Own writes that wait and the service was never given are sealed for it and go to the links. Of others it says itself which copy it takes. */
+  /** A key of `group` came. Own writes that wait are sealed for it and go to the links: nobody takes a write dated after the rotation under an older one. Where the service has the copy it was given before, the entry still counts once. */
   #sealWaiting(group: string): void {
     if (!this.#pendingOutbox.some(({ row }) => row.label === group)) return
     this.#sealing = Promise.allSettled([this.#sealing, this.#publishing]).then(() => this.#whileOpen(async () => {
-      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && (row.entry === undefined || row.unsent === true) && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
+      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
       await sealForNow(this.#authoringAccess, waiting)
       const fresh = new Map<string, string[]>()
       for (const item of waiting) if (item.row.copy !== before.get(item) && !this.#heldBack.get(item.domain)?.has(item.factId)) fresh.set(item.domain, [...fresh.get(item.domain) ?? [], item.factId])
@@ -5587,16 +5587,18 @@ export class LogSession {
     for (const id of wanted) this.#keysWanted.add(id)
     for (const ask of this.#keyHolders) ask(wanted)
     try {
-      if (this.host && this.#online) this.takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, this.#reader(AUTHORITY_DOMAIN))))
+      if (this.host && this.#online) await this.#takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, this.#reader(AUTHORITY_DOMAIN))))
     } catch { /* A link may still bring them, and the next that needs one asks again */ }
     finally { setTimeout(() => { for (const id of wanted) this.#keysWanted.delete(id) }, KEYS_WAIT_MS) }
   }
 
   /** Keys somebody sent: those that were asked for are kept. */
-  takeKeys(answer: readonly WholeKey[]): void {
+  takeKeys(answer: readonly WholeKey[]): void { void this.#takeKeys(answer).catch(() => undefined) }
+
+  async #takeKeys(answer: readonly WholeKey[]): Promise<void> {
     if (this.keys.takeAnswer([...this.#keysWanted], answer) === 0) return
-    void this.#lookAgain().catch(() => undefined)
     for (const listener of [...this.#keysCame]) listener()
+    await this.#lookAgain()
   }
 
   /** Learn the service's clock (after a request was refused as stale). */
@@ -6492,8 +6494,10 @@ export class LogSession {
   /** Ask whoever may have them for the keys that held entries wait for. */
   #askForMissingKeys(): void {
     const missing = this.#entries.keysMissing()
-    if (missing.length > 0) void this.wantKeys(missing as PrincipalId[]).catch(() => undefined)
+    if (missing.length > 0) this.#keysComing = Promise.all([this.#keysComing, this.wantKeys(missing as PrincipalId[])]).then(() => undefined, () => undefined)
   }
+  /** Ends when the service has answered every question for keys so far, and what waited for them is taken up. */
+  #keysComing: Promise<void> = Promise.resolve()
 
   /** A key came, the authority went on, or time did: what waited for it is taken up. Folds what it changed; `ask`: the service too, for the groups' keys. */
   async #lookAgain(ask = false): Promise<string[]> {
@@ -6585,6 +6589,7 @@ export class LogSession {
     this.#pulledVotes = true
     this.#votesMoved.delete(domain)
     this.#rereading.delete(domain)
+    await this.#keysComing
     if (domain !== AUTHORITY_DOMAIN) {
       await this.#rebuildDomainEngine(domain)
       await this.#pullCertificates(domain)

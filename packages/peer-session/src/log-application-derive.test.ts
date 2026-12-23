@@ -557,18 +557,21 @@ describe('who decides derivations: the decide capability', () => {
       submitError = err
     }
     expect(submitError).toBeNull()
+    // Its claims are queued with it, not left to the fold's later publication: a sync pushes both at once, so no reader sees the command without them
     stop()
-    expect(observed).toEqual([[1, 1]])
-    expect(familyApp.session.pendingCount).toBe(1)
+    expect(observed).toEqual([[2, 2]])
+    expect(familyApp.session.pendingCount).toBe(2)
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
 
     const pulled = await host.pullAfter(genesis.logId, 'os', '')
-    // The claim goes along in the entry with the command
-    const [cmdFact] = pulled.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))
-    expect(cmdFact!.family).toBe(genesis.logId)
-    expect(claimsIn(cmdFact!)).toHaveLength(1)
+    // Other logs may take the write over, and what it computed counts in this one: its claims are an entry of their own
+    const all = pulled.entries.map(e => said(e.entry!)), [cmdFact] = all.filter(e => e.commands.some(c => c.topic === 'process'))
+    expect([cmdFact!.family, claimsIn(cmdFact!)]).toEqual([genesis.logId, []])
+    const claiming = all.filter(e => claimsIn(e).length > 0)
+    expect(claiming.map(e => e.family)).toEqual([null])
+    expect(claimsIn(claiming[0]!)).toContainEqual(expect.objectContaining({ kind: 'execution', runtime: 'wasi-proc-v3' }))
 
     // A claims-only reader pulling the log converges with zero local execution!
     const reader = await LogApplicationSession.open({
