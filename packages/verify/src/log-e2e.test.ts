@@ -571,8 +571,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Once Bob holds the new key, his unsettled write goes out to peers sealed again under epoch 2
     bobSession.setGroupKey(groupId, 2, epoch2Key)
+    await expect.poll(async () => (await copiesOf([late.factId])).map(e => epochOf(e.entry))).toEqual([2])
     const fresh = await copiesOf([late.factId])
-    expect(fresh.map(e => epochOf(e.entry))).toEqual([2])
     const taken = await give(aliceSession, 'team', fresh)
     expect([taken.rejected, taken.accepted]).toEqual([0, fresh.map(e => e.copy)])
     const notes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>

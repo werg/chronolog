@@ -1,7 +1,7 @@
 import { said, written, badlySigned } from './entries.fixture.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { type DomainProgram } from '@chronolog/kernel'
+import { decodeEntry, encodeEntry, type DomainProgram } from '@chronolog/kernel'
 import { bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
@@ -199,7 +199,7 @@ describe('hosted log service', () => {
     // A forged admission is still checked, and refused
     const genuine = createAuthorityEntry({ logId, author: owner, authorTimeMs: Date.now(), assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
     const sent = checks()
-    expect(await host.submitAuthorityEntry(logId, badlySigned(genuine))).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
+    expect(await host.submitAuthorityEntry(logId, badlySigned(genuine))).toMatchObject({ ok: false, code: 'INVALID_SIGNATURE' })
     expect(checks() - sent).toBe(1)
     expect(await authorityFacts()).toBe(held + 2)
   })
@@ -210,13 +210,13 @@ describe('hosted log service', () => {
     const owner = createLogIdentity(), corrupted = createLogIdentity(), intact = createLogIdentity()
     const { logId } = await createLog(first, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     await admitPrincipal(first, logId, { admitter: owner, principalHex: corrupted.id, role: 'writer' })
-    // The admission's record is altered in storage (one signature byte): it no longer hashes to its id
+    // The admission's record is altered in storage (one byte of its seed): it no longer hashes to its id
     const prefix = `${LogStoreKeys.domain(logId, 'authority')}/e/`
     const records: { key: string, value: Uint8Array }[] = []
     for await (const e of store.iteratePrefix(prefix)) records.push(e)
     const last = records.sort((a, b) => a.key < b.key ? -1 : 1).at(-1)!
-    const row = decodeRecord<{ entry: Uint8Array }>(last.value)
-    await store.put(last.key, encodeRecord({ ...row, entry: badlySigned({ entry: row.entry, keys: [] }).entry }))
+    const row = decodeRecord<{ entry: Uint8Array }>(last.value), open = decodeEntry(row.entry)
+    await store.put(last.key, encodeRecord({ ...row, entry: encodeEntry({ ...open, seed: open.seed.map(b => b ^ 1) }) }))
     // A service opened over the store folds the stored facts (a running one extends the fold it
     // holds for a fact at the tip, so it reads none of them back)
     const host = openLogServiceHost({ identity, store })
@@ -464,7 +464,7 @@ describe('hosted log service', () => {
       await first.service.getEntriesByCopies(genesis.logId, 'team', [], {
         reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
       }),
-    ).toEqual([])
+    ).toEqual({ entries: [], keys: [] })
 
     // Restart: a new host on the same store reads what the last one committed, signatures and all
     const second = openLogServiceHost({ identity, store })

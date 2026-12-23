@@ -9,6 +9,7 @@ import { CLAIM_FORMAT, clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultErro
 import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
+import { genesisRecordOf } from './log-session-genesis.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
 import { anchorHeader, anchorStatementHash, signAnchorStatement, verifyAnchorHeader, verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
 import type { LogApplicationSession } from './log-application.js'
@@ -57,7 +58,7 @@ describe('a signature that this device could not check', () => {
       ['anchor header', () => verifyAnchorHeader(anchorHeader(statement)), true],
       ['checkpoint', () => verifyCheckpointClaim(claim), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['entry', () => checkedEntry(genesis, genesis.domains.find(d => d.domain === AUTHORITY_DOMAIN)!, entry.entry, entry.keys) !== null, true],
+      ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, entry.keys) !== null, true],
       ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {

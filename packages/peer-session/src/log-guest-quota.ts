@@ -6,7 +6,7 @@
  * nothing; so is one of a guest larger than `maxFactBytes`. The answer depends only on the entries held,
  * not on when or how they arrived (service, peer link, restore), nor on any service clock.
  */
-import { encodeEntry, type LogEntry } from '@chronolog/kernel'
+import { encodeEntry, writingOf, type LogEntry } from '@chronolog/kernel'
 import { commandTopics } from './log-session-derivations.js'
 import { guestLimitsOf, guestStanding, opensGuestWrites, type AuthorityGenesis, type AuthorityRegisters, type GuestLimits } from './datalog-authority.js'
 
@@ -48,7 +48,7 @@ export function guestQuotaItem(
   if (!opensGuestWrites(regs)) return null
   // One that takes another over counts as that one's author writing here, at this one's place: in the window of
   // its own time, like any guest write dated then (the original's window is long closed)
-  const writing = entry.takes?.entry ?? entry, topics = commandTopics(entry)
+  const writing = writingOf(entry), topics = commandTopics(entry)
   if (topics.length === 0) return null
   const key = writing.by, t = entry.head.at!
   let account: string | null = null

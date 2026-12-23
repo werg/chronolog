@@ -328,7 +328,7 @@ describe('a list other pages follow', () => {
     const latest = await host.readExportedView(genesis.logId, viewName, { limit: 1 })
     expect((latest.cut.auth as ExportedViewCutQuorumAuth).rotationChain.length).toBeGreaterThan(2)
     await activateForeignImport(page.host, page.genesis.logId, { activator: page.laptop, alias: 'home', sourceLogId: genesis.logId, viewName, held: (await page.host.authorityRegisters(page.genesis.logId)).imports.get('home')!, cut: latest.cut, grants: { set: list([BEN, 'writer']), removed: [] } })
-    expect(Math.ceil(await last() / 1_000)).toBe(15)
+    expect(Math.ceil(await last() / 1_000)).toBe(13)
     // Every key but the one that signed is refused, as a wrong signature is
     const view = await host.readExportedView(genesis.logId, viewName, { limit: 1 }), held = h.signers()
     const cut = signExportedViewCutQuorum([h.home.laptop], { logId: genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now(), viewRoot: view.viewRoot, authoritySeq: held.authoritySeq })

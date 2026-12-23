@@ -4849,6 +4849,22 @@ export class LogSession {
     this.#store?.putGroupKey(group, epoch, key, this.#pseudonymSeeds.get(`${group}@${epoch}`))
     for (const domain of this.#appStates.keys()) void this.#askAppState(domain)
     void this.#lookAgain().catch(() => undefined)
+    this.#sealWaiting(group)
+  }
+
+  /** Waiting writes that are being sealed for a new key: none of them is sent meanwhile. */
+  #sealing: Promise<void> = Promise.resolve()
+
+  /** A key of `group` came. Own writes that wait, sealed for none or for an older one, are sealed for it and given to the links. */
+  #sealWaiting(group: string): void {
+    if (!this.#pendingOutbox.some(({ row }) => row.label === group)) return
+    this.#sealing = Promise.allSettled([this.#sealing, this.#publishing]).then(() => this.#whileOpen(async () => {
+      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
+      await sealForNow(this.#authoringAccess, waiting)
+      const fresh = new Map<string, string[]>()
+      for (const item of waiting) if (item.row.copy !== before.get(item) && !this.#heldBack.get(item.domain)?.has(item.factId)) fresh.set(item.domain, [...fresh.get(item.domain) ?? [], item.factId])
+      for (const [domain, ids] of fresh) this.#emitPeerFacts({ domain, copies: this.#copiesOf(domain, ids), source: 'author' })
+    })).catch(() => undefined)
   }
 
   readonly #interrupted = new Map<string, FoldInterruption>()
@@ -5638,7 +5654,7 @@ export class LogSession {
   /** Send the current durable outbox without waiting for a history pull. Concurrent callers share the same batch. */
   publishPending(): Promise<SessionSyncResult> {
     this.#assertOpen()
-    this.#publishing ??= this.#requested(() => this.#publishInOrder()).finally(() => { this.#publishing = null })
+    this.#publishing ??= this.#requested(async () => { await this.#sealing; return this.#publishInOrder() }).finally(() => { this.#publishing = null })
     return this.#publishing
   }
 
@@ -8888,7 +8904,7 @@ export class LogSession {
         // Listable until this signer has a statement past its window: the statement that passes it is
         // its deadline, and listing there is still acceptance (a signer back from offline accepts
         // what reached the log meanwhile; an entry backdated behind its earlier statements is vetoed)
-        if (!book.listedBy(me, entryIds) && (tip === undefined || tip.atMs < t + policy.slackMs)) held.push({ id, entryId: id, t })
+        if (!book.listedBy(me, entryIds) && (tip === undefined || tip.atMs < t + policy.slackMs)) held.push({ id, entryId: entryIds[0]!, t })
         if (t + policy.slackMs <= now && (tip === undefined || tip.atMs < t + policy.slackMs)) needsClose = true
       }
       if (domain === AUTHORITY_DOMAIN) {

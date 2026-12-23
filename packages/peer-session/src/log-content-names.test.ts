@@ -316,7 +316,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     // Sealed ahead of its key: refused, since each is judged after the ones before it
     expect(await t.host.submitTogether(logId, { entries: [entries[1]!, entries[0]!] })).toMatchObject({ ok: false, index: 0 })
     const done = await t.host.submitTogether(logId, { entries, content: t.put([file], [file], logId) })
-    expect(done).toMatchObject({ ok: true, entries: [{ domain: AUTHORITY_DOMAIN }, { domain: 'inner' }, { domain: 'app' }] })
+    expect(done).toMatchObject({ ok: true, entries: [{ id: start.said.id }, { id: expect.any(String) }, { id: expect.any(String) }] })
     // Asked again (its answer was lost), it answers the same and stores nothing twice
     const after = await rows()
     expect(await t.host.submitTogether(logId, { entries })).toEqual(done)

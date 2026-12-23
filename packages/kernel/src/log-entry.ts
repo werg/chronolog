@@ -151,6 +151,12 @@ export interface EntryDraft {
 
 const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Array(32))
 
+/** What an entry asks for, as if whoever asked had written it here: one that takes another over reads as that one, at its own place. */
+export function writingOf(entry: LogEntry): LogEntry {
+  const taken = entry.takes?.entry
+  return taken === undefined ? entry : { ...taken, head: { ...taken.head, log: entry.head.log, at: entry.head.at }, family: null }
+}
+
 /** The parts that say it, in an entry with this seed. */
 export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
   const { request = { id: bytesToHex(random()) } } = draft, content = [...new Set(draft.content ?? [])].sort()

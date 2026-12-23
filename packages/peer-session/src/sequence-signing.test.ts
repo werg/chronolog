@@ -198,8 +198,9 @@ describe('a sequencer with a journal of what it signed', () => {
     await reconcilePeerSessions(a, q)
     const machineKey = createLogIdentity(), next = createLogIdentity(), store = new MemoryBytesStore()
     const r = await LogSession.open(session(genesis, machineKey, clock, { store: new MemoryBytesStore(), orderingKey: orderingKeyOf(next), signing: await journalOf(store, genesis.logId, next, { create: true }) }))
-    expect(await a.submitAuthority([...admitAs(machineKey.publicKeyHex, 'reader'),
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(next.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    const changed = await a.submitAuthority([...admitAs(machineKey.publicKeyHex, 'reader'),
+      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(next.publicKeyHex, TIMING)) }])
+    expect(changed).toEqual(expect.objectContaining({ ok: true }))
     const rounds = async (n: number) => {
       for (let i = 0; i < n; i++) {
         await due(q, r)

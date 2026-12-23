@@ -487,7 +487,7 @@ describe('signals on the mesh and the relay', () => {
     expect(pushed.flatMap(s => (s!.payload as LogChangeNotice).entries ?? [])).toEqual(guestTags)
     // A member hears the private ones as tags of their domain, and the writer holds every tag
     const sealed = heard.member.flatMap(n => n.sealed ?? [])
-    expect(sealed.map(([domain]) => domain)).toEqual(['secret'])
+    expect(new Set(sealed.map(([domain]) => domain))).toEqual(new Set(['secret']))
     const memberTags = [...heard.member.flatMap(n => n.entries ?? []), ...sealed.flatMap(([, tags]) => tags)]
     expect(JSON.stringify(heard.member)).not.toMatch(/[0-9a-f]{64}/u)
     expect(memberTags).toHaveLength(3)

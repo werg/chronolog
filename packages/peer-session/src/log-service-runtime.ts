@@ -7,7 +7,7 @@ import { MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, throwHostFault, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { decodeAnyEntry, decodeEntry, encodeKernelCbor, flowRulePermitsRead, readEntry, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, encodeKernelCbor, flowRulePermitsRead, readEntry, writingOf, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
@@ -2188,11 +2188,11 @@ export class LogService {
   }
 
   /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
-  #readGiven(log: HostLogState, spec: DomainRecord, given: GivenEntry): { readonly ok: false; readonly code: 'INVALID_SIGNATURE'; readonly reason: string } | { readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly said: LogEntry | null; readonly keys: readonly WholeKey[]; readonly holds: () => boolean } {
+  #readGiven(log: HostLogState, spec: DomainRecord, given: GivenEntry): { readonly ok: false; readonly code: 'ENTRY_INVALID'; readonly reason: string } | { readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly said: LogEntry | null; readonly keys: readonly WholeKey[]; readonly holds: () => boolean } {
     try {
       const { row, outer } = entryRow(log.genesis.logId, spec, given.entry), said = 'sealing' in outer.entry ? null : readEntry(outer.entry, outer)
       return { row, outer, said, keys: signerKeys([given.entry], keysById(given.keys)), holds: () => entryHolds(outer, given.keys) }
-    } catch (err) { throwHostFault(err); return { ok: false, code: 'INVALID_SIGNATURE', reason: errorMessage(err) } }
+    } catch (err) { throwHostFault(err); return { ok: false, code: 'ENTRY_INVALID', reason: errorMessage(err) } }
   }
 
   /** Whether a policy of `domain` names this key, or a role that it held at some state of the authority. */
@@ -2353,7 +2353,7 @@ export class LogService {
    * to, is for the replicas.
    */
   async #admitEntry(log: HostLogState, spec: DomainRecord, on: string | null, given: GivenEntry, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
-    const refuse = (code: 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
+    const refuse = (code: 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
     const suspended = (id: PrincipalId) => refuse('PRINCIPAL_SUSPENDED', `Principal ${id.slice(0, 12)} is suspended on this service`)
     const read = this.#readGiven(log, spec, given)
     if ('ok' in read) return read
@@ -2361,7 +2361,7 @@ export class LogService {
     if (said !== null) {
       const other = familyAdmission(said, genesis)
       if (other !== null) return refuse(other.code, other.reason)
-      if (said.wrong !== null) return refuse('INVALID_SIGNATURE', `ENTRY_VALUE_WRONG:${said.wrong}`)
+      if (said.wrong !== null) return refuse('ENTRY_INVALID', `ENTRY_VALUE_WRONG:${said.wrong}`)
     }
     // A withdrawn entry is never sequenced again, however it is sealed
     if (log.authority.withdrawn.has(domainFactKey(domain, row.id))) return refuse('UNAUTHORIZED', 'FACT_WITHDRAWN: a moderator withdrew this entry')
@@ -2409,7 +2409,7 @@ export class LogService {
     } else if (!hidden) {
       // One that takes another over: its importer writes as a member. The command's author is judged as if it
       // wrote here at that time: a member's write, or a guest's counted against the limits
-      const taken = said?.takes?.entry, writers = [{ by, entry: said }, ...taken === undefined ? [] : [{ by: taken.by, entry: { ...taken, head: { ...taken.head, log: said!.head.log, at: said!.head.at }, family: null } }]]
+      const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
       for (const writer of writers) {
         if (this.#isSuspended(log, writer.by)) return suspended(writer.by)

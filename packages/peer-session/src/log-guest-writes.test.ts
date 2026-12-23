@@ -290,7 +290,7 @@ describe('guest writes: writing to a public log without joining it', () => {
       const entries = withBody ? app.entries.map(e => (e.id === settled.factId ? { ...e, entry: body.entry } : e)) : app.entries
       await restoreLog({ service: restored, history: sourceOf(genesis, new Map([...history, ['app', { ...app, entries }]])), signer: owner })
       const back = (await restored.pullAfter(genesis.logId, 'app', '')).entries.find(e => e.id === settled.factId)!
-      expect(back).toMatchObject({ factId: entry.id, authorTime: entry.at })
+      expect(back).toMatchObject({ id: entry.id, at: entry.at })
       expect(said(back.entry)).toBeUndefined()
     }
     const other = history.get('app')!.entries.find(e => e.id !== settled.factId && said(e.entry) !== undefined)

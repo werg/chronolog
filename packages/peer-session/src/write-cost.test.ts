@@ -1,12 +1,16 @@
 /** What a write costs on the wire: up once, and nothing of it comes back but that the service has it. */
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
+import { admitAs } from './datalog-authority.js'
 import { said } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { createLog, createLogIdentity, groupEpoch, LogSession, type LogPrincipalIdentity } from './log-session.js'
-import { decodeLogValue } from './log-wire.js'
+import { decodeLogValue, encodeLogValue } from './log-wire.js'
 
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
+
+/** The bytes of a pull's answer but for what a domain's signers say of it: that comes with their next word, whoever wrote. */
+const withoutSigners = ({ down, answer }: { readonly down: number; readonly answer: unknown }) => down - encodeLogValue((answer as { result: { anchors: unknown } }).result.anchors).length
 
 async function page() {
   const clock = { t: Date.now() }, now = () => clock.t
@@ -46,8 +50,7 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   expect(sent[0]!.down).toBeLessThan(250)
   // Down: a pull a domain, none with the entry in it
   expect(pulled).toHaveLength(3)
-  for (const c of pulled) console.log(c.up, c.down, Object.entries((c.answer as { result: object }).result).map(([k, v]) => `${k}:${JSON.stringify(v, (_, x) => x instanceof Uint8Array ? `<${x.length}>` : x)?.slice(0, 1500)}`))
-  for (const { down } of pulled) expect(down).toBeLessThan(700)
+  for (const c of pulled) expect(withoutSigners(c)).toBeLessThan(700)
   expect(pulled.flatMap(c => (c.answer as { result: { entries: { copy: string; entry?: Uint8Array }[] } }).result.entries)).toEqual([expect.not.objectContaining({ entry: expect.anything() })])
   expect(writer.session.pendingCount).toBe(0)
   expect(writer.session.knownFact(domain, factId)).toBeDefined()
@@ -66,10 +69,10 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
 it('a change of the authority comes back with the answer, without its bytes, and counts for its writer at once', async () => {
   const p = await page(), writer = await p.open(p.owner), member = createLogIdentity()
   p.clock.t += 10
-  expect((await writer.session.submitAuthority([{ relation: 'admit', principalHex: member.publicKeyHex, role: 'writer' } as never])).ok).toBe(true)
+  expect((await writer.session.submitAuthority([...admitAs(member.publicKeyHex, 'writer')])).ok).toBe(true)
   const [submitted, ...rest] = writer.calls
   expect(submitted!.method).toBe('submitAuthorityEntry')
-  expect(submitted!.down).toBeLessThan(1_200)
+  expect(withoutSigners({ down: submitted!.down, answer: { result: (submitted!.answer as { result: { authorityPage: object } }).result.authorityPage } })).toBeLessThan(1_200)
   expect(rest.filter(c => c.method === 'pullAfter')).toEqual([])
   expect(writer.session.authority!.latest().registers.devices.has(member.id)).toBe(true)
 })

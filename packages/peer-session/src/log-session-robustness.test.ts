@@ -205,10 +205,11 @@ describe('log session robustness', () => {
     const counted = new Proxy(host, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target) as unknown
-        if (prop !== 'pullAfter' || typeof value !== 'function') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+        if ((prop !== 'pullAfter' && prop !== 'boot') || typeof value !== 'function') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
         return async (...args: unknown[]) => {
-          const page = await (value as (...a: unknown[]) => unknown).apply(target, args) as { entries: unknown[] }
-          if (args[1] === 'team') pulls += page.entries.length
+          const page = await (value as (...a: unknown[]) => unknown).apply(target, args) as { entries: unknown[]; deltaEntries?: Record<string, unknown[]> }
+          if (prop === 'boot') pulls += page.deltaEntries!['team']?.length ?? 0
+          else if (args[1] === 'team') pulls += page.entries.length
           return page
         }
       },
@@ -480,7 +481,8 @@ describe('log session robustness', () => {
     const sneaky = session(reader)
     await sneaky.bootFromHost()
     await sneaky.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'unseen' } })
-    await sneaky.syncWithHost()
+    const sent = await sneaky.syncWithHost()
+    expect(sent).toMatchObject({ pushedCount: 1, rejected: [] })
 
     const ownerSession = session(owner)
     ownerSession.setGroupKey(group, 1, key, ownerPseudonym.seed)

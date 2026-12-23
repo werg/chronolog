@@ -160,7 +160,7 @@ describe('fork families: following and merging with the original facts', () => {
     const stranger = await bound(host, strangerGenesis, owner, now)
     expect((await stranger.session.importFamilyFacts('board', [family[0]!]))[0]).toMatchObject({ ok: false, code: 'FAMILY_IMPORT_TARGET' })
     const [atService] = await host.submitEntries(strangerGenesis.logId, { domain: 'board', items: [family[0]!] })
-    expect(atService).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect(atService).toMatchObject({ ok: false, code: 'ENTRY_INVALID', reason: expect.stringContaining('ENTRY_ELSEWHERE') })
   }, 120_000)
 
   it('a copy keeping its parent\'s writers admits each author before its imports', async () => {
@@ -344,7 +344,7 @@ describe('a copy and the base facts its genesis names', () => {
       const again = await child.session.importFamilyFacts('board', [fact!])
       expect(again).toEqual([expect.objectContaining({ factId: fact!.said.id, ok: false, code: 'BEFORE_GENESIS' })])
       const [direct] = await host.submitEntries(childGenesis.logId, { domain: 'board', items: [fact!] })
-      expect(direct).toMatchObject({ ok: false, code: 'FAMILY_OTHER' })
+      expect(direct).toMatchObject({ ok: false, code: 'ENTRY_INVALID', reason: expect.stringContaining('ENTRY_ELSEWHERE') })
       const carried = written(owner, { logId: childGenesis.logId, domain: 'board', at: clock.t + aheadMs, takes: fact! })
       const [imported] = await host.submitEntries(childGenesis.logId, { domain: 'board', items: [carried] })
       expect(imported).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })

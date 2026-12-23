@@ -7,7 +7,7 @@ import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
 import type { EntryRequest } from './entry.js'
-import type { EntryExpectation, LogEntry } from './log-entry.js'
+import { writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
 import type { DurableContinuation } from './contracts.js'
 import {
   DEFAULT_COST_SCHEDULE,
@@ -1562,7 +1562,7 @@ export class DomainFoldEngine {
       run.reads.set(key, run.reads.has(key) && !sameValue(run.reads.get(key), value) ? TORN : value)
     }
     // One taken over from another log is folded as its author's, at the place of the entry that takes it
-    const { entry } = row, { id: factId } = entry, taken = entry.takes?.entry ?? null, writing = taken ?? entry
+    const { entry } = row, { id: factId } = entry, taken = entry.takes?.entry ?? null, writing = writingOf(entry)
     for (;;) {
       run.reads.clear()
       const outcomes = run.outcomes

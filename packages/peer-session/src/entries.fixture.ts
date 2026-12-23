@@ -7,12 +7,12 @@ import type { LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogSession } from './log-session.js'
 import type { GivenEntry, PeerIngestResult } from './log-session-types.js'
 
-export interface WrittenDraft extends Omit<EntryDraft, 'takes'> { readonly logId: string; readonly domain: string; readonly at: number; readonly takes?: Pick<GivenEntry, 'entry'> }
+export interface WrittenDraft extends Omit<EntryDraft, 'takes'> { readonly logId: string; readonly domain: string; readonly at: number; readonly takes?: GivenEntry }
 
 /** An entry by `author`, as anybody can give it to a service or a peer. */
 export function written(author: Pick<LogPrincipalIdentity, 'publicKey' | 'signingSeed'>, { logId, takes, ...draft }: WrittenDraft): AuthoredEntry {
   const entry = signDrafts(author, [{ log: hexToBytes(logId), ...draft, ...(takes === undefined ? {} : { takes: openly(takes.entry) }) }])[0]!
-  return { entry: encodeEntry(entry), keys: [[KEY_SCHEME, author.publicKey]], said: readEntry(entry) }
+  return { entry: encodeEntry(entry), keys: [[KEY_SCHEME, author.publicKey], ...takes?.keys ?? []], said: readEntry(entry) }
 }
 
 function openly(entry: Uint8Array): Entry {

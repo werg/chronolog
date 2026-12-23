@@ -120,7 +120,7 @@ describe('exporting and verifying a log history', () => {
     expect(reader.facts[0]!.settlement).toMatchObject({ factId: teamFact, entry: { commands: [{ topic: 'notes', input: { text: 'team-2' } }] } })
     // Another sealed write of the same author is not this fact
     const both = await memberSession.exportHistory({ factIds: [teamFact, firstTeamFact] })
-    expect((await verifyLogHistory(both, { logId: genesis.logId })).facts.map(f => f.settlement!.factId)).toEqual([teamFact, firstTeamFact])
+    expect((await verifyLogHistory(both, { logId: genesis.logId })).facts.map(f => f.settlement!.entryId)).toEqual([teamFact, firstTeamFact])
     const swapped = copy(both)
     const [a, b] = swapped.facts as unknown as { settled: unknown }[]
     ;[a!.settled, b!.settled] = [b!.settled, a!.settled]

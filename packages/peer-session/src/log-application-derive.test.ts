@@ -742,7 +742,7 @@ describe('who decides derivations: the decide capability', () => {
     expect(submitError).toBeNull()
     stop()
     expect(observed).toEqual([[1, 1]])
-    expect(batches.mock.calls.some(([rows]) => rows.some(r => r.key.includes('/e/')) && rows.some(r => r.key.includes('/fact-op/')) && rows.some(r => r.key.includes('/op/')))).toBe(true)
+    expect(batches.mock.calls.some(([rows]) => rows.some(r => r.key.includes('/own/')) && rows.some(r => r.key.includes('/fact-op/')) && rows.some(r => r.key.includes('/op/')))).toBe(true)
     expect(batches.mock.calls.map(([rows]) => rows.filter(row => row.key.includes('/o/')).length)).toContain(1)
     expect(familyApp.session.pendingCount).toBe(1)
     await familyApp.sync()
