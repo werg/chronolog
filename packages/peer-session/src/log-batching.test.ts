@@ -1,6 +1,7 @@
+import { written } from './entries.fixture.js'
 import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { decodeFactBatchProof, decodeSignedFact, encodeSignedFact, signFact, verifySignedFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeFactBatchProof, decodeSignedFact, encodeSignedFact, verifySignedFact, type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 
@@ -14,7 +15,7 @@ async function openLog(now: () => number) {
   let n = 0
   const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: now() + n++, target: { kind: 'log', logId: genesis.logId }, label: 'public',
     parts: [{ kind: 'command', topic: 't', command: 'c', input: { n } }] }, owner.signingSeed)
-  const submit = () => service.submitEntry(genesis.logId, { domain: 'app', publicFact: fact() })
+  const submit = () => service.submitEntry(genesis.logId, { domain: 'app', ...fact() })
   return { submit, genesis, service }
 }
 

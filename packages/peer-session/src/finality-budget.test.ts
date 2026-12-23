@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
@@ -39,7 +40,7 @@ async function openLog(domains: readonly DomainOptions[]) {
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
     now: () => clock.t,
   })
-  await session.ingestPeerFacts('authority', facts)
+  await give(session, 'authority', facts)
   // The authority domain's genesis facts final first (a statement listing them, one past their window)
   clock.t += 1
   await session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 'first' })

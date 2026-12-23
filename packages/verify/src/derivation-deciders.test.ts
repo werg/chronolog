@@ -9,9 +9,9 @@
  * - A public demo (`writer` on the page to `@anyone`) lets anonymous guests self-attest and lets
  *   claims-only readers converge without executing code.
  */
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it, type TestContext } from 'vitest'
 import { buildClaimPart } from '@chronolog/derivations'
-import { signFact } from '@chronolog/kernel'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
@@ -177,7 +177,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       ],
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
     }, anon.signingSeed)
-    expect(await host.submitEntry(genesis.logId, { domain: 'os', publicFact: forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect(await host.submitEntry(genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     const reader = await openClaimsReader(context, fixture)
     expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')

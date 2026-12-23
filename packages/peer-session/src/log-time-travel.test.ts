@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { computeFactId } from '@chronolog/kernel'
 import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor,
   type ReducerInvocationInput, type ReducerSandbox,
@@ -257,7 +256,7 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     for (let i = 0; i < 64; i++) await session.authorCommand({ domain: 'd', topic: 'kv', command: 'add', input: {} })
     // The step's run fails here: the live fold keeps its 64 facts (and a copy of them) and waits before it
     runs.failing = true
-    const step = computeFactId((await session.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a: 21 } })).fact)
+    const step = ((await session.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a: 21 } })).fact).said.id
     await session.syncWithHost()
     expect(session.interruptedFolds.get('d')?.message).toMatch(/vm:something_new/u)
     runs.failing = false

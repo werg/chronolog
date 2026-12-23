@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
@@ -57,7 +58,7 @@ async function ordered() {
     initialAuthority: [...admitAs(device.publicKeyHex, 'reader')],
   })
   const a = new LogSession(session(genesis, owner, clock))
-  await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(a, AUTHORITY_DOMAIN, facts)
   clock.t += 10
   const disk = new MemoryBytesStore(), signed = new MemoryBytesStore()
   const machine = async (start: Start = {}, on = { disk, signed }) => {

@@ -1,3 +1,4 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -6,7 +7,6 @@ import { createSqliteCasDriver } from 'chronolog-db'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
-  computeFactId,
   createLog,
   createLogIdentity,
   admitPrincipal,
@@ -16,7 +16,6 @@ import {
   LogService,
   LogSession,
   notaryPolicy,
-  signFact,
   type AuthorityOracle,
   type DomainFoldContext,
   type DomainProgram,
@@ -108,7 +107,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
             parts: step.topics.map((topic, p) => ({ kind: 'command' as const, topic, command: 'add', input: { refuse: step.refused && p === 0 } })),
             nonce: utf8(`n${i}`),
           }, by.signingSeed)
-          const factId = computeFactId(fact)
+          const factId = fact.said.id
           const before: Seen = {
             topics: Object.fromEntries(TOPICS.map(t => [t, topicHeads.get(t) ?? null])),
             authors: Object.fromEntries(AUTHOR_HEX.map(a => {

@@ -1,3 +1,4 @@
+import { said } from './entries.fixture.js'
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'
@@ -51,7 +52,7 @@ async function settle(app: LogApplicationSession, clock: { ms: number }): Promis
 }
 
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n
-const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).entries[0]!.publicFact
+const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).said(entries[0]!.entry)
 /** The body of the newest entry the service holds for the domain. */
 const lastBody = async (service: LogService, logId: string) => {
   let cursor = ''

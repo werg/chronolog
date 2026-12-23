@@ -1,3 +1,4 @@
+import { written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
@@ -12,7 +13,7 @@ import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './
 import { IDLE_CONTENT_LIMIT } from './idle-prefetch.js'
 import { createLiveView } from './live-view.js'
 import { PREVIEW_MAX_BYTES, previewsOf, previewsOfWrites } from './log-previews.js'
-import { computeFactId, computeIntentId, decodeFactBatchProof, signFact, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
+import { computeIntentId, decodeFactBatchProof, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -511,7 +512,7 @@ describe('lazy against eager replicas', () => {
     expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([2])
     pushes.mockRestore()
 
-    const held = app.session.heldFacts('os')!
+    const held = app.session.heldEntries('os')!
     const write = held.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'windows'))!
     const companion = held.find(f => f.parts.every(p => p.kind === 'assertion' && p.relation === 'preview'))!
     // The write stays on its family, clean of assertions; the companion is the log's, bound to its intent id
@@ -528,7 +529,7 @@ describe('lazy against eager replicas', () => {
     const forged = await host.submitEntries(app.session.logId, { domain: 'os', items: [
       { kind: 'assertion', relation: 'preview', tuple: ['v1-of', 'c'.repeat(64), 'other', ref, 900, 'image/webp'] },
       { kind: 'assertion', relation: 'preview', tuple: ['v1-of', computeIntentId(write), 'third', ref, 900, 'image/webp'] },
-    ].map(part => ({ publicFact: signFact({ ...companionOf(companion), parts: [part as FactPart] }, owner.signingSeed) })) })
+    ].map(part => (signFact({ ...companionOf(companion), parts: [part as FactPart] }, owner.signingSeed))) })
     expect(forged.map(r => r.ok)).toEqual([true, true])
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
@@ -538,7 +539,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.previews.list('other')).toEqual([])
     expect(reader.previews.list('third')).toEqual([])
     const listed = reader.previews.list('windows')
-    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: computeFactId(write), authorHex: owner.id, authorTimeMs: write.authorTime }])
+    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: write.said.id, authorHex: owner.id, authorTimeMs: write.authorTime }])
     expect(reader.costs().since(before).nodes).toBe(0)
     expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
     // Never state
@@ -693,8 +694,8 @@ describe('lazy against eager replicas', () => {
     expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
     const inspected = await op.inspect()
     expect(inspected.revisions).toEqual([{ factId: op.id, code: 'late' }])
-    const held = app.session.heldFacts('os')!
-    const again = held.find(f => computeFactId(f) !== op.id && f.parts.some(p => p.kind === 'command' && (p as { input: { title?: string } }).input.title === 'away'))!
+    const held = app.session.heldEntries('os')!
+    const again = held.find(f => f.said.id !== op.id && f.parts.some(p => p.kind === 'command' && (p as { input: { title?: string } }).input.title === 'away'))!
     expect(again.target.kind).toBe('family')
     // Its own companion, naming the new write's intent id, with the same preview
     const companions = held.filter(f => f.authorTime === again.authorTime && previewsOfWrites(f).some(p => p.intentId === computeIntentId(again)))

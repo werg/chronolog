@@ -1,9 +1,9 @@
+import { give } from './entries.fixture.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
 import { programRef } from './program-bodies.js'
-import { computeFactId } from '@chronolog/kernel'
 import { notaryPolicy, signAnchorStatement } from './log-anchors.js'
 import { buildLogGenesis } from './log-session-authority-commands.js'
 import { admitAs } from './datalog-authority.js'
@@ -40,7 +40,7 @@ describe('the fact protocol on a link', () => {
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(violations).toEqual(['PEER_FACT_INVALID'])
     expect(one.link.stats.rejected).toBe(1)
-    expect(b.session.peerItems('feed').map(i => i.id)).not.toContain(computeFactId(tampered))
+    expect(b.session.peerItems('feed').map(i => i.id)).not.toContain(tampered.said.id)
     one.stop.abort()
 
     // An anchor statement signed by someone else than the key it names
@@ -116,7 +116,7 @@ describe('the fact protocol on a link', () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity()
     const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
-    await session.ingestPeerFacts('authority', facts)
+    await give(session, 'authority', facts)
     const read: number[] = [], since = session.peerAnchorsSince.bind(session)
     session.peerAnchorsSince = (domain, after) => { const r = since(domain, after); read.push(r?.ids.length ?? 0); return r }
     const stop = new AbortController()

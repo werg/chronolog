@@ -1,5 +1,6 @@
+import { written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
-import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
+import { type DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { encodeLogWire } from './log-wire.js'
 import { LOG_SERVICE_MAX_BODY_BYTES } from './log-service.js'
@@ -54,8 +55,8 @@ describe('log sync over long logs and wrong clocks', () => {
           target: { kind: 'log', logId: genesis.logId }, label: 'public',
           parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { i } }],
         }, owner.signingSeed)
-        expected.push(computeFactId(publicFact))
-        return { publicFact }
+        expected.push(publicFact.said.id)
+        return publicFact
       })
       const results = await host.submitEntries(genesis.logId, { domain: 'feed', items })
       expect(results.every(r => r.ok)).toBe(true)

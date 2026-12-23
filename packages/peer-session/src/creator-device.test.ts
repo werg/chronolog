@@ -2,7 +2,7 @@
 import { hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, createAuthorityFact, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { activateForeignImport, createLog, createLogIdentity, LogService, publishExportedView, type LogPrincipalIdentity } from './log-session.js'
@@ -446,8 +446,8 @@ describe('an imported list', () => {
     await target.a.importView({ alias: 'home', sourceHost: source.host, sourceLogId: source.genesis.logId, viewName })
     const { authoritySeq } = target.a.session.authority!.latest().registers.imports.get('home')!.quorum
     const cut = signExportedViewCutQuorum([source.laptop], { logId: source.genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now() + 365 * 86_400_000, viewRoot: delegationViewRoot(viewName, list), authoritySeq })
-    const ahead = createAuthorityFact({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
-    expect(await target.host.submitAuthorityFact(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
+    const ahead = createAuthorityEntry({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
+    expect(await target.host.submitAuthorityEntry(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
     await source.a.publishDelegationView([...list, { accountId: ADA, role: 'admin' }], { viewName })
     const moved = await target.a.importView({ alias: 'home', sourceHost: source.host })
     expect(moved.cutTimeMs).toBeLessThanOrEqual(Date.now() + 60_000)

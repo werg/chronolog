@@ -3,7 +3,7 @@ import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   LogAuthorityView,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   type AuthorityAssertion,
   type DomainLogGenesis,
@@ -42,7 +42,7 @@ function authoredFacts(changes: readonly Change[], gaps: readonly number[]): Sig
     const assertions: AuthorityAssertion[] = change.kind === 'admit'
       ? admitAs(DEVICES[change.device]!, change.role)
       : [{ relation: 'revoke_device', principalHex: DEVICES[change.device]! }]
-    return createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions })
+    return createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: timeMs, assertions })
   })
 }
 

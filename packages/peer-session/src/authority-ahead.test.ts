@@ -8,7 +8,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
-import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { checkpointStateRoot, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
@@ -268,7 +268,7 @@ describe('publishing the authority\'s checkpoint', () => {
 describe('a change of rights the log refused as late', () => {
   const role = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'helper', label: 'Helper', caps })
   const changer = (p: Awaited<ReturnType<typeof page>>) => async (a: AuthorityAssertion, at = p.clock.t) => {
-    expect((await p.host.submitAuthorityFact(p.genesis.logId, createAuthorityFact({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
+    expect((await p.host.submitAuthorityEntry(p.genesis.logId, createAuthorityEntry({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
   }
   /** What a reader shows and calls final. */
   const seen = async (p: Awaited<ReturnType<typeof page>>, app: LogApplicationSession) => {

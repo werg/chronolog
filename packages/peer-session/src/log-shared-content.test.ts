@@ -669,15 +669,15 @@ it('holdsContent checks sharedContent before the log\'s own store to avoid per-k
   expect(casReads).toEqual([])
 })
 
-it('bindTopics batches multiple rebinds into a single submitAuthorityFact', async () => {
+it('bindTopics batches multiple rebinds into a single submitAuthorityEntry', async () => {
   const baseHost = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   let authorityCalls = 0
   const spyHost = new Proxy(baseHost, {
     get(target, prop, receiver) {
-      if (prop === 'submitAuthorityFact') {
-        return (...args: Parameters<LogService['submitAuthorityFact']>) => {
+      if (prop === 'submitAuthorityEntry') {
+        return (...args: Parameters<LogService['submitAuthorityEntry']>) => {
           authorityCalls += 1
-          return target.submitAuthorityFact(...args)
+          return target.submitAuthorityEntry(...args)
         }
       }
       const val = Reflect.get(target, prop, receiver) as unknown

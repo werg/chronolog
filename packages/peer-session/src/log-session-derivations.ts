@@ -1,8 +1,9 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
-import { sha256Sync, utf8 } from '@chronolog/canonical'
+import { hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
 import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
   DerivationClaimIndex,
@@ -62,6 +63,7 @@ export interface LogSessionDerivationsAccess {
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
   readonly domainSpecs: Map<string, DomainRecord>
+  readonly logId: string
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean | 'deferred' }): Promise<{
     readonly entry: LogEntry

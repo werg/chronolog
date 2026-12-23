@@ -1,3 +1,4 @@
+import { said } from '../../peer-session/src/entries.fixture.js'
 import { beforeAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -88,7 +89,7 @@ function tamper(history: LogHistoryExport, domain: string, index: number, kind: 
   const e = entries[index % entries.length]!
   switch (kind) {
     case 'signature':
-      if (e.publicFact) e.publicFact.signature[e.publicFact.signature.length - 1]! ^= 1
+      if (said(e.entry)) said(e.entry).signature[said(e.entry).signature.length - 1]! ^= 1
       else (e.encryptedEnvelope!.authorSignature ?? e.encryptedEnvelope!.mailboxTag)![0]! ^= 1
       break
     case 'label': (e as { label: string }).label = e.label === 'public' ? group : 'public'; break
@@ -97,7 +98,7 @@ function tamper(history: LogHistoryExport, domain: string, index: number, kind: 
     case 'duplicate': entries.push(e); break
     case 'author-time': (e as { authorTime: number }).authorTime++; break
     case 'body':
-      if (e.publicFact) e.publicFact.signature[0]! ^= 1
+      if (said(e.entry)) said(e.entry).signature[0]! ^= 1
       else e.encryptedEnvelope!.ciphertext[0]! ^= 1
       break
     case 'genesis': (history.genesis as { createdAtMs: number }).createdAtMs++; break

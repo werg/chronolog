@@ -1,3 +1,4 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import {
   bytesToHex,
@@ -12,7 +13,6 @@ import {
   admitAs,
   buildProllyTree,
   commitAuthorityToProlly,
-  computeFactId,
   computeTotalFuel,
   createEmptyProllyTree,
   createLogIdentity,
@@ -42,7 +42,6 @@ import {
   LogSession,
   sealGroupLockbox,
   setProllyEntry,
-  signFact,
   SovereignFuelExhaustedError,
   SovereignFuelMeter,
   toStorageKey,
@@ -1372,7 +1371,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           expect(outcome.status).toBe(expectStatus)
 
           // Verify outcome lookup map matches exact UsageVector
-          const storedOutcome = engine.getOutcome(computeFactId(fact), 0)
+          const storedOutcome = engine.getOutcome(fact.said.id, 0)
           expect(storedOutcome).toEqual(outcome)
 
 

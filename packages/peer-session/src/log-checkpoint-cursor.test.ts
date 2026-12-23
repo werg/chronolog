@@ -1,5 +1,6 @@
+import { give, given } from './entries.fixture.js'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { SIGNATURE_RECEIPTS_TASK, computeFactId, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
+import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
@@ -199,10 +200,10 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     // Written after the reader's boot: a peer offering everything it holds brings 40 behind the
     // floor, 5 the reader holds and these 10 new ones
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
-    const offered = app.session.heldFacts('app')!
+    const offered = app.session.heldEntries('app')!
     expect(offered.filter(f => (f.authorTime ?? 0) <= floor!).length).toBeGreaterThanOrEqual(40)
     sent.length = 0
-    const result = await reader.session.ingestPeerFacts('app', offered)
+    const result = await give(reader.session, 'app', offered)
     expect(result.rejected).toBe(0)
     expect(result.added.length).toBe(10)
     const prewarmed = sent.map(c => 'fact' in c ? c.fact : undefined)
@@ -242,11 +243,11 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const floor = reader.session.checkpointBaseOf('app')!.throughMs
     for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
     await app.sync()
-    const { envelopes } = await app.session.peerFacts('app', app.session.heldFacts('app')!.map(computeFactId))
+    const facts = await given(app.session, 'app', app.session.heldEntries('app')!.map(f => f.said.id))
     expect(envelopes.length).toBe(55)
     expect(envelopes.filter(e => e.authorTime !== null && e.authorTime <= floor).length).toBeGreaterThanOrEqual(40)
     sent.length = 0
-    const result = await reader.session.ingestPeerEnvelopes('app', envelopes)
+    const result = await give(reader.session, 'app', envelopes)
     expect(result.rejected).toBe(0)
     expect(result.added.length).toBe(10)
     const prewarmed = sent.map(c => 'envelope' in c ? c.envelope : undefined)

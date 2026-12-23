@@ -25,7 +25,7 @@ import type {
   OrderingKey,
   GroupLockbox,
 } from './log-session-identity.js'
-import type { GroupEpochSpec } from './log-session-genesis.js'
+import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
@@ -362,12 +362,12 @@ export type SubmitEntryResult =
   | {
       readonly ok: false
       readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
-        | 'FAMILY_NOT_HOME' | 'FAMILY_IMPORT_TARGET' | 'FAMILY_IMPORT_OWN'
+        | FamilyRefusal
       readonly reason: string
     }
   /**
    * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
-   * fact: replicas hold it until due, and the author's session keeps it queued and sends it again.
+   * entry: replicas hold it until due, and the author's session keeps it queued and sends it again.
    */
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /**
@@ -490,7 +490,7 @@ export interface StartingEpochKey {
 
 export type AuthorityFactResult =
   | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'INVALID_SIGNATURE' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
 /**

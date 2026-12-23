@@ -906,7 +906,7 @@ async function inspectSqliteDevice(
   opId?: string,
 ): Promise<Record<string, unknown>> {
   const { NativeBytesStore } = await import('@chronolog/peer-session/native')
-  const { LogSessionStore, computeGenesisLogId, computeFactId } = await import('@chronolog/peer-session')
+  const { LogSessionStore, computeGenesisLogId } = await import('@chronolog/peer-session')
   const store = await NativeBytesStore.open(devicePath)
   try {
     if (logId === undefined) {
@@ -923,14 +923,14 @@ async function inspectSqliteDevice(
     const genesis = state.genesis
     if (genesis.logId !== logId || computeGenesisLogId(genesis) !== logId) throw new Error('INSPECT_GENESIS_MISMATCH')
     const domains = genesis.domains.map(({ domain }) => ({
-      domain, facts: state.domains.get(domain)?.facts.size ?? 0, checkpoint: state.checkpointBases.has(domain),
+      domain, facts: new Set(state.domains.get(domain)?.entries.map(row => row.id)).size, checkpoint: state.checkpointBases.has(domain),
     }))
     const info: Record<string, unknown> = { kind: 'device', path: devicePath, logId, domains, pending: state.outbox.length }
     if (opId !== undefined) {
-      for (const [domain, { facts }] of state.domains) {
-        const fact = facts.get(opId)
-        if (fact === undefined || computeFactId(fact) !== opId) continue
-        info.operation = { opId, domain, authorTimeMs: fact.authorTime, pending: state.outbox.some(entry => entry.factId === opId) }
+      for (const [domain, { entries }] of state.domains) {
+        const row = entries.find(row => row.id === opId)
+        if (row === undefined) continue
+        info.operation = { opId, domain, authorTimeMs: row.at, pending: state.outbox.some(entry => entry.factId === opId) }
         break
       }
       if (!info.operation) throw new Error(`INSPECT_FACT_NOT_FOUND:${opId}`)

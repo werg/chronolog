@@ -1,8 +1,9 @@
+import { give, given, written } from './entries.fixture.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeFactId, decodeSignedFact, encodeSignedFact, signFact } from '@chronolog/kernel'
+import { decodeSignedFact, encodeSignedFact } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
-import { createAuthorityFact } from './datalog-authority.js'
+import { createAuthorityEntry } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -105,8 +106,8 @@ async function away(p: Awaited<ReturnType<typeof page>>, texts: readonly string[
 
 /** `by` was given `id` over a link, and gives it to the service. */
 async function deliver(p: Awaited<ReturnType<typeof page>>, by: LogApplicationSession, id: string) {
-  const { facts } = await by.session.peerFacts('app', [id])
-  expect(await p.host.submitEntry(p.logId, { domain: 'app', publicFact: facts[0]! })).toMatchObject({ ok: true })
+  const facts = await given(by.session, 'app', [id])
+  expect(await p.host.submitEntry(p.logId, { domain: 'app', ...facts[0]! })).toMatchObject({ ok: true })
 }
 
 const once = (list: readonly string[], text: string) => list.filter(t => t === text).length
@@ -253,7 +254,7 @@ describe('while a later write may be with somebody', () => {
     const two = await p.write(p.a, 'two')
     if (link) {
       p.b.setOnline(false)
-      await p.b.session.ingestPeerFacts('app', (await p.a.session.peerFacts('app', [two.id])).facts)
+      await give(p.b.session, 'app', (await given(p.a.session, 'app', [two.id])))
     } else {
       p.setSubmit(async (logId, request) => {
         if (stored) await p.host.submitEntries(logId, { ...request, items: request.items.slice(-1) })
@@ -342,7 +343,7 @@ describe('while a later write may be with somebody', () => {
     expect((await lists())[0]).toEqual(['first', 'one', 'two'])
     expect((await lists())[1]).toEqual(['first', 'two'])
     const all = [...new Set([...p.a.session.getEngine('app').listOutcomes()].map(o => o.factId))]
-    await p.b.session.ingestPeerFacts('app', (await p.a.session.peerFacts('app', all)).facts)
+    await give(p.b.session, 'app', (await given(p.a.session, 'app', all)))
     expect((await lists())[1]).toEqual(['first', 'one', 'two'])
     // Another author's write under the same request id takes nothing out
     p.clock.t += 10
@@ -390,15 +391,15 @@ describe('while a later write may be with somebody', () => {
   // Two kinds of waiting on one topic: for the signers of the domain, and for those of the authority
   it.each([['one', 'taken'], ['one', 'refused'], ['two', 'taken'], ['two', 'refused']] as const)('the withdrawal of `%s` is open meanwhile, and then %s: nothing falls between the two', async (which, outcome) => {
     const p = await waiting()
-    const withdraw = createAuthorityFact({ logId: p.logId, author: p.creator, authorTimeMs: p.clock.t, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [p[which].id] }] })
+    const withdraw = createAuthorityEntry({ logId: p.logId, author: p.creator, authorTimeMs: p.clock.t, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [p[which].id] }] })
     // The device hears of it before the signers do
-    await p.a.session.ingestPeerFacts('authority', [withdraw])
+    await give(p.a.session, 'authority', [withdraw])
     await p.write(p.a, 'three')
     await p.a.sync(); await pushed(p.a); await p.a.sync()
     // Of `one` nothing may come back: it holds up nothing. For `two` all is as before
     if (which === 'one') expect((await sent(p)).slice(-1)).toEqual(['three'])
     else expect(await sent(p)).toEqual(['first'])
-    if (outcome === 'taken') await p.host.submitAuthorityFact(p.logId, withdraw)
+    if (outcome === 'taken') await p.host.submitAuthorityEntry(p.logId, withdraw)
     await p.write(p.a, 'elsewhere', 'other')
     await p.a.sync()
     // The window of `two` is over, and that of its withdrawal is not: refused as late, it still does not go out again
@@ -665,7 +666,7 @@ describe('a move is whole, whatever happens to the device', () => {
     const me = createLogIdentity(), { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: 1, finality: { signers: { roles: ['owner'] }, slackMs: 1, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }] }), { logId } = genesis
     const write = (n: number, authorTime: number) => {
       const fact = decodeSignedFact(encodeSignedFact(signFact({ v: 1, author: me.publicKey, authorTime, target: { kind: 'log', logId }, label: 'public', commandId: `op${n}`, parts: [{ kind: 'command', topic: 'list', command: 'add', input: `w${n}` }] }, me.signingSeed)))
-      return { domain: 'app', fact, factId: computeFactId(fact) }
+      return { domain: 'app', fact, factId: fact.said.id }
     }
     const old = Array.from({ length: 100 }, (_, i) => write(i, 1_000 + i)), next = old.map((_, i) => write(i, 9_000 + i))
     const ids = (items: readonly { readonly factId: string }[]) => items.map(i => i.factId)
@@ -709,7 +710,7 @@ describe('a move is whole, whatever happens to the device', () => {
     const [two] = other.session.peerItems('app').filter(i => other.session.knownFact('app', i.id)?.parts.some(x => x.kind === 'command' && x.input === 'two'))
     p.a.setOnline(true)
     await p.a.sync()
-    expect((await other.session.peerFacts('app', [two!.id])).facts).toEqual([])
+    expect((await given(other.session, 'app', [two!.id]))).toEqual([])
     expect(once(await p.list(other), 'two')).toBe(1)
   }, 120_000)
 })
@@ -736,7 +737,7 @@ describe('what entries that come too late cost a service that signs', () => {
       return Object.fromEntries(count)
     }
     // All dated an hour before, by a device with a wrong clock
-    const late = (i: number, domain: string) => host.submitEntry(genesis.logId, { domain, publicFact: signFact({
+    const late = (i: number, domain: string) => host.submitEntry(genesis.logId, { domain, ...signFact({
       v: 1, author: owner.publicKey, authorTime: genesis.createdAtMs + i, target: { kind: 'log', logId: genesis.logId }, label: 'public',
       parts: [{ kind: 'command', topic: domain, command: 'add', input: i }],
     }, owner.signingSeed) })

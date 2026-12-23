@@ -1,3 +1,4 @@
+import { give } from '../../peer-session/src/entries.fixture.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -143,7 +144,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     expect(old.closed).toBe(true)
     // The crashed session takes nothing more: not a peer's facts, not a write
     expect(() => old.getEngine('app')).toThrow('SESSION_CLOSED')
-    await expect(old.ingestPeerFacts('app', [])).rejects.toThrow('SESSION_CLOSED')
+    await expect(give(old, 'app', [])).rejects.toThrow('SESSION_CLOSED')
     cluster.advanceTime(100)
     await add('a', 5)
     const restarted = await cluster.restartPeer('b')

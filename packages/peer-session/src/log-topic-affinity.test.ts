@@ -1,7 +1,7 @@
+import { give, given } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeFactId } from '@chronolog/kernel'
 import { perfCounters } from '@chronolog/canonical'
 import { MessageChannel } from 'node:worker_threads'
 import {
@@ -168,13 +168,13 @@ describe('TopicAffinityController & per-topic interest groups', () => {
     let changes = 0
     reader.session.onChange(() => { changes++ })
     const opB = await writer.write('win/b', 'set', { k: 'bg' })
-    const { facts } = await writer.session.peerFacts('app', [opB.id])
+    const facts = await given(writer.session, 'app', [opB.id])
     expect(factCommandTopics(facts[0]!)).toEqual(['win/b'])
     expect(isAssertionOnlyFact(facts[0]!)).toBe(false)
 
     // Ingesting an unfocused topic fact stores it without immediately folding/notifying
-    const ingested = await reader.session.ingestPeerFacts('app', facts)
-    expect(ingested.added).toEqual([computeFactId(facts[0]!)])
+    const ingested = await give(reader.session, 'app', facts)
+    expect(ingested.added).toEqual([facts[0]!.said.id])
     expect(changes).toBe(0)
 
     // Reading through readView transparently flushes the deferred fold — zero stale reads!

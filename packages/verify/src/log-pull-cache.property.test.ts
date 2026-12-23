@@ -8,11 +8,11 @@
  * position, a pull through the cache answers what the service itself answers, and each `$log`
  * notice names a settlement mark no earlier notice named.
  */
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { signFact } from '@chronolog/kernel'
-import { admitAs, createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { admitAs, createAuthorityEntry, createLog, createLogIdentity } from '@chronolog/peer-session'
 import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
 
 type Domain = 'app' | 'authority'
@@ -110,8 +110,8 @@ describe('Layer 3: cached public pulls after notices', () => {
         let n = 0
         const settled: string[] = []
         const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
-        const authority = async (...assertions: Parameters<typeof createAuthorityFact>[0]['assertions'][number][]) => {
-          const res = await service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }))
+        const authority = async (...assertions: Parameters<typeof createAuthorityEntry>[0]['assertions'][number][]) => {
+          const res = await service.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }))
           expect(res.ok).toBe(true)
         }
         const fact = () => signFact({ v: 1, author: owner.publicKey, authorTime: genesis.createdAtMs + n++, target: { kind: 'log', logId }, label: 'public',
@@ -144,7 +144,7 @@ describe('Layer 3: cached public pulls after notices', () => {
             if (s.kind === 'settle' || s.kind === 'admit' || s.kind === 'withdraw' && settled.length) ms++
             if (s.kind === 'settle') {
               for (let i = 0; i < s.n; i++) {
-                const res = await service.submitEntry(logId, { domain: 'app', publicFact: fact() })
+                const res = await service.submitEntry(logId, { domain: 'app', ...fact() })
                 expect(res.ok).toBe(true)
               }
               settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.factId))

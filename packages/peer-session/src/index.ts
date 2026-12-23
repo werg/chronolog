@@ -207,6 +207,8 @@ export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequen
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
   type BatchState, type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
 export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
+export type { WholeKey } from './log-keys.js'
+export type { TakeOptions, WholeEntry } from './entry-log.js'
 export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'

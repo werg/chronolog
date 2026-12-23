@@ -21,11 +21,12 @@
  * wire (`createLogServiceHandler`, `connectLogService`); each answer, each node stored and each
  * root retained must match the model.
  */
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
-import { createAuthorityFact } from '@chronolog/peer-session'
+import { type SignedFact } from '@chronolog/kernel'
+import { createAuthorityEntry } from '@chronolog/peer-session'
 import { decodeRecord } from '../../peer-session/src/log-session-storage.js'
 import {
   connectLogService, createLog, createLogIdentity, createLogServiceHandler, credentialPart, openLogServiceHost, signHostRequest,
@@ -131,7 +132,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const genesis = await createLog(api, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
   const logId = genesis.logId
   const limits = { windowMs: s.windowMs, perKey: s.perKey, perAccount: s.perAccount, perLog: s.perLog }
-  const opened = await api.submitAuthorityFact(logId, createAuthorityFact({ logId, author: owner, authorTimeMs: clock.ms,
+  const opened = await api.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms,
     assertions: [
       { relation: 'grant', subject: s.who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' },
       { relation: 'guest_limits', limits },
@@ -183,7 +184,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
         const n = freshNode()
         await expect(putContent(owner, null, [n], [n.hash])).resolves.toEqual({ stored: 1 })
       } else {
-        const [res] = await api.submitEntries(logId, { domain: 'app', items: [{ publicFact: fact(owner, null) }] })
+        const [res] = await api.submitEntries(logId, { domain: 'app', items: [fact(owner, null)] })
         expect(res?.ok, JSON.stringify(res)).toBe(true)
       }
       trace.push(st.content ? 'member content' : 'member fact')
@@ -191,12 +192,12 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
       // Resending a fact already sequenced answers its entry again and counts for nothing
       const prior = accepted[st.guest]!.at(-1)
       if (prior === undefined) continue
-      const [res] = await api.submitEntries(logId, { domain: 'app', items: [{ publicFact: prior }] })
+      const [res] = await api.submitEntries(logId, { domain: 'app', items: [prior] })
       expect(res?.ok, JSON.stringify(res)).toBe(true)
       trace.push(`g${st.guest} replay`)
     } else if (st.kind === 'facts') {
       const facts = Array.from({ length: st.n }, () => fact(keys[st.guest]!, st.guest))
-      const results = await api.submitEntries(logId, { domain: 'app', items: facts.map(publicFact => ({ publicFact })) })
+      const results = await api.submitEntries(logId, { domain: 'app', items: facts.map(publicFact => (publicFact)) })
       expect(results).toHaveLength(st.n)
       for (const [j, res] of results.entries()) {
         if (s.who === 'signed-in' && GUEST_ACCOUNTS[st.guest] === null) {
@@ -204,7 +205,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
           trace.push(`g${st.guest} fact unauthorized`)
           continue
         }
-        const want = model.fact(facts[j]!.authorTime!, computeFactId(facts[j]!), st.guest, keys[st.guest]!.publicKeyHex)
+        const want = model.fact(facts[j]!.authorTime!, facts[j]!.said.id, st.guest, keys[st.guest]!.publicKeyHex)
         if (want.ok) {
           expect(res.ok, JSON.stringify(res)).toBe(true)
           accepted[st.guest]!.push(facts[j]!)

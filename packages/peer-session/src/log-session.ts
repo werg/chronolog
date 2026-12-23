@@ -11,7 +11,7 @@ import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } fro
 import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { checksOf, EntryLogs, entryRow, keptEntry, keysById, sealFor, shownOpenly, signerKeys, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions } from './entry-log.js'
+import { checksOf, EntryLogs, entryRow, keptEntry, keysById, sealFor, shownOpenly, signerKeys, signersIn, wholeKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions } from './entry-log.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { checkpointPosition, type FirstQuery, type FirstReads, type LogBase } from './log-session-checkpoint-format.js'
@@ -64,7 +64,7 @@ import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernel
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, deviceSubjectOf, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram, type ProgramQueryOptions } from './log-programs.js'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
@@ -2595,8 +2595,7 @@ export class LogSession {
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      const { entry: bytes, contents } = shownOpenly(this.#rowOf(domain, entry.id)!)
-      return { entry, bytes, keys: wholeKeys(signersIn(entry), this.#keyOf), ...(contents === undefined ? {} : { contents }) }
+      return { ...shownOpenly(this.#rowOf(domain, entry.id)!), keys: wholeKeys(signersIn(entry), this.#keyOf), said: entry }
     })
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)
@@ -10836,9 +10835,9 @@ export class LogSession {
 
   /**
    * These copies as everybody gets them: of a private domain sealed, never in clear. `keptBack`: those of this
-   * device's own writes that nobody is given now (`#heldBackWrites`).
+   * device's own writes that nobody is given now (`#heldBackWrites`). `keys`: those of who signed them.
    */
-  async peerEntries(domain: string, copies: readonly string[]): Promise<{ readonly entries: readonly { readonly copy: string; readonly entry: Uint8Array }[]; readonly keptBack: ReadonlySet<string> }> {
+  async peerEntries(domain: string, copies: readonly string[]): Promise<{ readonly entries: readonly { readonly copy: string; readonly entry: Uint8Array }[]; readonly keys: readonly WholeKey[]; readonly keptBack: ReadonlySet<string> }> {
     this.#assertOpen()
     const asked = copies.flatMap(copy => { const entry = this.#entries.entry(domain, copy); return entry === undefined ? [] : [{ copy, id: entry.id }] }), keptBack = new Set<string>()
     if (domain !== AUTHORITY_DOMAIN) {
@@ -10846,7 +10845,8 @@ export class LogSession {
       for (const { copy, id } of asked) if (heldBack.has(id) || this.#storing.has(id)) keptBack.add(copy)
     }
     const free = asked.filter(({ copy, id }) => !keptBack.has(copy) && !this.contentGone(domain, id)), moved = await this.#handOut(domain, free.map(({ id }) => id))
-    return { entries: free.flatMap(({ copy, id }) => { const entry = moved.has(id) ? undefined : this.#entries.row(domain, copy)?.entry; return entry === undefined ? [] : [{ copy, entry }] }), keptBack }
+    const entries = free.flatMap(({ copy, id }) => { const entry = moved.has(id) ? undefined : this.#entries.row(domain, copy)?.entry; return entry === undefined ? [] : [{ copy, entry }] })
+    return { entries, keys: signerKeys(entries.map(({ entry }) => entry), this.#keyOf), keptBack }
   }
 
   /**

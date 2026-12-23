@@ -1,12 +1,11 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
-  computeFactId,
   createLogIdentity,
   DomainFoldEngine,
   ProgramRejectedError,
-  signFact,
   type AuthorityOracle,
   type DomainProgram,
   type SignedFact,
@@ -90,7 +89,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
             ...(assumes.length > 0 ? { assumes } : {}),
           }, author.signingSeed)
           facts.push(fact)
-          const factId = computeFactId(fact)
+          const factId = fact.said.id
           const holds = assumes.every(a => (last.get(a.topic) ?? null) === a.lastOpId)
           const expected = holds && !step.refused
           const outcomes = await apply(full, fact)
@@ -112,7 +111,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
         }
         expect(stateRootOf(resumed!)).toBe(stateRootOf(full))
         for (const fact of facts.slice(cut)) {
-          const id = computeFactId(fact)
+          const id = fact.said.id
           for (let p = 0; p < fact.parts.length; p++) expect(resumed!.getOutcome(id, p)?.status).toBe(full.getOutcome(id, p)?.status)
         }
       }),

@@ -1,3 +1,4 @@
+import { said } from './entries.fixture.js'
 import { DatabaseSync } from 'node:sqlite'
 import { MemoryBytesStore } from '@chronolog/records'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
@@ -465,7 +466,7 @@ describe('restoring a log onto its service', () => {
     it('a tampered entry', async () => {
       const service = await begun()
       const entries = feed().entries.map((e, i) =>
-        i === 1 ? ({ ...e, publicFact: { ...e.publicFact!, parts: [{ ...e.publicFact!.parts[0]!, input: { text: 'forged' } }] } } as StoredLogEntry) : e,
+        i === 1 ? ({ ...e, publicFact: { ...said(e.entry), parts: [{ ...said(e.entry).parts[0]!, input: { text: 'forged' } }] } } as StoredLogEntry) : e,
       )
       await expect(records(service, { domain: 'feed', entries })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
       const entry = feed().entries[0]!

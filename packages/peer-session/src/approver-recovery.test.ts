@@ -1,7 +1,7 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { admitAs, createAuthorityFact, deviceSubjectOf, quorumApproves, type AuthorityAssertion } from './datalog-authority.js'
+import { admitAs, createAuthorityEntry, deviceSubjectOf, quorumApproves, type AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession, isQuorumRequired } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
@@ -222,7 +222,7 @@ describe('taking a recovery code back', () => {
     const thief = await p.waiting(ADA)
     const approve: AuthorityAssertion = { relation: 'approve_join', principalHex: thief.id }
     // Signed with the stolen code, and held back
-    const held = createAuthorityFact({ logId: p.genesis.logId, author: p.adaCode, authorTimeMs: Date.now(), assertions: [{ relation: 'propose', nonce: 'b1'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [approve] }] })
+    const held = createAuthorityEntry({ logId: p.genesis.logId, author: p.adaCode, authorTimeMs: Date.now(), assertions: [{ relation: 'propose', nonce: 'b1'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [approve] }] })
     await new Promise(r => setTimeout(r, 5))
     await p.c.sync(); await p.a.sync()
     expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number }])
@@ -233,7 +233,7 @@ describe('taking a recovery code back', () => {
     await p.a.propose([{ relation: 'revoke_keyring', principalHex: p.cemCode.id, keeps: [] }])
     expect(p.a.keyrings()).toEqual([])
     // The log takes it, at its time before the keyring went: the keyring's end undoes it
-    expect(await p.host.submitAuthorityFact(p.genesis.logId, held)).toMatchObject({ ok: true })
+    expect(await p.host.submitAuthorityEntry(p.genesis.logId, held)).toMatchObject({ ok: true })
     for (const app of [p.a, p.c, thief]) {
       await app.sync()
       const view = app.session.authority!

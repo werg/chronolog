@@ -1,8 +1,9 @@
+import { give, said } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createAuthorityFact, createLog, createLogIdentity, deviceSubjectOf, encodeCheckpointBundle, generateEpochKey, groupEpoch, notaryPolicy, publishCheckpointClaim,
+  AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createAuthorityEntry, createLog, createLogIdentity, deviceSubjectOf, encodeCheckpointBundle, generateEpochKey, groupEpoch, notaryPolicy, publishCheckpointClaim,
 } from './index.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 
@@ -74,8 +75,8 @@ async function log(byRoles = false) {
   await admit(reader, 'reader')
   /** Say what a helper may do, dated `agoMs` back: refused as late where the authority is final past that. */
   const helpers = async (mayWrite: boolean, agoMs = 0) => {
-    const fact = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
-    expect(await host.submitAuthorityFact(genesis.logId, fact)).toMatchObject({ ok: true })
+    const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
+    expect(await host.submitAuthorityEntry(genesis.logId, fact)).toMatchObject({ ok: true })
     for (const app of apps) await app.caughtUp()
   }
   await helpers(true)
@@ -285,7 +286,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
   it('a service that leaves a fact out of the history: nothing that depends on it turns final', async () => {
     const l = await removedBetween('a')
     const hidden = (await l.host.pullAfter(l.genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1_000 })).entries
-      .find(e => e.publicFact!.parts.some(p => p.kind === 'assertion' && p.relation === 'admit' && JSON.stringify(p).includes(l.member.id)))!
+      .find(e => said(e.entry).parts.some(p => p.kind === 'assertion' && p.relation === 'admit' && JSON.stringify(p).includes(l.member.id)))!
     const lying = through(l.host, async (args, answer) => {
       const page = await answer()
       return args[1] !== AUTHORITY_DOMAIN ? page : { ...page, entries: page.entries.filter(e => e.factId !== hidden.factId) }
@@ -414,7 +415,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     })
     let app = await l.open(l.admin, { host: forgetful, store })
     let had = await goesOn(app, 'b', [], 'mine')
-    expect(await app.session.ingestPeerFacts('b', [fact])).toMatchObject({ added: [old.id] })
+    expect(await give(app.session, 'b', [fact])).toMatchObject({ added: [old.id] })
     expect(app.session.finality('b')).toMatchObject({ lacking: 'authority-history', finalCount: 0 })
     had = await goesOn(app, 'b', had, 'after')
     expect(statusOf(app, 'b', old.id)).toBe('provisional')

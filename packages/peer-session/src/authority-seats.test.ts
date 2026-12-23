@@ -8,7 +8,7 @@ import { memberChanging, memberCommitment, memberLasting } from '@chronolog/cryp
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
-  AuthorityRegisters, admitAs, applyAuthorityFact, authorityStateOf, createAuthorityFact, deviceSubjectOf, evaluationOf, isMember, replayAuthority, seatDevices,
+  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, replayAuthority, seatDevices,
   signInviteRedeem, signJoinAttestation, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
@@ -45,11 +45,11 @@ function page(overrides?: Partial<AuthorityGenesis>) {
   }
   let regs = AuthorityRegisters.initial(genesis)
   let now = START
-  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const history: { fact: AuthoredEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at = (now += MIN)) => {
     now = Math.max(now, at)
-    const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: at, assertions })
-    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, at, true)
+    const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions })
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, at, true)
     if (res.ok) { regs = res.registers; history.push({ fact, timeMs: at }) }
     return res
   }
@@ -523,7 +523,7 @@ describe('what a change writes', () => {
     let regs = AuthorityRegisters.initial(genesis), at = START, from = performance.now()
     const apply = (assertions: AuthorityAssertion[]) => {
       at += MIN
-      const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), createAuthorityFact({ logId, author: owner, authorTimeMs: at, assertions }), at)
+      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions }).said, at)
       if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
       return res.registers
     }

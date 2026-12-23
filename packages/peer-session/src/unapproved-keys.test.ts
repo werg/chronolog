@@ -1,5 +1,5 @@
+import { give, written } from './entries.fixture.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { signFact } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -64,7 +64,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     const fact = p.write(fresh)
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerFacts('app', [fact])
+      await give(app.session, 'app', [fact])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })
     }
     // The same person's device, once it is let in
@@ -91,7 +91,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     const envelope = await encryptFactForGroup({ fact: p.write(fresh, held.epoch), authorSigningSeed: fresh.signingSeed, groupKey: held.key, epoch: held.epoch })
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerEnvelopes('app', [envelope])
+      await give(app.session, 'app', [envelope])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })
     }
     await p.close()
@@ -123,7 +123,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     await p.b.sync()
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerFacts('app', [p.write(fresh)])
+      await give(app.session, 'app', [p.write(fresh)])
       expect((await p.book(app)).last).toBe('member')
       expect((await p.book(app)).n).toBe(1)
     }
@@ -131,7 +131,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     await p.b.sync()
     const open = p.write(fresh)
     for (const app of [p.a, p.b]) {
-      await app.session.ingestPeerFacts('app', [open])
+      await give(app.session, 'app', [open])
       expect(await p.book(app)).toEqual({ n: 2, last: 'guest' })
     }
     await p.close()

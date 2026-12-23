@@ -651,7 +651,7 @@ async function benchBootCatchupAndNegentropy() {
   }
   const firstPushed = await author(0, CHECKPOINT_COUNT)
   const settled = await host.pullAfter(genesis.logId, 'app', '')
-  const throughMs = Math.max(...settled.entries.map(e => e.authorTime))
+  const throughMs = Math.max(...settled.entries.map(e => e.at))
   const cpRoot = await host.cas.put(utf8(`cp-${CHECKPOINT_COUNT}`), [], 'public')
   await publishCheckpointClaim(host, genesis.logId, { domain: 'app', throughMs, stateRoot: cpRoot, state: null, signer: alice })
   const pushed = firstPushed + (await author(CHECKPOINT_COUNT, REAL_ENTRIES))

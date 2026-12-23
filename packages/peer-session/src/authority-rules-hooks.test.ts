@@ -8,10 +8,10 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { clearPinnedWasmCache, pinnedWasmCounters, resetPinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import {
   admitAs,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   AuthorityRegisters,
   clearAuthorityHooks,
-  createAuthorityFact,
+  createAuthorityEntry,
   evaluationOf,
   prepareAuthorityHooks,
   replayAuthority,
@@ -69,7 +69,7 @@ function setup() {
   const genesis = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0, domains: [{ domain: 'notes', topics: ['list'], isDefaultDomain: true }] }).genesis
   const rules = authorityGenesisOf(genesis)
   const step = (regs: AuthorityRegisters, by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]): AuthorityApplyResult =>
-    applyAuthorityFact(rules, regs, evaluationOf(rules, regs), createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), t)
+    applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }).said, t)
   const base = ok(step(AuthorityRegisters.initial(rules), owner, T0, admitAs(writer.publicKeyHex, 'writer')))
   const bind = (regs: AuthorityRegisters, t: number, hooks: { authorize?: AuthorityHookBody; post?: AuthorityHookBody } | undefined) =>
     step(regs, owner, t, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, ...(hooks !== undefined ? { hooks } : {}) }])
@@ -145,7 +145,7 @@ describe('pinned authority hooks', () => {
   it('replicas folding the same facts reach the same registers and refusals, hooks included', () => {
     const { genesis, rules } = setup()
     const fact = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
+      ({ fact: createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
     const facts = [
       fact(owner, T0, admitAs(writer.publicKeyHex, 'writer')),
       fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: denyHook, post: denyPost } }]),
@@ -161,7 +161,7 @@ describe('pinned authority hooks', () => {
     // Restored from its record, a replica runs the same hooks without fetching a body
     const restored = AuthorityRegisters.fromRecord(a.registers.toRecord())
     const late = fact(owner, T0 + 50, admitAs(createLogIdentity().publicKeyHex, 'reader', 'deny-2'))
-    expect(code(applyAuthorityFact(rules, restored, evaluationOf(rules, restored), late.fact, late.timeMs))).toBe('AUTHORITY_HOOK_REFUSED')
+    expect(code(applyAuthorityEntry(rules, restored, evaluationOf(rules, restored), late.fact.said, late.timeMs))).toBe('AUTHORITY_HOOK_REFUSED')
   })
 })
 
@@ -183,7 +183,7 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
     const big = large(DENY)
     expect(big.wasm.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
     const fact = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
+      ({ fact: createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
     const facts = [
       fact(owner, T0, admitAs(writer.publicKeyHex, 'writer')),
       fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),
@@ -217,13 +217,13 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
     clearAuthorityHooks()
     resetWasmCompileCounters()
     // A fact naming the real ref with another body (which its fold refuses) prepares nothing
-    const forged = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: T0 + 5, assertions: [
+    const forged = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: T0 + 5, assertions: [
       { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: { ref: big.ref, wasm: impostor.wasm } } },
     ] })
     await prepareAuthorityHooks({ facts: [forged] })
     expect(wasmCompileCounters.async).toBe(0)
     const fact = (t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions }), timeMs: t })
+      ({ fact: createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions }), timeMs: t })
     const replayed = replayAuthority(rules, [
       fact(T0, admitAs(writer.publicKeyHex, 'writer')),
       fact(T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),

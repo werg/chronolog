@@ -1,4 +1,4 @@
-import { opensWrites } from './datalog-authority.js'
+import { opensWrites, type GuestEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
@@ -55,7 +55,7 @@ export interface LogSessionAuthoringAccess {
    * explicitly dated at a time asked for: that one stays refused).
    */
   ownWrite(domain: string, factId: string, origin: number | null): void
-  canIAttest(entry: Pick<LogEntry, 'by' | 'notes' | 'commands'> & { readonly head: { readonly at: number | null } }): boolean
+  canIAttest(entry: GuestEntry): boolean
   attestDerivations(domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold>
   readonly entries: EntryLogs
   /** Run the steps left pending that `until` rests on (this device acts on it), folding on. */
@@ -372,7 +372,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
 }
 
 /** `draft` as an entry of this device, as every reader finds it: decoded from its canonical bytes, never the caller's objects. `seed`: only of one nobody else gets. */
-export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'identity'>, domain: string, draft: OwnDraft, seed = globalThis.crypto.getRandomValues(new Uint8Array(32))): { readonly open: Omit<Entry, 'seal'>; readonly entry: LogEntry } {
+export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'identity'>, domain: string, draft: OwnDraft, seed: Uint8Array = globalThis.crypto.getRandomValues(new Uint8Array(32))): { readonly open: Omit<Entry, 'seal'>; readonly entry: LogEntry } {
   const { at, ...says } = draft, content = declarations(domainLabel(session.domainSpecs.get(domain))!, says, [...draft.content ?? []])
   const head = { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at }
   const parts = decodeKernelCbor(encodeKernelCbor(draftParts({ ...says, content }))) as EntryPart[]
@@ -498,7 +498,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
 
   if (separateClaims.length > 0) {
     const claims: OwnDraft = { at: draft.at, notes: [...separateClaims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)] }
-    if (session.canIAttest({ by: session.identity.id, notes: claims.notes!, commands: [], head: { at: draft.at } })) {
+    if (session.canIAttest({ by: session.identity.id, notes: claims.notes!, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at: draft.at }, family: null })) {
       await stageAuthored(session, domain, claims, { origin: options.origin, attest: false, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) }, group)
     }
   }

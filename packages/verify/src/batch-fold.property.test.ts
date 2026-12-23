@@ -1,4 +1,5 @@
-import { computeFactId, DomainFoldEngine, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, signFact, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, type SignedFact, TopicTree, type TreeMerged, type TreeState } from '@chronolog/kernel'
+import { written } from '../../peer-session/src/entries.fixture.js'
+import { DomainFoldEngine, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, type SignedFact, TopicTree, type TreeMerged, type TreeState } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -144,7 +145,7 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
   const first = usesOf(step)[0]!.name
   const assumes = random() < 0.15 ? random() < 0.3 ? null : ledger(before, begin).last[first] ?? null : undefined
   const fact = factOf(at, step, assumes === undefined ? {} : { assumes: [{ topic: first, lastOpId: assumes }] })
-  return { fact, id: computeFactId(fact), step, at, assumes }
+  return { fact, id: fact.said.id, step, at, assumes }
 }
 const held = async (e: DomainFoldEngine, program: Program) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.state !== null).map(([t, tree]) => [t, program.number(tree.state)]))
 const waits = async (e: DomainFoldEngine) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.waiting.length > 0).map(([t, tree]) => [t, tree.waiting.map(add => decodeKernelCbor(add))]))
@@ -218,7 +219,7 @@ describe('a program over several topics', () => {
     await e.fold(facts.map(f => row(f)), () => { recovered++; return Promise.resolve(true) })
     expect(recovered).toBe(3)
     // Those that rest on nothing the stopped one writes went on before it
-    expect([...program.ran].sort()).toEqual(facts.map(computeFactId).sort())
+    expect([...program.ran].sort()).toEqual(facts.map(f => f.said.id).sort())
   })
 
   it('says nothing of a command whose read failed: the call ends, and the next one comes to what it would have', async () => {

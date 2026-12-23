@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -154,7 +155,7 @@ async function committeeLog(count: number, domains: (keys: readonly string[]) =>
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })
   const sessions = ids.map(i => open(genesis, i, clock))
-  for (const s of sessions) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  for (const s of sessions) await give(s, AUTHORITY_DOMAIN, facts)
   clock.t += 10
   return { clock, ids, genesis, facts, sessions, mesh: new Mesh(clock) }
 }
@@ -338,7 +339,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     const claim = signCheckpointClaim(ids[0]!, { logId: genesis.logId, domain: 'pay', throughMs, stateRoot })
     mesh.cut(sessions[last]!)
     const fresh = open(genesis, ids[last]!, clock)
-    await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(fresh, AUTHORITY_DOMAIN, facts)
     await fresh.ingestAnchors(owner.anchorStatements(AUTHORITY_DOMAIN))
     const checkpoint = { domain: 'pay', throughMs, stateRoot, claim }
     expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
@@ -513,7 +514,7 @@ describe('different orderings in one log', () => {
     const late = open(genesis, createLogIdentity(), clock), quick = open(genesis, createLogIdentity(), clock)
     await reconcilePeerSessions(sequencer!, late)
     for (const d of DOMAINS) expect([finalTexts(late, d), live(late, d), late.finality(d).sequence?.head]).toEqual([finalTexts(owner!, d), live(owner!, d), owner!.finality(d).sequence?.head])
-    await quick.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(quick, AUTHORITY_DOMAIN, facts)
     await quick.ingestAnchors(owner!.anchorStatements(AUTHORITY_DOMAIN))
     // Every window closes first, so that a cut is there
     clock.t += 61_000

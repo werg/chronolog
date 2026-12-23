@@ -15,6 +15,7 @@
  *    comes out identical without a pool, in process, on one worker and on two, with only the
  *    forgeries checked on the session thread when workers run.
  */
+import { give, given } from '../../peer-session/src/entries.fixture.js'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import '@chronolog/materializer'
@@ -606,7 +607,7 @@ describe('one pool: compute tasks on worker threads', () => {
     genesis = built.genesis
     authorityFacts = built.facts
     const writer = new LogSession(sessionOptions(genesis, owner, clock))
-    await writer.ingestPeerFacts('authority', authorityFacts)
+    await give(writer, 'authority', authorityFacts)
     const ids: string[] = []
     for (let i = 0; i < NOTES; i++) {
       clock.t += 10
@@ -614,7 +615,7 @@ describe('one pool: compute tasks on worker threads', () => {
     }
     clock.t += 5_000
     anchors = [...await writer.publishAnchors()].filter(s => s.domain === 'notes')
-    notes = (await writer.peerFacts('notes', ids)).facts
+    notes = (await given(writer, 'notes', ids))
     readAt = clock.t
     expect(notes).toHaveLength(NOTES)
     expect(anchors.length).toBeGreaterThan(0)
@@ -670,8 +671,8 @@ describe('one pool: compute tasks on worker threads', () => {
       clearMLDSA65Memo()
       resetPerfCounters()
       const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
-      const authority = await reader.ingestPeerFacts('authority', authorityFacts)
-      const facts = await reader.ingestPeerFacts('notes', [...notes, forged(notes[3]!)])
+      const authority = await give(reader, 'authority', authorityFacts)
+      const facts = await give(reader, 'notes', [...notes, forged(notes[3]!)])
       const anchored = await reader.ingestPeerAnchors('notes', [...anchors, forged(anchors[0]!)])
       outcomes.push({
         authority, facts, anchored,

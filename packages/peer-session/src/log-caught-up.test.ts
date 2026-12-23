@@ -2,6 +2,7 @@
  * What a device shows once `caughtUp()` or `sync()` returned: everything it held by then, whoever
  * brought it. A link gives it facts while the service is asked, and folding them takes its time.
  */
+import { give } from './entries.fixture.js'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -57,7 +58,7 @@ describe('what a link brought is shown', () => {
     let folding = false
     const p = await page(2, { known, step: () => { folding = true; return fold.open } }), { session } = p.reader
     const deliver = async () => {
-      void session.ingestPeerFacts('app', p.facts)
+      void give(session, 'app', p.facts)
       await vi.waitFor(() => { expect(folding).toBe(true) })
     }
     if (when === 'once the sync has pulled') {
@@ -77,7 +78,7 @@ describe('what a link brought is shown', () => {
 
   it('a fold that cannot go on is not waited for: the status names what it stopped at', async () => {
     const p = await page(2, { step: () => { throw new Error('THE_SANDBOX_IS_GONE') } })
-    const delivered = p.reader.session.ingestPeerFacts('app', p.facts)
+    const delivered = give(p.reader.session, 'app', p.facts)
     await p.reader.caughtUp()
     await delivered
     expect(p.reader.status.interruptedFolds).toMatchObject([{ domain: 'app', reason: 'host-fault', factId: p.ids[0] }])
@@ -89,15 +90,15 @@ describe('what a link brought is shown', () => {
     let next = 3, reader: LogApplicationSession | null = null, facts: readonly SignedFact[] = []
     const p = await page(total, { step: async () => {
       // One more fact at each step, before the fold can end
-      if (reader !== null && next < total) void reader.session.ingestPeerFacts('app', [facts[next++]!])
+      if (reader !== null && next < total) void give(reader.session, 'app', [facts[next++]!])
       await new Promise(resolve => { setTimeout(resolve, 3) })
     } })
-    if (order !== 'in order') await p.reader.session.ingestPeerFacts('app', [p.facts[1]!])
+    if (order !== 'in order') await give(p.reader.session, 'app', [p.facts[1]!])
     // The wait for the folds alone: a pull from the service ends with its fold at rest
     p.reader.setOnline(false)
     reader = p.reader
     facts = p.facts
-    void reader.session.ingestPeerFacts('app', facts.slice(0, 3))
+    void give(reader.session, 'app', facts.slice(0, 3))
     await vi.waitFor(() => { expect(next).toBeGreaterThan(4) })
     const held = p.ids.filter(id => p.reader.session.knownFact('app', id) !== undefined).length
     await reader.caughtUp()

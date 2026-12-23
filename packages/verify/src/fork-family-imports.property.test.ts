@@ -1,13 +1,12 @@
+import { said, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LogService,
-  computeFactId,
   createLog,
   createLogIdentity,
   familyRootOf,
-  signFact,
   type DomainLogGenesis,
   type FactTarget,
 } from '@chronolog/peer-session'
@@ -70,22 +69,22 @@ describe('fork-family command imports (Layer 3)', () => {
           v: 1, author: owner.publicKey, authorTime: t, target, label: 'public',
           parts: [{ kind: 'command', topic: 'app', command: 'note', input: { t } }],
         }, owner.signingSeed)
-        const factId = computeFactId(fact)
+        const factId = fact.said.id
         for (const i of destinations) {
           const log = logs[i]!
-          const [res] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: fact }] })
+          const [res] = await host.submitEntries(log.logId, { domain: 'app', items: [fact] })
           expect(res!.ok, `${kind} ${named} -> ${i}`).toBe(covers(target, log))
           if (kind === 'family') {
             const carried = signFact({ v: 1, author: owner.publicKey, authorTime: t, target: { kind: 'log', logId: log.logId }, label: 'public', parts: [{ kind: 'import', fact }] }, owner.signingSeed)
-            const [imported] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: carried }] })
+            const [imported] = await host.submitEntries(log.logId, { domain: 'app', items: [carried] })
             expect(imported!.ok, `import of ${kind} ${named} -> ${i}`).toBe(imports(target, log))
           }
           if (!res!.ok) continue
           // The entry is the author's fact, byte for byte
           expect(res!.entry.factId).toBe(factId)
-          expect(computeFactId(res!.entry.publicFact!)).toBe(factId)
+          expect(res!.said(entry.entry).said.id).toBe(factId)
           if (again) {
-            const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [{ publicFact: fact }] })
+            const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [fact] })
             // A retry returns the original receipt, not a fresh timestamp.
             expect(second).toEqual(res)
           }

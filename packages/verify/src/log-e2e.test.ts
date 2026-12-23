@@ -1,3 +1,4 @@
+import { give } from '../../peer-session/src/entries.fixture.js'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { verifyProllyProof } from '@chronolog/prolly'
@@ -15,7 +16,7 @@ import {
   admitAs,
   admitPrincipal,
   deviceSubjectOf,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLog,
   removeDeviceAndRotateGroup,
   rotateGroupEpoch,
@@ -455,7 +456,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Dana reads through `until`; no authority fact follows it
     const until = 20_000
     clock.set(1_000)
-    expect((await host.submitAuthorityFact(genesis.logId, createAuthorityFact({
+    expect((await host.submitAuthorityEntry(genesis.logId, createAuthorityEntry({
       logId: genesis.logId, author: alice, authorTimeMs: 1_000,
       assertions: [...admitAs(dana.publicKeyHex, null), { relation: 'grant', subject: deviceSubjectOf(dana.publicKeyHex), role: 'reader', target: 'page', untilMs: until }],
     }))).ok).toBe(true)
@@ -560,7 +561,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     // Alice, who folded the rotation, refuses the epoch-1 envelope written after it and takes the one written before
     const stale = await bobSession.peerFacts('team', [early.factId, late.factId])
     expect(stale.envelopes.map(e => e.epoch)).toEqual([1, 1])
-    const refused = await aliceSession.ingestPeerEnvelopes('team', stale.envelopes)
+    const refused = await give(aliceSession, 'team', stale.envelopes)
     expect(refused.rejected).toBe(1)
     expect(refused.accepted).toEqual([early.factId])
 
@@ -568,7 +569,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     bobSession.setGroupKey(groupId, 2, epoch2Key)
     const fresh = await bobSession.peerFacts('team', [late.factId])
     expect(fresh.envelopes.map(e => e.epoch)).toEqual([2])
-    const taken = await aliceSession.ingestPeerEnvelopes('team', fresh.envelopes)
+    const taken = await give(aliceSession, 'team', fresh.envelopes)
     expect([taken.rejected, taken.accepted]).toEqual([0, [late.factId]])
     const notes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
     expect(notes.map(n => n.text)).toEqual(['before-rotation', 'after-rotation'])

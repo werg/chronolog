@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './release-observation.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, principalOf, sha256Sync, utf8 } from '@chronolog/canonical'
@@ -54,7 +55,7 @@ async function finalLog(finality: SettlementPolicy = POLICY) {
     ],
   })
   const a = open(genesis, owner, clock), b = open(genesis, admin, clock), c = open(genesis, writer, clock)
-  await a.ingestPeerFacts('authority', facts)
+  await give(a, 'authority', facts)
   await gossip(a, b, c)
   clock.t += 10
   const written: string[] = []
@@ -69,7 +70,7 @@ async function finalLog(finality: SettlementPolicy = POLICY) {
 /** The `notes` certificate (and the authority domain's, which it names), made from the replica's own facts and statements. */
 async function certify(genesis: DomainLogGenesis, replica: LogSession, cas: ContentAddressedStore) {
   const notes = await certifyDomain(cas, {
-    genesis, domain: 'notes', authorityFacts: replica.heldFacts(AUTHORITY_DOMAIN)!, facts: replica.heldFacts('notes')!,
+    genesis, domain: 'notes', authorityFacts: replica.heldEntries(AUTHORITY_DOMAIN)!, facts: replica.heldEntries('notes')!,
     authorityStatements: replica.anchorStatements(AUTHORITY_DOMAIN), statements: replica.anchorStatements('notes'),
   })
   return { notes }

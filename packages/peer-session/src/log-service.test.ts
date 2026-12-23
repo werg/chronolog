@@ -1,13 +1,14 @@
+import { said, written } from './entries.fixture.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram, computeFactId } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { notaryPolicy } from './log-anchors.js'
-import { admitAs, createAuthorityFact } from './datalog-authority.js'
+import { admitAs, createAuthorityEntry } from './datalog-authority.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
@@ -125,7 +126,7 @@ describe('hosted log service', () => {
     const second = createLogIdentity().id
     transport.requests.length = 0
     expect(await session.submitAuthority(admitAs(second, 'reader'))).toMatchObject({ ok: true })
-    expect(transport.requests).toEqual(['/log/submitAuthorityFact'])
+    expect(transport.requests).toEqual(['/log/submitAuthorityEntry'])
     const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
     expect(grants[first]).toContain('write')
     expect(grants[second]).toContain('read')
@@ -136,12 +137,12 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
-    const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(),
+    const fact = createAuthorityEntry({ logId, author: owner, authorTimeMs: Date.now(),
       assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
-    const answer = await host.submitAuthorityFact(logId, fact, { catchUp: null as never })
+    const answer = await host.submitAuthorityEntry(logId, fact, { catchUp: null as never })
     expect(answer).toMatchObject({ ok: true })
     expect(answer).not.toHaveProperty('authorityPage')
-    expect(await host.submitAuthorityFact(logId, fact)).toMatchObject({ ok: false, code: 'DUPLICATE_FACT' })
+    expect(await host.submitAuthorityEntry(logId, fact)).toMatchObject({ ok: false, code: 'DUPLICATE_FACT' })
   })
 
   it('round-trips bytes, maps, sets, bigints and undefined on the wire', () => {
@@ -177,7 +178,7 @@ describe('hosted log service', () => {
     await new Promise(resolve => setTimeout(resolve, 5))
     for (let i = 0; i < 6; i++) await admitPrincipal(host, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
     const checks = () => { const c = perfCounters(); return (c['mldsa65.verify:chronolog/fact/v1'] ?? 0) + (c['mldsa65.memo:chronolog/fact/v1'] ?? 0) }
-    const authorityFacts = async () => Object.values((await host.boot({ logId })).deltaEntries).flat().filter(e => e.publicFact !== undefined).length
+    const authorityFacts = async () => Object.values((await host.boot({ logId })).deltaEntries).flat().filter(e => said(e.entry) !== undefined).length
     const held = await authorityFacts()
     clearMLDSA65Memo()
     const before = checks()
@@ -187,16 +188,16 @@ describe('hosted log service', () => {
     expect(checks() - before).toBe(1)
     expect(await authorityFacts()).toBe(held + 1)
     // A fact dated inside the history folds the held ones again, still on their stored word
-    const inside = createAuthorityFact({ logId, author: owner, authorTimeMs: early + 1, assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
+    const inside = createAuthorityEntry({ logId, author: owner, authorTimeMs: early + 1, assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
     const insideBefore = checks()
-    expect(await host.submitAuthorityFact(logId, inside)).toMatchObject({ ok: true })
+    expect(await host.submitAuthorityEntry(logId, inside)).toMatchObject({ ok: true })
     expect(checks() - insideBefore).toBe(1)
     expect(await authorityFacts()).toBe(held + 2)
     // A forged admission is still checked, and refused
-    const genuine = createAuthorityFact({ logId, author: owner, authorTimeMs: Date.now(), assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
+    const genuine = createAuthorityEntry({ logId, author: owner, authorTimeMs: Date.now(), assertions: admitAs(createLogIdentity().publicKeyHex, 'writer') })
     const signature = genuine.signature.slice(); signature[100]! ^= 1
     const sent = checks()
-    expect(await host.submitAuthorityFact(logId, { ...genuine, signature })).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
+    expect(await host.submitAuthorityEntry(logId, { ...genuine, signature })).toMatchObject({ ok: false, code: 'AUTHORITY_INVALID_SIGNATURE' })
     expect(checks() - sent).toBe(1)
     expect(await authorityFacts()).toBe(held + 2)
   })
@@ -212,17 +213,17 @@ describe('hosted log service', () => {
     const records: { key: string, value: Uint8Array }[] = []
     for await (const e of store.iteratePrefix(prefix)) records.push(e)
     const last = records.sort((a, b) => a.key < b.key ? -1 : 1).at(-1)!
-    const entry = decodeRecord<{ publicFact: { signature: Uint8Array } }>(last.value)
-    entry.publicFact.signature[200]! ^= 1
+    const entry = decodeRecord<{ signature: Uint8Array }>(last.value)
+    said(entry.entry).signature[200]! ^= 1
     await store.put(last.key, encodeRecord(entry))
     // A service opened over the store folds the stored facts (a running one extends the fold it
     // holds for a fact at the tip, so it reads none of them back)
     const host = openLogServiceHost({ identity, store })
     await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.id, role: 'writer' })
-    const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [{ publicFact: signFact(
+    const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [signFact(
       { v: 1, author: author.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
       author.signingSeed,
-    ) }] })
+    )] })
     expect((await write(intact))[0]).toMatchObject({ ok: true })
     expect((await write(corrupted))[0]).toMatchObject({ ok: false })
   })
@@ -548,7 +549,7 @@ describe('hosted log service', () => {
         },
         owner.signingSeed,
       )
-      expect((await reopened.submitEntry(genesis.logId, { domain: 'feed', publicFact })).ok).toBe(true)
+      expect((await reopened.submitEntry(genesis.logId, { domain: 'feed', ...publicFact })).ok).toBe(true)
       expect((await reopened.pullAfter(genesis.logId, 'feed', tip)).entries).toHaveLength(1)
       return { records: reads, index: indexReads }
     }
@@ -570,7 +571,7 @@ describe('hosted log service', () => {
     const service = openLogServiceHost({ identity: createLogIdentity(), store })
     const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     let t = Date.now()
-    const admission = (authorTimeMs: number) => createAuthorityFact({
+    const admission = (authorTimeMs: number) => createAuthorityEntry({
       logId: genesis.logId, author: owner, authorTimeMs,
       assertions: admitAs(createLogIdentity().publicKeyHex, 'reader'),
     })
@@ -579,13 +580,13 @@ describe('hosted log service', () => {
     const checksFor = async (): Promise<{ checks: number; hashes: number; reads: number }> => {
       const count = () => { const c = perfCounters(); return { checks: (c['mldsa65.verify'] ?? 0) + (c['mldsa65.memo'] ?? 0), hashes: c['sha256Sync'] ?? 0, reads: authorityReads } }
       const before = count()
-      expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+      expect((await service.submitAuthorityEntry(genesis.logId, admission(++t))).ok).toBe(true)
       const after = count()
       return { checks: after.checks - before.checks, hashes: after.hashes - before.hashes, reads: after.reads - before.reads }
     }
-    for (let i = 0; i < 4; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+    for (let i = 0; i < 4; i++) expect((await service.submitAuthorityEntry(genesis.logId, admission(++t))).ok).toBe(true)
     const at5 = await checksFor()
-    for (let i = 0; i < 40; i++) expect((await service.submitAuthorityFact(genesis.logId, admission(++t))).ok).toBe(true)
+    for (let i = 0; i < 40; i++) expect((await service.submitAuthorityEntry(genesis.logId, admission(++t))).ok).toBe(true)
     const at45 = await checksFor()
     expect(at45).toEqual(at5)
     // The incrementally kept registers equal a fold from the store: a fresh service over a copy of
@@ -594,8 +595,8 @@ describe('hosted log service', () => {
     await copy.putMany(await store.entries())
     const cold = openLogServiceHost({ identity: createLogIdentity(), store: copy })
     for (const fact of [admission(++t), admission(t - 20)]) {
-      const warmRes = await service.submitAuthorityFact(genesis.logId, fact)
-      const coldRes = await cold.submitAuthorityFact(genesis.logId, fact)
+      const warmRes = await service.submitAuthorityEntry(genesis.logId, fact)
+      const coldRes = await cold.submitAuthorityEntry(genesis.logId, fact)
       expect(warmRes.ok && coldRes.ok).toBe(true)
       const rows = async (of: MemoryBytesStore) => (await of.entries()).filter(({ key }) => key.startsWith(LogStoreKeys.authorityRows(genesis.logId))).map(({ key, value }) => [key, bytesToHex(value)]).sort()
       expect(await rows(store)).toEqual(await rows(copy))
@@ -651,7 +652,7 @@ describe('hosted log service', () => {
       expect((await host.getContent(logId, [hash])).nodes).toHaveLength(1)
       const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: signed.issuedAtMs, target: { kind: 'log', logId }, label: 'public',
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
-      expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
+      expect((await host.submitEntry(logId, { domain: 'public', ...publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
       await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, state: null, signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
@@ -724,7 +725,7 @@ describe('hosted log service', () => {
     sent.length = 0
     await app.write('notes', 'add', { text: 'mine' })
     await vi.waitFor(() => { expect(failed).toBeGreaterThan(0) }, 10_000)
-    const factId = computeFactId(sent[0]!.items[0]!.publicFact!)
+    const factId = sent[0]!.said(items[0]!.entry).said.id
     expect(heard.join()).not.toContain(factId)
     if (kind === 'refuses it') {
       await vi.waitFor(() => { expect(failed).toBeGreaterThan(1) }, 10_000)
@@ -750,7 +751,7 @@ describe('hosted log service', () => {
     const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['app'] }] })
     let heard = 0
     host.service.signalListener = () => { heard++ }
-    const [first, second] = [1, 2].map(n => ({ domain: 'app', publicFact: signFact({ v: 1, author: owner.publicKey, authorTime: Date.now() + n, target: { kind: 'log', logId }, label: 'public',
+    const [first, second] = [1, 2].map(n => ({ domain: 'app', ...signFact({ v: 1, author: owner.publicKey, authorTime: Date.now() + n, target: { kind: 'log', logId }, label: 'public',
       parts: [{ kind: 'command', topic: 'app', command: 'add', input: { n } }] }, owner.signingSeed) }))
     const random = vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation(() => { throw new Error('no random numbers') })
     try {
@@ -1278,7 +1279,7 @@ describe('hosted log service', () => {
       { v: 1, author: owner.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
       owner.signingSeed,
     )
-    const [refused] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: fact }] })
+    const [refused] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [fact] })
     expect(refused).toMatchObject({ ok: false, code: 'PRINCIPAL_SUSPENDED' })
     suspended.delete('agent:a1')
     await expect(pull()).resolves.toBeDefined()
@@ -1300,13 +1301,13 @@ describe('hosted log service', () => {
     )
     const first = fact(1)
     // Stored, and its answer lost: the author retries the same signed fact
-    const [stored] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: first }] })
+    const [stored] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [first] })
     expect(stored).toMatchObject({ ok: true })
     suspended.add('agent:a2')
-    const [retried] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: first }] })
+    const [retried] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [first] })
     expect(retried).toMatchObject({ ok: true, entry: { factId: (stored as { readonly entry: { readonly factId: string } }).entry.factId } })
     // Nearest other: a new fact of the suspended author is refused
-    const [fresh] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: fact(2) }] })
+    const [fresh] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [fact(2)] })
     expect(fresh).toMatchObject({ ok: false, code: 'PRINCIPAL_SUSPENDED' })
   })
 })
@@ -1544,7 +1545,7 @@ it('skips authorityRows and authority-history scans across stateless LogService 
     parts: [{ kind: 'command', topic: 'os', command: 'noop', input: { n } }],
   }, owner.signingSeed)
   // Seed one fact so `service/seq` exists before measuring stateless hot-path scans.
-  expect((await host1.submitEntry(logId, { domain: 'app', publicFact: makeFact(0, Date.now() + 5) })).ok).toBe(true)
+  expect((await host1.submitEntry(logId, { domain: 'app', ...makeFact(0, Date.now() + 5) })).ok).toBe(true)
   const scans: string[] = []
   const origIterate = store.iteratePrefix.bind(store)
   store.iteratePrefix = async function* (prefix, options) {
@@ -1553,7 +1554,7 @@ it('skips authorityRows and authority-history scans across stateless LogService 
   }
   // First stateless call populates authorityCache; submitEntry at t >= authority.timeMs skips authority history scan
   const host2 = new LogService({ identity: createLogIdentity(), store, authorityCache })
-  const r1 = await host2.submitEntry(logId, { domain: 'app', publicFact: makeFact(1, Date.now() + 10) })
+  const r1 = await host2.submitEntry(logId, { domain: 'app', ...makeFact(1, Date.now() + 10) })
   expect(r1.ok).toBe(true)
   expect(scans.filter(p => p === authPrefix)).toEqual([])
   expect(scans.filter(p => p === regPrefix).length).toBe(1)
@@ -1561,7 +1562,7 @@ it('skips authorityRows and authority-history scans across stateless LogService 
   // Second stateless call hits authorityCache: zero authorityRows scans AND zero authority history scans
   scans.length = 0
   const host3 = new LogService({ identity: createLogIdentity(), store, authorityCache })
-  const r2 = await host3.submitEntry(logId, { domain: 'app', publicFact: makeFact(2, Date.now() + 20) })
+  const r2 = await host3.submitEntry(logId, { domain: 'app', ...makeFact(2, Date.now() + 20) })
   expect(r2.ok).toBe(true)
   expect(scans.filter(p => p === regPrefix)).toEqual([])
   expect(scans.filter(p => p === authPrefix)).toEqual([])

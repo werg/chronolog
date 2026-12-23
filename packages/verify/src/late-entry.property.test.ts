@@ -1,4 +1,5 @@
-import { computeFactId, DomainFoldEngine, ProgramRejectedError, signFact, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow, type SignedFact } from '@chronolog/kernel'
+import { written } from '../../peer-session/src/entries.fixture.js'
+import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram, type FoldedFact, type FoldRow, type SignedFact } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
 import { createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -85,7 +86,7 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
     : turned.do === 'mint' ? [cmd(turned.asset, 'issue', turned.amount), cmd(turned.to, 'give', turned.amount)]
     : turned.do === 'use' ? [cmd(turned.object, 'use', turned.by), cmd(turned.by, 'give', 1)] : [cmd(turned.to, 'next', turned.after)]
   const fact = signFact({ v: 1, author: author.publicKey, authorTime: at, target: { kind: 'log', logId: LOG_ID }, label: 'public', parts }, author.signingSeed)
-  return { fact, id: computeFactId(fact), author: id, step: turned, at }
+  return { fact, id: fact.said.id, author: id, step: turned, at }
 }
 
 describe('an older entry', () => {

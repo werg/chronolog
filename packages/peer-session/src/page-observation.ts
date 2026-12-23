@@ -165,7 +165,7 @@ interface FactSetManifest {
 export function authoredOrder(facts: readonly WholeEntry[]): WholeEntry[] {
   const rows = new Map<string, { fact: WholeEntry; id: string; t: number }>()
   for (const fact of facts) {
-    const { id, head } = fact.entry
+    const { id, head } = fact.said
     if (!rows.has(id)) rows.set(id, { fact, id, t: head.at! })
   }
   return [...rows.values()].sort(compareAuthored).map(r => r.fact)
@@ -257,8 +257,8 @@ export async function foldPageDomain(input: {
   const authority = authoredOrder(input.authority), facts = authoredOrder(input.facts)
   if (authority.length + facts.length > PAGE_OBSERVATION_MAX_FACTS) throw new Error('PAGE_OBSERVATION_TOO_MANY_FACTS')
   // Their signatures were checked where they came in (`decodeWholeEntry`)
-  if ([...authority, ...facts].some(({ entry }) => familyAdmission(entry, genesis) !== null)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
-  const authorityKey = authority.map(f => f.entry.id).join(','), domainIds = facts.map(f => f.entry.id)
+  if ([...authority, ...facts].some(({ said }) => familyAdmission(said, genesis) !== null)) throw new Error('PAGE_OBSERVATION_FACT_OUT_OF_SCOPE')
+  const authorityKey = authority.map(f => f.said.id).join(','), domainIds = facts.map(f => f.said.id)
   const key = `${genesis.logId}:${domain}`
   let folds = foldsBySandbox.get(input.sandbox)
   if (folds === undefined) foldsBySandbox.set(input.sandbox, folds = new Map<string, Folded>())
@@ -272,19 +272,19 @@ export async function foldPageDomain(input: {
     start = cached.domainIds.length
   } else {
     view = new LogAuthorityView(genesis)
-    const entries = authority.map(f => f.entry)
+    const entries = authority.map(f => f.said)
     await prepareAuthorityHooks({ entries })
     view.ingest(entries)
     programs = new ModulePrograms({ logId: genesis.logId, cas: input.cas, sandbox: input.sandbox })
     engine = new DomainFoldEngine(foldEngineOptionsOf(spec, { logId: genesis.logId, familyRootLogId: familyRootOf(genesis) }))
   }
   const oracle = oracleOf(view, spec)
-  for (const { entry } of facts.slice(start)) {
+  for (const { said: entry } of facts.slice(start)) {
     // A withdrawn fact never happened: the covered set's latest withdrawals apply wherever it stands
     if (view.withdrawn(domain, entry.id)) continue
     const at = entry.head.at!
     await syncBindings(engine, view, programs, domain, at)
-    await engine.fold([{ entry, authorityPosition: at, authority: oracle, timeMs: at }])
+    await engine.fold([{ entry, authorityPosition: at, authority: oracle }])
   }
   await syncBindings(engine, view, programs, domain, Number.MAX_SAFE_INTEGER)
   const folded = { authorityKey, domainIds, engine, view, programs }

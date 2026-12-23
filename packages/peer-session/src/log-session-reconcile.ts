@@ -1,5 +1,7 @@
 import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
+import type { TakenEntries } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 

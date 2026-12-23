@@ -7,9 +7,9 @@
 // signers claimed alike, as for every derivation it trusts them with.) A build the program's
 // package pins (`tool.builds`) is vouched for by the pin: an executing device takes it, fetching it
 // only then; one that verifies builds it again and reports a pin that is not the build.
+import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters, bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { signFact } from '@chronolog/kernel'
 import { buildClaimPart } from '@chronolog/derivations'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, instrumentWasmModule, lowerWasmExceptions, putWasiProcV3Descriptor,
@@ -98,7 +98,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
       parts: [buildClaimPart({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })],
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
     }, identity.signingSeed)
-    expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
+    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { owner, a, device, writer, run, claim, pinned }

@@ -1,3 +1,4 @@
+import { give } from '../../peer-session/src/entries.fixture.js'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -67,7 +68,7 @@ describe('the final fold takes over from the live one', () => {
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
       }
-      await a.ingestPeerFacts(AUTHORITY, facts)
+      await give(a, AUTHORITY, facts)
       // Refused, it would leave the test without a writer
       expect(a.authority!.can(writer.publicKeyHex, 'write', `domain:${DOMAIN}`, clock.t)).toBe(true)
       clock.t += 1
@@ -94,7 +95,7 @@ describe('the final fold takes over from the live one', () => {
           const res = await a.submitAuthority([role(writes ? 'revoke_grant' : 'grant')], { authorTimeMs: Math.max(clock.t - back, from) })
           if (res.ok) { writes = !writes; did.role++ }
         } else if (kind < 0.8 && lane === 'authored-order') {
-          const held = a.heldFacts(DOMAIN)!
+          const held = a.heldEntries(DOMAIN)!
           if (held.length > 0 && (await a.submitAuthority([{ relation: 'withdraw', domain: DOMAIN, factIds: [pick([...a.finalCommands(DOMAIN, { limit: 1_000 }), ...a.provisionalCommands(DOMAIN)]).factId] }])).ok) did.withdraw++
         }
         // Not everyone hears everything at once, and time passes under it all
@@ -109,9 +110,9 @@ describe('the final fold takes over from the live one', () => {
         if (step % 6 !== 5) continue
         for (const s of all) {
           const cold = open(createLogIdentity())
-          await cold.ingestPeerFacts(AUTHORITY, s.heldFacts(AUTHORITY)!)
+          await give(cold, AUTHORITY, s.heldEntries(AUTHORITY)!)
           await cold.ingestAnchors(s.anchorStatements(AUTHORITY))
-          await cold.ingestPeerFacts(DOMAIN, s.heldFacts(DOMAIN)!)
+          await give(cold, DOMAIN, s.heldEntries(DOMAIN)!)
           await cold.ingestAnchors(s.anchorStatements(DOMAIN))
           if (lane === 'settled-sequence') await cold.ingestCertificates(s.sequenceCertificates(DOMAIN))
           const now = await seen(s)

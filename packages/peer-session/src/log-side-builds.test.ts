@@ -5,8 +5,8 @@
 // not the build its key names is never run: the device compiles and reports the claim. Claims from
 // signers it does not trust, or that its trusted signers dispute, are not taken. A main or job
 // program (here an `io` build) goes through the same rules with `buildContinuation`.
+import { written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
-import { signFact } from '@chronolog/kernel'
 import { buildClaimPart } from '@chronolog/derivations'
 import {
   clearPureWasiProcV3Memo, clearSideBuilds, compileWasmContinuation, compileWasmContinuationSide, putWasiProcV3Descriptor,
@@ -91,7 +91,7 @@ async function page(context: TestContext) {
       parts: [buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })],
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
     }, identity.signingSeed)
-    expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
+    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim }

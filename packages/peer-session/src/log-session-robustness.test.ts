@@ -1,5 +1,6 @@
+import { give, written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
-import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, signFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, type DomainProgram } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
@@ -338,10 +339,10 @@ describe('log session robustness', () => {
     const seen = changes.length
     // Every entry point refuses: reads, writes, peers, listeners, branches
     expect(() => session.getEngine('notes')).toThrow('SESSION_CLOSED')
-    expect(() => session.heldFacts('notes')).toThrow('SESSION_CLOSED')
+    expect(() => session.heldEntries('notes')).toThrow('SESSION_CLOSED')
     expect(() => session.onChange(() => undefined)).toThrow('SESSION_CLOSED')
     for (const call of [
-      () => add(session, 4), () => session.query('notes', 'list', null), () => session.ingestPeerFacts('notes', []),
+      () => add(session, 4), () => session.query('notes', 'list', null), () => give(session, 'notes', []),
       () => session.openBranch('notes'), () => session.submitAuthority([]), () => session.flush(), () => session.exportCheckpoint('notes'),
     ]) await expect(call()).rejects.toMatchObject({ message: 'SESSION_CLOSED', code: 'SESSION_CLOSED' })
     // Its branch was closed with it, and its listeners hear nothing more
@@ -366,17 +367,17 @@ describe('log session robustness', () => {
     // A peer's device wrote 1..3; this one holds 1 and 2 and takes the peer's facts as close is called
     const peer = await open(new MemoryBytesStore())
     for (const input of [1, 2, 3]) await peer.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
-    const facts = peer.heldFacts('notes')!
+    const facts = peer.heldEntries('notes')!
     await peer.close()
     const store = new MemoryBytesStore()
     const session = await open(store)
-    expect((await session.ingestPeerFacts('notes', facts.slice(0, 2))).added).toHaveLength(2)
-    const ingesting = session.ingestPeerFacts('notes', facts)
+    expect((await give(session, 'notes', facts.slice(0, 2))).added).toHaveLength(2)
+    const ingesting = give(session, 'notes', facts)
     await session.close()
     const result = await ingesting
     expect(result).toMatchObject({ added: [expect.any(String)], rejected: 0 })
     expect(result.accepted).toHaveLength(3)
-    await expect(session.ingestPeerFacts('notes', facts)).rejects.toMatchObject({ code: 'SESSION_CLOSED' })
+    await expect(give(session, 'notes', facts)).rejects.toMatchObject({ code: 'SESSION_CLOSED' })
     // Close waited for the ingest's fold and kept it: a reopen restores it, folding nothing again
     reduces = 0
     const reopened = await open(store)

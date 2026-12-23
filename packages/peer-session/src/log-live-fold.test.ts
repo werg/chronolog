@@ -313,7 +313,7 @@ describe('the live fold goes on from itself', () => {
     await rebind(LEDGER, 'extra')
     await app.sync()
     const bound = app.session.authority!.bindings(Number.MAX_SAFE_INTEGER)
-    const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
+    const bindTime = Math.max(...app.session.heldEntries('authority')!.map(f => f.authorTime ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
     expect([...bound.values()].some(b => b.topics.includes('ledger'))).toBe(true)
     // A live engine holding the newer binding cannot append this older write.

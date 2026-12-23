@@ -8,6 +8,7 @@
  * after the long call. Regression counters (never wall times) pin how many workers ran and which
  * calls waited; the measured latencies are printed for docs/PERFORMANCE.md.
  */
+import { give } from '../../peer-session/src/entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
@@ -171,7 +172,7 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
       .then(res => { slowDone = ms(t0); return res })
     await ready(() => slowDone >= 0)
     const startedAt = ms(t0)
-    const ingested = await app.session.ingestPeerFacts('fast', [fixture.peerFact])
+    const ingested = await give(app.session, 'fast', [fixture.peerFact])
     const ingestAt = ms(t0)
     expect(ingested.added).toHaveLength(1)
     const n = await app.session.query('fast', 'counter', { kind: 'n' })

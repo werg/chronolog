@@ -1,3 +1,4 @@
+import { said } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -154,9 +155,9 @@ describe('exporting and verifying a log history', () => {
     expect(await tamper(() => {})).toBe('verified')
     expect(await tamper(() => {}, 'ab'.repeat(32))).toBe('LOG_HISTORY_GENESIS')
     expect(await tamper(h => { (h.genesis as { createdAtMs: number }).createdAtMs += 1 })).toBe('LOG_HISTORY_GENESIS')
-    expect(await tamper(h => { feed(h).entries[1]!.publicFact!.signature[5]! ^= 1 })).toBe('LOG_HISTORY_ENTRIES')
+    expect(await tamper(h => { feed(h).said(entries[1]!.entry).signature[5]! ^= 1 })).toBe('LOG_HISTORY_ENTRIES')
     expect(await tamper(h => { feed(h).entries.pop() })).toBe('verified')
-    expect(await tamper(h => { (feed(h).entries[0]!.publicFact!.parts[0] as { input: unknown }).input = { text: 'forged' } })).toBe('LOG_HISTORY_ENTRIES')
+    expect(await tamper(h => { (feed(h).said(entries[0]!.entry).parts[0] as { input: unknown }).input = { text: 'forged' } })).toBe('LOG_HISTORY_ENTRIES')
     expect(await tamper(h => { (h as { format: string }).format = 'other' })).toBe('LOG_HISTORY_FORMAT')
     expect(await codeOf(ownerSession.exportHistory({ domain: 'feed', fromMs: 10, throughMs: 0 }))).toBe('LOG_HISTORY_REQUEST_INVALID')
     expect(await codeOf(ownerSession.exportHistory({ domain: 'feed', fromMs: 500, throughMs: 600 }))).toBe('verified')

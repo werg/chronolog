@@ -376,7 +376,7 @@ function decide(input: DecisionInput): Decision | null {
   const authority = input.domain === AUTHORITY_DOMAIN
   const book = new AnchorBook(input.genesis.logId, input.domain)
   const view = new LogAuthorityView(input.genesis)
-  view.ingest(input.authorityFacts.map(f => f.entry))
+  view.ingest(input.authorityFacts.map(f => f.said))
   // The authority is final through the genesis from the start (as the session's #decideRaw)
   const ceiling = Math.max(input.ceiling ?? Number.NEGATIVE_INFINITY, input.genesis.createdAtMs - 1)
   const excluded = input.excluded ?? new Set<string>()
@@ -479,7 +479,7 @@ function quotaApplies(input: Pick<DecisionInput, 'genesis' | 'domain' | 'authori
   const spec = input.genesis.domains.find(d => d.domain === input.domain)
   if (spec === undefined || domainLabel(spec) !== 'public') return false
   const view = new LogAuthorityView(input.genesis)
-  view.ingest(input.authorityFacts.map(f => f.entry))
+  view.ingest(input.authorityFacts.map(f => f.said))
   return opensGuestWrites(view.latest().registers) || view.everTookGuests()
 }
 
@@ -521,7 +521,7 @@ interface QuotaOutcome {
  */
 function quotaOutcome(input: Omit<DecisionInput, 'excluded'>, own: readonly WholeEntry[], peers: readonly QuotaDomain[]): QuotaOutcome {
   const view = new LogAuthorityView(input.genesis)
-  view.ingest(input.authorityFacts.map(f => f.entry))
+  view.ingest(input.authorityFacts.map(f => f.said))
   const genesis = authorityGenesisOf(input.genesis)
   const domains: QuotaDomain[] = [{ domain: input.domain, held: input.held, evidence: input.evidence, facts: own }, ...peers]
   const decideIn = (d: QuotaDomain, excluded: ReadonlySet<string> | null): Decision | null => decide({
@@ -580,7 +580,7 @@ type LaneBindings = ReturnType<typeof laneSegments>[number]['bindings']
 /** The registers `authorityFacts` lead to, and the bindings of `domain`, which must never have left the lane. */
 function sequenceBindings(genesis: DomainLogGenesis, domain: string, authorityFacts: readonly WholeEntry[], ceiling: number) {
   const view = new LogAuthorityView(genesis)
-  view.ingest(authorityFacts.map(f => f.entry))
+  view.ingest(authorityFacts.map(f => f.said))
   const { registers } = view.latest()
   const segments = laneSegments(registers.domainFinality.get(domain) ?? [])
   if (segments.length !== 1 || segments[0]!.lane !== 'settled-sequence') throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:lane')
@@ -623,8 +623,8 @@ async function verifySequenceCertificate(c: FinalityCertificate, cas: ContentAdd
   if (!startsSequenced(genesis, c.domain) || c.cut.lane !== 'settled-sequence') return fail('cut')
   if (c.quota !== null) fail('quota')
   const authorityFacts = await readFacts(cas, genesis, AUTHORITY_DOMAIN, c.segments[0]!.authority)
-  await prepareAuthorityHooks({ entries: authorityFacts.map(f => f.entry) })
-  const fixed = new Set(authorityFacts.map(f => f.entry.id))
+  await prepareAuthorityHooks({ entries: authorityFacts.map(f => f.said) })
+  const fixed = new Set(authorityFacts.map(f => f.said.id))
   const expected = (await verifyNested(cas, c.authority!)).decided.accepted
   if (fixed.size !== expected.length || expected.some(id => !fixed.has(id))) fail('segment-authority')
   // The bindings those facts state, never those the certificate does
@@ -662,7 +662,7 @@ export async function createSequenceFinalityCertificate(cas: ContentAddressedSto
   if (nested.cut.lane !== 'authored-order') return fail('authority')
   const certificates = [...input.certificates].sort((a, b) => a.batch.height - b.batch.height)
   const ceiling = Math.max(nested.cut.finalThroughMs, input.genesis.createdAtMs - 1)
-  await prepareAuthorityHooks({ entries: input.authorityFacts.map(f => f.entry) })
+  await prepareAuthorityHooks({ entries: input.authorityFacts.map(f => f.said) })
   const bindings = sequenceBindings(input.genesis, input.domain, input.authorityFacts, ceiling)
   const { order, refused: refusedIds, chain } = await decideSequence(input.genesis, input.domain, bindings, input.held, certificates, ceiling)
   const authorityRefs = await putFacts(cas, input.authorityFacts)
@@ -737,8 +737,8 @@ export async function verifyFinalityCertificate(raw: FinalityCertificate, cas: C
   // The signer context: exactly the authority facts the authority certificate accepted (for the
   // authority domain, exactly its held facts), so none can be left out to change a signer set
   const authorityFacts = await readFacts(cas, genesis, AUTHORITY_DOMAIN, c.segments[0]!.authority)
-  await prepareAuthorityHooks({ entries: authorityFacts.map(f => f.entry) })
-  const fixed = new Set(authorityFacts.map(f => f.entry.id))
+  await prepareAuthorityHooks({ entries: authorityFacts.map(f => f.said) })
+  const fixed = new Set(authorityFacts.map(f => f.said.id))
   const expected = c.authority === null ? [...held.keys()] : (await verifyNested(cas, c.authority)).decided.accepted
   if (fixed.size !== expected.length || expected.some(id => !fixed.has(id))) fail('segment-authority')
   const base = { genesis, domain: c.domain, authorityFacts, held, evidence: await readEvidence(cas, c.evidence), ceiling }
@@ -748,7 +748,7 @@ export async function verifyFinalityCertificate(raw: FinalityCertificate, cas: C
     // Every held fact itself, at the time the held map shows, so none can be left out of a count
     const heldAs = async (domain: string, refs: readonly string[], map: ReadonlyMap<string, FinalityHeldFact>) => {
       const facts = await readFacts(cas, genesis, domain, refs, 'quota-fact')
-      if (facts.length !== map.size || facts.some(f => map.get(f.entry.id)?.shownTime !== f.entry.head.at)) fail('quota-facts')
+      if (facts.length !== map.size || facts.some(f => map.get(f.said.id)?.shownTime !== f.said.head.at)) fail('quota-facts')
       return facts
     }
     const facts = await heldAs(c.domain, c.quota.facts, held)
@@ -807,7 +807,7 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
   /** Every other public domain's held facts, their map and evidence: required when the guest limits apply and the log has more than one public domain. */
   readonly peers?: readonly { readonly domain: string; readonly held: ReadonlyMap<string, FinalityHeldFact>; readonly evidence: readonly AnchorStatement[]; readonly facts: readonly WholeEntry[] }[]
 }): Promise<{ readonly certificate: FinalityCertificate; readonly ref: string }> {
-  await prepareAuthorityHooks({ entries: input.authorityFacts.map(f => f.entry) })
+  await prepareAuthorityHooks({ entries: input.authorityFacts.map(f => f.said) })
   let ceiling: number | null = null
   if (input.authority !== null) {
     const nested = await verifyNested(cas, input.authority)
@@ -815,7 +815,7 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
     ceiling = nested.cut.finalThroughMs
   }
   const base = { genesis: input.genesis, domain: input.domain, authorityFacts: input.authorityFacts, held: input.held, evidence: input.evidence, ceiling }
-  const allHeld = (facts: readonly WholeEntry[], held: ReadonlyMap<string, FinalityHeldFact>) => facts.length === held.size && facts.every(f => held.has(f.entry.id))
+  const allHeld = (facts: readonly WholeEntry[], held: ReadonlyMap<string, FinalityHeldFact>) => facts.length === held.size && facts.every(f => held.has(f.said.id))
   let quota: FinalityCertificate['quota'] = null, decision: Decision
   if (quotaApplies(base)) {
     const facts = input.facts ?? []
@@ -868,7 +868,7 @@ export async function certifyDomain(cas: ContentAddressedStore, input: {
   /** The other public domains' held facts and statements (the guest limits count across them; unused otherwise). */
   readonly peers?: readonly { readonly domain: string; readonly facts: readonly WholeEntry[]; readonly statements: readonly AnchorStatement[] }[]
 }): Promise<{ readonly ref: string; readonly certificate: FinalityCertificate; readonly accepted: ReadonlySet<string> }> {
-  const held = (facts: readonly WholeEntry[]) => new Map(facts.map(f => [f.entry.id, { shownTime: f.entry.head.at }]))
+  const held = (facts: readonly WholeEntry[]) => new Map(facts.map(f => [f.said.id, { shownTime: f.said.head.at }]))
   const ordered = (statements: readonly AnchorStatement[]) => [...statements].sort((a, b) => a.atMs - b.atMs || a.seq - b.seq || (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0))
   const authority = await createFinalityCertificate(cas, {
     genesis: input.genesis, domain: AUTHORITY_DOMAIN, authority: null, authorityFacts: input.authorityFacts, held: held(input.authorityFacts), evidence: ordered(input.authorityStatements),
@@ -877,14 +877,14 @@ export async function certifyDomain(cas: ContentAddressedStore, input: {
   if (input.domain === AUTHORITY_DOMAIN) return { ...authority, accepted: authorityAccepted }
   if (startsSequenced(input.genesis, input.domain)) {
     const domain = await createSequenceFinalityCertificate(cas, {
-      genesis: input.genesis, domain: input.domain, authority: authority.ref, authorityFacts: input.authorityFacts.filter(f => authorityAccepted.has(f.entry.id)),
+      genesis: input.genesis, domain: input.domain, authority: authority.ref, authorityFacts: input.authorityFacts.filter(f => authorityAccepted.has(f.said.id)),
       held: held(input.facts), certificates: input.certificates ?? [],
     })
     return { ...domain, accepted: new Set(await readDecidedSet(cas, domain.certificate.decided.accepted)) }
   }
   // The signer context is the authority facts the authority certificate accepted, not every one held
   const domain = await createFinalityCertificate(cas, {
-    genesis: input.genesis, domain: input.domain, authority: authority.ref, authorityFacts: input.authorityFacts.filter(f => authorityAccepted.has(f.entry.id)),
+    genesis: input.genesis, domain: input.domain, authority: authority.ref, authorityFacts: input.authorityFacts.filter(f => authorityAccepted.has(f.said.id)),
     held: held(input.facts), evidence: ordered(input.statements), facts: input.facts,
     peers: (input.peers ?? []).map(p => ({ domain: p.domain, held: held(p.facts), evidence: ordered(p.statements), facts: p.facts })),
   })

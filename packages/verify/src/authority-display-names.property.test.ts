@@ -1,14 +1,14 @@
+import { written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { signFact } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   credentialPart,
   displayNameKey,
@@ -81,11 +81,11 @@ describe('join-carried display names (Layer 3)', () => {
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { fact: AuthoredEntry; timeMs: number }[] = []
       let t = 1_000
       const attempt = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], from = regs) => {
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        return { fact, res: applyAuthorityFact(genesis, from, evaluateAuthority(genesis, from), fact, t) }
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        return { fact, res: applyAuthorityEntry(genesis, from, evaluateAuthority(genesis, from), fact.said, t) }
       }
       const commit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         const { fact, res } = attempt(author, assertions)

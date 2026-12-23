@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
@@ -131,7 +132,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })
 
       const fetches = vi.spyOn(host, 'getContent')
-      await follower.ingestPeerFacts('os', [written.fact])
+      await give(follower, 'os', [written.fact])
       expect(await follower.query('os', 'process', null)).toEqual(expected)
       // One batch of claim evidence, with all the reducer reads
       expect(fetches.mock.calls.length).toBeLessThanOrEqual(1)

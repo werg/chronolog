@@ -1147,22 +1147,24 @@ export class PeerFactLink {
         for (const batch of batches(statements)) this.#send({ t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { entries: held, keptBack } = await session.peerEntries(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
+      const { entries: held, keys: signers, keptBack } = await session.peerEntries(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
       const all = [...held, ...earlier === undefined ? [] : ids.flatMap(copy => { const entry = earlier.held.get(copy); return entry === undefined ? [] : [{ copy, entry }] })]
       // On unsolicited live push, never echo a peer's own entry back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own.
       const entries = skipOwnAuthor && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
       for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
       this.#factsSent += entries.length
+      const lacks = new Map(signers.map(key => [idOfKey(key)!, key] as const).filter(([id]) => !this.#keysSent.has(id)))
       for (const batch of batches(entries)) {
+        const keys = batch.flatMap(({ entry }) => signersOf([entry])).flatMap(by => {
+          const id = bytesToHex(by) as PrincipalId, key = lacks.get(id)
+          if (key === undefined) return []
+          lacks.delete(id)
+          this.#keysSent.add(id)
+          return [key]
+        })
         const bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, batch.map(({ copy }) => copy), this.#remainingBudget(), this.#peerHasNodes)
         for (const node of results) this.#notePeerNode(node.hash)
-        const keys = signersOf(bytes).flatMap((by): WholeKey[] => {
-          const id = bytesToHex(by), key = this.#keysSent.has(id) ? null : session.keys.get(id as PrincipalId)
-          if (key === null) return []
-          this.#keysSent.add(id)
-          return [[KEY_SCHEME, hexToBytes(key)]]
-        })
         this.#send({ t: 'entries', d: domain, entries: bytes, ...(keys.length ? { keys } : {}), ...(results.length ? { results } : {}) })
       }
     })())

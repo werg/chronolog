@@ -38,7 +38,7 @@ async function service() {
     now += 10_000
     const last = (await host.authorityRegisters(logId)).signers.step
     for (const fact of stepFacts(logId, owner, last, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(by).publicKeyHex, POLICY)) }, now)) {
-      const res = await host.submitAuthorityFact(logId, fact)
+      const res = await host.submitAuthorityEntry(logId, fact)
       if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
     }
     const { number, hash } = (await host.authorityRegisters(logId)).signers.step

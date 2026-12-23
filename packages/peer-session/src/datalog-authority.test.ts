@@ -1,3 +1,4 @@
+import { said, written } from './entries.fixture.js'
 import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
@@ -16,14 +17,14 @@ import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import {
   admitAs,
   admitKeyringAs,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   authorityEvaluationCounters,
   AuthorityRegisters,
   authorityStateOf,
   epochReaderExpired,
   canDecideDerivation,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   credentialPart,
   delegatedGrants,
   deviceSubjectOf,
@@ -51,7 +52,7 @@ import { programRef } from './program-bodies.js'
 import { domainRecordOf } from './domain-records.js'
 import { authorityRecordOf } from './log-session-genesis.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
-import { encodeKernelCbor, signFact } from '@chronolog/kernel'
+import { encodeKernelCbor } from '@chronolog/kernel'
 import {
   createPseudonym,
   createLogIdentity,
@@ -115,10 +116,10 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)
-  const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+  const history: { fact: AuthoredEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], timeMs = 1_000) => {
-    const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: timeMs, assertions })
-    const res = applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), fact, timeMs)
+    const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: timeMs, assertions })
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, timeMs)
     if (res.ok) {
       regs = res.registers
       history.push({ fact, timeMs })
@@ -632,7 +633,7 @@ describe('authority facts on the service', () => {
     // `group_policy` was removed; an untyped caller passing it got CODEC_INVALID_PART from the codec
     const removed = { relation: 'group_policy', group: 'c3'.repeat(32), policy: { roles: ['writer'] } } as unknown as AuthorityAssertion
     await expect(createLog(host, { creator: owner, initialAuthority: [removed] })).rejects.toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:group_policy'))
-    expect(() => createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: 1, assertions: [{ relation: 'grnt' } as unknown as AuthorityAssertion] }))
+    expect(() => createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: 1, assertions: [{ relation: 'grnt' } as unknown as AuthorityAssertion] }))
       .toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:grnt'))
     // Every relation the type names still writes an object part: the nearest accepted case
     const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'target_policy', target: `keys:${'c3'.repeat(32)}`, inherit: false }] })
@@ -645,13 +646,13 @@ describe('authority facts on the service', () => {
     const writer = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:owner' })
 
-    const forged = createAuthorityFact({
+    const forged = createAuthorityEntry({
       logId: genesis.logId,
       author: writer,
       authorTimeMs: 1,
       assertions: admitAs(writer.publicKeyHex, 'owner'),
     })
-    const refused = await host.submitAuthorityFact(genesis.logId, forged)
+    const refused = await host.submitAuthorityEntry(genesis.logId, forged)
     expect(refused.ok).toBe(false)
 
     const admitted = await admitPrincipal(host, genesis.logId, {
@@ -665,7 +666,7 @@ describe('authority facts on the service', () => {
     const last = entries.at(-1)!
     expect(last.authorTime).toBe(admitted.authorityTimeMs)
     expect(last).not.toHaveProperty('receipt')
-    const { registers } = evaluateLogAuthority(genesis, entries.map(e => e.publicFact!))
+    const { registers } = evaluateLogAuthority(genesis, entries.map(e => said(e.entry)))
     expect(registers.grants.get(grantKey(pidOf(writer), 'writer', PAGE))).toEqual({ subject: pidOf(writer), role: 'writer', target: PAGE })
     expect(registers.grants.has(grantKey(pidOf(writer), 'owner', PAGE))).toBe(false)
   })
@@ -817,7 +818,7 @@ describe('host intake of encrypted envelopes', () => {
       },
       writer.signingSeed,
     )
-    const res = await host.submitEntry(genesis.logId, { domain: 'private', publicFact })
+    const res = await host.submitEntry(genesis.logId, { domain: 'private', ...publicFact })
     expect(res.ok).toBe(false)
   })
 })
@@ -1131,7 +1132,7 @@ describe('open grants, organization groups and join requests', () => {
     expect(attested.grants).toEqual([{ subject: SIGNED_IN, role: 'writer', target: PAGE }])
     expect(open.grants).toEqual(OPEN)
     const visitor = createLogIdentity()
-    const join = (logId: string) => service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] }))
+    const join = (logId: string) => service.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] }))
     expect(await join(attested.logId)).toMatchObject({ ok: false })
     expect(await join(open.logId)).toMatchObject({ ok: true })
   })
@@ -1472,7 +1473,7 @@ describe('quorum governance', () => {
       parts: [{ kind: 'assertion', relation: 'quorum', tuple: [{ quorum: { ...writtenQuorum as object, threshold: 0 } }] }],
       nonce: new Uint8Array(16),
     }, s.owner.signingSeed)
-    expect(applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw.said, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // Fresh writers an admitter lets in, and open joins, are no votes
     expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
     const before = [...quorumApproverAccounts(s.genesis, s.regs())].sort()
@@ -1737,7 +1738,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     const facts = [
       { relation: 'import' as const, alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName, sourceGenesis: h.genesis as unknown as SourceGenesis, cut: cut.cut, grants: changesOf(null, grants) },
       delegate({ map: SAME, max: 'admin', maxStalenessMs: 60_000 }),
-    ].map((assertion, i) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }))
+    ].map((assertion, i) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }))
     const times: readonly (readonly [number, boolean, boolean])[] = [[3_000, true, true], [5_000, true, true], [5_001, false, true], [stale, false, true], [stale + 1, false, false]]
     for (const asked of [times, [...times].reverse()]) {
       const view = new LogAuthorityView(genesis)
@@ -1890,7 +1891,7 @@ describe('keyrings', () => {
       parts: [{ kind: 'assertion', relation: 'keyring_migrate', tuple: [{ keyring: 'recovery' }] }],
       nonce: new Uint8Array(16),
     }, s.owner.signingSeed)
-    expect(applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw.said, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // The scoped form is admitted
     expect(s.submit(s.owner, admitKeyringAs(keyring.id, 'reader', 'recovery')).ok).toBe(true)
   })
@@ -1899,13 +1900,13 @@ describe('keyrings', () => {
     const s = setup()
     // admitAs's own parts, with the admit's tuple replaced
     const admitOf = (tuple: unknown[], time: number) => {
-      const { signature: _signature, ...fact } = createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: time, assertions: admitAs(keyring.publicKeyHex, 'reader') })
+      const { signature: _signature, ...fact } = createAuthorityEntry({ logId: LOG, author: s.owner, authorTimeMs: time, assertions: admitAs(keyring.publicKeyHex, 'reader') })
       return signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) }, s.owner.signingSeed)
     }
-    const apply = (tuple: unknown[], time: number) => applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), admitOf(tuple, time), time)
+    const apply = (tuple: unknown[], time: number) => applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), admitOf(tuple, time).said, time)
     const [plain] = admitAs(keyring.publicKeyHex, 'reader')
     const [scoped] = admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')
-    const partOf = (x: AuthorityAssertion) => createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: [x] }).parts[0]
+    const partOf = (x: AuthorityAssertion) => createAuthorityEntry({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: [x] }).parts[0]
     // The id in bytes, and what is not there is left out
     const key = Buffer.from(keyring.id, 'hex'), whole = Buffer.from(keyring.publicKeyHex, 'hex')
     expect(partOf(plain!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [{ key: new Uint8Array(key) }] })
@@ -2400,7 +2401,7 @@ describe('evaluation work', () => {
         regs.grants.set(grantKey(subject, 'writer', PAGE), { subject, role: 'writer', target: PAGE })
       }
       const admitted = (regs: AuthorityRegisters, hex: string, at: number) =>
-        applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), createAuthorityFact({ logId, author: owner, authorTimeMs: at, assertions: admitAs(hex, 'writer') }), at)
+        applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions: admitAs(hex, 'writer') }).said, at)
       // The registers were filled by hand: the first fact finds the writers' cohort new
       const first = admitted(regs, createLogIdentity().publicKeyHex, 999)
       if (!first.ok) throw new Error(`${first.code}: ${first.reason}`)
@@ -2426,7 +2427,7 @@ describe('evaluation work', () => {
     expect([small.baseTuples, large.baseTuples]).toEqual([25, 25])
   })
 
-  it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityFact in O(A) base tuples', () => {
+  it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityEntry in O(A) base tuples', () => {
     const owner = createLogIdentity()
     const logId = 'c'.repeat(64)
     const genesis: AuthorityGenesis = {
@@ -2440,13 +2441,13 @@ describe('evaluation work', () => {
       maxAttestationSkewMs: 300_000,
     }
     const members = Array.from({ length: 40 }, () => createLogIdentity())
-    const facts: { readonly fact: ReturnType<typeof createAuthorityFact>; readonly timeMs: number }[] = []
+    const facts: { readonly fact: AuthoredEntry; readonly timeMs: number }[] = []
     let t = 1_000
     for (let i = 0; i < members.length; i++) {
       const m = members[i]!
       facts.push({
         timeMs: ++t,
-        fact: createAuthorityFact({
+        fact: createAuthorityEntry({
           logId, author: owner, authorTimeMs: t,
           assertions: admitAs(m.publicKeyHex, i % 2 === 0 ? 'writer' : 'reader'),
         }),
@@ -2457,7 +2458,7 @@ describe('evaluation work', () => {
     for (let i = 0; i < 15; i++) {
       facts.push({
         timeMs: ++t,
-        fact: createAuthorityFact({
+        fact: createAuthorityEntry({
           logId, author: members[i]!, authorTimeMs: t,
           assertions: [{ relation: 'display_name', displayName: `Peer ${i}` }],
         }),
@@ -2466,7 +2467,7 @@ describe('evaluation work', () => {
     // Revoke a grant + add group membership + attempt a rejected self-revoke of creator's owner grant (ungovernable)
     facts.push({
       timeMs: ++t,
-      fact: createAuthorityFact({
+      fact: createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [
           { relation: 'revoke_grant', subject: deviceSubjectOf(members[0]!.publicKeyHex), role: 'writer', target: PAGE },
@@ -2476,7 +2477,7 @@ describe('evaluation work', () => {
     })
     facts.push({
       timeMs: ++t,
-      fact: createAuthorityFact({
+      fact: createAuthorityEntry({
         logId, author: owner, authorTimeMs: t,
         assertions: [{ relation: 'revoke_grant', subject: 'acct:owner', role: 'owner', target: PAGE }],
       }),
@@ -2488,12 +2489,12 @@ describe('evaluation work', () => {
     const fastEvals = authorityEvaluationCounters.evaluations
     const fastTuples = authorityEvaluationCounters.baseTuples
 
-    // Oracle: step-by-step standalone applyAuthorityFact
+    // Oracle: step-by-step standalone applyAuthorityEntry
     let oracleRegs = AuthorityRegisters.initial(genesis)
     let oracleEval = evaluationOf(genesis, oracleRegs)
     let oracleRejected = 0
     for (const { fact, timeMs } of facts) {
-      const res = applyAuthorityFact(genesis, oracleRegs, oracleEval, fact, timeMs)
+      const res = applyAuthorityEntry(genesis, oracleRegs, oracleEval, fact.said, timeMs)
       if (!res.ok) { oracleRejected++; continue }
       oracleRegs = res.registers
       oracleEval = res.evaluation

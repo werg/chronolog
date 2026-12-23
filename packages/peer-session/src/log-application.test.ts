@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import * as effectIdentity from './log-effects.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
@@ -5,7 +6,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact, deviceSubjectOf, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf, type DelegationGrant } from './datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -1148,9 +1149,9 @@ describe('a key epoch this device starts', () => {
       return k === null ? null : epochKeyCommitment(k.key)
     }
     /** A competing authority fact `author` signed at `authorTimeMs` that reaches `app` from a peer, not from the service. */
-    const fromPeer = async (app: LogApplicationSession, author: ReturnType<typeof createLogIdentity>, authorTimeMs: number, assertions: Parameters<typeof createAuthorityFact>[0]['assertions']) => {
-      const fact = createAuthorityFact({ logId: genesis.logId, author, authorTimeMs, assertions })
-      expect(await app.session.ingestPeerFacts(AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
+    const fromPeer = async (app: LogApplicationSession, author: ReturnType<typeof createLogIdentity>, authorTimeMs: number, assertions: Parameters<typeof createAuthorityEntry>[0]['assertions']) => {
+      const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs, assertions })
+      expect(await give(app.session, AUTHORITY_DOMAIN, [fact])).toMatchObject({ rejected: 0 })
     }
     return { host, genesis, owner, admin, carol, group, open, onLog, held, fromPeer }
   }
@@ -1542,8 +1543,8 @@ describe('enrolling a keyring again', () => {
             return target.storeLockboxes(...args)
           }
         }
-        if (prop === 'submitAuthorityFact') {
-          return async (...args: Parameters<LogService['submitAuthorityFact']>) => { faults.authorityFacts += 1; return target.submitAuthorityFact(...args) }
+        if (prop === 'submitAuthorityEntry') {
+          return async (...args: Parameters<LogService['submitAuthorityEntry']>) => { faults.authorityFacts += 1; return target.submitAuthorityEntry(...args) }
         }
         return typeof value === 'function' ? value.bind(target) : value
       },
@@ -1755,7 +1756,7 @@ describe('members and keys over a log service', () => {
         if (!hideStatements) return answer
         const after = (args[3] as { anchorsAfter?: string } | undefined)?.anchorsAfter ?? ''
         if (method === 'pullAfter') return { ...answer, anchors: [], nextAnchors: after }
-        if (method === 'submitAuthorityFact' && answer.authorityPage) {
+        if (method === 'submitAuthorityEntry' && answer.authorityPage) {
           const cursor = (args[2] as { catchUp?: { anchors: string } } | undefined)?.catchUp?.anchors ?? ''
           return { ...answer, authorityPage: { ...answer.authorityPage, anchors: [], nextAnchors: cursor } }
         }
@@ -2302,7 +2303,7 @@ describe('delegation from a Home log', () => {
     const devices = Array.from({ length: 6_000 }, (_, i) => bytesToHex(sha256Sync(utf8(`device ${i}`))))
     await home.publishDelegationView([...roster, ...devices.map(deviceHex => ({ deviceHex, role: 'reader' as const }))])
     const reads = vi.spyOn(host, 'readExportedView')
-    const submit = vi.spyOn(host, 'submitAuthorityFact')
+    const submit = vi.spyOn(host, 'submitAuthorityEntry')
     const imports = () => submit.mock.calls.filter(([, fact]) => fact.parts.some(part => part.kind === 'assertion' && part.relation === 'import')).length
     expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 11_000 })
     expect(reads.mock.calls.length).toBeGreaterThan(1)

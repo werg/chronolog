@@ -13,6 +13,7 @@ import {
   decodeAnyEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealHolds,
   signatureHolds, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
+import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { idOfKey, type WholeKey } from './log-keys.js'
 import type { ResultNode } from './log-result-nodes.js'
@@ -213,9 +214,9 @@ export function shownOpenly(row: KeptEntry): { readonly entry: Uint8Array; reado
 }
 
 /** An entry with all that somebody without this log needs to read and check it: the whole keys of those who signed it, and what a private domain's copy has sealed. */
-export interface WholeEntry { readonly entry: LogEntry; readonly bytes: Uint8Array; readonly keys: readonly WholeKey[]; readonly contents?: Uint8Array }
+export interface WholeEntry extends AuthoredEntry { readonly contents?: Uint8Array }
 
-export const encodeWholeEntry = ({ bytes, keys, contents }: WholeEntry): Uint8Array => encodeKernelCbor([bytes, keys, contents ?? null])
+export const encodeWholeEntry = ({ entry, keys, contents }: WholeEntry): Uint8Array => encodeKernelCbor([entry, keys, contents ?? null])
 
 /** One of `domain` that was handed over whole, checked: null where it is none. */
 export async function decodeWholeEntry(whole: Uint8Array, logId: string, domain: string): Promise<WholeEntry | null> {
@@ -224,7 +225,7 @@ export async function decodeWholeEntry(whole: Uint8Array, logId: string, domain:
     const entry = decodeAnyEntry(bytes), outer = { entry, ...entryIds(entry) }, keyOf = keysById(keys), sealed = 'sealing' in entry
     if (more.length > 0 || sealed !== (contents !== null) || entry.head.at === null || entry.head.domain !== domain || bytesToHex(entry.head.log) !== logId || !hold(outerChecks(outer, keyOf))) return null
     const opened = await openEntry(outer, async () => null, keyOf, contents)
-    return typeof opened === 'string' || 'missing' in opened ? null : { entry: opened.entry, bytes, keys, ...(contents === null ? {} : { contents }) }
+    return typeof opened === 'string' || 'missing' in opened ? null : { said: opened.entry, entry: bytes, keys, ...(contents === null ? {} : { contents }) }
   } catch (err) { throwHostFault(err); return null }
 }
 

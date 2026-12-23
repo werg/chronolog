@@ -1,3 +1,4 @@
+import { give } from './entries.fixture.js'
 import { hexToBytes, perfCounters, principalIdHexSync, resetPerfCounters } from '@chronolog/canonical'
 import { authorHeadKey } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
@@ -1354,7 +1355,7 @@ describe('checkpoints with no service: peers only', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
     expect(session.host).toBeNull()
-    await session.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(session, AUTHORITY_DOMAIN, facts)
     clock.t += 10
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     // A refusal as a value, so a guard that throws fails this assertion
@@ -1367,9 +1368,9 @@ describe('checkpoints with no service: peers only', () => {
   /** Another device with no host: it took the authority's facts and statements from a peer, and no domain history. */
   async function hostlessPeer(genesis: DomainLogGenesis, identity: LogPrincipalIdentity, from: LogSession, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
     const session = new LogSession({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.t })
-    expect((await session.ingestPeerFacts(AUTHORITY_DOMAIN, from.heldFacts(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
+    expect((await give(session, AUTHORITY_DOMAIN, from.heldEntries(AUTHORITY_DOMAIN)!)).rejected).toBe(0)
     expect((await session.ingestPeerAnchors(AUTHORITY_DOMAIN, from.peerAnchors(AUTHORITY_DOMAIN, from.peerAnchorItems(AUTHORITY_DOMAIN).map(item => item.id)))).rejected).toBe(0)
-    expect(session.heldFacts('app') ?? []).toHaveLength(0)
+    expect(session.heldEntries('app') ?? []).toHaveLength(0)
     return session
   }
 
@@ -1378,7 +1379,7 @@ describe('checkpoints with no service: peers only', () => {
     expect(a.getEngine('app').getTopicState('counter')).toEqual({ n: 3, last: { i: 2 } })
     const bundle = (await a.exportCheckpoint('app'))!
     expect(bundle).not.toBeNull()
-    const authority = a.heldFacts(AUTHORITY_DOMAIN)!
+    const authority = a.heldEntries(AUTHORITY_DOMAIN)!
     const sign = (signer: LogPrincipalIdentity) => ({
       throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot,
       claim: signCheckpointClaim(signer, { logId: genesis.logId, domain: 'app', stateRoot: bundle.stateRoot, throughMs: bundle.header.throughMs }),
@@ -1417,9 +1418,9 @@ describe('checkpoints with no service: peers only', () => {
     const module = `cas:sha256-${await bCas.put(new TextEncoder().encode(COUNTER.replace('n + 1', 'n + 2')), [], 'public')}`
     expect(await b.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 100 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
     expect(b.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
-    const fresh = b.heldFacts(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
+    const fresh = b.heldEntries(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
     expect(fresh).toHaveLength(1)
-    expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
+    expect((await give(a, AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
     expect(a.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
   }, 120_000)
 })

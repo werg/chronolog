@@ -8,9 +8,9 @@ import {
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
-  applyAuthorityFact,
+  applyAuthorityEntry,
   capable,
-  createAuthorityFact,
+  createAuthorityEntry,
   createLogIdentity,
   deviceSubjectOf,
   evaluateAuthority,
@@ -69,8 +69,8 @@ describe('account-bound invitations (Layer 3)', () => {
         let t = 1_000
         const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
           t += 1
-          const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -128,8 +128,8 @@ describe('key groups follow their target (Layer 3)', () => {
         let t = 1_000
         const submit = (assertions: AuthorityAssertion[]) => {
           t += 1
-          const fact = createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          const fact = createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -167,8 +167,8 @@ describe('approval scope (Layer 3)', () => {
         let t = 1_000
         const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
           t += 1
-          const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }
@@ -230,8 +230,8 @@ describe('open pages and organization group grants (Layer 3)', () => {
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) regs = res.registers
         return res.ok
       }
@@ -343,12 +343,12 @@ describe('quorum governance (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 3 }), fc.array(step, { minLength: 1, maxLength: 12 }), async (threshold, steps) => {
       const genesis = genesisWith([])
       let regs = AuthorityRegisters.initial(genesis)
-      const history: { fact: ReturnType<typeof createAuthorityFact>; timeMs: number }[] = []
+      const history: { fact: AuthoredEntry; timeMs: number }[] = []
       let t = 1_000
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
         t += 1
-        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: t, assertions })
-        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
+        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
         if (res.ok) {
           regs = res.registers
           history.push({ fact, timeMs: t })
@@ -444,8 +444,8 @@ describe('grants name device keys by principal id (Layer 3)', () => {
         const submit = (assertions: AuthorityAssertion[]) => {
           t += 1
           let fact
-          try { fact = createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: t, assertions }) } catch { return false }
-          const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+          try { fact = createAuthorityEntry({ logId: LOG, author: owner, authorTimeMs: t, assertions }) } catch { return false }
+          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
           if (res.ok) regs = res.registers
           return res.ok
         }

@@ -1,3 +1,4 @@
+import { said, written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { deferred } from './content-test-fixture.js'
 import { isJoined } from './datalog-authority.js'
@@ -589,7 +590,7 @@ describe('who decides derivations: the decide capability', () => {
       ],
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
     }, forger.signingSeed)
-    const ingress = await host.submitEntry(genesis.logId, { domain: 'os', publicFact: forgedFact })
+    const ingress = await host.submitEntry(genesis.logId, { domain: 'os', ...forgedFact })
     expect(ingress).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     // Once an authorized writer/owner attests, the claims-only reader converges with zero execution.
@@ -767,7 +768,7 @@ describe('who decides derivations: the decide capability', () => {
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
 
     const pulled = await host.pullAfter(genesis.logId, 'os', '')
-    const facts = pulled.entries.map(e => e.publicFact).filter((f): f is NonNullable<typeof f> => f !== undefined)
+    const facts = pulled.entries.map(e => said(e.entry)).filter((f): f is NonNullable<typeof f> => f !== undefined)
     const cmdFact = facts.find(f => f.parts.some(p => p.kind === 'command' && p.topic === 'process'))
     const claimFact = facts.find(f => f.parts.some(p => p.kind === 'assertion' && p.relation === 'claim'))
     expect(cmdFact?.target.kind).toBe('family')

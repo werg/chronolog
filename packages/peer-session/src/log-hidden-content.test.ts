@@ -1,8 +1,8 @@
+import { give, given } from './entries.fixture.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
-import { computeFactId } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { admitAs, createAuthorityFact, domainFactKey, signHostRequest } from './datalog-authority.js'
+import { admitAs, createAuthorityEntry, domainFactKey, signHostRequest } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import type { DomainOptions } from './log-session-types.js'
@@ -100,7 +100,7 @@ describe('hidden content', () => {
       expect(state(a)).toEqual([10, 2])
       expect(a.session.finality('notes')).toMatchObject({ finalCount: count, sequence: { height: head.height, head: head.head } })
       expect([a.session.factStatus('notes', x), a.session.unfinalFacts('notes')]).toEqual(['final', 0])
-      expect((await a.session.peerFacts('notes', [x, y])).facts.map(f => computeFactId(f))).toEqual([y])
+      expect((await given(a.session, 'notes', [x, y])).map(f => f.said.id)).toEqual([y])
       await expect(a.session.exportHistory({ factIds: [x] })).rejects.toThrow(/LOG_HISTORY_NOT_HELD/u)
       const exported = await a.session.exportHistory({ factIds: [y] })
       expect(JSON.stringify(exported, (_k, v: unknown) => v instanceof Uint8Array ? Buffer.from(v).toString('utf8') : typeof v === 'bigint' ? String(v) : v)).not.toContain('x marks it')
@@ -159,8 +159,8 @@ describe('hidden content', () => {
       kept = false
       if (outcome === 'comes') {
         // A peer brings what the service left out
-        const { facts } = await app.session.peerFacts('notes', [x])
-        await n.session.ingestPeerFacts('notes', facts)
+        const facts = await given(app.session, 'notes', [x])
+        await give(n.session, 'notes', facts)
         await n.sync()
         expect(state(n)).toEqual([1, 2])
         expect(listed(n)).toEqual(listed(app))
@@ -188,8 +188,8 @@ describe('hidden content', () => {
     await expect(app.hide([x])).rejects.toThrow(/HIDE_NOT_SETTLED/u)
     await expect(app.withdraw([x])).rejects.toThrow(/AUTHORITY_WITHDRAW_ORDERED/u)
     // A moderator that names a height that did not settle it takes nothing from the service
-    const forced = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
-    expect(await service.submitAuthorityFact(genesis.logId, forced)).toMatchObject({ ok: true })
+    const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
+    expect(await service.submitAuthorityEntry(genesis.logId, forced)).toMatchObject({ ok: true })
     expect((await stored(x))!.publicFact).toBeDefined()
     // Once the batch at that height settles it, the content goes
     await settle()

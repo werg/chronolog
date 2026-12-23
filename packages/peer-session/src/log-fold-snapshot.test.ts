@@ -1,11 +1,12 @@
+import { give } from './entries.fixture.js'
 import { perfCounters } from '@chronolog/canonical'
-import { computeFactId, decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
-import { createAuthorityFact } from './datalog-authority.js'
+import { createAuthorityEntry } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -113,11 +114,11 @@ describe('a device keeps its own fold across reopen', () => {
     await device.sync(); await other.sync()
     clock.stoppedAt = Date.now()
     // Dated before the write, and heard of by this device only until it is too late
-    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
+    const revoked = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
     clock.offsetMs += SLACK + 500
     for (let i = 0; i < FACTS; i++) await other.write('counter', 'inc', { i })
     await other.sync()
-    await device.session.ingestPeerFacts('authority', [revoked])
+    await give(device.session, 'authority', [revoked])
     await device.sync()
     expect(await device.query('counter', null)).toEqual({ n: 0 })
     await device.close()
@@ -128,7 +129,7 @@ describe('a device keeps its own fold across reopen', () => {
     await host.anchor()
     device = await open(store, owner)
     await device.sync(); await device.sync()
-    expect(device.session.factStatus('authority', computeFactId(revoked))).toBe('refused')
+    expect(device.session.factStatus('authority', revoked.said.id)).toBe('refused')
     expect(device.session.finalCommands('app')).toEqual([])
     await device.close(); await other.close()
     // It stopped before it could save the fold again
@@ -301,11 +302,11 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     expect(app.session.lacksEarlier('app')).toBe(true)
     expect(await app.session.ownFactOfCommand('op-3')).not.toBeNull()
     expect(app.session.lacksEarlier('app')).toBe(true)
-    expect(app.session.heldFacts('app')).toBeNull()
+    expect(app.session.heldEntries('app')).toBeNull()
     const all = await app.history({ limit: 700 })
     expect(app.session.lacksEarlier('app')).toBe(false)
     expect(reduces() - reduced).toBe(0)
-    expect(app.session.heldFacts('app')).toHaveLength(600)
+    expect(app.session.heldEntries('app')).toHaveLength(600)
     const refolded = await open(await withoutKeptFolds(store))
     expect(all).toEqual(await refolded.history({ limit: 700 }))
     expect(foldOf(app)).toEqual(foldOf(refolded))
