@@ -673,12 +673,8 @@ export class DerivationTable implements DeriveHost {
     const d = await this.#descriptor(request.fn)
     const a = this.#answers.get(this.#keys(request, d).execKey)
     if (a === undefined || this.#readSets.has(a)) return
-    // A reducer can keep this in its state, so of a refusal it is told what Chronolog 0.3.5 told it:
-    // nothing it read, except of a run whose output was too large
-    const unread = isOneShot(d, request) && isWasiProcV3Refusal(a.output) && (a.output as { rejected: string }).rejected !== 'wasi:output_too_large'
     const reads = d.profile !== WASI_PROC_V3_PROFILE ? null
-      : unread ? { entries: {}, pure: false }
-        : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
+      : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
     this.#readSets.set(a, reads)
   }
 
@@ -720,7 +716,6 @@ export class DerivationTable implements DeriveHost {
         this.#noDescriptors.add(fn)
         throw new NoDescriptorError(fn)
       }
-      if (raw.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
       if (raw.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
       else if (raw.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
       else if (raw.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
@@ -1526,7 +1521,7 @@ export class DerivationTable implements DeriveHost {
       for (const [outputRoot, signers] of enough) {
         const key = claimKey(keys, readsRoot, outputRoot)
         if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue
-        // Claims of Chronolog 0.3.5 and before: the refusal may be of another drive's files
+        // The refusal may be due to something it does not name (`namesNoReads`)
         if (unnamed) {
           const output = await this.#readJson(outputRoot, strict)
           if (output === undefined || isWasiProcV3Refusal(output)) continue

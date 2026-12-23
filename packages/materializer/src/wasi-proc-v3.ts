@@ -1522,9 +1522,9 @@ function readsSoFar(vfs: DemandVfs, shared: SharedProcState): WasiProcV3Reads {
 }
 
 /**
- * A read set that is empty and yet not `pure`: the run read something it does not name, or nobody
- * knows. Chronolog 0.3.5 and before recorded every one-shot refusal with it, whatever the run had
- * read, so a refusal with it holds for no other context.
+ * A read set that is empty and yet not `pure`: the run read something it does not name, such as a
+ * private domain's `$content`, whose answer goes by the keys a replica has. So a refusal with it
+ * holds for no other context.
  */
 export function namesNoReads(reads: JsonValue): boolean {
   if (!isRecord(reads) || reads.pure === true || reads.drive !== undefined) return false
@@ -1545,7 +1545,7 @@ export type WasiProcV3DriveReads = Omit<WasiProcV3Reads, 'entries' | 'dirs'> & {
 /**
  * `reads` as they are stored: whole, else naming the drive (`WasiProcV3DriveReads`), else, where the
  * queries and accounts alone are too many, `{ pure: false }`, which holds nowhere else: the run has
- * its outcome, and runs again in another context. Chronolog 0.3.5 takes neither of the last two.
+ * its outcome, and runs again in another context.
  */
 export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): JsonValue {
   const fits = (value: JsonValue): boolean => {

@@ -85,7 +85,7 @@ it('a read set keeps its form while it fits; queries alone past the limit hold f
   const stored = storedWasiProcV3Reads({ ...small, log }, context)
   expect(stored).toEqual({ pure: false })
   expect(await validateWasiProcV3Reads(d.cas, 'public', context, stored)).toBe(false)
-  // Never both forms: 0.3.5 would check the entries alone
+  // Never both forms
   const { treeRoot } = (context as { drive: { treeRoot: string } }).drive
   const drive = treeRoot.slice('cas:sha256-'.length)
   expect(await validateWasiProcV3Reads(d.cas, 'public', context, { drive, log: [], pure: false })).toBe(true)

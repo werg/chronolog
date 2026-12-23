@@ -2442,7 +2442,7 @@ export class LogSession {
 
   #pullAfterAuthorityWrite(from: { readonly entries: string; readonly anchors: string }, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
     const page = result.authorityPage
-    // A complete page must cover the write it came back with. An older host sends no page.
+    // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
     return this.#pullAuthority(page !== undefined && (page.more || page.entries.some(entry => entry.factId === result.factId))
       ? { from, page } : undefined)
   }
