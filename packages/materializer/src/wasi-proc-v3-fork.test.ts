@@ -10,6 +10,7 @@ import {
 } from './wasi-proc-v3.js'
 import type { WasiProgramBuilds } from './program-builds.js'
 import { compileWasmFork } from './wasm-fork-compiler.js'
+import { HostFaultError } from './sandbox-errors.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 
 // The `posix-processes-v1` profile: `fork`, and processes bounded by the run's fuel alone.
@@ -366,9 +367,26 @@ describe('a program that cannot be loaded', () => {
     const start = '(func (export "_start"))'
     expect(await goesOn(wasm(`(module (memory (export "memory") 1) ${start})`))).toBe(`00 00 ${WENT_ON}`)
     expect(await goesOn(wasm('(module (memory (export "memory") 1))'))).toBe(`45 ${WENT_ON}`)
-    expect(await goesOn(wasm(`(module (memory (export "memory") 1) (data (i32.const 65535) "past") ${start})`))).toBe(`45 ${WENT_ON}`)
+    expect(await goesOn(wasm(`(module (memory (export "memory") 1) (data (i32.const 65533) "past") ${start})`))).toBe(`45 ${WENT_ON}`)
+    expect(await goesOn(wasm(`(module (memory (export "memory") 1) (data (i32.const 65532) "last") ${start})`))).toBe(`00 00 ${WENT_ON}`)
     // It loads libraries, but has no table to put their functions in
     expect(await goesOn(wasm(`(module (import "env" "dlclose" (func (param i32) (result i32))) (memory (export "memory") 1) ${start})`))).toBe(`45 ${WENT_ON}`)
+  })
+
+  it('is not one this device has no memory for: the run ends unrecorded, and goes through once it has', async () => {
+    const child = wasm('(module (memory (export "memory") 3) (func (export "_start")) (func (export "short")))')
+    const Real = WebAssembly.Instance
+    // How an engine says so is its own affair
+    for (const failure of [new WebAssembly.RuntimeError('could not allocate memory'), new RangeError('could not allocate memory')]) {
+      WebAssembly.Instance = class extends Real {
+        constructor(module: WebAssembly.Module, imports?: WebAssembly.Imports) {
+          if (WebAssembly.Module.exports(module).some(e => e.name === 'short')) throw failure
+          super(module, imports)
+        }
+      }
+      try { await expect(goesOn(child)).rejects.toBeInstanceOf(HostFaultError) } finally { WebAssembly.Instance = Real }
+      expect(await goesOn(child)).toBe(`00 00 ${WENT_ON}`)
+    }
   })
 
   it('is not one that ran: what it asks for badly is answered, and it goes on', async () => {
@@ -404,6 +422,20 @@ describe('a program that cannot be loaded', () => {
       expect(await goesOn(fixture('main.wasm'), { libraries: { 'libunresolved.so': broken }, inputs: { stdin: 'uq', env: { LD_LIBRARY_PATH: '/pkg/lib' } } }))
         .toBe(`start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: malformed module\n00 00 ${WENT_ON}`)
     }
+  })
+
+  it('is not one that loads a library whose functions do not fit the table: its dlopen fails', async () => {
+    const fixture = new Uint8Array(readFileSync(new URL('./fixtures/dynamic-linking/main.wasm', import.meta.url)))
+    const side = (at: number): Uint8Array => {
+      const body = wasm(`(module (import "env" "memory" (memory 1)) (import "env" "__indirect_function_table" (table 0 funcref)) (import "env" "__memory_base" (global $m i32)) (import "env" "__table_base" (global $t i32))
+        (func $f) (elem (offset (i32.add (global.get $t) (i32.const ${at}))) $f) (func (export "nobody")))`)
+      // dylink.0: 16 bytes of memory, one table slot
+      const content = [8, ...new TextEncoder().encode('dylink.0'), 1, 4, 16, 2, 1, 0]
+      return new Uint8Array([...body.subarray(0, 8), 0, content.length, ...content, ...body.subarray(8)])
+    }
+    const opens = (library: Uint8Array) => goesOn(fixture, { libraries: { 'libunresolved.so': library }, inputs: { stdin: 'uq', env: { LD_LIBRARY_PATH: '/pkg/lib' } } })
+    expect(await opens(side(0))).not.toContain('out of bounds')
+    expect(await opens(side(100_000))).toBe(`start\ndlopen libunresolved.so: /pkg/lib/libunresolved.so: a segment is out of bounds\n00 00 ${WENT_ON}`)
   })
 
   it('is not one that uses up the budget it shares: the program whose budget it is stops, or it alone when that has ended', async () => {

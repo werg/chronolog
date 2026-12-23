@@ -39,6 +39,7 @@ import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWa
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, DynamicLinkError, importsFork, isDynamicMain, isMalformedModule, isModuleRefusal, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { segmentsFit } from './wasm-segments.js'
 import { CHRONOLOG_DEVICE, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -470,6 +471,8 @@ interface CompiledV3Module {
   readonly forks: boolean
   /** The pages its data segments fill, once a fork of it asked (`copyForked`). */
   imagePages?: readonly number[]
+  /** Whether its segments lie within its memory and tables, once a run asked. */
+  segmentsFit?: boolean
   module?: WebAssembly.Module
   compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
@@ -3114,11 +3117,13 @@ function runSingleWasmInstance(
     ? instantiateWasm(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   let inst: ReturnType<typeof instantiate>
+  // Whether its segments fit is asked of the module, never of the engine: what traps below is this device's
+  if (posixProcesses && !(mod.segmentsFit ??= load(() => segmentsFit(mod.bytes)))) load(() => { throw new WasmModuleRejectedError('segment_out_of_bounds') })
   try { inst = load(instantiate) } catch (error) {
     // It imports what no run provides
     if (posixProcesses && error instanceof WebAssembly.LinkError) load(() => { throw new WasmModuleRejectedError('unknown_import') })
-    // Its data does not fit its memory (a start function, the only code that could run here, is refused)
-    if (child && error instanceof WebAssembly.RuntimeError) load(() => { throw new WasmModuleRejectedError('segment_out_of_bounds') })
+    // Nothing of the program runs here (a start function is refused): the host ran out of something
+    if (posixProcesses && (error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) throw new HostFaultError('wasi: the host could not instantiate a program', { cause: error })
     throw error
   }
   const exports = inst.exports as Record<string, unknown>
@@ -3174,7 +3179,7 @@ function runSingleWasmInstance(
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
       } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError || err instanceof ChildWaitsError ||
-          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof UnloadableChildError) {
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof UnloadableChildError || err instanceof HostFaultError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.

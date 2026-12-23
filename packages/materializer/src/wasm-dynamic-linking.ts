@@ -7,7 +7,9 @@
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
 import { bytesToHex, CanonicalError, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
+import { HostFaultError } from './sandbox-errors.js'
 import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { segmentsFit } from './wasm-segments.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
@@ -537,8 +539,9 @@ export interface DynamicLinkHost {
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
   /**
-   * Whether a library that cannot be read as a module (cut short, a name in it that is not UTF-8)
-   * fails its `dlopen` (`posix-processes-v1`). Without it such a library ends the run.
+   * Whether a library that cannot be read as a module (cut short, a name in it that is not UTF-8,
+   * a segment out of bounds) fails its `dlopen` (`posix-processes-v1`), and what the engine throws
+   * while it instantiates one is the host's fault. Without it either ends the run.
    */
   readonly refuseMalformed?: boolean
   /**
@@ -824,7 +827,7 @@ export class DynamicLinker {
         memoryBase: bases[k]!.memoryBase, tableBase: bases[k]!.tableBase, needed: p.needed, bindings: [],
       }
       const got = new Map<string, WebAssembly.Global>()
-      this.#instances.push(this.#instantiate(p.module!, record, bindings, got, p.side.imports))
+      this.#instances.push(this.#instantiate(p.module!, record, bindings, got, p.side))
       this.state.modules.push(record)
       for (const [key, g] of got) gots.push({ index, k: p.side.imports.findIndex(i => `${i.module}.${i.name}` === key), global: g })
     })
@@ -852,7 +855,7 @@ export class DynamicLinker {
   }
 
   #instantiate(module: WebAssembly.Module, record: LinkedModule, bindings: ReadonlyMap<string, number>,
-    got?: Map<string, WebAssembly.Global>, declared?: readonly SideImport[]): WebAssembly.Instance {
+    got?: Map<string, WebAssembly.Global>, side?: SideModule): WebAssembly.Instance {
     const env: Record<string, unknown> = {
       memory: this.#memory,
       __indirect_function_table: this.#table,
@@ -881,11 +884,21 @@ export class DynamicLinker {
     const imports: WebAssembly.Imports = { ...(this.#host.extraImports ?? {}), env: env as WebAssembly.ModuleImports }
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
+    // Asked of the module, never of the engine: what traps below is this device's
+    if (this.#host.refuseMalformed === true && side !== undefined && !segmentsFit(side.prepared, {
+      memoryBytes: this.#memory.buffer.byteLength, tableLength: this.#table.length,
+      global: (from, name) => {
+        const global = from === 'GOT.mem' ? gotMem[name] : from === 'GOT.func' ? gotFunc[name] : env[name]
+        return global instanceof WebAssembly.Global && typeof global.value === 'number' ? global.value : undefined
+      },
+    })) throw new DynamicLinkError(`${record.path}: a segment is out of bounds`)
     try {
       return instantiateWasm(module, imports)
     } catch (error) {
+      // Nothing of the library runs here: the host ran out of something
+      if (this.#host.refuseMalformed === true && (error instanceof WebAssembly.RuntimeError || error instanceof RangeError)) throw new HostFaultError('wasi: the host could not instantiate a library', { cause: error })
       if (error instanceof WebAssembly.LinkError) {
-        const name = declared === undefined ? undefined : wrongTypeImport(declared, env)
+        const name = side === undefined ? undefined : wrongTypeImport(side.imports, env)
         throw new DynamicLinkError(`${record.path}: ${name === undefined ? 'an import has the wrong type' : `symbol of another type: ${name}`}`)
       }
       throw error

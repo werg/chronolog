@@ -457,10 +457,12 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Files that are no program.** Starting one that is not a whole module, imports what no run
-  provides, or has no `_start` is `ENOEXEC` (`proc:not_executable` from `chronolog_proc.spawn`), and
-  a path that is not UTF-8 is `EINVAL`. That is decided before any of it runs: what a child does once
-  it runs is never the errno of its start. A library that is no whole module fails its `dlopen`.
-  (Without the field each of these ends the run.)
+  provides, has a data or element segment past its memory's or table's minimum, or has no `_start` is
+  `ENOEXEC` (`proc:not_executable` from `chronolog_proc.spawn`), and a path that is not UTF-8 is
+  `EINVAL`. That is decided before any of it runs: what a child does once it runs is never the errno
+  of its start. A library that is no whole module fails its `dlopen`. (Without the field each of
+  these ends the run.) The run itself checks the segments; a trap or a lack of memory the engine
+  reports while it instantiates a module is that device's own, and nothing is recorded of the run.
 - **Malformed requests.** A `chronolog_proc` call whose text is not UTF-8, whose JSON does not parse
   or which no log can record is answered: -2, or `chronolog:invalid_request` (`proc:invalid_request`
   from `spawn`) where the call answers JSON. A control file with such text is `EINVAL`. Output that
