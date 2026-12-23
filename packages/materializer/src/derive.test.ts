@@ -574,11 +574,11 @@ describe('chronolog:derive reading the log', () => {
     // Another view where tea still costs 3 (cake does not matter): checked, not run again
     expect(value(await sandbox.invoke(at({ prices: { tea: 3, cake: 9 } }, t, req)))).toEqual({ out: { price: 3 } })
     expect([counts.runs, counts.checks]).toEqual([1, 1])
-    // The same view again: no check either
-    const view = { prices: { tea: 3 } }
-    await sandbox.invoke(at(view, t, req))
+    // The same call's view again (it runs again once an answer is there): no check either
+    const same = at({ prices: { tea: 3 } }, t, req)
+    await sandbox.invoke(same)
     const checks = counts.checks
-    await sandbox.invoke(at(view, t, req))
+    await sandbox.invoke({ ...same })
     expect(counts.checks).toBe(checks)
     // Tea costs 4 now: the old answer is not this view's; it runs again
     expect(value(await sandbox.invoke(at({ prices: { tea: 4 } }, t, req)))).toEqual({ out: { price: 4 } })

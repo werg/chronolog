@@ -10,7 +10,7 @@ import { readDelegationImport } from './delegation-import.js'
 import { authorityGenesisOf, familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogBase } from './log-session-checkpoint-format.js'
 import type { ExportedViewBody, LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
@@ -25,7 +25,7 @@ export interface LogSessionForeignAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly submitAuthority: LogSession['submitAuthority']
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>
   readonly familyFacts: LogSession['familyFacts']

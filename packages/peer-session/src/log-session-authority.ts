@@ -8,7 +8,7 @@ import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord
 import { computeGenesisLogId } from './log-session-genesis.js'
 import { domainLabel } from './domain-records.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
 
@@ -29,7 +29,7 @@ export interface LogSessionAuthorityAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
   readonly staleCheckpoints: Set<string>
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>

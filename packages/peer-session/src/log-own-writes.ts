@@ -150,6 +150,9 @@ export class OwnWrites {
     this.#open.set(record.operationId, { record, bytes })
   }
 
+  /** Whether `factId` is an attempt of a write followed now. */
+  follows(factId: string): boolean { return [...this.#open.values()].some(o => o.record.attempts.includes(factId)) }
+
   /** Writes followed now (tests, diagnostics). */
   get following(): number {
     return this.#open.size

@@ -70,8 +70,15 @@ export function genesisSignersProblem(v: unknown): string | null {
 
 const sameBytes = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a)) === bytesToHex(encodeKernelCbor(b))
 
-/** The signers of one finality at the log's start, or null: nobody signs, or whoever orders does. Its owner is the creator. */
-function firstList(finality: VerifierBinding, creator: string): SignerList | null {
+/** Keys that all count alike, at the log's start. */
+function equals(rules: string, keys: readonly string[], quorum: SignerList['settings']['quorum']): SignerList {
+  const list = signerList(rules, { ...USUAL_LIST, quorum }, Object.fromEntries(keys.map(key => [key, { weight: 1, until: NO_END, since: 0 }])))
+  if (typeof list === 'string') throw new Error(`GENESIS_SIGNERS_INVALID: ${list}`)
+  return list
+}
+
+/** Who closes the times of one finality at the log's start, or null: nobody does, or whoever orders. Its owner is the creator. */
+function firstClosers(finality: VerifierBinding, creator: string): SignerList | null {
   const policy = settlementOf(finality)
   if (policy === null) return null
   const signers = Object.fromEntries([
@@ -83,21 +90,22 @@ function firstList(finality: VerifierBinding, creator: string): SignerList | nul
   return list
 }
 
-/** The rows a log begins with. The first domain is the authority's: it stands for all that say nothing else. */
+/**
+ * The rows a log begins with. The first domain is the authority's: it stands for all that say nothing else.
+ *
+ * Roots are the creator's alone, whoever closes: a new device believes nothing but the genesis at first, and with a service on the
+ * list the service could show it anything. Others come in by steps. Where a domain has an order, whoever orders signs its roots.
+ */
 export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creatorPublicKeyHex: string; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }): void {
   const { devices, proofs, helpers, by, waitMs, list } = genesis.signers, creator = signerId(genesis.creatorPublicKeyHex)
-  const lists: [string, SignerList][] = []
+  const lists: [string, SignerList][] = [['roots', equals('roots', [creator], USUAL_LIST.quorum)]]
   const [first, ...rest] = genesis.domains ?? []
   for (const { domain, finality } of first === undefined ? [] : [first, ...rest]) {
     if (domain !== first!.domain && sameBytes(finality, first!.finality)) continue
-    const own = firstList(finality, creator)
-    if (own !== null) for (const what of ['roots', 'closings']) lists.push([domain === first!.domain ? what : `${what}:${domain}`, own])
+    const closers = firstClosers(finality, creator)
+    if (closers !== null) lists.push([domain === first!.domain ? 'closings' : `closings:${domain}`, closers])
   }
-  if (list.length > 0) {
-    const keys = signerList('list', { ...USUAL_LIST, quorum: 'any' }, Object.fromEntries(list.map(key => [key, { weight: 1, until: NO_END, since: 0 }])))
-    if (typeof keys === 'string') throw new Error(`GENESIS_SIGNERS_INVALID: ${keys}`)
-    lists.push(['list', keys])
-  }
+  if (list.length > 0) lists.push(['list', equals('list', list, 'any')])
   regs.signers = firstSigners({ devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs }, lists, { lists: regs.signerLists })
 }
 

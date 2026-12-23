@@ -48,7 +48,8 @@ const seen = async (s: LogSession) => {
 
 describe('the final fold takes over from the live one', () => {
   it.each(['authored-order', 'settled-sequence'] as const)('as a fold from the start would, whatever came late or changed: %s', async lane => {
-    const [owner, writer, sequencer, reader] = people
+    // The key that orders is none of a device's
+    const [owner, writer, sequencer, reader] = people, orderingKey = createLogIdentity()
     const modules = await Promise.all([31, 37].map(async f => `cas:sha256-${await cas.put(program(f), [], 'public')}`))
     const did = { late: 0, rebind: 0, role: 0, withdraw: 0, final: 0 }
     resetPerfCounters()
@@ -57,16 +58,18 @@ describe('the final fold takes over from the live one', () => {
       const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!
       const { genesis, facts } = buildLogGenesis({
         creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
-        domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [TOPIC], ...(lane === 'settled-sequence' ? { finality: sequencerPolicy(sequencer.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) }],
+        domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [TOPIC], ...(lane === 'settled-sequence' ? { finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) }],
         initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
       })
       const open = (identity: LogPrincipalIdentity, log: DomainLogGenesis = genesis) =>
-        new LogSession({ logId: log.logId, genesis: log, identity, domains: log.domains, modules: { cas, sandbox }, now: () => clock.t })
+        new LogSession({ logId: log.logId, genesis: log, identity, ...(identity === sequencer ? { orderingKey } : {}), domains: log.domains, modules: { cas, sandbox }, now: () => clock.t })
       const a = open(owner), w = open(writer), q = open(sequencer), r = open(reader), all = [a, w, q, r]
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
       }
       await a.ingestPeerFacts(AUTHORITY, facts)
+      // Refused, it would leave the test without a writer
+      expect(a.authority!.can(writer.publicKeyHex, 'write', `domain:${DOMAIN}`, clock.t)).toBe(true)
       clock.t += 1
       expect((await a.bindTopic({ domain: DOMAIN, topic: TOPIC, module: modules[0]!, initialState: { n: 0, h: 0 } })).ok).toBe(true)
       await gossip(...all)

@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **What a page shows somebody else is checked in one of two ways.** Breaking. Either by the path from a value to the root that the log's signers voted for (`checkPath`, docs/STATE_TREE.md §9), which shows that value and nothing else, also from a private domain. Or as a page observation, by running the page's own program over its signed entries (docs/PAGE_OBSERVATIONS.md). The third way, small counting programs of their own over a domain's entries, is gone, with its proofs, its replay and what members attested about the results.
+  - Gone: exports with `kind: 'page-sequence'` or `evidence: 'proof'`; `observations.attest`, `proofWitnesses`, `attachProof` and `useVerifier`; `share` with `final` or any `evidence` but `'replay'`; the options of `outbox.send`; the `quorum` of a consent and the outbox command `attest`; `verifyPageSequenceProof`, `attestPageSequence` and what belongs to them.
+  - A verdict and a connection's state have no `evidence` and no `finality` any more. A release observation is always `release-replay/v1`.
+  - A tally over a private domain's votes that shows no vote is a topic that the page's program keeps, shown by its path. It was a proof or a statement of members before.
+
 - **A page log keeps and carries votes as signed entries** (docs/ENTRY_FORMAT.md §11). The votes on a domain lie in `votes/<domain>`, sealed for the same readers. `giveVote(domain, entry)` keeps one of this device's own and sends it, `votesOn(domain)` and `onVotes(listener)` give those that were checked and can be read. They come along with a boot's answer and with each pull, so nobody asks for them separately.
   - `submitEntries` takes `{ entry, key }` in such a domain, `key` being the author's whole key. A service takes votes only of those whom a policy of the domain names or ever named.
   - `pullAfter` gives votes after `votesAfter` and answers with `votes` and `nextVotes`; a boot answers with `votes` and `voteCursors`.
@@ -135,6 +140,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Members can link over any byte stream.** `@chronolog/peer-session/link-stream` makes a member's link over TCP or anything else that carries bytes in order, with the same post-quantum key exchange and sealed records as over WebRTC. Services that reach each other directly need neither WebRTC nor the log service to exchange facts, votes and certificates. A key that runs in two processes at once can be told so, with proof (`signTwinSession`). The key exchange now binds what the link runs over. Breaking: links between this version and earlier ones don't come up.
 
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 161 bytes (261 with a state) instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, `headerNamesIds` checks the ids against it, and `proveBatchId`/`batchIdAt` show one id without the others. The header also names the programs the domain's topics run, and the log's last step (`step`, its number and hash), by which who signs or orders was changed. Batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
+
+- **A device goes back when the log's next orderer goes on from before what was final.** Until now it stopped there.
+  - *By itself* over what it has held for less than the log's waiting time. That counts only while it is in touch. After that `ordererToFollow` has the question for its person, and `followOrderer` is the answer. Both are on `LogSession` and `LogApplicationSession`.
+  - *What fell away is listed* by `givenUp`, with what has become of it, until `acknowledgeGivenUp`. An app has to show that: people relied on those entries.
+  - *A new orderer gathers for ten minutes* before its first batch (`gatherMs`), and first enters what fell away.
+  - *A service keeps the bodies of an ordered domain* for the log's waiting time at least, also if `minAgeMs` of its retention is shorter.
 
 - **Only a step of the log's signers changes who orders a domain.** Breaking.
   - *A step names the new orderer* (`{ orders: { <domain>: <its whole new finality> } }` in `signers_ask`). `domain_finality` changes the rest: times, formats, the verifier, and who closes a domain in authored order. If it names other keys that order, it is refused (`SIGNERS_BY_STEP`).

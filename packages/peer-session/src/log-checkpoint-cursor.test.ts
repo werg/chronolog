@@ -169,8 +169,8 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
     const key = (await store.keys()).find(k => k.endsWith('/cb/app'))!
     const record = decodeKernelCbor((await store.get(key))!) as { stateRoot: string; header: string }
-    expect(record.header).toContain('"entryCount":120')
-    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"entryCount":120', '"entryCount":121') }))
+    expect(record.header).toContain('"withdrawn":0')
+    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"withdrawn":0', '"withdrawn":1') }))
     const damaged = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0, now })
     expect(damaged.session.checkpointBaseOf('app')).toBeUndefined()
     await damaged.session.flush()

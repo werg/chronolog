@@ -128,7 +128,7 @@ it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }],
   }
   await settle(a)
   const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
-  expect(bundle.header.entryCount).toBe(7)
+  expect(bundle.count).toBe(7)
   expect(bundle.answers).toEqual(helps ? [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 other'] }] : [])
   await a.publishCheckpoint('app')
   const content = vi.spyOn(host, 'getContent'), n = await open()

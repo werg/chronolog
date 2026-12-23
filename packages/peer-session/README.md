@@ -162,6 +162,12 @@ in the device store so it survives a reopen. A refused write is never lost unsee
 
 `specs/tla/OwnWriteOutcomes.tla` models these rules.
 
+An entry that was final can fall away in one case: a step of the log's signers named another orderer, who goes on
+from before it. `givenUp()` lists those entries with what has become of each, until `acknowledgeGivenUp()`. Show
+them, since people relied on them. If the device has held them for longer than the log's waiting time, it asks first:
+`ordererToFollow()` has the question, `followOrderer()` is the yes. See "Going back" in
+[SOVEREIGN_DOMAINS.md](../../docs/SOVEREIGN_DOMAINS.md).
+
 ## Entrypoints
 
 | Subpath | Purpose |

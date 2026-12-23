@@ -2,9 +2,10 @@ import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import type { DomainDecisions } from './log-anchors.js'
-import type { FirstQuery, FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
+import type { FirstQuery, FirstReads, LogBase, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
+import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
 import { decodeStateNode } from '@chronolog/materializer'
 import { contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
@@ -25,12 +26,13 @@ import {
   checkpointStateRoot,
   decodeCheckpointBundle,
 } from './log-session-checkpoint-format.js'
+import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
 import { validCheckpointSequence, type CheckpointSequence } from './log-session-lane.js'
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
   readonly serviceCursors: Map<string, string>
   readonly settledHistory: Map<string, readonly { readonly factId: string }[]>
   finality: LogSession['finality']
@@ -51,8 +53,8 @@ export interface LogSessionCheckpointsAccess {
   readonly states: DomainStates
   logGenesis(): Promise<DomainLogGenesis>
   readonly store: LogSessionStore | null
-  /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
-  guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
+  /** What the log goes by once the first `count` settled facts of `domain` since its base are folded. */
+  logRows(domain: string, count: number): LogRows
   /** `LogSession.hasOwnUndecided`, of the writes dated at or before `throughMs`. */
   hasOwnUndecided(domain: string, throughMs: number): boolean
   /** Before the facts of `domain` at or before `throughMs` go: keep why this device's own there were refused, and send none of them any more. */
@@ -60,15 +62,19 @@ export interface LogSessionCheckpointsAccess {
   /** Count of the votes on `domain` only those dated after the state it starts from. */
   startVotes(domain: string, throughMs: number): void
   /** Start the domain's heights at a checkpoint's position on the `settled-sequence` lane. */
-  startLane(domain: string, sequence: CheckpointSequence | undefined): void
-  /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane, null past the bound. */
-  checkpointSequence(domain: string, throughMs: number): CheckpointSequence | null | undefined
+  startLane(domain: string, base: LogBase): void
+  /** Since when this device has had what a checkpoint of `domain` installed now stands for. */
+  baseSince(domain: string): Since
+  /** Whether this device left a checkpoint that ends with this batch, since the chain goes on from before it. */
+  leftBehind(domain: string, head: string): boolean
+  /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane. */
+  checkpointSequence(domain: string, throughMs: number): CheckpointSequence | undefined
   /** Whether the authority states a domain was ever on the lane. */
   onSequenceLane(domain: string): boolean
   /** Stand on this device's own base for `domain` no more (`OwnBase`): another took its place. */
   leaveOwnBase(domain: string): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
-  publishedBase(domain: string): LogCheckpointBase | undefined
+  publishedBase(domain: string): LogBase | undefined
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the folds of `domain`, one going on included (a device writes while it installs), and the copies reads of the past kept of it. */
@@ -86,17 +92,14 @@ export interface LogSessionCheckpointsAccess {
 /** What a header says of a domain's log at the cut `throughMs`, beside the state; null where a device could not go on from there. */
 export function standingAt(session: Pick<LogSessionCheckpointsAccess, 'checkpointSequence'>, domain: string, throughMs: number) {
   const sequence = session.checkpointSequence(domain, throughMs)
-  if (sequence === null) return null
   return { sequence, position: checkpointPosition({ throughMs, ...(sequence !== undefined ? { sequence } : {}) }) }
 }
 
-/** The header of a domain's `state` at a cut. `count`: the facts folded since the base. */
-export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'checkpointBases' | 'authorityView' | 'guestQuotaCarry'>, domain: string, throughMs: number, count: number, { sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef): LogCheckpointHeader {
-  const guestQuota = session.guestQuotaCarry(domain, throughMs)
+/** The header of a domain's `state` at a cut. */
+export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'authorityView'>, domain: string, throughMs: number, { sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef): LogCheckpointHeader {
   return { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
-    state, throughMs, entryCount: count + (session.checkpointBases.get(domain)?.entryCount ?? 0),
+    state, throughMs,
     withdrawn: factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size,
-    ...(guestQuota.length > 0 ? { guestQuota } : {}),
     ...(sequence !== undefined ? { sequence } : {}) }
 }
 
@@ -116,7 +119,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
     for (const [id, fact] of view.facts()) if ((fact.authorTime ?? 0) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
-    if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
+    if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.authority!.entryCount) return null
     const inlineBodies = view.programs.snapshot()
     // Programs topics still run that the bindings at the cut no longer name (a template's instances
     // made before it was bound again): a reader restoring those topics takes them from here
@@ -141,16 +144,16 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       logId: session.logId,
       domain: AUTHORITY_DOMAIN,
       throughMs,
-      entryCount,
       withdrawn: 0,
       authority: {
         registers: at.registers.toRecord(),
+        entryCount,
         history: view.historyThrough(throughMs),
         ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
-    return { header, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [] }
+    return { header, count: entryCount, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -169,10 +172,10 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const standing = standingAt(session, domain, throughMs)
       if (standing === null) return null
       const { position } = standing, isPublic = domainLabel(spec) === 'public'
-      const state = await session.states.saveWithContent(domain, base.engine.rows(), position), parts = session.states.parts(domain)
+      const log = session.logRows(domain, rows.length), state = await session.states.saveWithContent(domain, base.engine.rows(), position, log), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
       if ((state.epoch === undefined) !== isPublic) return null
-      const header = stateHeader(session, domain, throughMs, rows.length, standing, state)
+      const header = stateHeader(session, domain, throughMs, standing, state)
       // What the page asks first, then from the top down as much as there is room for
       const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, position, firstQueries) : { parts: [], answers: [] }
       const first = new Map<string, Uint8Array>()
@@ -195,7 +198,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) next = await take(next)
       const cas = session.modulePrograms?.options.cas
       const programs = cas === undefined ? [] : await programsOf(session, domain, position, hash => cas.getRaw(hash, 'public'))
-      return { header, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header) }
+      return { header, count: log.count, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header) }
   })
 }
 
@@ -232,7 +235,6 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if (!(header.withdrawn >= factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size)) throw new Error('CHECKPOINT_WITHDRAWN')
   const { state } = header, isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
   if (state === undefined || !HASH.test(state.root) || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))) throw new Error('CHECKPOINT_STATE_INVALID')
-  if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
   return { domain, header, first, programs, headerText, claim }
 }
 
@@ -257,14 +259,16 @@ async function programsOf(session: LogSessionCheckpointsAccess, domain: string, 
 }
 
 /** Keeps what came along, and opens the state: whatever it takes from now on is loaded when it is asked for, and checked against the root. */
-async function takeState(session: LogSessionCheckpointsAccess, domain: string, state: StateRef, first: readonly Uint8Array[], atMs: number, programs: readonly Uint8Array[]): Promise<void> {
+async function takeState(session: LogSessionCheckpointsAccess, domain: string, state: StateRef, first: readonly Uint8Array[], atMs: number, programs: readonly Uint8Array[]): Promise<LogRows> {
   const cas = session.modulePrograms?.options.cas, came = new Map(programs.map(encoded => [hashCasNode(encoded), encoded]))
   if (cas !== undefined && came.size > 0) {
     const named = await programsOf(session, domain, atMs, hash => Promise.resolve(came.get(hash) ?? null))
     await cas.putManyVerified(named.map(encoded => ({ hash: hashCasNode(encoded), bytes: encoded, partition: 'public' })))
   }
   session.states.parts(domain).put(first.map(encoded => ({ hash: hashCasNode(encoded), ...decodeCasNode(encoded) })))
-  await session.states.open(domain, state)
+  const { log } = await session.states.open(domain, state)
+  if (log === null) throw new Error('CHECKPOINT_STATE_INVALID')
+  return log
 }
 
 export async function installCheckpoints(...args: Parameters<typeof installCheckpointsNow>): ReturnType<typeof installCheckpointsNow> {
@@ -312,7 +316,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           const signerHex = bytesToHex(claim.signer)
           if (options?.trustedClaimers !== undefined && !options.trustedClaimers.has(signerHex)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (first.length !== 0 || header.state !== undefined) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
-          if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
+          if (!Number.isSafeInteger(header.authority.entryCount) || header.authority.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
           const registers = AuthorityRegisters.fromRecord(header.authority.registers)
           if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
           if (typeof header.authority.history !== 'string' || !/^[0-9a-f]{64}$/u.test(header.authority.history)) throw new Error('CHECKPOINT_HISTORY_INVALID')
@@ -331,11 +335,11 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             || [...(existingAuth?.facts().values() ?? [])].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
             throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
           }
-          const base = { ...header, stateRoot: claim.stateRoot }
+          const base = { ...header, stateRoot: claim.stateRoot, log: NO_LOG_ROWS }
           const view = session.ensureAuthorityView(genesis)
           view.installBase({
             throughMs: header.throughMs,
-            entryCount: header.entryCount,
+            entryCount: header.authority.entryCount,
             history: header.authority.history,
             registers,
             ...(header.authority.inlineBodies !== undefined ? { inlineBodies: header.authority.inlineBodies } : {}),
@@ -370,8 +374,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // while it reads the checkpoint); one at or before it is history the base would hide
           throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
         }
-        await takeState(session, domain, header.state!, first, checkpointPosition(header), programs)
-        const base = { ...header, stateRoot: claim.stateRoot }
+        if (header.sequence !== undefined && session.leftBehind(domain, header.sequence.head)) throw new Error('CHECKPOINT_LEFT_BEHIND')
+        const log = await takeState(session, domain, header.state!, first, checkpointPosition(header), programs), since = session.baseSince(domain)
+        const base: LogBase = { ...header, stateRoot: claim.stateRoot, since, log }
         if (rebase.has(domain)) {
           // One may have been written while the content came
           if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
@@ -392,10 +397,10 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         // again is refused above, and a reopen restores its base and kept fold without installing
         session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
-        session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
+        session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText, since))
         if (rebase.has(domain)) session.store?.forgetThrough(domain, loadAfter(base))
         session.startVotes(domain, header.throughMs)
-        session.startLane(domain, header.sequence)
+        session.startLane(domain, base)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

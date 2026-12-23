@@ -1,8 +1,10 @@
+import type { Since } from './sequence-runtime.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
-import type { AuthorityRegistersRecord, BindRegister, GuestLimits } from './datalog-authority.js'
+import type { LogRows } from './log-rows.js'
+import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 
 /**
@@ -18,27 +20,21 @@ export interface LogCheckpointHeader {
   readonly logId: string
   readonly domain: string
   readonly throughMs: number
-  /** Facts the fold applied (those of an earlier checkpoint included). */
-  readonly entryCount: number
   /** The state's root, and where its parts are found (domain-tree.ts). Absent for the authority, whose registers stand below. */
   readonly state?: StateRef
   /** How many ids of the domain the log had withdrawn when the checkpoint was made: they are left out of it. */
   readonly withdrawn: number
   /**
-   * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
-   * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
-   * after the cut.
-   */
-  readonly guestQuota?: readonly GuestQuotaCarried[]
-  /**
    * In a domain that has been on the `settled-sequence` lane: the chain position the fold stands at.
-   * `throughMs` is then the author time every fact is decided through, and the facts settled past it
-   * are named here, so a device starting from this checkpoint folds none of them again.
+   * `throughMs` is then the author time every fact is decided through; the state names the facts
+   * settled past it (log-rows.ts).
    */
   readonly sequence?: CheckpointSequence
   /** For `domain === 'authority'`: lossless `AuthorityRegisters.toRecord()` snapshot and active inline program bodies at `throughMs`. */
   readonly authority?: {
     readonly registers: AuthorityRegistersRecord
+    /** How many statements they were folded from. */
+    readonly entryCount: number
     /** Digest of the ids of the facts the registers were folded from, in order (`LogAuthorityView.historyThrough`): a reader given the history knows whether it is all of it. */
     readonly history: string
     readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
@@ -50,17 +46,6 @@ export interface LogCheckpointHeader {
      */
     readonly programBindings?: readonly BindRegister[]
   }
-}
-
-/** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */
-export interface GuestQuotaCarried {
-  readonly id: string
-  readonly t: number
-  readonly key: string
-  readonly account: string | null
-  readonly bytes: number
-  /** The guest limits at its time: the reader's authority may start after it. */
-  readonly limits: Required<GuestLimits>
 }
 
 /** A question every device of a page asks when it opens it (`OpenLogApplicationOptions.firstQueries`). */
@@ -76,6 +61,8 @@ export interface FirstReads {
 export interface LogCheckpointBundle {
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
+  /** How many entries are in it. */
+  readonly count: number
   /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
   readonly first: readonly Uint8Array[]
   /** What the page's first queries answered to this state. It stays on this device. */
@@ -90,8 +77,10 @@ export const PROGRAMS_BYTES = 2 * 1024 * 1024
 /** So many bytes of a state go along with the checkpoint: a small one whole, and a reader of a larger one asks for what it looks at. */
 export const FIRST_PARTS_BYTES = 96 * 1024
 
-/** Where a domain's final fold starts when it booted from a checkpoint. */
-export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
+/** A checkpoint a fold may start from. `since`: when this device got it, or the oldest batch it replaced here (`SequenceBase.since`). */
+export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string; readonly since?: Since }
+/** The one a domain's final fold starts from here, with what the log goes by there, out of its state. The authority's has none. */
+export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
 
 /** The position of the bindings a checkpoint's fold stands under. */
 export function checkpointPosition(base: Pick<LogCheckpointHeader, 'throughMs' | 'sequence'>): number {
@@ -118,10 +107,11 @@ export function checkpointStateRoot(header: LogCheckpointHeader | string): strin
 export interface CheckpointBaseRecord {
   readonly stateRoot: string
   readonly header: string
+  readonly since?: Since
 }
 
-export function checkpointBaseRecord(stateRoot: string, headerText: string): CheckpointBaseRecord {
-  return { stateRoot, header: headerText }
+export function checkpointBaseRecord(stateRoot: string, headerText: string, since?: Since): CheckpointBaseRecord {
+  return { stateRoot, header: headerText, ...(since !== undefined ? { since } : {}) }
 }
 
 /**
@@ -131,10 +121,10 @@ export function checkpointBaseRecord(stateRoot: string, headerText: string): Che
  */
 export function readCheckpointBaseRecord(record: unknown): LogCheckpointBase | null {
   try {
-    const { stateRoot, header } = record as Partial<CheckpointBaseRecord>
+    const { stateRoot, header, since } = record as Partial<CheckpointBaseRecord>
     if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null
     const decoded = decodeLogWire(header) as LogCheckpointHeader | null
-    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot } : null
+    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot, ...(since !== undefined ? { since } : {}) } : null
   } catch { return null }
 }
 

@@ -1186,6 +1186,7 @@ export class PeerFactLink {
 
   async #handle(message: PeerFactMessage): Promise<void> {
     const session = this.#o.session
+    session.heardFrom()
     switch (message.t) {
       case 'hint':
         if (this.#accepts(message.d)) session.receiveOperationHint({ domain: message.d, intentId: message.intentId, commands: message.commands, assumes: message.assumes })

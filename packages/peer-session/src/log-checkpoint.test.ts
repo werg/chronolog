@@ -1388,7 +1388,7 @@ describe('checkpoints with no service: peers only', () => {
     // Refused with no host as with one: a claim by a key the log does not hold as owner or admin,
     // and a bundle that does not hash to the claimed root
     const refusing = await hostlessPeer(genesis, owner, a)
-    const altered = encodeCheckpointBundle({ ...bundle, header: { ...bundle.header, entryCount: bundle.header.entryCount + 1 } })
+    const altered = encodeCheckpointBundle({ ...bundle, header: { ...bundle.header, withdrawn: bundle.header.withdrawn + 1 } })
     expect(await refusing.installCheckpoints([{ checkpoint: sign(createLogIdentity()), bundle: bytes }, { checkpoint: sign(owner), bundle: altered }])).toEqual({
       installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }, { domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }],
     })

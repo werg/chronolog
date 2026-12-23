@@ -2,7 +2,7 @@
  * A log session's domains on the `settled-sequence` lane (docs/SOVEREIGN_DOMAINS.md §2, §7).
  *
  * A domain's history is a list of lane segments the authority domain states: stretches in authored
- * order, final under anchor statements, and stretches certified batch by batch. `decide` composes
+ * order, final by votes, and stretches certified batch by batch. `decide` composes
  * one record of them: the final facts in the order they fold (`order`), those refused, and the author
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
@@ -13,12 +13,13 @@ import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { laneOfPolicy } from './domain-records.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import type { DomainDecisions, FactDecision } from './log-anchors.js'
+import type { LogRows } from './log-rows.js'
 import type { FinalityVerifierReport } from './finality-runtime.js'
 import type { ResolveRegistry } from './log-session-finality.js'
 import type { OrderingLane, VerifierBinding } from './log-session-types.js'
 import { sequenceProfile } from './program-registry.js'
-import { SequenceRuntime, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type SettledBatch } from './sequence-runtime.js'
-import { isSequencePolicy, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { SequenceRuntime, sequenceBindingRef, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type HeldSince, type SettledBatch, type Since } from './sequence-runtime.js'
+import { isSequencePolicy, sequenceGenesis, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 
 export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
 
@@ -56,12 +57,7 @@ export interface CheckpointSequence {
   readonly bindingRef: string | null
   /** The bindings' position the fold reached: the latest author time it folded. */
   readonly positionMs: number
-  /** The ids, every alias, of facts settled at or before the height and dated after `throughMs`; ascending. */
-  readonly settled: readonly string[]
 }
-
-/** The most ids a checkpoint names (`CheckpointSequence.settled`): past it, the next cut publishes. */
-export const MAX_CHECKPOINT_SETTLED = 65_536
 
 const HASH = /^[0-9a-f]{64}$/u
 const time = (t: unknown): boolean => t === null || (typeof t === 'number' && Number.isSafeInteger(t))
@@ -72,8 +68,7 @@ export function validCheckpointSequence(s: unknown): s is CheckpointSequence {
   const c = s as CheckpointSequence
   return Number.isSafeInteger(c.height) && c.height >= 0 && typeof c.head === 'string' && HASH.test(c.head) &&
     time(c.atMs) && time(c.authorityMs) && time(c.floorMs) && (c.height === 0) === (c.atMs === null) && (c.atMs === null) === (c.authorityMs === null) && Number.isSafeInteger(c.stateKey) && c.stateKey >= 0 &&
-    (c.bindingRef === null || HASH.test(c.bindingRef)) && Number.isSafeInteger(c.positionMs) &&
-    Array.isArray(c.settled) && c.settled.length <= MAX_CHECKPOINT_SETTLED && c.settled.every((id, i) => typeof id === 'string' && HASH.test(id) && (i === 0 || c.settled[i - 1]! < id))
+    (c.bindingRef === null || HASH.test(c.bindingRef)) && Number.isSafeInteger(c.positionMs)
 }
 
 const orNull = (t: number): number | null => Number.isFinite(t) ? t : null
@@ -89,6 +84,8 @@ export interface LaneRecord extends DomainDecisions {
   readonly order: readonly string[]
   /** For each of them the position its topics' bindings are read at: the authority cut of its batch, or its author time where it settled in authored order. */
   readonly cuts: readonly number[]
+  /** For each of them the floor of its batch; null where it settled in authored order. */
+  readonly floors: readonly (number | null)[]
   readonly chain: SequenceChain
   /** Why the chain does not advance now; null while the domain is in authored order. */
   readonly waiting: SequenceWait | null
@@ -114,7 +111,9 @@ export interface LaneInput {
   readonly isVoid: (id: string) => boolean
   /** Whether this device certifies batches under `policy`. */
   readonly certifies?: (policy: SequencePolicy) => boolean
-  readonly base?: { readonly throughMs: number; readonly sequence?: CheckpointSequence }
+  /** Whether this device may give up by itself a batch it settled (`SequenceInput.mayGiveUp`). */
+  readonly mayGiveUp?: (batch: HeldSince) => boolean
+  readonly base?: { readonly throughMs: number; readonly sequence?: CheckpointSequence; readonly log: Pick<LogRows, 'settled'> }
   /** Decide one authored-order segment over the facts dated in it. */
   readonly authored: (segment: LaneSegment, held: readonly VerifierHeldFact[]) => DomainDecisions | null
 }
@@ -125,6 +124,9 @@ export interface SessionLanesOptions {
   readonly onReady: (domain: string) => void
   readonly onReport?: (r: FinalityVerifierReport) => void
   readonly onSettled?: (domain: string, batch: SettledBatch) => void
+  readonly onGivenUp?: (domain: string, batches: readonly SettledBatch[]) => void
+  readonly onStartOver?: (domain: string) => void
+  readonly since?: () => Since
 }
 
 export class SessionLanes {
@@ -139,6 +141,9 @@ export class SessionLanes {
       logId: options.logId, onReady: options.onReady,
       ...(options.onReport !== undefined ? { onReport: options.onReport } : {}),
       ...(options.onSettled !== undefined ? { onSettled: options.onSettled } : {}),
+      ...(options.onGivenUp !== undefined ? { onGivenUp: options.onGivenUp } : {}),
+      ...(options.onStartOver !== undefined ? { onStartOver: options.onStartOver } : {}),
+      ...(options.since !== undefined ? { since: options.since } : {}),
     })
   }
 
@@ -172,9 +177,10 @@ export class SessionLanes {
     })
   }
 
-  /** Start `domain` at a checkpoint: heights go on from its position. */
-  startAt(domain: string, sequence: CheckpointSequence): void {
-    this.runtime.startAt(domain, { chain: checkpointChain(sequence), settled: sequence.settled, bindingRef: sequence.bindingRef })
+  /** Start `domain` at a checkpoint: heights go on from its position. With none, from the domain's first height. */
+  startAt(domain: string, base: ({ readonly since?: Since; readonly sequence: CheckpointSequence; readonly log: Pick<LogRows, 'settled'> }) | null): void {
+    this.runtime.startAt(domain, base === null ? { chain: sequenceGenesis(this.#options.logId, domain), settled: [], bindingRef: null }
+      : { chain: checkpointChain(base.sequence), settled: [...base.log.settled.keys()], bindingRef: base.sequence.bindingRef, ...(base.since !== undefined ? { since: base.since } : {}) })
     this.#records.delete(domain)
   }
 
@@ -184,25 +190,24 @@ export class SessionLanes {
   /** Decide `domain` over its lane segments, in order: each only once the one before it is decided whole. */
   decide(domain: string, input: LaneInput): LaneRecord {
     const decisions = new Map<string, FactDecision>()
-    const order: string[] = [], cuts: number[] = []
+    const order: string[] = [], cuts: number[] = [], floors: (number | null)[] = []
     const base = input.base
     let through: number | null = base?.throughMs ?? null
     let last: SequenceRecord | null = null
+    const certifying = new Map(input.segments.map(s => [s, this.bindings([s], input.resolve)] as const))
+    const standing = new Set([...certifying.values()].flat().map(sequenceBindingRef))
     let waitingOn: readonly string[] = []
     let taken = 0
     const before = input.genesisMs ?? Number.NEGATIVE_INFINITY
-    const settledInBase = new Set(base?.sequence?.settled ?? [])
-    const held = input.held.filter(f => {
-      if (f.t < before) { decisions.set(f.id, 'refused'); return false }
-      return !f.aliases.some(id => settledInBase.has(id))
-    })
+    for (const f of input.held) if (f.t < before) decisions.set(f.id, 'refused')
+    const held = input.held.filter(f => f.t >= before)
     for (const segment of input.segments) {
       if (base !== undefined && segment.until <= base.throughMs) continue
       // A rotation applies only once the authority domain is final behind it (§7)
       if (Number.isFinite(segment.from) && segment.from - 1 > input.ceiling) break
       last = null
       if (segment.lane === 'authored-order') {
-        const inside = held.filter(f => f.t >= segment.from && f.t <= segment.until)
+        const inside = held.filter(f => f.t >= segment.from && f.t <= segment.until && base?.log.settled.has(f.id) !== true)
         const decided = input.authored(segment, inside)
         const cut = decided?.finalThroughMs ?? null
         const final: VerifierHeldFact[] = []
@@ -211,15 +216,18 @@ export class SessionLanes {
           if (d !== undefined) decisions.set(f.id, d)
           if (d === 'accepted' && cut !== null && f.t <= cut) final.push(f)
         }
-        for (const f of final.sort(compareAuthored)) { order.push(f.id); cuts.push(f.t) }
+        for (const f of final.sort(compareAuthored)) { order.push(f.id); cuts.push(f.t); floors.push(null) }
         waitingOn = decided?.waitingOn ?? []
         if (cut !== null) through = Math.max(through ?? cut, Math.min(cut, segment.until))
         if (cut === null || cut < segment.until) break
       } else {
-        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: this.#certifying(segment, input.resolve) }, held, ceiling: input.ceiling, isVoid: input.isVoid, ...(input.certifies !== undefined ? { certifies: input.certifies } : {}) })
+        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: certifying.get(segment)! }, held, ceiling: input.ceiling, isVoid: input.isVoid, standing, ...(input.certifies !== undefined ? { certifies: input.certifies } : {}), ...(input.mayGiveUp !== undefined ? { mayGiveUp: input.mayGiveUp } : {}) })
+        // It went back, maybe into an earlier segment
+        if (record.wentBack === true) return this.decide(domain, input)
         const end = record.ends.get(segment.until)
         const settled = record.order.slice(taken, end)
         cuts.push(...record.cuts.slice(taken, end))
+        floors.push(...record.floors.slice(taken, end))
         taken = end ?? record.order.length
         order.push(...settled)
         for (const id of settled) decisions.set(id, 'accepted')
@@ -234,20 +242,19 @@ export class SessionLanes {
       }
     }
     const record: LaneRecord = {
-      decisions, finalThroughMs: through, waitingOn, order, cuts, chain: this.runtime.position(domain).chain,
+      decisions, finalThroughMs: through, waitingOn, order, cuts, floors, chain: this.runtime.position(domain).chain,
       waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
     }
     this.#records.set(domain, record)
     return record
   }
 
-  /** What a checkpoint of `domain` records of its position, over the ids settled and dated after `throughMs`; null past the bound. */
-  checkpoint(domain: string, positionMs: number, settled: readonly string[]): CheckpointSequence | null {
-    if (settled.length > MAX_CHECKPOINT_SETTLED) return null
+  /** What a checkpoint of `domain` records of its position. */
+  checkpoint(domain: string, positionMs: number): CheckpointSequence {
     const { chain, bindingRef } = this.runtime.position(domain)
     return {
       height: chain.height, head: chain.head, atMs: orNull(chain.atMs), authorityMs: orNull(chain.authorityMs), floorMs: orNull(chain.floorMs), stateKey: chain.stateKey,
-      bindingRef, positionMs, settled: [...new Set(settled)].sort(),
+      bindingRef, positionMs,
     }
   }
 }

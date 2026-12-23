@@ -694,6 +694,11 @@ export interface LogSessionOptions {
    * private domain it has to be a member that holds the group's key.
    */
   readonly orderingKey?: OrderingKey
+  /**
+   * How long this device gathers what others hold before its first batch, once a step of the log's signers makes it an
+   * orderer in place of another (default: ten minutes). What it isn't shown by then falls away.
+   */
+  readonly gatherMs?: number
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with

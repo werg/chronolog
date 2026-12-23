@@ -186,7 +186,6 @@ export {
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'
-export { PAGE_PROOF_VERIFIER, proofVerifierAt } from './page-observation-registry.js'
 export * from './delegation-import.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
@@ -214,6 +213,7 @@ export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister }
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, signerId, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
+export type { GivenUp } from './contact-clock.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'

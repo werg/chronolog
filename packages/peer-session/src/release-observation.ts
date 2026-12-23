@@ -8,7 +8,7 @@
  * 1. `finalityCertRef` proves that the source log's `domain` (`release`) reached a finalized cut
  *    at `domainCutThroughMs` anchored to `authorityCutThroughMs` under the source's own finality
  *    verifier, and commits to the exact accepted fact-id set (`decided.accepted`).
- * 2. `observationCertRef` (`release-replay/v1` or `release-proof/v1`) proves that evaluating the
+ * 2. `observationCertRef` (`release-replay/v1`) proves that evaluating the
  *    pure `releases` projection (`projectionProgramRef`, zero `chronolog:derive` or foreign
  *    imports) over those exact accepted facts yields `viewRoot` for `viewName`.
  *
@@ -25,12 +25,7 @@ import { canonicalJson, throwHostFault, type JsonValue } from '@chronolog/protoc
 import { casRef, parseCasRef, computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { readFinalityCertificate, verifyFinalityCertificate, type FinalityCertificate, type FinalityVerdict } from './finality-certificate.js'
-import type {
-  PageObservationPacket,
-  PageReplayCertificate,
-  PageProofCertificate,
-  PageSequenceReplayCertificate,
-} from './page-observation.js'
+import type { PageObservationCertificate, PageObservationPacket } from './page-observation.js'
 import { createExportedViewCutObservation, type ExportedViewCut } from './log-signatures.js'
 import { buildProllyTree } from '@chronolog/prolly'
 import type { ReleaseEvidence } from './release-track.js'
@@ -45,10 +40,10 @@ export interface ReleaseObservationCertificate {
   readonly viewName: string
   readonly viewRoot: string
   readonly cutTimeMs: number
-  readonly profile: 'release-replay/v1' | 'release-proof/v1'
+  readonly profile: 'release-replay/v1'
   /** CAS ref of `chronolog-finality-certificate/v2` for `domain` (which chains to authority). */
   readonly finalityCertRef: string
-  /** CAS ref of the underlying `chronolog-page-observation/v1` replay or proof certificate. */
+  /** CAS ref of the underlying `chronolog-page-observation/v1` replay certificate. */
   readonly observationCertRef: string
   /** CAS ref of the pinned pure projection program (`chronolog/release-channel`). */
   readonly projectionProgramRef: string
@@ -113,7 +108,7 @@ export async function putReleaseObservationCertificate(
  * Verify a `chronolog-release-observation/v1` certificate from CAS:
  *  1. Verifies the `chronolog-finality-certificate/v2` (and its chained authority finality cert),
  *     checking sourceLogId, domain, cut timestamps, and `acceptedFactsRoot`.
- *  2. Verifies the underlying `chronolog-page-observation/v1` packet (replay or RISC Zero proof),
+ *  2. Verifies the underlying `chronolog-page-observation/v1` packet by replay,
  *     ensuring the projection outputs `viewRoot` for `viewName` and covers the complete finalized
  *     accepted fact set committed by the finality certificate.
  *  3. If an `expectedCut` (`ExportedViewCut`) is supplied, checks every header field matches.
@@ -147,7 +142,7 @@ export async function verifyReleaseObservation(
     || !CAS_REF.test(cert.acceptedFactsRoot)
     || typeof cert.domain !== 'string' || cert.domain.length === 0 || cert.domain === AUTHORITY_DOMAIN
     || typeof cert.viewName !== 'string' || cert.viewName.length === 0
-    || (cert.profile !== 'release-replay/v1' && cert.profile !== 'release-proof/v1')
+    || cert.profile !== 'release-replay/v1'
     || !CAS_REF.test(cert.finalityCertRef)
     || !CAS_REF.test(cert.observationCertRef)
     || !CAS_REF.test(cert.projectionProgramRef)
@@ -217,11 +212,11 @@ export async function verifyReleaseObservation(
     return { valid: false, reason: 'authority finality cut mismatch' }
   }
 
-  // 2. Verify the underlying `chronolog-page-observation/v1` packet (replay or proof).
+  // 2. Verify the underlying `chronolog-page-observation/v1` packet.
   const obsRoot = parseCasRef(cert.observationCertRef)
   const obsNode = await cas.get(obsRoot, 'public')
   if (obsNode === null) return { valid: false, reason: 'observation certificate missing from CAS' }
-  const obsCert = readJsonNode<PageReplayCertificate | PageProofCertificate | PageSequenceReplayCertificate>(obsNode.bytes)
+  const obsCert = readJsonNode<PageObservationCertificate>(obsNode.bytes)
   const subgraph = await cas.collectSubgraph([obsRoot], {
     allowedPartition: 'public',
     maxNodes: 32_768,
@@ -241,13 +236,6 @@ export async function verifyReleaseObservation(
   }
   if (releaseProjectionRef(verdict.projection) !== cert.projectionProgramRef) {
     return { valid: false, reason: 'release projection mismatch' }
-  }
-  // Ensure profile consistency
-  if (cert.profile === 'release-replay/v1' && verdict.evidence !== 'replay') {
-    return { valid: false, reason: 'expected replay evidence for release-replay/v1' }
-  }
-  if (cert.profile === 'release-proof/v1' && verdict.evidence !== 'page-proof') {
-    return { valid: false, reason: 'expected page-proof evidence for release-proof/v1' }
   }
   // Only the canonical releases stream query can attest this view. Rebuild the same
   // order-keyed tree as publishStreamCutQuorum, independently of the publisher.
@@ -270,14 +258,10 @@ export async function verifyReleaseObservation(
     [...items].map(([key, value]) => ({ key: utf8(key), value })), { keyMode: 'order-keyed', domain: 'export:' + cert.viewName })
   if (root !== cert.viewRoot) return { valid: false, reason: 'observation result viewRoot mismatch' }
 
-  // 3. Verify complete coverage: the observation's covered domain facts must include every
-  // finalized accepted fact committed by the finality certificate.
-  // Plain replay includes the authority facts too. Sequence replay and proofs cover the domain alone.
-  const expected = new Set(finVerified.decided.accepted)
-  if (obsCert.page.profile === 'page-replay/v1') {
-    const authority = await verifyFinalityCertificate(authFin, cas)
-    for (const id of authority.decided.accepted) expected.add(id)
-  }
+  // 3. Verify complete coverage: the observation covers every finalized accepted fact the finality
+  // certificate commits to, and the authority domain's as well.
+  const authority = await verifyFinalityCertificate(authFin, cas)
+  const expected = new Set([...finVerified.decided.accepted, ...authority.decided.accepted])
   const covered = new Set(verdict.coverage.ids)
   if (covered.size !== expected.size || [...expected].some(id => !covered.has(id))) {
     return { valid: false, reason: 'observation coverage differs from finalized facts' }
