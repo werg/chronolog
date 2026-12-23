@@ -52,6 +52,7 @@ import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, Dyna
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
+import { outOfFrames } from './wasm-instrumentation.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -865,6 +866,8 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<
     allowWasiImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
+    // Compiled for deep calls (`compileDeepCalls`): a second memory holds frames. A fork copies the first alone.
+    fixedMemories: lowering !== 'main' && !importsFork(bytes),
     ...(lowering === 'main' ? { linking: 'main' as const } : {}),
   }).bytes
 }
@@ -3470,7 +3473,7 @@ function runSingleWasmInstance(
         const remaining = runtime.fuelGlobal.value as bigint
         if (remaining < 0n || (!allowExceptions && remaining === 0n)) throw exhausted()
         // Under `posix-processes-v1` a fault ends the process that made it, as a signal does, not the run.
-        if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH) {
+        if ((runtime.depthGlobal.value as number) > WASM_MAX_CALL_DEPTH || outOfFrames(exports as WebAssembly.Exports)) {
           if (!child) throw new WasmStackExhaustedError()
           signal = SIGSEGV
         // Every trap under `_start` counts as the program's. A host call that runs Wasm of ours has to
