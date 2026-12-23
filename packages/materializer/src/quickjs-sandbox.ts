@@ -74,7 +74,8 @@ import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
 import { MACHINE_BUILTIN_ID, MACHINE_CYCLES_PER_FUEL, MACHINE_MODULE_SHIM, MACHINE_PAGE_SIZE, MachineCallLog, MachineInstance, MachineReplayDivergedError, machineEmulatorModule, type MachineCallOutcome, type MachineCharge, type MachineGrant, type MachineWorkingSet, type PendingMachineCall } from './machine-bridge.js'
-import { PROVIDED_BUILTINS, type BuiltinRuntime } from './builtin-runtime.js'
+import { PROVIDED_BUILTINS, type BuiltinRuntime, type ProvidedBuiltin } from './builtin-runtime.js'
+import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
@@ -508,6 +509,12 @@ export interface ReducerInvocationInput {
    * call waits): a pooled host never queues it behind other work. Scheduling only, as `priority`.
    */
   readonly nested?: boolean
+  /**
+   * Start the program and call nothing (`programStart`): its module graph is loaded, compiled and
+   * evaluated, what it imports is loaded, and the next call with the same program finds that done
+   * (`quickjs-images.ts`). The answer is null; whatever it is, it is no outcome of the program.
+   */
+  readonly startOnly?: true
 }
 
 export type ReducerInvocationResult =
@@ -691,6 +698,14 @@ function configJson(value: unknown): string {
   return json
 }
 
+const referencesJsonMemo = new WeakMap<object, string>()
+/** An import map (or the builtins) whatever order its names were written in: an app names its modules in one, the log keeps them in another. */
+function referencesJson(value: Readonly<Record<string, string>>): string {
+  let json = referencesJsonMemo.get(value)
+  if (json === undefined) { json = JSON.stringify(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1)); referencesJsonMemo.set(value, json) }
+  return json
+}
+
 const deriveViews = new WeakMap<ReducerInvocationInput, DeriveView>()
 
 /** An invocation's view of the log for `chronolog:derive`: one object per invocation, every attempt. */
@@ -782,8 +797,20 @@ function vmImageKey(input: ReducerInvocationInput, depth: number, sqliteBuiltinI
   return JSON.stringify([
     depth, enclosingStackBytes, input.maxMemoryBytes, input.casPartition === 'public' ? 'public' : 'any', sqliteBuiltinId,
     input.closedImports === true, input.moduleSpecifier, input.exportName, input.machine ?? null, input.derive !== undefined,
-  ]) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.imports)
+  ]) + '\u0000' + referencesJson(input.builtins) + '\u0000' + referencesJson(input.imports)
 }
+
+/** Drivers that opened a database already: the first one costs tens of milliseconds, whatever it holds. */
+const startedSqlite = new WeakSet<SqliteBuiltinDriver>()
+
+/** Open an empty database once, read-only, and forget it. */
+function startSqlite(driver: SqliteBuiltinDriver, cas: ContentAddressedStore): void {
+  if (startedSqlite.has(driver)) return
+  startedSqlite.add(driver)
+  const db = driver.openDb({ dbRoot: null, cas, partition: 'private', actor: '0'.repeat(3904), opId: '0'.repeat(64), opTimeMs: 0n, readOnly: true, onMissingCas: hash => { throw new Error(hash) } })
+  try { db.query('SELECT count(*) FROM sqlite_master') } finally { db.close() }
+}
+
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
   'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson', 'applicationEffectId', 'commandRequestKey'],
@@ -1023,6 +1050,40 @@ export class QuickJsSandbox {
     if (this.#sqliteDriver === undefined) this.#sqliteDriver = this.#builtins?.ready('chronolog:sqlite')
   }
 
+  /** Programs (module and import map) seen to import no provided builtin that is still missing here. */
+  readonly #needNothing = new Set<string>()
+
+  /**
+   * Before the first run of a program that imports a provided builtin this sandbox has not loaded:
+   * load it, so that no run is interrupted and thrown away for it. What the program imports is read
+   * from its module graph as far as this store holds it, and decides nothing: a run that needs more
+   * is interrupted as ever (`#provide`). False when a load failed (that run ends as unsupported).
+   */
+  async #provideAhead(input: ReducerInvocationInput): Promise<boolean> {
+    const builtins = this.#builtins
+    if (builtins === undefined) return true
+    const missing: ProvidedBuiltin[] = []
+    if (this.#sqliteDriver === undefined && Object.hasOwn(input.builtins, 'chronolog:sqlite') && builtins.provides('chronolog:sqlite', input.builtins['chronolog:sqlite']!)) missing.push('chronolog:sqlite')
+    if (input.machine !== undefined && builtins.provides('chronolog:machine', MACHINE_BUILTIN_ID) && builtins.ready('chronolog:machine') === undefined) missing.push('chronolog:machine')
+    if (missing.length === 0) return true
+    const program = `${missing.join()}\u0000${input.moduleSpecifier}\u0000${configJson(input.imports)}`
+    if (this.#needNothing.has(program)) return true
+    const need = await moduleBuiltins(input.cas, input.moduleSpecifier, input.imports, missing)
+    if (need.builtins.size === 0) {
+      if (!need.incomplete) this.#needNothing.add(program)
+      return true
+    }
+    const logId = input.logId ?? null
+    try {
+      for (const name of need.builtins) {
+        const reason = input.startOnly === true ? 'declared' : 'required'
+        if (name === 'chronolog:sqlite') this.#sqliteDriver = await builtins.load(name, { logId, reason })
+        else await builtins.load(name, { logId, reason })
+      }
+      return true
+    } catch { return false }
+  }
+
   /**
    * Load the provided builtins an interrupted invocation required; true when the sandbox now has
    * every one of them (the caller runs the invocation again from the start). A failed load leaves
@@ -1160,8 +1221,9 @@ export class QuickJsSandbox {
     let hostReads = 0
     let provisions = 0
     // One count per call, however many attempts it took
-    perfCount(`vm.${input.method}`)
+    perfCount(input.startOnly === true ? 'vm.start' : `vm.${input.method}`)
     this.#adoptReady()
+    if (!await this.#provideAhead(input)) provisions = PROVIDED_BUILTINS.length
     const release = input.cas.retainReads()
     // Machine calls across the attempts: a missing node costs the reducer's JS again, never the guest's cycles
     this.#machineLogs.set(input, new MachineCallLog())
@@ -1181,6 +1243,7 @@ export class QuickJsSandbox {
             const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
             const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
             if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
+              if (input.startOnly === true) return { ok: true, value: null }
               const wasmFileRef = getOwn(inspected.pkg.files, inspected.pkg.wasm.entry)
               if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
               const wasmHash = parseCasRef(wasmFileRef)
@@ -3359,6 +3422,11 @@ export class QuickJsSandbox {
           members = shell.members
           viewNode = shell.viewNode
           entry = shell.entry
+        }
+
+        if (input.startOnly === true) {
+          if (installed?.has('chronolog:sqlite') === true && this.#sqliteDriver !== undefined) startSqlite(this.#sqliteDriver, input.cas)
+          return { ok: true, value: null }
         }
 
         // Phase 2.

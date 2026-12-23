@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A page's first program run is shorter.** SQLite is loaded before the first run of a program that needs it; until now that run was started, thrown away and repeated. `startPrograms` starts the programs of an app's first view while its log is still being asked for, and a reducer worker that comes up later starts those the page has run. The author's key is copied into SQLite only when the author changes, not before every statement. See docs/PERFORMANCE.md, "Programs started early".
+
 - **The Lean checker runs only over a pinned or trusted environment.** Breaking for direct callers of `runNanodaKernelWasi`: `requiredEnvHash` is gone, and `environment` is required. Pass `{ hash }` for an export from anyone else, and `'trusted'` only for one that you made yourself. `verifyLeanCertificate` and `verifyCrlProofCertV2` always required the pin and work as before.
 
 - **A domain's state is a tree, stored and loaded in parts.** Breaking. Its root is what a checkpoint names, and a device loads the parts it looks into and checks each one against that root (docs/STATE_TREE.md). So a new device starts without the topics nobody looks at, and the next checkpoint uploads only the parts that changed. In a private domain every part is sealed by itself.

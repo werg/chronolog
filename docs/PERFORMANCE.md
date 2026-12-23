@@ -164,9 +164,11 @@ content of 0.4 MB to tens of MB. A device holds them in one `BuiltinRuntime`
 (`@chronolog/materializer/builtin-runtime`); one runtime can serve every session of a page's
 worker.
 
-- **One load, on demand.** `QuickJsSandbox({ builtins })` loads a provided builtin the first time
-  an invocation imports it. The import latches an uncatchable interruption
-  (`UnsupportedReducerRuntimeError`). The sandbox loads the builtin once (`load` is single flight
+- **One load, on demand.** `QuickJsSandbox({ builtins })` loads a provided builtin before the first
+  run of a program whose modules import it (`builtin-need.ts` reads that from the module graph), so
+  no run is started and thrown away for it. A builtin the graph does not show, as in a nested
+  query, is found by the import itself: it latches an uncatchable interruption
+  (`UnsupportedReducerRuntimeError`), and the sandbox loads the builtin once (`load` is single flight
   and is tried again after a failure), takes its driver, and runs the call again from the start.
   Only the final attempt's meter, usage and result are reported, and `vm.<method>` counts the call
   once. A failed or aborted load leaves the interruption in place. A fold treats that as a fault
@@ -192,6 +194,25 @@ worker.
   prefetch. Each entry has a phase (`idle | fetching | compiling | ready | failed`), loaded and
   total bytes, the reason it started and its error. `progress(builtin)` sums code and content
   ("Loading the Linux machine (34 of 52 MB)"), and `subscribe(listener)` reports every change.
+
+### Programs started early
+
+The first call of a program on a thread compiles and evaluates its modules, loads what it imports
+and opens its first SQLite database. The second takes the warm image (`quickjs-images.ts`).
+`startOnly` does the first part without calling anything (`program-start.ts`), so it can happen
+while nobody waits:
+
+- **While the log is still being asked for:** `startPrograms(programs, { cas, sandbox, signal })`
+  takes the programs an app expects its log to bind, for the topics of the first view and no
+  others. Abort `signal` when the log answers with other programs. Images are found by the
+  program's modules, import map, builtins and limits, so a log that binds another version never
+  runs what was started for this one.
+- **On a reducer worker that comes up later:** a page's first calls run on its own thread while the
+  worker loads. A worker that becomes ready with nothing to do starts the last eight programs that
+  ran, newest first.
+
+A start decides nothing: a program that does not start is reported by its first call.
+`vm.start` counts them; `vm.image.capture` counts what was compiled.
 
 ### Hints (page logs, `log-builtin-hints.ts`)
 

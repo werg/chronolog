@@ -9,6 +9,7 @@ import { TopicState, registerTopicMirror } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, setOwn } from '@chronolog/canonical'
 import { type WriteResult, FoldInterruptedError, RESULTS_MAX, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
+import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, partToAssertion, type BindRegister } from './datalog-authority.js'
@@ -72,7 +73,7 @@ export interface ModuleProgramOptions {
  * The descriptors a binding may derive with: its config's `derive.descriptors` (`cas:sha256-`
  * references), or null when it asks for none (then `chronolog:derive` is not granted).
  */
-export function bindingDerivations(binding: BindRegister): readonly string[] | null {
+export function bindingDerivations(binding: Pick<BindRegister, 'config'>): readonly string[] | null {
   const config = binding.config as { readonly derive?: { readonly descriptors?: unknown } } | null | undefined
   const list = config?.derive?.descriptors
   if (!Array.isArray(list) || list.length === 0) return null
@@ -198,6 +199,41 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   }
 }
 
+/** What starting a binding's program depends on: every call of it passes the same, so a start serves them all. */
+function bindingStart(binding: NamedProgram, label: string, options: { readonly cas: ContentAddressedStore; readonly maxMemoryBytes?: number | undefined; readonly derives?: boolean }): ProgramStart {
+  return {
+    ...(options.derives === true ? { derives: true } : {}),
+    imports: binding.imports,
+    builtins: Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS,
+    moduleSpecifier: binding.module,
+    exportName: binding.exportName,
+    cas: options.cas,
+    casPartition: partitionOf(label),
+    maxMemoryBytes: options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES,
+  }
+}
+
+/** A program as its `bind` names it. */
+export type NamedProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
+
+/**
+ * Start the programs of a page's first view while the log is still being asked for: an app carries
+ * the code it expects the log to bind, so its first fold finds the programs compiled and SQLite
+ * open instead of waiting for both. Only time is saved: a log that binds another version runs that
+ * one, and what was started for this one is never used. One program after another, in the order
+ * given, stopping at `signal` (the log answered with other programs); one that does not start here
+ * is left to its first call.
+ */
+export async function startPrograms(programs: readonly NamedProgram[], options: { readonly cas: ContentAddressedStore; readonly sandbox: ReducerSandbox; readonly label?: string; readonly signal?: AbortSignal }): Promise<void> {
+  for (const program of programs) {
+    if (options.signal?.aborted === true || options.sandbox.disposed) return
+    const start = bindingStart(program, options.label ?? 'public', { cas: options.cas, derives: bindingDerivations(program) !== null })
+    await options.sandbox.invoke(programStart(start)).catch(() => { /* its first call says why */ })
+    // Whatever waits (the log's answer, a click) goes before the next one
+    await new Promise<void>(resolve => { setTimeout(resolve, 0) })
+  }
+}
+
 /** A fold program for one on-log binding. */
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
@@ -205,8 +241,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   // refused, the same way on every replica of this build (the fold commits it as a refusal)
   const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null
     : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
-  const maxMemoryBytes = options.maxMemoryBytes ?? PROGRAM_MAX_MEMORY_BYTES
-  const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
   const topicBindings = (programs: ReadonlyMap<string, string>) => {
     if (options.bindingOf === undefined) return undefined
     const out: Record<string, { module: string; export: string; config?: JsonValue; imports?: Readonly<Record<string, string>> }> = {}
@@ -230,12 +264,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
     const nested = topicBindings(topicPrograms)
     return {
+      ...bindingStart(binding, label, options),
       // A module that imports `chronolog:derive` loads for reads too
       ...(derive !== undefined ? { derive } : {}),
-      imports: binding.imports,
-      builtins,
-      moduleSpecifier: binding.module,
-      exportName: binding.exportName,
       // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
       ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
       logId: options.logId,
@@ -247,9 +278,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
       // rule that public operations read `$*` topics alone)
       publicOnly: false,
-      cas: options.cas,
-      casPartition: partitionOf(label),
-      maxMemoryBytes,
       reportUsage: true,
       ...(nested !== undefined ? { topicBindings: nested } : {}),
       ...(authorityGrants !== undefined ? { authorityGrants } : {}),
