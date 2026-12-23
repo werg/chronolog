@@ -36,7 +36,6 @@ import {
   signHostRequest,
   type LogServiceHost,
 } from './log-service.js'
-import { votesDomain } from './entry-log.js'
 import { rootSaidBy } from './votes.fixture.js'
 
 const notes: DomainProgram = {

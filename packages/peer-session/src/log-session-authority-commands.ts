@@ -5,12 +5,11 @@ import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical
 import type { SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
+import type { PublishedExportView, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
-import { contentRootOf } from './content-bytes.js'
 import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
 

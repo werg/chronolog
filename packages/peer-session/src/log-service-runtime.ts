@@ -3225,7 +3225,7 @@ export class LogService {
       if (!Array.isArray(names) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
       const out = new Map<string, StoredLogEntry>()
       let size = 0
-      for (let i = 0; i < names.length; i += 64) for (const entry of await Promise.all(names.slice(i, i + 64).map(name => this.#stored(logId, domain, name)))) {
+      for (let i = 0; i < names.length; i += 64) for (const entry of await Promise.all(names.slice(i, i + 64).map((name: string) => this.#stored(logId, domain, name)))) {
         if (entry === null || out.has(entry.factId)) continue
         size += encodeRecord(entry).length
         if (out.size > 0 && size > LOG_BATCH_BYTES) return [...out.values()]
@@ -3519,7 +3519,7 @@ export class LogService {
       const skew = this.#maxFutureSkewMs(staged.genesis, page.domain), records = votesRecord(spec)
       for (const { entry, key } of votes as readonly GivenEntry[]) {
         let read: ReturnType<typeof entryRow>
-        try { read = entryRow(logId, records, entry) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID') }
+        try { read = entryRow(logId, records, entry) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID', { cause: err }) }
         const { row, outer } = read
         if (!(key instanceof Uint8Array) || !entryHolds(outer, key)) throw new Error('RESTORE_ENTRY_INVALID')
         if (await this.#stored(logId, records.domain, row.factId)) continue

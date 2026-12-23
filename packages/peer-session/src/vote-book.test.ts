@@ -1,9 +1,9 @@
-import { bytesToHex, hexToBytes, NO_STEP, sha256Sync, utf8, type StepName } from '@chronolog/canonical'
+import { hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { voteParts, type EntryPart, type Vote as VoteParts } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { withStops } from './log-anchors.js'
-import { decideVotes, VoteChains, type HeldCopy, type Listing, type VoteEvidence, type VoteQuestion } from './vote-decision.js'
-import { alice, bob, carol, decide, fact, filled, history, id, one, SLACK, vote } from './vote-history.fixture.js'
+import { VoteChains, type Listing, type VoteEvidence } from './vote-decision.js'
+import { alice, bob, carol, decide, fact, filled, history, id, one, vote } from './vote-history.fixture.js'
 import { MAX_LISTED, validVote, VoteBook, voteOf, type Vote } from './vote-book.js'
 
 function random(seed: number) {

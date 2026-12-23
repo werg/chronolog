@@ -4614,6 +4614,7 @@ export function applyAuthorityFact(
         case 'quorum': {
           const refused = governs('setting a quorum')
           if (refused !== null) return refused
+          if (regs.quorum !== null && !byQuorum) return reject('AUTHORITY_QUORUM_REQUIRED', 'only the quorum itself changes the quorum: propose it')
           if (a.quorum?.approvers === 'signers' && next.signers.need === null) return reject('AUTHORITY_MALFORMED', 'this log has one owner: only the signers of a group are its quorum')
           next.quorum = a.quorum
           if (a.quorum === null) next.proposals.clear()

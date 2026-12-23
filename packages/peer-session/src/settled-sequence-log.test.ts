@@ -14,7 +14,7 @@ import { anchorBinding, finalityBinding } from './domain-records.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { sequenceBatchDigest, sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
+import { sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
 import { giveVotes, votesFor } from './votes.fixture.js'
 
 /**
@@ -303,7 +303,7 @@ describe('a domain its sequencer orders', () => {
   }, 180_000)
 
   it('starts a device from a checkpoint at a settled height; the heights go on from there', async () => {
-    const { clock, genesis, facts, owner, a, w, q } = await sequencedLog()
+    const { clock, genesis, facts, a, w, q } = await sequencedLog()
     await write(w, 'late', clock.t + 1)
     await write(a, 'x', clock.t + 5)
     await gossip(a, w, q)

@@ -3,7 +3,7 @@
  * judges that, and only then it reads. Nothing here needs the log's rights, another device, or an open session. A log with
  * nothing public tells such a key about itself and no more (`standing`).
  */
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalOf } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { LogStanding } from './authority-standing.js'
 import {
@@ -159,15 +159,15 @@ export class LogEntrance {
    * first. Refused before the guardians' delay has passed.
    */
   async approveRecovery(requestDeviceHex: string): Promise<void> {
-    const { logId, identity } = this.#o, { guards } = await this.standing()
+    const { logId, identity } = this.#o, device = principalOf(requestDeviceHex), { guards } = await this.standing()
     if (guards === null) throw refused('AUTHORITY_RECOVERY_NOT_GUARDIAN')
-    const request = guards.requests.find(r => r.principalHex === requestDeviceHex)
+    const request = guards.requests.find(r => r.principalHex === device)
     if (request === undefined) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
     const { keyringHex, shareIndex } = guards
     const share = await openRecoveryShare({ logId, keyringHex, shareIndex, sealed: guards.sealedShare, recipient: identity })
     try {
-      const sealedShare = await sealRecoveryShare({ logId, keyringHex, shareIndex, share, recipientHex: requestDeviceHex, recipientWrapPublicKey: hexToBytes(request.wrapKeyHex) })
-      await this.#settle(identity, () => [{ relation: 'recovery_share', principalHex: requestDeviceHex, sealedShare }])
+      const sealedShare = await sealRecoveryShare({ logId, keyringHex, shareIndex, share, recipientHex: device, recipientWrapPublicKey: hexToBytes(request.wrapKeyHex) })
+      await this.#settle(identity, () => [{ relation: 'recovery_share', principalHex: device, sealedShare }])
     } finally {
       share.fill(0)
     }

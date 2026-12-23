@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
