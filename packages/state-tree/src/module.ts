@@ -152,7 +152,7 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
  * One instance for the whole program, compiled from the embedded copy on first use, or before that by `preload` without blocking. When it breaks off, the next
  * use starts another one.
  */
-export function lazily<T extends { readonly lost: boolean }>(name: string, base64: string, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: (module?: WebAssembly.Module) => Promise<void> } {
+export function lazily<T extends { readonly lost: boolean }>(name: string, base64: string, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void } {
   let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
   return {
@@ -160,11 +160,12 @@ export function lazily<T extends { readonly lost: boolean }>(name: string, base6
       if (loaded === undefined || loaded.lost) loaded = make(compiled ??= compileWasmSync(decodeBase64(base64), name))
       return loaded
     },
-    // A runtime that refuses to compile WebAssembly hands over the module it was built with
-    preload: async module => {
+    preload: async () => {
       if (compiled !== undefined) return
-      const ready = module ?? await compileWasm(decodeBase64(base64), name)
+      const ready = await compileWasm(decodeBase64(base64), name)
       loaded ??= make(compiled ??= ready)
     },
+    // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use
+    install: module => { compiled ??= module },
   }
 }

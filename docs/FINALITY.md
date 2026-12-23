@@ -85,12 +85,18 @@ AnchorStatement = {
   seq,               // 0, 1, 2, … per (logId, domain, signer)
   prev,              // hash of statement seq-1; null at seq 0
   atMs,              // the signer's clock (T); non-decreasing along the chain
-  covers: [[entryId, authorTime | null], …],   // ascending entryId, at most 4,096
+  covers: [[entryId, authorTime | null], …],   // the list: ascending entryId, at most 4,096
   signature,
 }
-hash      = SHA-256("chronolog/anchor/v1" ‖ CBOR([logId, domain, signer, seq, prev, atMs, covers]))
+list      = root of the state tree over the list, one byte string an entry:
+            entryId (32) ‖ authorTime (8, little-endian; left out when hidden)
+hash      = SHA-256("chronolog/anchor/v2" ‖ CBOR([logId, domain, signer, seq, prev, atMs, list]))
 signature = ML-DSA-65(signer, the same bytes)
 ```
+
+The signature covers the list by its [root](STATE_TREE.md). So whoever holds no entries needs the statement
+without the list (`anchorHeader`) to check it, and a path of at most 12 steps for one entry in it
+(`proveAnchorCover`). Devices always get the list with the statement.
 
 An `entryId` is a fact id on a public domain. On a private domain it is the envelope id the service
 stores (`entryFactId`) or the inner fact id. A replica counts a listing for a fact if either id

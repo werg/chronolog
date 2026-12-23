@@ -257,6 +257,9 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
+      '@chronolog/state-tree':
+        specifier: workspace:*
+        version: link:../state-tree
       '@chronolog/transport-webrtc':
         specifier: workspace:*
         version: link:../transport-webrtc

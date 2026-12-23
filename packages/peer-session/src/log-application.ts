@@ -30,6 +30,7 @@ import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, Fol
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { preloadStateTree } from '@chronolog/state-tree'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
@@ -1426,7 +1427,7 @@ export class LogApplicationSession {
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
       import('@chronolog/materializer'),
-      preloadMLDSA65(),
+      Promise.all([preloadMLDSA65(), preloadStateTree()]),
       import('./content.js'),
       import('./content-mirror.js'),
       import('./machine-provider.js'),

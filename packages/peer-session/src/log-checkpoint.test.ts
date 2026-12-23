@@ -757,7 +757,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       await app.publishCheckpoint('app')
       expect(app.checkpointedCount('app')).toBe(writes)
     }
-    const checked = () => perfCounters()['mldsa65.verify:chronolog/anchor/v1'] ?? 0
+    const checked = () => perfCounters()['mldsa65.verify:chronolog/anchor/v2'] ?? 0
     const visit = async () => {
       const store = new MemoryBytesStore(), identity = createLogIdentity(), cost: number[] = []
       for (const _ of ['cold', 'warm']) {

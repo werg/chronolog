@@ -64,7 +64,7 @@ function compareMaps(before: object, after: object, path: Path, edits: Edit[]): 
 /** The members under a name each. */
 function members(value: object): ReadonlyMap<string, readonly [Step, unknown]> {
   const all = value instanceof Map ? [...value as Map<Step, unknown>] : Object.entries(value).filter(([, v]) => v !== undefined)
-  return new Map(all.map(([key, v]) => [nameOf(key), [key, v] as const]))
+  return new Map(all.map(([key, v]): [string, readonly [Step, unknown]] => [nameOf(key), [key, v]]))
 }
 
 const nameOf = (step: Step): string => (typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${step}`)
