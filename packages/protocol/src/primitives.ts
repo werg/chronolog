@@ -215,15 +215,17 @@ interface Verdict {
   /** The message, or its SHA-256 when it is longer than `MESSAGE_KEPT_BYTES`; the length tells the two apart. */
   readonly message: Uint8Array
   readonly messageLength: number
-  readonly ok: boolean
 }
 const MESSAGE_KEPT_BYTES = 1024
 /**
- * Verdicts by the first 48 bytes of the signature (FIPS 204's commitment hash), the oldest first. They only
- * find an entry: it answers for nothing until key, message and signature were all compared. So a
- * signature made to share them costs a verification, and never gets another's verdict.
+ * Accepted signatures by their first 48 bytes (FIPS 204's commitment hash), the oldest first. Those
+ * only find an entry: it answers for nothing until key, message and signature were all compared. So
+ * a signature made to share them costs a verification, and never gets another's verdict.
  */
-const verifyMemo = new Map<string, Verdict>()
+const accepted = new Map<string, Verdict>()
+/** Refused ones, found and compared the same way. Apart, so that no forgery pushes an accepted one out. */
+const refused = new Map<string, Verdict>()
+const REFUSED_MEMO_ENTRIES = 256
 /** Receipts taken and not used yet (`acceptMLDSA65Receipts`). */
 const taken = new Set<string>()
 /** One copy of each signer's key, by its first 32 bytes: few keys sign many messages. */
@@ -244,19 +246,18 @@ function judged(v: Verdict, publicKey: Uint8Array, message: Uint8Array, signatur
     equalBytes(v.message, message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : message)
 }
 function remember(at: string, publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, ok: boolean): void {
-  // A refused one does not take the place of an accepted one: a forgery could be made to push it out
-  if (!ok && verifyMemo.get(at)?.ok === true) return
-  verifyMemo.delete(at)
-  verifyMemo.set(at, {
-    publicKey: ownKey(publicKey), signature: new Uint8Array(signature), messageLength: message.length, ok,
+  const memo = ok ? accepted : refused
+  memo.delete(at)
+  memo.set(at, {
+    publicKey: ownKey(publicKey), signature: new Uint8Array(signature), messageLength: message.length,
     message: message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : new Uint8Array(message),
   })
-  if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
+  if (memo.size > (ok ? VERIFY_MEMO_ENTRIES : REFUSED_MEMO_ENTRIES)) memo.delete(memo.keys().next().value!)
 }
 /** A signature's name between tiers: a digest of all three (hashed only where receipts are in use). */
 const receiptOf = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): string =>
   bytesToHex(sha256Sync(concatBytes(publicKey, signature, sha256Sync(message))))
-export function clearMLDSA65Memo(): void { verifyMemo.clear(); taken.clear(); memoKeys.clear() }
+export function clearMLDSA65Memo(): void { accepted.clear(); refused.clear(); taken.clear(); memoKeys.clear() }
 
 let receipts: string[] | null = null
 /**
@@ -297,12 +298,13 @@ export function acceptMLDSA65Receipts(list: readonly string[]): number {
 export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) return false
   const at = head(signature, 48)
-  const known = verifyMemo.get(at)
-  if (known !== undefined && judged(known, publicKey, message, signature)) {
-    verifyMemo.delete(at); verifyMemo.set(at, known)
+  for (const memo of [accepted, refused]) {
+    const known = memo.get(at)
+    if (known === undefined || !judged(known, publicKey, message, signature)) continue
+    memo.delete(at); memo.set(at, known)
     countMLDSA65('memo', message, 0)
-    if (known.ok) receipts?.push(receiptOf(publicKey, message, signature))
-    return known.ok
+    if (memo === accepted) receipts?.push(receiptOf(publicKey, message, signature))
+    return memo === accepted
   }
   if (taken.size > 0) {
     const receipt = receiptOf(publicKey, message, signature)

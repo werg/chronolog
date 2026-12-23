@@ -36,6 +36,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **Programs can ask for capabilities the log declares.** After a `capability` fact declares `escrow.arbiter`, `ctx.can('escrow.arbiter', key)`, SQL `chronolog_can()` and a session's `can` answer from the roles that carry it. A name that is neither declared nor a standard word is still `capability:unknown`. The answer is for the page; a grant on a single topic is not seen.
+
 ## [0.3.4] - 2026-12-22
 
 ### Outer shell
@@ -62,8 +64,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Governance can move a domain between lanes.** `domain_lane` and `domain_finality` go in one authority fact; one without the other is refused with `DOMAIN_LANE_FINALITY_MISMATCH`. `DOMAIN_LANE_UNSUPPORTED` is gone.
 
 ### On-log modules
-
-- **Programs can ask for capabilities the log declares.** After a `capability` fact declares `escrow.arbiter`, `ctx.can('escrow.arbiter', key)`, SQL `chronolog_can()` and a session's `can` answer from the roles that carry it. A name that is neither declared nor a standard word is still `capability:unknown`. The answer is for the page; a grant on a single topic is not seen.
 
 ## [0.3.2] - 2026-12-22
 

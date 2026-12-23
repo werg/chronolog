@@ -122,6 +122,7 @@ describe('ML-DSA-65 protocol signatures', () => {
       ]
       for (const [k, m, s] of near) {
         expect(run(k, m, s)).toEqual([false, 1])
+        expect(run(k, m, s)).toEqual([false, 0])
         // Nor does the refusal push the accepted one out, or answer for it
         expect(run(key, message, signature)).toEqual([true, 0])
       }
