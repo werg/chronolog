@@ -17,6 +17,20 @@ export interface LogSessionReconcileAccess {
   rebuildDomainEngine(domain: string): Promise<void>
 }
 
+/** Those of the entries of `domain` with these names that the service has. */
+export async function entriesNamed(session: Pick<LogSessionReconcileAccess, 'host' | 'withHostClock' | 'logId' | 'request'>, domain: string, wanted: readonly string[]): Promise<StoredLogEntry[]> {
+  const out: StoredLogEntry[] = []
+  for (let names = wanted; names.length > 0;) {
+    const asked = names.slice(0, PULL_PAGE_ENTRIES)
+    const given = await session.withHostClock(() => session.host!.entriesNamed(session.logId, domain, asked, { reader: session.request('pull', session.logId, { domain }) }))
+    out.push(...given)
+    // What a full answer left out is asked for again. After one with nothing new the rest isn't there
+    const had = new Set(given.map(e => e.factId)), rest = names.filter(name => !had.has(name))
+    names = rest.length < names.length ? rest : names.slice(asked.length)
+  }
+  return out
+}
+
 /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
 export async function reconcileWithHost(session: LogSessionReconcileAccess,
   domain: string,
@@ -46,16 +60,7 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
     msg = localRes.nextMessage
   }
 
-  const missingEntries: StoredLogEntry[] = []
-  for (let names = [...needFromHost]; names.length > 0;) {
-    const asked = names.slice(0, PULL_PAGE_ENTRIES)
-    const given = await session.withHostClock(() => session.host!.entriesNamed(session.logId, domain, asked, { reader: session.request('pull', session.logId, { domain }) }))
-    missingEntries.push(...given)
-    // What a full answer left out is asked for again. After one with nothing new the rest isn't there
-    const had = new Set(given.map(e => e.factId)), rest = names.filter(name => !had.has(name))
-    names = rest.length < names.length ? rest : names.slice(asked.length)
-  }
-  const {added:downloaded} = await session.ingestEntries(domain,missingEntries)
+  const {added:downloaded} = await session.ingestEntries(domain, await entriesNamed(session, domain, [...needFromHost]))
   if (downloaded > 0) {
     await session.rebuildDomainEngine(domain)
   }

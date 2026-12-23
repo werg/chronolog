@@ -1,5 +1,5 @@
 import { bytesToHex, hexToBytes, perfCounters, principalIdHexSync, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { authorHeadKey, encodeKernelCbor } from '@chronolog/kernel'
+import { authorHeadKey, decodeAnyEntry, encodeKernelCbor } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { decodeStateNode, QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
@@ -377,7 +377,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     expect(reader.attestation({ factId: written.id })).toBeNull()
     vi.spyOn(host,'boot').mockResolvedValueOnce({...boot,bestCheckpoints:{app:{...cp,votes:cp.votes.map(v=>({...v,head:{...v.head,at:v.head.at!+1}}))}}})
     const refused = await open()
-    expect(refused.checkpointNotes.get('app')).toMatch(/^PATH_VOTE/u)
+    expect(refused.checkpointNotes.get('app')).toMatch(/^PATH_ENTRY/u)
     expect(refused.session.checkpointBaseOf('app')).toBeUndefined()
     expect(await refused.query('counter',null)).toMatchObject({n:1})
     // Replayed instead: folded here, with no derivation step
@@ -724,7 +724,8 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     expect(base.throughMs).toBe(latest.throughMs)
     // The service's chain, signed through the history, and where the checkpoint has it start
     const all = await chain(), before = new Set(latest.before.map(([, copy]) => copy)), needed = (votes: readonly StoredLogEntry[]) => votes.filter(v => v.authorTime > base.throughMs || before.has(v.factId))
-    expect(before.size).toBe(1)
+    // The service's, and the owner's, who signs the roots
+    expect(before.size).toBe(2)
     expect(all.filter(v => v.authorTime <= base.throughMs).length).toBeGreaterThanOrEqual(5)
     // None of the votes before that one came
     expect(handed.length).toBeGreaterThan(0)
@@ -790,6 +791,8 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       await until(Number.MAX_SAFE_INTEGER)
       clock.t += 60_000
       await app.caughtUp()
+      // No two votes of a key have the same date
+      clock.t++
       // The app's domain up to the last write; the authority's is whatever the device renewed by itself
       await app.publishCheckpoint('app')
       expect(app.checkpointedCount('app')).toBe(writes)
@@ -820,8 +823,9 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(240)
       expect(Math.max(coldDecodes!, warmDecodes!), at).toBeLessThanOrEqual(48)
     }
-    // The authority domain, where nothing was written, was signed at most once per interval
-    const quiet = (await host.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '', { votesAfter: '', limit: 1000 })).votes
+    // The authority domain, where nothing was written, was closed at most once per interval
+    const quiet = (await host.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '', { votesAfter: '', limit: 1000 })).votes.filter(v => bytesToHex(decodeAnyEntry(v.entry!).head.by) === notary.id)
+    expect(quiet.length).toBeGreaterThan(0)
     expect(quiet.every((v, i) => i === 0 || v.authorTime - quiet[i - 1]!.authorTime >= intervalMs)).toBe(true)
   }, 300_000)
 
@@ -936,6 +940,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const bundle = (await app.session.exportCheckpoint('app'))!
     await expect(offerSaid(host, bundle.base, await saidBy(writer, bundle.base), writer, now())).rejects.toThrow('CHECKPOINT_UNAUTHORIZED')
     // Nor does it get in with the owner's request around it
+    await app.session.publishState('app', bundle.base.state!.hash)
     await expect(offerSaid(host, bundle.base, await saidBy(writer, bundle.base), owner, now())).rejects.toThrow('PATH_VOTE')
 
     // A root of a state the bundle does not have: readers refuse it and replay instead
@@ -945,7 +950,6 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const root = (ref as { hash: string }).hash
     await app.session.publishContent([root])
     // Signed over the honest root, pointing at the lying bundle
-    await app.session.publishState('app', bundle.base.state!.hash)
     expect(await app.session.publishCheckpoint(bundle, { roots: [root], refs: [ref] })).not.toBeNull()
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await reader.caughtUp()

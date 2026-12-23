@@ -223,7 +223,7 @@ import {
   unpublishedDeclaredRoots,
   declarations,
 } from './log-session-authoring.js'
-import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
+import { entriesNamed, type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, outcomeParts, earlierParts, OWN_BASE_EVERY, OWN_BASE_TAIL, partsNamed, readableFoldSnapshot, readEarlier, readOutcomes, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 import {
@@ -6359,6 +6359,7 @@ export class LogSession {
         continue
       }
       ingested.push(read.factId)
+      if (base && e.encryptedEnvelope?.authorTime === null) this.#hiddenDates.set(domain, (this.#hiddenDates.get(domain) ?? new Map<string, number>()).set(e.factId, read.fact.authorTime ?? 0))
       if (this.#holdEntry(domain, e, read, source)) added++
       if (source !== 'store') this.#store?.putReceived(e, read.factId, read.fact.authorTime ?? 0)
     }
@@ -6453,6 +6454,7 @@ export class LogSession {
       this.#store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter })
       if (!response.more) { this.#locked.delete(domain); break }
     }
+    await this.#askListed(domain)
     this.#pulledVotes = true
     this.#votesMoved.delete(domain)
     this.#rereading.delete(domain)
@@ -6461,6 +6463,27 @@ export class LogSession {
       await this.#pullCertificates(domain)
     }
     return added
+  }
+
+  /** The dates of copies that don't show them, in domains that started from a signed state. */
+  readonly #hiddenDates = new Map<string, Map<string, number>>()
+  /** The copies asked for by `#askListed`, by domain. */
+  readonly #askedListed = new Map<string, Set<string>>()
+
+  /**
+   * In a domain that started from a signed state votes may list copies with a hidden date that came before it, and that no page
+   * brings any more. Only the entry shows its date: settled there, or still to be decided. Without it, it would hold back the cut.
+   */
+  async #askListed(domain: string): Promise<void> {
+    const book = this.#votes.held(domain)
+    if (book === undefined || !this.#checkpointBases.has(domain)) return
+    const asked = this.#askedListed.get(domain) ?? new Set<string>(), here = new Set([...this.#knownFacts.get(domain)?.keys() ?? []].flatMap(id => this.#copies(domain, id)))
+    const names = [...book.listed()].flatMap(([copy, times]) => (times.has(null) && !here.has(copy) && !asked.has(copy) ? [copy] : []))
+    if (names.length === 0) return
+    const given = await entriesNamed(this.#reconcileAccess, domain, names)
+    await this.#ingestEntries(domain, given.filter(e => e.publicFact !== undefined || e.encryptedEnvelope !== undefined))
+    for (const copy of names) asked.add(copy)
+    this.#askedListed.set(domain, asked)
   }
 
   /** The entries and votes a boot answer carried for `domain` and where they end: the pull goes on from there. */
@@ -6826,17 +6849,19 @@ export class LogSession {
     const facts: HeldFact[] = []
     const base = this.#checkpointBases.get(domain)
     // Only where the withdrawal is final: one that may still be refused moves no cut
-    const withdrawn = new Set(view === null || view.latest().registers.withdrawn.size === 0 ? [] : factsNamedIn(view.atTime(authorityFinal).registers.withdrawn, domain))
+    const elsewhere = new Set(view === null || view.latest().registers.withdrawn.size === 0 ? [] : factsNamedIn(view.atTime(authorityFinal).registers.withdrawn, domain))
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
       const t = fact.authorTime ?? 0
       if (base && t <= base.throughMs) continue
-      if (withdrawn.has(id)) {
-        for (const copy of this.#copies(domain, id)) withdrawn.add(copy)
+      if (elsewhere.has(id)) {
+        for (const copy of this.#copies(domain, id)) elsewhere.add(copy)
         continue
       }
       if (segment !== undefined && (t < segment.from || t > segment.until)) continue
       facts.push({ id, copies: this.#copies(domain, id), t })
     }
+    // Listed without their dates, so the list alone doesn't show that these lie behind the base
+    if (base) for (const [copy, t] of this.#hiddenDates.get(domain) ?? []) if (t <= base.throughMs) elsewhere.add(copy)
     const book = this.#votes.book(domain)
     // A segment after another lane's has a verifier instance of its own, seeded from the one book
     const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
@@ -6846,14 +6871,14 @@ export class LogSession {
     // A withdrawn fact has no effect, and a replica that lacks it never gets it. So its listings hold
     // nothing, at whatever time they name (one it may be sealed under names none): on every replica,
     // whether it holds the fact or not, it counts as decided under each binding
-    if (withdrawn.size > 0) {
+    if (elsewhere.size > 0) {
       const after = Math.max(...floors, (this.#genesis?.createdAtMs ?? 0) - 1) + 1
       bindings.forEach((b, i) => {
         const t = Math.max(b.from, after)
         if (i + 1 < bindings.length && t >= bindings[i + 1]!.from) return
-        for (const id of withdrawn) facts.push({ id, copies: [id], t })
+        for (const id of elsewhere) facts.push({ id, copies: [id], t })
       })
-      decidedHere = new Set([...(decidedHere ?? []), ...withdrawn])
+      decidedHere = new Set([...(decidedHere ?? []), ...elsewhere])
     }
     if (instance !== domain && this.#segmentSeeds.get(instance) !== book.version) {
       this.#verifiers.forget(instance)
