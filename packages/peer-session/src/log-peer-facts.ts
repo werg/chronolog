@@ -67,7 +67,7 @@ import { packCertificate, unpackCertificate, type PackedCertificate, type Sequen
 import type { GroupLockbox } from './log-session-identity.js'
 import type { ExportedViewCut } from './log-signatures.js'
 import type { ImportProofBundle } from './release-track.js'
-import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
+import type { LogCheckpoint, PeerAnchorCursor, TransferredCasNode } from './log-session-types.js'
 
 export const PEER_FACT_PROTOCOL_VERSION = 2
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
@@ -537,6 +537,8 @@ export class PeerFactLink {
   readonly #o: PeerFactLinkOptions
   /** What the peer holds as far as this device knows: `f:<fact id>`, `a:<statement hash>`. */
   readonly #peerHas = new Set<string>()
+  /** Per domain, how far its anchor statements were looked through for ones to push. */
+  readonly #anchorsPushed = new Map<string, PeerAnchorCursor>()
   /** Bounded set of public CAS node hashes already exchanged with this peer (prunes CoW subtrees on `packResults`). */
   readonly #peerHasNodes = new Set<string>()
   readonly #reconcilers = new Map<string, NegentropyReconciler>()
@@ -969,7 +971,11 @@ export class PeerFactLink {
     this.#pushCertificates(domain)
     // This device's chain moved: what the peer still has is wanted now
     if (this.#owed.has(domain)) this.#askCertificates(domain, true)
-    const ids = this.#o.session.peerAnchorItems(domain).map(i => i.id).filter(id => !this.#peerHas.has(`a:${id}`))
+    // Those taken since the last push alone: every earlier one was sent, or known to be there
+    const since = this.#o.session.peerAnchorsSince(domain, this.#anchorsPushed.get(domain))
+    if (since === null) return
+    this.#anchorsPushed.set(domain, since.after)
+    const ids = since.ids.filter(id => !this.#peerHas.has(`a:${id}`))
     if (ids.length === 0) return
     void this.#sendItems(domain, 'a', ids)
   }

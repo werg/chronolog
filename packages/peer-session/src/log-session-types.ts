@@ -51,6 +51,9 @@ export interface VerifierBinding {
   readonly policy: SettlementPolicy | SequencePolicy
 }
 
+/** How far a reader of a domain's anchor statements came (`LogSession.peerAnchorsSince`). */
+export interface PeerAnchorCursor { readonly book: object; readonly at: number }
+
 /** A binding that finalizes authored order: the only kind the authority domain takes. */
 export interface AnchorBinding extends VerifierBinding {
   readonly policy: SettlementPolicy

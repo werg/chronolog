@@ -4,7 +4,7 @@ import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from 
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
-import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { checkPullProgress, compareAuthored, entryFactId, foldLogAuthority, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
@@ -15,7 +15,7 @@ import type { BatchVerdict } from './sequence-committee.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SettledBatch } from './sequence-runtime.js'
 import type { StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
-import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, quorumOf, segmentWeight, signAnchorStatement, signerWeight, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, settlementOf, quorumOf, segmentWeight, signAnchorStatement, signerWeight, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -5754,7 +5754,7 @@ export class LogSession {
     const book = this.#anchors.get(domain)
     if (book === undefined || heads.length === 0) return []
     let slackMs = 0
-    for (const b of this.#finalityBindings(domain)) slackMs = Math.max(slackMs, resolveSettlement(b.verifier.policy)?.slackMs ?? 0)
+    for (const b of this.#finalityBindings(domain)) slackMs = Math.max(slackMs, settlementOf(b.verifier)?.slackMs ?? 0)
     const placed: { aliases: readonly string[]; t: number }[] = []
     for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
       const t = fact.authorTime ?? 0
@@ -5999,7 +5999,7 @@ export class LogSession {
     const genesis = this.#genesis
     if (genesis === null) return null
     const binding = this.#authorityView?.finalityAt(domain, Number.MAX_SAFE_INTEGER) ?? genesisRecordOf(genesis, domain)?.finality
-    return binding === undefined ? null : resolveSettlement(binding.policy)
+    return binding === undefined ? null : settlementOf(binding)
   }
 
   /** The sequence policy in force for `domain` by its latest binding; null in authored order. */
@@ -6650,7 +6650,7 @@ export class LogSession {
     let known = this.#withdrawnIn.get(instance)
     if (known === undefined || known.book !== book || known.version !== book.version || known.authorityVersion !== view.version || known.withdrawn !== withdrawn) {
       const governs = bindings.map(b => {
-        const policy = resolveSettlement(b.verifier.policy)
+        const policy = settlementOf(b.verifier)
         return { from: b.from, policy, segments: policy === null ? [] : segmentsOf(policy) }
       })
       const listed: { id: string; t: number }[] = []
@@ -7861,13 +7861,22 @@ export class LogSession {
 
   /** Negentropy items over the domain's anchor statements: `(atMs, statement hash)`. */
   peerAnchorItems(domain: string): NegentropyItem[] {
-    return (this.#anchors.get(domain)?.statements() ?? []).map(s => ({ timestamp: s.atMs, id: anchorStatementHash(s) }))
+    return [...this.#anchors.get(domain)?.held() ?? []].map(([id, s]) => ({ timestamp: s.atMs, id }))
   }
 
-  /** The domain's anchor statements with these hashes. */
+  /** The hashes of the domain's anchor statements taken since `after` (what the last call returned; undefined: all of them). */
+  peerAnchorsSince(domain: string, after: PeerAnchorCursor | undefined): { readonly ids: readonly string[]; readonly after: PeerAnchorCursor } | null {
+    const book = this.#anchors.get(domain)
+    if (book === undefined) return null
+    // A domain dropped and read again has a new book, read from its start
+    const { hashes, at } = book.heldSince(after?.book === book ? after.at : 0)
+    return { ids: hashes, after: { book, at } }
+  }
+
+  /** The domain's anchor statements with these hashes, each signer's in the order of its chain. */
   peerAnchors(domain: string, hashes: readonly string[]): AnchorStatement[] {
-    const wanted = new Set(hashes)
-    return (this.#anchors.get(domain)?.statements() ?? []).filter(s => wanted.has(anchorStatementHash(s)))
+    const held = this.#anchors.get(domain)?.held()
+    return [...new Set(hashes)].flatMap(h => held?.get(h) ?? []).sort((a, b) => a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.seq - b.seq)
   }
 
   /**
@@ -7982,7 +7991,7 @@ export class LogSession {
     if (latest !== null && this.#signsFor(domain, latest)) return { policy: latest, until: Number.POSITIVE_INFINITY }
     const bindings = this.#finalityBindings(domain)
     for (let i = bindings.length - 2; i >= 0; i--) {
-      const policy = resolveSettlement(bindings[i]!.verifier.policy)
+      const policy = settlementOf(bindings[i]!.verifier)
       const until = bindings[i + 1]!.from - 1
       if (policy !== null && this.#signsFor(domain, policy) && (tipAtMs === undefined || tipAtMs < until + policy.slackMs)) return { policy, until }
     }
