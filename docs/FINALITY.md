@@ -213,9 +213,10 @@ one of them has gone past its date without it, and is then dated anew. A closing
 that writes every topic: once it is final, everything dated before it is in or out.
 
 If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
-just enough signers to leave out no more than may lie, and is valid only if no other entry has more
-than `(n - L) / 2` of them (`mayPropose`). So whatever is final by votes is all that can be proposed. Both
-steps together are Bosco (Song and van Renesse, 2008).
+just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
+the entry with more than `(n - L) / 2` of them, else the earliest one they name. So whatever is final by
+votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
+together are Bosco (Song and van Renesse, 2008).
 
 One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
 results, however late votes are, since nothing that keeps them apart goes by time. **Not wired yet,** and the

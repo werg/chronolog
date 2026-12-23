@@ -72,26 +72,36 @@ export function finalByVotes(policy: Quorums, seg: SignerSegment, votes: PlaceVo
 }
 
 /**
- * Whether `entry` may be proposed for a place on which the signers did not agree. They then settle it
- * with a protocol that stands `L` liars of more than `3 L` (Malachite), and this is what makes a
- * proposal valid: `votes` are those of just enough signers to leave out no more than may lie, and no
- * other entry has more than `(n - L) / 2` of them. An entry that is final by votes for anybody has
- * more than that in every such set, so nothing else can be proposed, however late messages are. Both
- * steps together are Bosco (Song and van Renesse, 2008).
+ * What may be proposed for a place on which the signers did not agree, or null where `votes` do not
+ * allow a proposal. They then settle it with a protocol that stands `L` liars of more than `3 L`
+ * (Malachite), and a proposal of anything else is not valid. `votes` are those of just enough signers
+ * to leave out no more than may lie. Whoever proposes hands on the entries they name (`entryOf`).
+ *
+ * - An entry with more than `(n - L) / 2` of these votes is the one. What is final by votes for
+ *   anybody has more than that in every such set, so nothing else can be proposed, however late
+ *   messages are. Both steps together are Bosco (Song and van Renesse, 2008).
+ * - Otherwise it is the earliest one named that can come next. Were it the proposer's choice, one that
+ *   lies could take a later entry and put the others out.
  */
-export function mayPropose(input: {
+export function placeProposal(input: {
   readonly policy: Quorums
   readonly segment: SignerSegment
   readonly topic: string
   readonly last: TopicEntry | null
-  readonly entry: TopicEntry
   readonly votes: PlaceVotes
-}): boolean {
-  const { policy, segment: seg, votes, entry } = input, enough = segmentWeight(seg) - liarsOf(policy, seg)
-  if (!comesNext(entry, input.topic, input.last)) return false
+  readonly entryOf: (id: string) => TopicEntry | undefined
+}): TopicEntry | null {
+  const { policy, segment: seg, votes, topic, last } = input, enough = segmentWeight(seg) - liarsOf(policy, seg)
   const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [signerWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
-  if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return false
-  return [...weightsFor(seg, votes)].every(([id, w]) => id === entry.id || 2 * w <= enough)
+  if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return null
+  const named: TopicEntry[] = []
+  for (const [id, w] of weightsFor(seg, votes)) {
+    const entry = input.entryOf(id)
+    if (entry === undefined) return null
+    if (2 * w > enough) return comesNext(entry, topic, last) ? entry : null
+    named.push(entry)
+  }
+  return placeVote(topic, last, named)
 }
 
 /** The history of a topic as far as it is final, from the state at the last closing on. `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */

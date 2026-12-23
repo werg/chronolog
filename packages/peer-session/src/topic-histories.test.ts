@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SignerSegment } from './log-anchors.js'
-import { comesBefore, comesNext, finalByVotes, finalHistory, inHistories, mayPropose, placeVote, placeWeight, type TopicEntry } from './topic-histories.js'
+import { comesBefore, comesNext, finalByVotes, finalHistory, inHistories, placeProposal, placeVote, placeWeight, type TopicEntry } from './topic-histories.js'
 
 const random = (seed: number) => () => { seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9) | 0; return ((seed ^ (seed >>> 13)) >>> 0) / 2 ** 32 }
 const names = (n: number, p: string) => Array.from({ length: n }, (_, i) => p + i)
@@ -27,8 +27,7 @@ interface Letter { readonly to: string; readonly vote?: Vote; readonly entry?: s
 /**
  * Entries over one to three of four topics, votes and settled places reach the signers in any order.
  * Liars vote ahead or at the very end, for anything, and tell each something else. At any time after
- * enough have voted, a place may be settled, and a liar chooses for what and with which votes, as far
- * as `mayPropose` lets it. Then every honest signer and two onlookers say what is final.
+ * enough have voted, a place may be settled, and a liar chooses by which votes. Then every honest signer and two onlookers say what is final.
  */
 function run(seed: number, o: Setting) {
   const rnd = random(seed), pick = <T>(of: readonly T[]): T => of[Math.floor(rnd() * of.length)]!
@@ -80,10 +79,10 @@ function run(seed: number, o: Setting) {
     const votes = cast.get(place)!, [topic, after] = place.split('|') as [string, string]
     if (settled.has(place) || votes.size + liars.length < seg.signers.length - o.reckoned) return false
     // A liar shows whichever votes suit it, its own for anything
-    for (let tries = 0; tries < 2_000; tries++) {
+    for (let tries = 0; tries < 200; tries++) {
       const all = [...[...votes].map(v => ({ v, by: rnd() })), ...liars.map(x => ({ v: [x, lie(topic, after)] as const, by: rnd() }))].sort((a, b) => a.by - b.by)
-      const entry = pick(entries)
-      if (!mayPropose({ policy: POLICY, segment: seg, topic, last: lastOf(after), entry, votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })) continue
+      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
+      if (entry === null) continue
       settled.add(place)
       for (const to of seers) post.push({ to, settled: { place, entry: entry.id } })
       return true
@@ -174,18 +173,18 @@ describe('the histories of topics', () => {
     // The honest alone are enough exactly where there are more than five times as many signers as liars
     for (let l = 0; l < 20; l++) for (let n = 3 * l + 1; n < 150; n++) expect(placeWeight(POLICY, segment(n, l)) <= n - l).toBe(n > 5 * l)
   })
-  it('let nothing be proposed but what may be final, with the votes of just enough signers', () => {
-    const at = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes }), q = at('q', 1, 'A'), p = at('p', 2, 'A')
-    const may = (entry: TopicEntry, votes: readonly (string | null)[], last: TopicEntry | null = null, weights?: readonly number[]) =>
-      mayPropose({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entry, votes: new Map(votes.map((v, i) => ['s' + i, v])) })
-    expect([may(p, ['p', 'p', 'p', 'q', 'q']), may(q, ['p', 'p', 'p', 'q', 'q'])]).toEqual([true, false])
-    expect([may(p, ['p', 'p', 'q', 'q', null]), may(q, ['p', 'p', 'q', 'q', null])]).toEqual([true, true])
+  it('leave a proposer no choice: what may be final, else the earliest named', () => {
+    const at = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
+    const all = new Map([at('q', 1, 'A'), at('p', 2, 'A'), at('b', 0, 'B')].map(e => [e.id, e]))
+    const of = (votes: readonly (string | null)[], last: TopicEntry | null = null, weights?: readonly number[]) =>
+      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+    expect([of(['p', 'p', 'p', 'q', 'q']), of(['p', 'p', 'q', 'q', null]), of(['p', 'p', 'b', 'b', 'q'])]).toEqual(['p', 'q', 'q'])
     // Four of six leave out more than may lie, and with all six two could have more than half
-    expect([may(p, ['p', 'p', 'p', 'p']), may(p, ['p', 'p', 'p', 'p', 'p', 'q'])]).toEqual([false, false])
-    // What was passed, or writes another topic
-    expect([may(q, [null, null, null, null, null], at('z', 1, 'A')), may(at('b', 5, 'B'), [null, null, null, null, null])]).toEqual([false, false])
+    expect([of(['p', 'p', 'p', 'p']), of(['p', 'p', 'p', 'p', 'p', 'q'])]).toEqual([null, null])
+    // What was passed or writes another topic never, and none by votes that name an entry nobody shows
+    expect([of(['q', 'q', 'p', 'b', null], at('z', 1, 'A')), of(['b', 'b', null, null, null]), of(['p', 'p', 'q', 'q', 'unknown'])]).toEqual(['p', null, null])
     // With weights: s0 has three of eight, and one may lie
-    expect([may(p, ['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1]), may(q, ['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1])]).toEqual([true, false])
+    expect([of(['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1]), of(['p', 'q', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1])]).toEqual(['p', 'q'])
   })
   it('leave an entry without effect that is in one topic and out in another, and hold up nobody', () => {
     const e = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
