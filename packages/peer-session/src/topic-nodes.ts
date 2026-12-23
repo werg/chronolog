@@ -11,7 +11,7 @@
 import { bytesToHex, concatBytes, hexToBytes } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
 import type { TreeState } from '@chronolog/kernel'
-import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
+import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import type { BatchNode, BatchState } from '@chronolog/materializer/batch-program'
 import type { CasNode } from '@chronolog/records'
 import type { StateKey } from './domain-tree.js'
