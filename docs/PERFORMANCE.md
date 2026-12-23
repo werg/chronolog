@@ -1216,3 +1216,28 @@ A relay forwards admitted signed facts before its own fold finishes. Local
 materialization notifications still follow the fold. A suspended WASI process
 passes its freshly captured fields directly to paged storage. The standalone
 continuation API still encodes and hashes its portable checkpoint.
+
+## Facts that turn final under newer ones (2026-12-23)
+
+While writes went on, a fact that turned final was folded a second time, for the final state. The
+final fold now takes over what the live fold came to ([Final facts](PARALLEL_FOLDS.md#final-facts)).
+A device also no longer checks the closings and votes it signed itself.
+
+| | Folds a write, each device | CPU a write |
+| --- | --- | --- |
+| Page of 20 notes, a write every 100 ms, `slackMs` 1,500 | 1.8 → 1.0 | 44.4 and 45.1 → 37.1 and 41.3 ms |
+| Page of 300 notes (30 KB), every 200 ms, the same slack | 1.8 → 1.0 | 68.9 and 81.8 → 69.7 and 67.8 ms |
+| Page of 20 notes, every 400 ms, `slackMs` 150 | 1.5 → 1.0 | 61.5 and 67.8 → 57.2 and 63.0 ms |
+| chronolog-ledger, 4 members, 3 payments a second: a member | 2.0 → 1.1 | 160 and 198 → 136 and 165 ms |
+| The same, a replica that only reads | 2.0 → 1.1 | 119 and 141 → 97 and 113 ms |
+
+Two runs each, taken in turns on a busy machine (load 20 to 30 on 16 threads). A page's CPU is the
+writer, one reader and the service together, in one process, where a signature one of them made is
+known to all; with 300 notes the difference is within the noise. The remaining 0.1 folds are facts
+that settled in another order than they were shown in.
+
+**A single signature is not worth another thread.** Handing one check to a worker cost this thread
+0.68 ms of CPU, as much as the check itself (copying, waking up, hashing the receipt); two cost 0.83
+instead of 1.26 ms, four 0.69 instead of 2.98, eight 0.90 instead of 5.95. The answer came later in every
+case (1 check: 0.95 ms here, 3.75 ms by a worker, medians under load). So `PREWARM_MIN_CHECKS` stays at 8. Votes
+of a small committee come one by one and are checked where they arrive.
