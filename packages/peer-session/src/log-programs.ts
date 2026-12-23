@@ -159,7 +159,7 @@ function namedValues({ commands = [], says = [], notes = [] }: Says): unknown[] 
   return [
     ...commands.map(c => c.input),
     ...notes.flatMap(note => note.relation === 'claim' ? fields(note, 'outputRoot', 'context') : []),
-    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? fields(s, 'module', 'imports', 'config', 'initialState') : []),
+    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? fields(s, 'module', 'imports', 'config', 'state') : []),
   ]
 }
 
