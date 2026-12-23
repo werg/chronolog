@@ -138,7 +138,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
 `image` field is a claim and is never trusted by itself.
 
 **Equivalence.** The evidence is differential:
-- `proofs/wasi/fixtures/cases.json` pins 45 runs. Each case is a scenario (module, drive files,
+- `proofs/wasi/fixtures/cases.json` pins the compared runs. Each case is a scenario (module, drive files,
   packages, accounts, topic answers, invocation) with the witness and the journal the runtime
   produces. The scenarios include:
   - every outcome, an unprovable import and a `zk_verify` call;
@@ -149,7 +149,8 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   - spawn environments;
   - log, SQL and account reads, staged writes, a salted run and fuel exhaustion mid-listing;
   - per-program limits: a child's own fuel budget and memory maximum (a child that traps under
-    it, through `chronolog_proc.spawn` and through `posix_spawn`), and the root's budget;
+    it, through `chronolog_proc.spawn` and through `posix_spawn`), the fuel a child is started with (either way, and what neither takes), and the
+    root's budget;
   - small `no_std` programs (`fixtures/pipeline`): `pipeline` (drive read, pipe, child,
     waitpid, drive write) and `notes` (drive read and write in one module, proved on both
     engines).
@@ -357,9 +358,12 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, spawning a program by CAS
+  `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, `fork`, `path_chmod` and
+  `fd_chmod`, spawning a program by CAS
   reference, non-integer JSON numbers in topic answers, and exception handling. A program may import
   them: the guest refuses the run once one is called.
+- **POSIX processes.** A run whose descriptor sets `processes`, and a drive entry with a modification
+  time a program set (`drive_entry`).
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
   ask the log, and an open of `/dev/chronolog` in any run.
 - **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
@@ -369,8 +373,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **Large files and outputs.** The guest holds a file whole, and records what the runtime records
   inline. It refuses, by name, a drive file or a changed file of more than 16 MiB or than the run's
   memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an
-  outcome), and an output with stdout or stderr that is no text, more than 16 KiB written to the
-  drive, or more than 64 KiB in all (`large_output`).
+  outcome), and an output with stdout or stderr that is no text, more than 16 KiB or
+  more than 64 files written to the drive, or more than 64 KiB in all (`large_output`).
 - **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
   nested more than 30 deep.
 - **Files by reference.** A drive file that is stored as a blob and not in pages (`file_by_reference`).

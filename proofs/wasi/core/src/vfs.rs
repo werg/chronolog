@@ -34,6 +34,8 @@ pub const ERRNO_XDEV: u32 = 75;
 pub const PROVEN_FILE_BYTES: u64 = 16 << 20;
 /// `DRIVE_INLINE_WRITE_BYTES`: past it the runtime records files by reference, which a proof does not.
 const INLINE_WRITE_BYTES: usize = 16 * 1024;
+/// `DRIVE_INLINE_WRITE_FILES`: more files than this go by reference too, however small.
+const INLINE_WRITE_FILES: usize = 64;
 
 /// The devices, each with its inode (`DEVICE_INODES`).
 pub const DEVICES: [(&str, i64); 7] = [("chronolog", 27), ("full", 21), ("null", 22), ("stderr", 23), ("stdin", 24), ("stdout", 25), ("zero", 26)];
@@ -901,6 +903,9 @@ impl Vfs {
         }
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::Symlink) {
             cmds.push(cmd("symlink", alloc::vec![("path", Json::Str((*p).clone())), ("target", Json::Str(e.target.clone().unwrap_or_default()))]));
+        }
+        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).count() > INLINE_WRITE_FILES {
+            return Err(Stop::Unsupported(String::from("large_output (more than 64 files written to the drive)")));
         }
         if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).map(|(_, n)| n.bytes.len()).sum::<usize>() > INLINE_WRITE_BYTES {
             return Err(Stop::Unsupported(String::from("large_output (more than 16 KiB written to the drive)")));

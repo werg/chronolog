@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A program can limit the fuel of a program it starts,** as `timeout` needs. `chronolog_proc.spawn` takes `maxFuel` in its request, and `posix_spawn` the file action `[5, lo, hi]`. The child gets the least of that, its package's `tool.limits.maxFuel` and what its parent has left. One that uses it up ends with `SIGXCPU`, and the parent pays exactly the budget and goes on.
 - **A process proof follows the rules of a run, or names what it does not prove:** a changed file over the memory limit or 16 MiB, a drive file that is stored by reference or contradicts itself, a program that opens libraries, one with functions an engine may refuse, and a run that sees the log as files (`/src`, `/db`, `/proc`, `/sys`, `/www`) or opens `/dev/chronolog` ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md)).
 
 ### On-log modules

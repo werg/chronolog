@@ -41,7 +41,7 @@ import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, pack
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestJson, guestObject, guestString, guestText, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
@@ -579,7 +579,7 @@ interface CompiledV3Module {
   readonly bytes: Uint8Array
   /** A dynamic main: it imports the host's `dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
   readonly dynamic: boolean
-  /** It imports `wasi_ext.fork`. Like a dynamic main it always runs here: a fork copies the instance's own memory and globals. */
+  /** It imports `wasi_ext.fork`. Where it may fork it runs here like a dynamic main (`ownEngine`): a fork copies the instance's own memory and globals. */
   readonly forks: boolean
   /** The pages its data segments fill, once a fork of it asked (`copyForked`). */
   imagePages?: readonly number[]
@@ -2269,6 +2269,13 @@ interface ForkImage {
   readonly mappings: ReturnType<WasiExt<OpenFd>['copyMappings']>
 }
 
+/**
+ * Whether a module runs on this host's own engine whichever is given: the loader needs a dynamic
+ * main's own table and memory, and a fork its instance. Without `posix-processes-v1` no program forks.
+ */
+const ownEngine = (descriptor: WasiProcV3Descriptor, mod: CompiledV3Module): boolean =>
+  mod.dynamic || mod.forks && descriptor.processes === WASI_PROC_V3_PROCESSES_V1
+
 /** The Asyncify functions a program that forks exports. */
 interface ForkExports {
   readonly asyncify_start_unwind: (control: number) => void
@@ -2619,7 +2626,7 @@ function runSingleWasmInstance(
         const result = runSingleWasmInstance(shared, child, {
           args, env: { ...child.defaults, ...(options.env ?? invocation.env) }, cwd: options.cwd ?? invocation.cwd,
           stdin: new Uint8Array(0), inherited, output: held?.output ?? output,
-        }, depth + 1, childBudget(shared, budget, child.maxFuel))
+        }, depth + 1, childBudget(shared, budget, leastFuel(child.maxFuel, options.maxFuel)))
         held?.pass()
         return result
       } catch (error) {
@@ -3267,7 +3274,7 @@ function runSingleWasmInstance(
       if (!mayStart()) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_limit' })), outPtr, outCap)
       }
-      const req = guestObject(readStr(reqPtr, reqLen))
+      const text = readStr(reqPtr, reqLen), req = guestObject(text), maxFuel = guestFuelLimit(req, text)
       chargeHost(reqLen >>> 0)
       const targetRef = typeof req.package === 'string'
         ? Object.hasOwn(shared.packages, req.package) ? shared.packages[req.package] : undefined
@@ -3297,7 +3304,7 @@ function runSingleWasmInstance(
           env: { ...childExec.defaults, ...baseEnv },
           cwd: typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd,
           stdin: childStdin,
-        }, depth + 1, childBudget(shared, budget, childExec.maxFuel))
+        }, depth + 1, childBudget(shared, budget, leastFuel(childExec.maxFuel, maxFuel)))
       } finally { syncFuelToWasm() }
       // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
       const payload = utf8(JSON.stringify({
@@ -3396,7 +3403,7 @@ function runSingleWasmInstance(
   // and memory, which an engine's instance does not expose, and the run is the same either way.
   const child = posixProcesses && depth > 0
   const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.compiling), imports) : imports
-  const inst = shared.instantiate === undefined || mod.dynamic || mod.forks
+  const inst = shared.instantiate === undefined || ownEngine(shared.descriptor, mod)
     ? instantiateChecked(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
@@ -3824,7 +3831,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         try {
           const exec = resolveProgram(descriptor.program, args[0])
           // The root program compiles before the run starts, not by stopping it
-          if (instantiate === undefined || exec.mod.dynamic || exec.mod.forks) await compileV3Async(exec.mod)
+          if (instantiate === undefined || ownEngine(descriptor, exec.mod)) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))

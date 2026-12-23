@@ -41,6 +41,8 @@ export interface Scenario {
     readonly refs?: Readonly<Record<string, string | { readonly text: string; readonly size: number }>>
     readonly dirs?: readonly string[]
     readonly updatedAtMs?: number
+    /** The time a program gave the files (`mtimeNs`). */
+    readonly mtimeNs?: string
   }
   /** Package name → `{ module, env, limits }` (single-entry `wasi-proc-v3` packages). */
   readonly packages?: Readonly<Record<string, {
@@ -83,7 +85,7 @@ export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<S
     const pageRoot = casRef(pf.commit())
     ops.push({
       type: 'set', key: utf8(path),
-      value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, size: bytes.byteLength, pageRoot, pageSize: 4096, updatedAtMs: at + 1 })),
+      value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, size: bytes.byteLength, pageRoot, pageSize: 4096, updatedAtMs: at + 1, ...(drive.mtimeNs === undefined ? {} : { mtimeNs: drive.mtimeNs }) })),
     })
   }
   for (const [path, spec] of Object.entries(drive.refs ?? {}).sort(([a], [b]) => (a < b ? -1 : 1))) {

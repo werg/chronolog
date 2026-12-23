@@ -682,7 +682,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("waitpid", "iii"), ("mmap", "iiiiiIi"), ("munmap", "ii"),
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_poll", "iii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
-        ("sig_next", "i"), ("proc_ids", "i"),
+        ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("path_chmod", "iiii"), ("fd_chmod", "ii"),
     ]),
 ];
 
@@ -1840,6 +1840,7 @@ impl Process {
         }
         let mut env: Option<Vec<(String, String)>> = None;
         let mut cwd: Option<String> = None;
+        let mut max_fuel: Option<u64> = None;
         let result = (|| -> HostResult {
             for k in 0..count as u64 {
                 let at = u64::from(actions as u32) + k * 12;
@@ -1853,6 +1854,10 @@ impl Process {
                     sh.close(&mut child, from)
                 } else if op == 3 || op == 4 {
                     launch_option(sh, inst, op, from, to, &mut env, &mut cwd)?
+                } else if op == 5 {
+                    let fuel = u64::from(to as u32) << 32 | u64::from(from as u32);
+                    max_fuel = Some(fuel);
+                    if (1..=crate::json::MAX_SAFE_INTEGER as u64).contains(&fuel) { 0 } else { ERRNO_INVAL }
                 } else {
                     ERRNO_INVAL
                 };
@@ -1889,7 +1894,7 @@ impl Process {
             // finishes is released below, as `host.spawn(name, args, child)` then `finally`.
             let table = core::mem::replace(&mut child, Table { files: BTreeMap::new(), handles: BTreeMap::new(), net, pid, ppid: self.table.pid });
             let proc = Process::build(launch, table, self.sink, self.depth + 1);
-            let (status, finished) = run_child(sh, sp, exe, proc);
+            let (status, finished) = run_child(sh, sp, exe, proc, max_fuel);
             if let Some(finished) = finished {
                 child = finished.table;
             }
@@ -1916,7 +1921,14 @@ impl Process {
         if self.depth >= MAX_SPAWN_DEPTH || sh.spawn_count >= MAX_SPAWN_COUNT {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:spawn_limit\"}".to_vec(), out_ptr, out_cap);
         }
-        let req = parse_object(&read_str(inst.memory(), req_ptr, req_len)?)?;
+        let text = read_str(inst.memory(), req_ptr, req_len)?;
+        let req = parse_object(&text)?;
+        // `guestFuelLimit`: anything but a positive safe integer makes the request malformed.
+        let max_fuel = match req.get("maxFuel") {
+            None => None,
+            Some(Json::Int(n)) if *n > 0 => Some(*n as u64),
+            Some(_) => return Err(Stop::Refused { errno: ERRNO_ILSEQ, read: text.encode_utf16().count() as u64 }),
+        };
         sh.charge_host(inst, u64::from(req_len))?;
         let package = req.get("package").and_then(Json::as_str).map(String::from);
         let target = match &package {
@@ -1955,7 +1967,7 @@ impl Process {
         let child = Process::root(sh, launch, stdin);
         let child = Process { depth: self.depth + 1, ..child };
         let sink = child.sink;
-        let (ending, _) = run_child(sh, sp, exe, child);
+        let (ending, _) = run_child(sh, sp, exe, child, max_fuel);
         sh.sync_to(inst);
         // A child stopped by a signal exits as a shell reports it: 128 plus the signal.
         let (code, signal) = match ending? {
@@ -1978,11 +1990,11 @@ enum Ending {
     Signal(i32),
 }
 
-/// Run `executables[exe]` as `child` within its program's budget (`runSingleWasmInstance` of a
-/// child): a child that used its own budget stops with `SIGXCPU`, and its parent pays exactly
+/// Run `executables[exe]` as `child` within the least of its program's budget and the one it is
+/// started with (`runSingleWasmInstance` of a child): a child that used its own budget stops with `SIGXCPU`, and its parent pays exactly
 /// that budget. Any other ending of the run passes on.
-fn run_child(sh: &mut Shared, sp: &mut dyn Spawner, exe: usize, child: Process) -> (Result<Ending, Stop>, Option<Process>) {
-    let max_fuel = sh.executables[exe].limits.max_fuel;
+fn run_child(sh: &mut Shared, sp: &mut dyn Spawner, exe: usize, child: Process, given: Option<u64>) -> (Result<Ending, Stop>, Option<Process>) {
+    let max_fuel = sh.executables[exe].limits.max_fuel.into_iter().chain(given).min();
     let parent = sh.enter(max_fuel);
     let own = sh.budget.own;
     let (ended, finished) = sp.spawn(sh, exe, child);
