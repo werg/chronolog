@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: `chronolog-wasi-process-descriptor/v3`.** What a `wasi-proc-v3` run does with wrong calls, many questions and many files changes, so results of older versions are not found again and descriptors of the older format are refused. A call with wrong arguments gets an error where it stopped the log, a program no device can run is refused by name, a run can ask the log more than 255 questions and write thousands of small files. [What a run refuses](docs/WASI_PROCESSES.md#what-a-run-refuses) lists the outcomes.
+- **Commands that ask the log often are faster.** A one-shot run gets the answers it will need next in one round, and no longer starts again for each. A `grep -r` over 250 topics takes about a tenth of the time. What is recorded stays the same.
+- **An authority hook or finality verifier this device fails to compile is this device's failure,** never a refusal of the hook. One no engine can compile is refused before an engine sees it.
+
 ### On-log modules
 
 ## [0.3.6] - 2026-12-23

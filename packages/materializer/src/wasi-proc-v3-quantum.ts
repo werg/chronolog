@@ -1,3 +1,4 @@
+import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
@@ -1252,18 +1253,19 @@ async function writeDirtyMerkleMemory(
   }
 }
 
-function coerceQuantumArgs(entry: ContinuationEntry, rawArgs: readonly unknown[]): (number | bigint)[] {
-  return entry.params.map((type, idx) => {
+/** The arguments of an entry, or undefined when what was passed does not fit what it takes. */
+function coerceQuantumArgs(entry: ContinuationEntry, rawArgs: readonly unknown[]): (number | bigint)[] | undefined {
+  const args: (number | bigint)[] = []
+  for (const [idx, type] of entry.params.entries()) {
     const v = rawArgs[idx]
-    if (type === 'i64') {
-      if (typeof v === 'bigint') return v
-      if (typeof v === 'number' && Number.isSafeInteger(v)) return BigInt(v)
-      if (typeof v === 'string' && /^-?\d+$/u.test(v)) return BigInt(v)
-      throw new Error('WASI_PROC_V3_QUANTUM_ARG_INVALID')
-    }
-    if (typeof v === 'number') return v
-    throw new Error('WASI_PROC_V3_QUANTUM_ARG_INVALID')
-  })
+    if (type !== 'i64') {
+      if (typeof v !== 'number') return undefined
+      args.push(v)
+    } else if (typeof v === 'bigint') args.push(v)
+    else if ((typeof v === 'number' && Number.isSafeInteger(v)) || (typeof v === 'string' && /^-?\d+$/u.test(v))) args.push(BigInt(v))
+    else return undefined
+  }
+  return args
 }
 
 function serializeQuantumReturn(value: number | bigint | readonly (number | bigint)[] | undefined): JsonValue {
@@ -1938,10 +1940,12 @@ function buildQuantumWasiHost(init: {
   // again once it has, so a call completes within its step and its answer is in the step's reads.
   const logSeen = new Set<string>()
   const admittedCas = new Set<string>()
+  const queries = new RepeatedQueries({ limit: init.fuel.maxFuel, get used() { return Number(stepFuel()) } })
   const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
     if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
     if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
     const key = topicQueryKey(topic, query)
+    if (topic !== '$content' || partition === 'public') queries.ask(key)
     const answer = init.queries.answers.get(key)
     if (answer === undefined) throw new PendingProcQueryError(topic, query)
     // A private domain's `$content` bridge answers outside the read set, with this replica's keys:
@@ -2251,10 +2255,11 @@ function buildQuantumWasiHost(init: {
   const startFuel = init.fuel.policy === 'per-transition' ? BigInt(init.fuel.maxFuel) : BigInt(init.fuel.maxFuel) - init.fuel.used
   const clockMs = () => init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
   let clockRead = init.state.clockMs !== undefined
-  const cpuNs = (): bigint => {
+  const stepFuel = (): bigint => {
     const left = (fuel.value as bigint) + fuelFloor
-    return (init.fuel.used + startFuel - (left < 0n ? 0n : left)) * 1_000n
+    return startFuel - (left < 0n ? 0n : left)
   }
+  const cpuNs = (): bigint => (init.fuel.used + stepFuel()) * 1_000n
   const clockNs = (id: number): bigint => {
     if (id === 0) return BigInt(init.timeMs) * 1_000_000n
     if (id !== 1) return cpuNs()
@@ -3613,6 +3618,7 @@ interface QuantumResult {
  */
 export function continuationRejection(err: unknown): string {
   if (err instanceof WasmContinuationFailure) return `wasi:${err.code.toLowerCase()}`
+  if (err instanceof TooManyQueriesError) return 'wasi:too_many_queries'
   if (err instanceof WasmModuleRejectedError) return moduleRejection(err)
   if (err instanceof WebAssembly.CompileError || err instanceof WebAssembly.LinkError) return 'wasi:module_rejected'
   if (err instanceof WebAssembly.RuntimeError) return 'wasi:wasm_continuation_guest_trap'
@@ -3633,19 +3639,24 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   const answers = new Map<string, TopicAnswer>()
   const attempts: QuantumAttempts = { lazyRestarts: 0 }
   try {
-    for (let attempt = 0; attempt < 256; attempt++) {
+    // What a step stops for says what this device holds. Content it lacked is progress each time; a
+    // compile or a page may be missing again. Its queries are counted by the step.
+    let lost = { hash: '', times: 0 }
+    for (let stops = 0; stops < 256;) {
       try {
         return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers, attempts)
       } catch (error) {
-        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }
+        if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); stops++; continue }
         // runQuantum fetched the pages already: run the quantum again from its checkpoint
-        if (error instanceof WasmContinuationPagesMissingError) { attempts.lazyRestarts++; continue }
+        if (error instanceof WasmContinuationPagesMissingError) { attempts.lazyRestarts++; stops++; continue }
         if (error instanceof PendingProcQueryError) {
           if (options.queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
           answers.set(topicQueryKey(error.topic, error.query), await options.queryTopic(error.topic, error.query))
           continue
         }
-        if (!(error instanceof MissingDependencyError) || !await loadWasiFault(cas, error, readPart, hydrated)) throw error
+        if (!(error instanceof MissingDependencyError)) throw error
+        lost = { hash: error.hash, times: error.hash === lost.hash ? lost.times + 1 : 1 }
+        if (lost.times > 8 || !await loadWasiFault(cas, error, readPart, hydrated)) throw error
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
@@ -3757,6 +3768,7 @@ async function runQuantum(
     : maxFuel
   const rawArgs = Array.isArray(quantum.args) ? quantum.args : []
   const args = coerceQuantumArgs(entryDef, rawArgs)
+  if (args === undefined) return { output: { rejected: 'wasi:run_failed' }, reads }
   const useWasi = quantum.wasi === true || entryName === '_start'
 
   let prevCheckpointRow: readonly CborValue[] | undefined

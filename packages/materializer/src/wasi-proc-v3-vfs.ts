@@ -43,9 +43,9 @@ const byFirst = (a: readonly [string, ...unknown[]], b: readonly [string, ...unk
 /**
  * The commands that write a run's files (drive paths, sorted): inline (`writeFile { base64 }`)
  * while they fit DRIVE_INLINE_WRITE_BYTES, the rest by reference, their blobs pushed to `blobs`.
- * Files by reference of mode 0o644 within one of `scopes` (drive paths; without scopes, one top
- * directory) go as one `writeTree` of the deepest directory above them all, so a run that writes a
- * thousand files stages one command; a lone file, or one of another mode, as `writeFile { casRef }`.
+ * Files by reference of mode 0o644 (within one of `scopes`, drive paths, where there are any) go as
+ * one `writeTree` of the deepest directory above them all, so a run that writes a thousand files
+ * stages one command; a lone file, or one of another mode, as `writeFile { casRef }`.
  * With `inlineBytes` 0 every file goes by reference.
  */
 export function stageDriveFiles(
@@ -67,18 +67,17 @@ export function stageDriveFiles(
       continue
     }
     const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
-    const top = path.indexOf('/', 1)
-    const key = scope ?? (top > 0 ? path.slice(0, top) : path)
+    const key = scope ?? '/'
     groups.set(key, [...(groups.get(key) ?? []), file])
   }
   const trees: DriveTree[] = []
   for (const group of groups.values()) {
     let dir = group[0]![0].slice(0, group[0]![0].lastIndexOf('/'))
     for (const [p] of group) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
-    if (group.length === 1 || dir === '') {
+    if (group.length === 1) {
       for (const [path, bytes, mode] of group) writes.push({ command: 'writeFile', arguments: { path, casRef: casRef(computeBlobDagHash(bytes)), mode } })
     } else {
-      trees.push({ path: dir, files: group.map(([p, bytes]) => [p.slice(dir.length + 1), casRef(computeBlobDagHash(bytes)), bytes.byteLength]) })
+      trees.push({ path: dir || '/', files: group.map(([p, bytes]) => [p.slice(dir.length + 1), casRef(computeBlobDagHash(bytes)), bytes.byteLength]) })
     }
   }
   // Single writes in path order, as the files came.
@@ -146,7 +145,7 @@ export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
   const made = new Set<string>()
   for (const tree of trees) {
     for (const [rel] of tree.files) {
-      const full = `${tree.path}/${rel}`
+      const full = tree.path === '/' ? `/${rel}` : `${tree.path}/${rel}`
       for (let at = full.lastIndexOf('/'); at > 0; at = full.lastIndexOf('/', at - 1)) {
         const d = full.slice(0, at)
         if (made.has(d)) break

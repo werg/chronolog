@@ -479,6 +479,47 @@ The fixture `packages/materializer/src/fixtures/cxx-exceptions` holds a C++ prog
 
 A process can also load shared libraries with `dlopen`; see [dynamic linking](WASI_DYNAMIC_LINKING.md) for the build flags of a dynamic main and its side modules.
 
+## What a run refuses
+
+What a run records must be the same on every device, so what a program does wrongly has an outcome
+of its own:
+
+- **A call with wrong arguments fails, and the run goes on.** In a one-shot run a pointer, length or
+  list of buffers outside the program's memory answers `FAULT` (21), a path or name that is no UTF-8
+  `ILSEQ` (25). A `chronolog_proc` call answers -2 for either, and for a request that is no JSON, no
+  base64, or that no log can record. The call costs what a call costs, with the bytes it read.
+- **A program no device can run is refused.** One that imports a call nobody has, makes a call of
+  another type, exports no memory for its calls to use or a `_start` that takes arguments ends with
+  `wasi:module_rejected`, as does a run whose image is none; one with a data or element segment
+  outside its memory or table with `wasi:trapped`; a run whose arguments, environment or standard
+  input have no bytes (half a surrogate pair, no base64) with `wasi:invalid_input`. An entry of a
+  resident process called with arguments it does not take answers `wasi:run_failed`.
+- **A run that asks the log too often is refused.** The first 255 different questions are free.
+  After that the fuel a run had used at each new question, which is what starting again costs, may
+  add up to 4 times its fuel limit and 100,000,000,000 more; then it ends with
+  `wasi:too_many_queries`. The same holds for a resident process's step.
+
+An error of the device (a store that fails, an engine without memory) is never an outcome: the run
+is tried again later. A release that changes what a run records changes the descriptor's format, so
+that no result of the older one is taken for a result of the newer.
+
+### How a one-shot run asks the log
+
+A one-shot run cannot wait where it is. At a question without an answer it stops, the host gets the
+answer, and it starts again. So that many questions do not repeat it as many times, the host lets
+such an attempt go on with a likely answer, only to see what is asked next, gets those answers in
+one round, and starts the run again with all of them. Nothing of such an attempt is kept: no write,
+fuel, failure or read, and no program is loaded for it. The output, the read set and the fuel are
+those of a run that had every answer from the start, so a device may do without it.
+
+What is asked ahead goes the way of the run's own questions, with their rights, and its answers are
+shown to the program only if it asks. In vain, a run asks at most 32 questions and as many as it did
+need, and waits for them at most a second in each round, or as long as the one under way takes. An
+attempt goes on for at most as much fuel as it had used and 200,000,000 more; after three rounds
+that brought nothing, only every 16th tries. Files of a private domain are sealed ahead only once
+the program has ended. A run whose reads are recorded for a proof never asks ahead, nor does a
+resident process.
+
 ## Drive files in wasi-proc-v3
 
 A `wasi-proc-v3` run sees the drive (`chronolog-vfs/v2`) under `/mnt` and stages what it changes
@@ -494,10 +535,11 @@ differs from its blob faults the run (`WASI_PROC_V3_REF_FILE_SIZE_MISMATCH`). A 
 stages each step's files the same way.
 
 A command for each file would bound how many files a run can write, so files recorded by reference
-(of mode 0o644) go together: those within one scope of the process (`vfsAllow`; without one, one
-top directory) become one `writeTree { path, tree }` of the deepest directory above them all, and
-no `mkdir` is staged for a directory it makes. A run that unpacks a thousand files stages one
-command. A proc-tree process can also put a whole package directory on the drive without copying
+(of mode 0o644) go together: those within one scope of the process (`vfsAllow`; without one, all of
+them) become one `writeTree { path, tree }` of the deepest directory above them all, the root
+included, and no `mkdir` is staged for a directory it makes. A run that unpacks a thousand files
+stages one command. Where an output does not fit with small files inline, every file goes by
+reference. A proc-tree process can also put a whole package directory on the drive without copying
 it: the `/dev/chronolog` call `link` (below) makes every file below a `/pkg` directory a file below
 a drive directory, holding the same blob, and the step stages them as a `writeTree` too. `tree` is a
 `chronolog-file-list/v1` blob, ASCII JSON `{"format", "files": [[path, ref, size], …]}` with the
@@ -522,6 +564,9 @@ A stream that is not UTF-8 text is recorded the same way whatever its size: the 
 A resident process's `stdout` and `stderr` are always text: bytes that are none appear as U+FFFD, as
 on a terminal. A character split between two steps is in the `stdoutDelta` of the step that
 completes it; until then `stdout` ends in one U+FFFD. Its files and pipes carry the bytes.
+The bytes held back belong to the process and are in its checkpoint: a fork has them too, and each of
+the two completes the character in its own output. `stderr` shows such a character once it is complete
+or the process has ended by itself; of a process that is killed, it is missing.
 `stdout` and `stderr` hold all the process printed since it began, `stdoutDelta` what the step added.
 Where a step's output does not fit, the files it writes first go by reference, as one `writeTree`
 where they share a directory. If that is not enough, `stdout`, then `stderr`, then `stdoutDelta` keep
