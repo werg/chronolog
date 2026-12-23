@@ -19,6 +19,8 @@ interface Setting {
   readonly pairs?: boolean
   /** What liars vote for: any entry at all, only what cannot come next if there is such a one, or always none. */
   readonly lie?: 'passed' | 'none'
+  /** Some entries change who may write, and the signers' clocks differ and reach the dates one by one. */
+  readonly changes?: boolean
 }
 
 interface Vote { readonly signer: string; readonly topic: string; readonly after: string; readonly entry: string | null }
@@ -34,7 +36,10 @@ function run(seed: number, o: Setting) {
   const seg: SignerSegment = { from: 0, signers: [...names(o.honest, 'h'), ...names(o.liars, 'x')], liars: o.reckoned }
   const topics = ['A', 'B', 'C', 'D'], honest = names(o.honest, 'h'), liars = names(o.liars, 'x')
   const entries: TopicEntry[] = names(5, 'e').map(id => ({ id, atMs: Math.floor(rnd() * 6), writes: topics.filter(() => rnd() < 0.4).slice(0, 3) })).map(e => o.pairs ? { ...e, writes: ['A', 'B'] } : e.writes.length > 0 ? e : { ...e, writes: ['A'] })
+  if (o.changes) entries.forEach((e, i) => { const keys = Math.floor(rnd() * 3); if (keys > 0) entries[i] = { ...e, changes: { [e.writes[0]!]: keys as 1 | 2 } } })
   if (o.closeAt !== undefined) entries.push({ id: 'z', atMs: o.closeAt, writes: topics })
+  let time = o.changes ? 0 : 10
+  const fast = new Map(honest.map(h => [h, o.changes && rnd() < 0.5 ? 1 : 0])), clock = (h: string) => ({ nowMs: time + fast.get(h)!, aheadMs: 2 })
   const byId = new Map(entries.map(e => [e.id, e])), lastOf = (after: string) => byId.get(after.split('>').at(-1)!) ?? null
   const seers = [...honest, 'onlooker 1', 'onlooker 2'], held = new Map(honest.map(h => [h, new Set<string>()]))
   const seen = new Map(seers.map(s => [s, { votes: new Map<string, Map<string, string | null>>(), settled: new Map<string, string>() }]))
@@ -81,7 +86,7 @@ function run(seed: number, o: Setting) {
     // A liar shows whichever votes suit it, its own for anything
     for (let tries = 0; tries < 200; tries++) {
       const all = [...[...votes].map(v => ({ v, by: rnd() })), ...liars.map(x => ({ v: [x, lie(topic, after)] as const, by: rnd() }))].sort((a, b) => a.by - b.by)
-      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
+      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), clock: clock(pick(honest)), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
       if (entry === null) continue
       settled.add(place)
       for (const to of seers) post.push({ to, settled: { place, entry: entry.id } })
@@ -93,7 +98,7 @@ function run(seed: number, o: Setting) {
     let any = false
     for (const topic of topics) {
       const { entries: past, after } = history(me, topic), place = `${topic}|${after}`, votes = cast.get(place) ?? new Map<string, string | null>()
-      const mine = placeVote(topic, lastOf(after), [...held.get(me)!].filter(id => !past.includes(id)).map(id => byId.get(id)!))
+      const mine = placeVote(topic, lastOf(after), [...held.get(me)!].filter(id => !past.includes(id)).map(id => byId.get(id)!), clock(me))
       if (votes.has(me) || mine === null) continue
       any = true
       cast.set(place, votes.set(me, mine.id))
@@ -109,6 +114,7 @@ function run(seed: number, o: Setting) {
       // Nothing moves any more: what is still open gets settled, and at last the liars' late votes come
       const stuck = honest.flatMap(h => topics.map(t => `${t}|${history(h, t).after}`)).filter(p => cast.has(p))
       if (stuck.map(settle).includes(true)) continue
+      if (time < 10) { time++; continue }
       if (late.length === 0) break
       post.push(...late.splice(0))
       continue
@@ -155,7 +161,7 @@ describe('the histories of topics', () => {
     { honest: 5, liars: 1, reckoned: 1 }, { honest: 5, liars: 1, reckoned: 1, closeAt: 3, pairs: true, lie: 'passed' }, { honest: 5, liars: 1, reckoned: 1, closeAt: 3, lie: 'none' },
     // Too few there for one exchange without the liars' help
     { honest: 3, liars: 1, reckoned: 1, closeAt: 3 }, { honest: 5, liars: 2, reckoned: 2, pairs: true, closeAt: 3 },
-    { honest: 9, liars: 2, reckoned: 2, closeAt: 4 }, { honest: 3, liars: 0, reckoned: 0 },
+    { honest: 9, liars: 2, reckoned: 2, closeAt: 4 }, { honest: 5, liars: 1, reckoned: 1, closeAt: 4, changes: true }, { honest: 3, liars: 1, reckoned: 1, pairs: true, changes: true }, { honest: 3, liars: 0, reckoned: 0 },
   ])('decide every entry, the same for everybody and in one order: %o', async o => {
     const r = await check(o, 400)
     expect(r).toMatchObject({ split: 0, circles: 0, unclosed: 0, open: 0 })
@@ -177,7 +183,7 @@ describe('the histories of topics', () => {
     const at = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
     const all = new Map([at('q', 1, 'A'), at('p', 2, 'A'), at('b', 0, 'B')].map(e => [e.id, e]))
     const of = (votes: readonly (string | null)[], last: TopicEntry | null = null, weights?: readonly number[]) =>
-      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), clock: { nowMs: 9, aheadMs: 0 }, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
     expect([of(['p', 'p', 'p', 'q', 'q']), of(['p', 'p', 'q', 'q', null]), of(['p', 'p', 'b', 'b', 'q'])]).toEqual(['p', 'q', 'q'])
     // Four of six leave out more than may lie, and with all six two could have more than half
     expect([of(['p', 'p', 'p', 'p']), of(['p', 'p', 'p', 'p', 'p', 'q'])]).toEqual([null, null])
@@ -185,6 +191,20 @@ describe('the histories of topics', () => {
     expect([of(['q', 'q', 'p', 'b', null], at('z', 1, 'A')), of(['b', 'b', null, null, null]), of(['p', 'p', 'q', 'q', 'unknown'])]).toEqual(['p', null, null])
     // With weights: s0 has three of eight, and one may lie
     expect([of(['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1]), of(['p', 'q', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1])]).toEqual(['p', 'q'])
+  })
+  it('take a change of who may write first, but none that is dated too far ahead', () => {
+    const at = (id: string, atMs: number, keys?: 1 | 2): TopicEntry => ({ id, atMs, writes: ['A', 'B'], ...keys === undefined ? {} : { changes: { A: keys } } })
+    const clock = { nowMs: 100, aheadMs: 5 }, pay = at('pay', 90), one = at('one', 105, 1), two = at('two', 110, 2), far = [at('far1', 106, 1), at('far2', 111, 2), at('soon', 101)]
+    const vote = (topic: string, last: TopicEntry | null, ...held: TopicEntry[]) => placeVote(topic, last, held, clock)?.id ?? null
+    expect([vote('A', null, pay, one, two), vote('A', null, pay, one), vote('A', null, pay, ...far), vote('A', null, ...far)]).toEqual(['two', 'one', 'pay', null])
+    // In the other topic it changes nobody, so it has to wait for its date there
+    expect(vote('B', null, pay, one, two)).toBe('pay')
+    // Right after a change that was dated ahead, and no later
+    expect([vote('A', two, at('next', 111)), vote('A', two, at('later', 112))]).toEqual(['next', null])
+    // One liar names a change in a year. It counts for nothing, unless enough named it
+    const all = new Map([pay, one, ...far].map(e => [e.id, e]))
+    const proposal = (...votes: string[]) => placeProposal({ policy: POLICY, segment: segment(6, 1), topic: 'A', last: null, entryOf: id => all.get(id), clock, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+    expect([proposal('pay', 'pay', 'soon', 'soon', 'far2'), proposal('pay', 'pay', 'one', 'soon', 'far2'), proposal('far2', 'far2', 'far2', 'pay', 'pay')]).toEqual(['pay', 'one', 'far2'])
   })
   it('leave an entry without effect that is in one topic and out in another, and hold up nobody', () => {
     const e = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })

@@ -12,7 +12,11 @@
  * decision beside the histories that could say something else. With late messages one that let
  * entries in by listings of its own did.
  *
- * Nothing here reads a clock or checks a signature. Votes are those of one stretch of signers, and
+ * **A change of who may write goes first.** Otherwise whoever has a stolen device could hold up the very
+ * entry that takes it away. The dates still rise in every history: a change that is dated ahead puts
+ * out what waits with an earlier date, and that is dated anew.
+ *
+ * Nothing here reads a clock (the caller gives the time) or checks a signature. Votes are those of one stretch of signers, and
  * none of a signer that showed two chains or was stopped; its weight still counts in what is needed.
  */
 import { liarsOf, segmentWeight, signerWeight, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
@@ -24,7 +28,12 @@ export interface TopicEntry {
   readonly atMs: number
   /** The topics it writes. What it only adds to has no place there. */
   readonly writes: readonly string[]
+  /** Where it changes who may write, and how strongly: 1 for a single key, 2 for two at once, enough helpers, or the end of a change that has waited. */
+  readonly changes?: Readonly<Record<string, 1 | 2>>
 }
+
+/** A signer's clock, and how far ahead of it a change by a single key may be dated; twice as far for a strong one. That has to be more than one message takes and twice what two clocks differ by. */
+export interface PlaceClock { readonly nowMs: number; readonly aheadMs: number }
 
 /** Each signer's one vote for a place: an entry's id, or null for "none". */
 export type PlaceVotes = ReadonlyMap<string, string | null>
@@ -42,10 +51,20 @@ export function placeWeight(policy: Quorums, seg: SignerSegment): number {
 export const comesNext = (entry: TopicEntry, topic: string, last: TopicEntry | null): boolean =>
   entry.writes.includes(topic) && (last === null || comesBefore(last, entry))
 
-/** What a signer votes for in a place: the earliest entry it holds that can come next, or null while there is none. */
-export function placeVote(topic: string, last: TopicEntry | null, held: Iterable<TopicEntry>): TopicEntry | null {
+const strength = (e: TopicEntry, topic: string): number => e.changes?.[topic] ?? 0
+
+/** Whether a signer may vote for `entry` already. Its date has come, or it is a change and not too far ahead, or it stands right after `last`: else whatever follows a change would wait for that one's date. */
+export const inTime = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock: PlaceClock): boolean =>
+  entry.atMs <= Math.max(clock.nowMs + strength(entry, topic) * clock.aheadMs, last === null ? -Infinity : last.atMs + 1)
+
+/** What a signer votes for in a place: of the entries it holds that can come next and are in time, the strongest change, else the earliest. Null while there is none. */
+export function placeVote(topic: string, last: TopicEntry | null, held: Iterable<TopicEntry>, clock: PlaceClock): TopicEntry | null {
   let first: TopicEntry | null = null
-  for (const e of held) if (comesNext(e, topic, last) && (first === null || comesBefore(e, first))) first = e
+  for (const e of held) {
+    if (!comesNext(e, topic, last) || !inTime(e, topic, last, clock)) continue
+    const more = first === null ? 1 : strength(e, topic) - strength(first, topic)
+    if (more > 0 || (more === 0 && comesBefore(e, first!))) first = e
+  }
   return first
 }
 
@@ -80,8 +99,13 @@ export function finalByVotes(policy: Quorums, seg: SignerSegment, votes: PlaceVo
  * - An entry with more than `(n - L) / 2` of these votes is the one. What is final by votes for
  *   anybody has more than that in every such set, so nothing else can be proposed, however late
  *   messages are. Both steps together are Bosco (Song and van Renesse, 2008).
- * - Otherwise it is the earliest one named that can come next. Were it the proposer's choice, one that
- *   lies could take a later entry and put the others out.
+ * - Otherwise it is the one that `placeVote` takes of those named. Were it the proposer's choice, one
+ *   that lies could take a later entry and put the others out.
+ *
+ * Each signer asks this with its own clock before it accepts a proposal, and again in the next round.
+ * So a liar who names a change dated a year ahead puts nothing out, and one at the edge is in time for
+ * all as soon as the slowest clock is there. The first rule asks no clock: an honest signer is among
+ * more than half, and the entry may be final already.
  */
 export function placeProposal(input: {
   readonly policy: Quorums
@@ -90,6 +114,7 @@ export function placeProposal(input: {
   readonly last: TopicEntry | null
   readonly votes: PlaceVotes
   readonly entryOf: (id: string) => TopicEntry | undefined
+  readonly clock: PlaceClock
 }): TopicEntry | null {
   const { policy, segment: seg, votes, topic, last } = input, enough = segmentWeight(seg) - liarsOf(policy, seg)
   const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [signerWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
@@ -101,7 +126,7 @@ export function placeProposal(input: {
     if (2 * w > enough) return comesNext(entry, topic, last) ? entry : null
     named.push(entry)
   }
-  return placeVote(topic, last, named)
+  return placeVote(topic, last, named, input.clock)
 }
 
 /** The history of a topic as far as it is final, from the state at the last closing on. `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */
