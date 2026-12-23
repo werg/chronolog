@@ -9,7 +9,7 @@ import { Clock } from './committee-network.fixture.js'
 
 it('keeps a member\'s second word only once more than a third named its answer first', async () => {
   const engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
-  const journal = await ProtocolStepJournal.open({ store: new MemoryBytesStore(), logId: 'a'.repeat(64), signer: 'b'.repeat(3904), owner: 'test', expectedFence: 0, create: true })
+  const journal = await ProtocolStepJournal.open({ store: new MemoryBytesStore(), logId: 'a'.repeat(64), signer: 'b'.repeat(3904), owner: 'test', create: true })
   const agreement = await Agreement.open<AgreementMessage>({
     engine, journal, key: 'agree/test', weights: [1, 1, 1, 1], self: 0, first: 1, clock: new Clock(), timing: { proposeMs: 3_000, voteMs: 1_000, roundMs: 500 }, enter: step => { void step() },
     hooks: { propose: () => Promise.resolve(null), judge: () => Promise.resolve('valid'), keep: () => Promise.resolve(), proof: () => ({}), read: m => m, holds: () => true, say: () => null },

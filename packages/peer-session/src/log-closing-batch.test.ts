@@ -6,6 +6,7 @@ import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-arti
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
+import { journalIn } from './committee-network.fixture.js'
 import { admitAs } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -36,7 +37,7 @@ it.for([
     return typeof value !== 'function' ? value : (...args: unknown[]) => cut ? Promise.reject(new Error('fetch failed')) : (value as (...a: unknown[]) => unknown).apply(target, args)
   } })
   for (const [i, identity] of ids.entries()) {
-    const app = await LogApplicationSession.open({ genesis, identity, orderingKey: orderingKeyOf(identity), host: away && i === 1 ? unreachable : host, store: new MemoryBytesStore(), now })
+    const app = await LogApplicationSession.open({ genesis, identity, orderingKey: orderingKeyOf(identity), signing: await journalIn(new MemoryBytesStore(), orderingKeyOf(identity).publicKeyHex, true, genesis.logId), host: away && i === 1 ? unreachable : host, store: new MemoryBytesStore(), now })
     context.onTestFinished(() => app.close())
     await app.caughtUp()
     apps.push(app)
@@ -58,7 +59,7 @@ it.for([
     }
   }
   for (const app of apps.slice(0, 3)) {
-    const member = await joinCommittee(app.session, { domain: 'pay', engine, store: new MemoryBytesStore(), owner: 'test', create: true })
+    const member = await joinCommittee(app.session, { domain: 'pay', engine })
     context.onTestFinished(() => member.close())
   }
   const height = (app: LogApplicationSession) => app.session.finality('pay').sequence!.height

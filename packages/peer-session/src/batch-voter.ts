@@ -34,14 +34,14 @@ import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, systemC
 import { ByteReader, ByteWriter } from './finality-call.js'
 import type { SignerSegment } from './log-anchors.js'
 import {
-  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, openCommitteeJournal, readBatch, readHeight, writeBatch,
+  appStateStatus, batchVerdict, beginsIn, checkCommitteeOptions, DEFAULT_COMMITTEE_TIMING, journalError, readBatch, readHeight, writeBatch,
   type AppStateMismatch, type CommitteeTiming, type CommitteeWaiting, type SequenceCommitteeOptions, type SequenceCommitteeStatus,
 } from './sequence-committee.js'
 import {
   bftVoteMessage, certificateProblem, encodeQuorumProof, sequenceBatchDigest, sequenceCommitteeId, sequenceMembers,
   type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequenceMember,
 } from './settled-sequence.js'
-import { firstToPropose, lostJournal, VoteAgreements, type AgreedAnswer, type AgreeingVote, type AnswerProposal } from './vote-agreements.js'
+import { firstToPropose, VoteAgreements, type AgreedAnswer, type AgreeingVote, type AnswerProposal } from './vote-agreements.js'
 
 /** A step of an agreement, signed alone. Its answer is the batch's digest. */
 export interface BatchMessage extends AgreementMessage {
@@ -91,8 +91,8 @@ function signedBytes(committee: string, m: Omit<BatchMessage, 'signature'>): Uin
 /** One id for one word of one member, whichever of its signatures a copy has. */
 const idOf = (committee: string, m: Omit<BatchMessage, 'signature'>): string => bytesToHex(sha256Sync(new ByteWriter().u32(m.member).raw(signedBytes(committee, m)).done()))
 
-/** `m` as its member signs it. */
-export const signBatchMessage = (committee: string, signingSeed: Uint8Array, m: Omit<BatchMessage, 'signature'>): BatchMessage => ({ ...m, signature: signMLDSA65Sync(signingSeed, signedBytes(committee, m)) })
+/** `m` as its member signs it. With its `publicKey`, nobody in this process checks that signature again. */
+export const signBatchMessage = (committee: string, signingSeed: Uint8Array, m: Omit<BatchMessage, 'signature'>, publicKey?: Uint8Array): BatchMessage => ({ ...m, signature: signMLDSA65Sync(signingSeed, signedBytes(committee, m), publicKey) })
 
 export function encodeBatchMessage(committee: string, m: BatchMessage): Uint8Array {
   const w = new ByteWriter().u8(FRAME[m.kind]).id(committee).u64(m.height).u32(m.round).u32(m.member).raw(m.signature)
@@ -246,7 +246,7 @@ export class BatchVoter {
 
   static async open(options: SequenceCommitteeOptions): Promise<BatchVoter> {
     checkCommitteeOptions(options, { kind: 'bft-qc', profile: 'tendermint-bft', name: 'BatchVoter.open' })
-    const journal = await openCommitteeJournal(options, options.host.ownEntry === undefined ? undefined : lostJournal()), committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
+    const { journal } = options, committee = sequenceCommitteeId(options.logId, options.domain, options.policy, options.step, options.epoch)
     const voter = new BatchVoter(options, committee, journal, await journal.get<HeightRecord>(`${committee}/height`))
     voter.poke()
     return voter
@@ -254,7 +254,7 @@ export class BatchVoter {
 
   status(): SequenceCommitteeStatus {
     const at = this.#joined, vote = at === null ? null : this.#votes.status(at.question), height = this.#options.host.chain().height + 1
-    const error = this.#error ?? this.#votes.error
+    const error = this.#error ?? this.#votes.error ?? journalError(this.#journal)
     const phase = error !== null ? 'failed' : this.#closed ? 'closed' : this.#isBehind(height) ? 'behind'
       : at === null || vote === null ? 'idle' : at.certificate !== null ? 'decided' : vote.phase === 'asking' || vote.phase === 'lost' ? 'silent' : vote.phase === 'stopped' ? 'stopped' : 'deciding'
     const waiting = at === null || at.certificate !== null || this.#closed ? null : this.#waiting(vote?.phase)
@@ -588,7 +588,7 @@ export class BatchVoter {
     const batch = step.step === 'propose' ? at.batches.get(answer!) ?? null : null
     if (step.step === 'propose' && batch === null) throw new Error('COMMITTEE_BATCH_MISSING')
     const word = { kind: KIND[step.step], height: at.height, round: step.try, member: this.#self, answer, backed: step.step === 'propose' ? step.backed : null, batch }
-    const known = this.#held.get(idOf(this.#committee, word)), m = known ?? signBatchMessage(this.#committee, this.#options.signer.signingSeed, word)
+    const known = this.#held.get(idOf(this.#committee, word)), m = known ?? signBatchMessage(this.#committee, this.#options.signer.signingSeed, word, this.#keys[this.#self])
     this.#hold(m)
     if (batch !== null) this.#options.host.proposed?.(batch)
     this.#options.host.send(encodeBatchMessage(this.#committee, m))

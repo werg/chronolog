@@ -174,11 +174,19 @@ Nobody begins a height before the last batch's time, so a batch dated ahead hold
 
 ### What the operator must keep
 
-- `create: true` starts a journal. Give it only for a key that has **never voted** in the domain.
-- **Keep the journal's store out of every backup.** A member restored without it knows of the loss, and comes back by itself where
-  the host can write its entry (`ownEntry`). A session can't yet. An older copy looks like a valid journal, and nothing in it shows that it is old.
-- Where the host can't, and in a `crash-quorum` committee always, a missing journal refuses to open (`CONSENSUS_SAFETY_STATE_MISSING`). Such a
-  member comes back under a new key.
+- One journal holds everything that an ordering key signs in a log: its batches as a sequencer and its votes in every committee.
+  `ProtocolStepJournal.open({ store, logId, signer, owner })` (from `@chronolog/peer-session`) opens it and shuts out whoever had it open. The session takes it as `signing`.
+- A sequencer signs one batch at a height under each step of the log's signers (`SigningPlace`). When a step names the same key again,
+  the heights begin where that step goes on from, which can be below the last one it signed. Under a step that it signed anything after, it signs no more.
+- With no journal in the store it refuses to open (`CONSENSUS_SAFETY_STATE_MISSING`), before any seat is taken. Say then which it is:
+  `create: true` for a key that has **never signed** in this log, such as a new device's, or `create: 'lost'` for one that has. A new key needs nobody else to be online.
+  Give either for one start, never as a setting.
+- **Keep the journal's store out of every backup.** An older copy looks like a valid journal, and nothing in it shows that it is old.
+- A key whose journal was lost signs in none of its committees, also where it never sat before. A `bft-qc` member comes back by itself where
+  the host can write its entry (`ownEntry`). A session can't yet. Otherwise it comes back under a new key. A seat in a `crash-quorum` committee is
+  refused (`CONSENSUS_SAFETY_STATE_MISSING`), and as a sequencer it signs no batch (`CONSENSUS_JOURNAL_LOST`) unless it is opened with `fromLog`.
+- After a write whose outcome is unknown, everything that uses the journal stands still, and each member's `status().error` says so
+  (`CONSENSUS_JOURNAL_RECOVERY_REQUIRED`). Open the journal and the session again.
 - `status().waiting` says what a silent member waits for: `asking` with the members that haven't answered yet, `journal-lost` until the
   next batch with its entry (`next-batch`) or for good (`new-key`), or `needs-step` with the members whose journals are lost, when those left can't settle the batch.
 
@@ -217,12 +225,13 @@ Asyncify transform or saved stack, and needs no SharedArrayBuffer.
 import { joinCommittee } from '@chronolog/peer-session'
 import { loadCommitteeEngine } from '@chronolog/peer-session/native'
 
-await joinCommittee(session, { domain: 'pay', engine: loadCommitteeEngine, store, owner: 'server-1' })
+// `session` was opened with its `orderingKey` and `signing`, the journal of what that key signed
+await joinCommittee(session, { domain: 'pay', engine: loadCommitteeEngine })
 ```
 
 The session votes with its `orderingKey`, which is no device of the log
 ([the key that orders](SOVEREIGN_DOMAINS.md#the-key-that-orders)). Without one `joinCommittee` refuses
-(`ORDERING_KEY_MISSING`). A device tells its peers which domains it takes committee frames of, and
+(`ORDERING_KEY_MISSING`), and without a journal too (`SIGNING_JOURNAL_MISSING`). A device tells its peers which domains it takes committee frames of, and
 gets only those.
 
 `@chronolog/materializer` ships it as `./engine.wasm` too, for other hosts of the step machine.

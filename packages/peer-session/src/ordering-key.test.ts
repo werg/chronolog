@@ -193,10 +193,12 @@ describe('a session that orders', () => {
     expect(a.getEngine('notes').getTopicState('list')).toEqual([])
   })
 
-  it('does not open with one key for both, and takes no seat without an ordering key', async () => {
-    const { open } = log()
+  it('does not open with one key for both, and takes no seat without an ordering key and a journal of what it signed', async () => {
+    const { open } = log(), engine = () => Promise.reject(new Error('unused'))
     expect(() => open(member, member)).toThrow('ORDERING_KEY_IN_USE')
-    await expect(joinCommittee(open(member), { domain: 'notes', engine: () => Promise.reject(new Error('unused')), store: new MemoryBytesStore(), owner: 'test' })).rejects.toThrow('ORDERING_KEY_MISSING')
+    await expect(joinCommittee(open(member), { domain: 'notes', engine })).rejects.toThrow('ORDERING_KEY_MISSING')
+    // Votes that nothing remembers could be given twice
+    await expect(joinCommittee(open(member, orderingKeyOf(member)), { domain: 'notes', engine })).rejects.toThrow('SIGNING_JOURNAL_MISSING')
   })
 
   it('gets a committee’s frames over a link only while a driver of its own takes them', async () => {

@@ -69,10 +69,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A `crash-quorum` committee goes on to a new group key as soon as a majority holds it.** The member that leads keeps the lead from batch to batch. If it was the one without the new key, the domain went on under the old key for good. Now such a member leaves the lead to one that holds the key.
 
-- **`bft-qc` committees run on that driver, and one lying member can no longer stop them.** Breaking for a committee: `SequenceCommittee` is gone, `BatchVoter` takes its place, and all members need the same version. `joinCommittee` is called as before.
+- **`bft-qc` committees run on that driver, and one lying member can no longer stop them.** Breaking for a committee: `SequenceCommittee` is gone, `BatchVoter` takes its place, and all members need the same version.
   - *A member that tells each of the others something else* costs at most one turn through the proposers once messages arrive. Before, a domain could stand still for good.
   - *After every start a member first asks the others what it said before,* and gives no vote until more than two thirds of the weight, itself included, have answered.
-  - *If the others show it a vote that its journal doesn't know,* the journal is an old copy, and the member says nothing more. The driver can vote again behind a batch that holds an entry of its own, but a session can't write that entry yet: until it can, such a member needs a new key, and a journal that is missing altogether is refused at the start.
+  - *If the others show it a vote that its journal doesn't know,* the journal is an old copy, and the member says nothing more. The driver can vote again behind a batch that holds an entry of its own, but a session can't write that entry yet: until it can, such a member needs a new key, and one whose journal is gone says so when it makes a new one (`create: 'lost'`).
   - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), the next batch or a new key (`journal-lost`), or a step of the log, because too many lost their journals (`needs-step`).
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
@@ -127,6 +127,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A log's genesis names the domain its signals go by.** Breaking. `signals` says whose readers get the live signals and which group they are sealed for. Until now it was the default domain, or the first. `createLog({ signals })` sets it, and a copy keeps its parent's.
 
+- **One journal holds all that an ordering key signs in a log.** Breaking for a committee: `joinCommittee` takes no `store`, `owner` or `create`. Its votes go into the session's `signing` journal, and without one it refuses (`SIGNING_JOURNAL_MISSING`). Until now each committee had a journal of its own, so one that was lost before the key first sat in a committee went unnoticed there.
+  - `ProtocolStepJournal.open` refuses where there is no journal, unless it is told `create: true` (the key never signed in this log) or `create: 'lost'`. After a loss the key signs in none of its committees and no batch as a sequencer (`CONSENSUS_JOURNAL_LOST`).
+  - `expectedFence`, `fence` and `ProtocolStepJournal.fenceOf` are gone: opening it shuts out whoever had it open.
+  - A batch's place in it is its height under a step of the log's signers, so a key that a step names again can sign a height once more under that step. What it signed under the step before and nobody had is given out first.
 - **A sequencer can keep a journal of what it signed.** `LogSession` and `LogApplicationSession.open` take `signing`, a `ProtocolStepJournal` for the log and the `orderingKey`. A batch is in it before anyone sees the batch, and after a crash the same bytes are given again. A key in use elsewhere and a journal restored from an old copy make `publishBatches` throw instead of signing. See docs/SOVEREIGN_DOMAINS.md §3.
 
 - **Members can link over any byte stream.** `@chronolog/peer-session/link-stream` makes a member's link over TCP or anything else that carries bytes in order, with the same post-quantum key exchange and sealed records as over WebRTC. Services that reach each other directly need neither WebRTC nor the log service to exchange facts, votes and certificates. A key that runs in two processes at once can be told so, with proof (`signTwinSession`). The key exchange now binds what the link runs over. Breaking: links between this version and earlier ones don't come up.

@@ -1512,8 +1512,9 @@ export class LogSession {
         return true
       },
     })
-    this.#signing = options.signing ?? null
-    if (this.#signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
+    this.signing = options.signing ?? null
+    if (this.signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
+    if (this.signing !== null && !this.signing.isOf(this.logId, this.orderingKey!.publicKeyHex)) throw new Error('CONSENSUS_JOURNAL_IDENTITY: the journal is of another key or log')
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
       this.#ensureAuthorityView(this.#genesis)
@@ -8682,11 +8683,18 @@ export class LogSession {
       if (this.#signingBatch.has(domain)) continue
       this.#signingBatch.add(domain)
       try {
-        const before = this.#signing === null ? null : await this.#signedBefore(this.#signing, domain)
+        const before = this.signing === null ? null : await this.#signedBefore(this.signing, domain)
         if (before !== null) {
           // Stopped before anyone had it: the same bytes once more
-          if (before !== 'missing' && (await this.ingestCertificates([before])).accepted.length > 0) signed.push(before)
-          continue
+          if (before === 'missing') continue
+          const { step } = this.#laneRecord(domain)!
+          if ((await this.ingestCertificates([before])).accepted.length > 0) {
+            signed.push(before)
+            await this.#settleSigned(this.signing!, domain, before)
+            continue
+          }
+          // Signed under a step that another took the place of since, it goes by
+          if (sameStep(before.batch.step, step)) continue
         }
         const batch = this.#ownBatch(domain)
         if (batch === null || batch === 'app-state') continue
@@ -8695,8 +8703,8 @@ export class LogSession {
         if (this.#signedBatches.has(place) || this.sequenceCertificates(domain).some(c => batchPlace(domain, c.batch) === place)) continue
         const digest = sequenceBatchDigest(this.logId, domain, batch)
         let certificate: SequenceCertificate
-        if (this.#signing !== null) {
-          const { bytes } = await this.#signing.sign({ domain, kind: 'batch', n: batch.height }, () =>
+        if (this.signing !== null) {
+          const { bytes } = await this.signing.sign({ domain, kind: 'batch', step: batch.step, n: batch.height }, () =>
             ({ id: digest, bytes: encodeKernelCbor(packCertificate(signSequencerCertificate(this.orderingKey!, this.logId, domain, batch))) }))
           certificate = unpackCertificate(this.logId, domain, decodeKernelCbor(bytes))
         } else {
@@ -8713,39 +8721,48 @@ export class LogSession {
   }
 
   /**
-   * Compare `domain`'s chain with the journal before anything is signed there. What the chain holds is
+   * Compare the batches held of `domain` with the journal before anything is signed there. What the log holds is
    * settled in the journal, which throws where this key signed something else or more than it knows.
-   * A batch signed here that the chain lacks comes back to be given again; `'missing'` while the
-   * chain ends before that one can follow, or the journal has only its name.
+   * A batch signed here that the log lacks comes back to be given again, also one under the step before this one,
+   * so that the new one goes on from there. `'missing'` while nothing can be signed: what this key signed last under this step is not all here.
    */
   async #signedBefore(journal: ProtocolStepJournal, domain: string): Promise<SequenceCertificate | 'missing' | null> {
-    const last = await journal.last(domain, 'batch'), { height } = this.#laneRecord(domain)!.chain
-    const from = Math.max(last?.n ?? 0, this.#comparedHeights.get(domain) ?? 0)
-    const held = this.sequenceCertificates(domain).filter(c => c.batch.height >= from).sort((a, b) => a.batch.height - b.batch.height)
-    let known = last
+    const lane = this.#laneRecord(domain)!, { height } = lane.chain
+    const now = (c: SequenceCertificate) => Number(sameStep(c.batch.step, lane.step))
+    // This step last: taken from the log, the last one compared is where the key goes on
+    const held = this.sequenceCertificates(domain).filter(c => !this.#comparedBatches.has(c))
+      .sort((a, b) => now(a) - now(b) || a.batch.step.number - b.batch.step.number || a.batch.height - b.batch.height)
     for (const c of held) {
-      const digest = sequenceBatchDigest(this.logId, domain, c.batch)
-      if (known !== null && known.n === c.batch.height && known.id === digest && known.settled) continue
+      const known = await journal.lastUnder(domain, c.batch.step)
       // Another key's batch, from before or after this one sequenced the domain, says nothing about this journal
-      if (!verifyMLDSA65Sync(hexToBytes(this.orderingKey!.publicKeyHex), sequencerMessage(digest), c.proof)) continue
-      // The journal lets go of its bytes at the next height: by then the store has to have them
-      await this.#store?.flush()
-      await journal.settled({ domain, kind: 'batch', n: c.batch.height }, digest)
-      known = { n: c.batch.height, id: digest, bytes: null, settled: true }
+      if ((known === null || c.batch.height >= known.n) &&
+          verifyMLDSA65Sync(hexToBytes(this.orderingKey!.publicKeyHex), sequencerMessage(sequenceBatchDigest(this.logId, domain, c.batch)), c.proof)) await this.#settleSigned(journal, domain, c)
+      this.#comparedBatches.add(c)
     }
-    this.#comparedHeights.set(domain, height)
-    if (known === null || known.settled && known.n <= height) return null
-    if (known.n <= height) {
+    const last = await journal.last(domain, 'batch')
+    if (last === null) return null
+    const signed = () => unpackCertificate(this.logId, domain, decodeKernelCbor(last.bytes!))
+    if (!sameStep(last.step, lane.step)) {
+      // Signed under a later step already: this device does not know of it yet
+      if (await journal.lastUnder(domain, lane.step) !== null) return 'missing'
+      return last.settled || last.bytes === null || lane.begun ? null : signed()
+    }
+    if (lane.begun && last.n <= height) {
       // The chain went past it without it: that place is gone
-      await journal.settled({ domain, kind: 'batch', n: known.n }, known.id)
+      if (!last.settled) await journal.settled({ domain, kind: 'batch', step: last.step, n: last.n }, last.id)
       return null
     }
-    return known.n === height + 1 && known.bytes !== null ? unpackCertificate(this.logId, domain, decodeKernelCbor(known.bytes)) : 'missing'
+    return last.bytes !== null && (last.n === height + 1 || !last.settled) ? signed() : 'missing'
+  }
+  async #settleSigned(journal: ProtocolStepJournal, domain: string, { batch }: SequenceCertificate): Promise<void> {
+    // The journal lets go of its bytes at the next height: by then the store has to have them
+    await this.#store?.flush()
+    await journal.settled({ domain, kind: 'batch', step: batch.step, n: batch.height }, sequenceBatchDigest(this.logId, domain, batch))
   }
   /** What `orderingKey` signed, where the host keeps a journal (`LogSessionOptions.signing`). */
-  readonly #signing: ProtocolStepJournal | null
-  /** The height up to which a domain's chain was compared with the journal. */
-  readonly #comparedHeights = new Map<string, number>()
+  readonly signing: ProtocolStepJournal | null
+  /** The certificates held that were compared with the journal. */
+  readonly #comparedBatches = new WeakSet<SequenceCertificate>()
 
   readonly #signingBatch = new Set<string>()
   /** Places (`batchPlace`) this device signed a batch at, before the batch is judged and held like any other. */
