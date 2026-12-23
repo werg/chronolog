@@ -44,6 +44,7 @@ export class ProtocolStepJournal {
   #head: Head
   #bytes: Uint8Array
   #failed = false
+  readonly #staged = new Map<string, unknown>()
   readonly #coreIndices = new Map<string, CoreIndex>()
   /** The drivers of several domains write here: one after another. */
   #writing: Promise<unknown> = Promise.resolve()
@@ -53,26 +54,31 @@ export class ProtocolStepJournal {
     this.#fromLog = fromLog; this.#store = store; this.#prefix = prefix; this.#headKey = prefix + 'head'; this.#head = head; this.#bytes = bytes
   }
   /**
-   * `create`: this key never signed here. `fromLog`: whoever opens it says that nothing was signed
-   * beyond what the log holds, so `settled` may go past what this journal knows. Neither is ever a
-   * standing setting: a copy of a journal that is started again would sign a second thing at a place.
+   * `create`: this key never signed here, or what is noted (`records`) for one that lost what it had signed.
+   * `fromLog`: whoever opens it says that nothing was signed beyond what the log holds, so `settled` may go
+   * past what this journal knows. Neither is ever a standing setting: a copy of a journal that is started
+   * again would sign a second thing at a place.
    */
-  static async open(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string; readonly owner: string; readonly expectedFence: number; readonly create?: true; readonly fromLog?: true }): Promise<ProtocolStepJournal> {
+  static async open(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string; readonly owner: string; readonly expectedFence: number; readonly create?: true | { readonly records: readonly { readonly key: string; readonly value: unknown }[] }; readonly fromLog?: true }): Promise<ProtocolStepJournal> {
     if (options.store.conditionalBatch === undefined || options.store.keys === undefined) throw new Error('CONSENSUS_ATOMIC_ENUMERABLE_STORE_REQUIRED')
     if (!/^[0-9a-f]{64}$/u.test(options.logId) || !/^[0-9a-f]{3904}$/u.test(options.signer) || options.owner.length === 0 || options.owner.length > 256 ||
         !Number.isSafeInteger(options.expectedFence) || options.expectedFence < 0) throw new Error('CONSENSUS_JOURNAL_IDENTITY')
     const identity = interpretationCommitment('consensus-session-journal', { logId: options.logId, signer: options.signer }), prefix = 'chronolog-consensus:' + identity + ':'
     const key = prefix + 'head', before = await options.store.get(key)
-    if (before === null && options.create !== true) throw new Error('CONSENSUS_SAFETY_STATE_MISSING')
-    if (before !== null && options.create === true) throw new Error('CONSENSUS_SAFETY_STATE_EXISTS')
+    if (before === null && options.create === undefined) throw new Error('CONSENSUS_SAFETY_STATE_MISSING')
+    if (before !== null && options.create !== undefined) throw new Error('CONSENSUS_SAFETY_STATE_EXISTS')
     const old = before === null ? null : unwrap(before) as Head
     if (old !== null && (old.format !== 'chronolog-consensus-journal/v1' || old.identity !== identity || old.fence !== options.expectedFence ||
         !Number.isSafeInteger(old.revision) || old.revision < 0)) throw new Error('CONSENSUS_FENCED')
     if (old === null && options.expectedFence !== 0) throw new Error('CONSENSUS_FENCED')
     const head: Head = { format: 'chronolog-consensus-journal/v1', identity, owner: options.owner, fence: options.expectedFence + 1, revision: (old?.revision ?? -1) + 1 }
     const bytes = wrap(head)
-    if (!await options.store.conditionalBatch({ key, expected: before }, [{ key, value: bytes }], { durability: 'strict' })) throw new Error('CONSENSUS_FENCED')
+    if (!await options.store.conditionalBatch({ key, expected: before }, [{ key, value: bytes }, ...typeof options.create === 'object' ? options.create.records.map(r => ({ key: prefix + 'record:' + r.key, value: wrap(r.value) })) : []], { durability: 'strict' })) throw new Error('CONSENSUS_FENCED')
     return new ProtocolStepJournal(options.store, prefix, head, bytes, options.fromLog === true)
+  }
+  /** These go with the next write, whatever it is: what a step rests on is there as soon as the step is, and costs no write of its own. */
+  stage(changes: readonly { readonly key: string; readonly value: unknown }[]): void {
+    for (const { key, value } of changes) this.#staged.set(key, value)
   }
   /** The fence a journal stands at, or null if there is none: what a sole writer passes to take it over. */
   static async fenceOf(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string }): Promise<number | null> {
@@ -81,6 +87,8 @@ export class ProtocolStepJournal {
     return bytes === null ? null : (unwrap(bytes) as Head).fence
   }
   get fence(): number { return this.#head.fence }
+  /** The outcome of a write is unknown: nothing more can be written, or relied on, until it is opened again. */
+  get failed(): boolean { return this.#failed }
   /** After the writes before it: one that is under way is not somebody else's. */
   assertCurrent(): Promise<void> { return this.#writing.then(() => this.#assertCurrent()) }
   async #assertCurrent(): Promise<void> {
@@ -163,7 +171,15 @@ export class ProtocolStepJournal {
   }
   async #write(changes: readonly { readonly key: string; readonly value: unknown }[]): Promise<void> {
     if (this.#failed) throw new Error('CONSENSUS_JOURNAL_RECOVERY_REQUIRED')
-    if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT - 1) throw new Error('CONSENSUS_JOURNAL_BATCH_CAPACITY')
+    const room = BYTES_STORE_CONDITIONAL_BATCH_LIMIT - 1
+    if (changes.length > room) throw new Error('CONSENSUS_JOURNAL_BATCH_CAPACITY')
+    if (this.#staged.size > 0) {
+      const all = [...this.#staged].map(([key, value]) => ({ key, value }))
+      this.#staged.clear()
+      while (all.length + changes.length > room) await this.#write(all.splice(0, room))
+      const last = new Set(changes.map(c => c.key))
+      changes = [...all.filter(c => !last.has(c.key)), ...changes]
+    }
     const head = { ...this.#head, revision: this.#head.revision + 1 }
     if (!Number.isSafeInteger(head.revision)) throw new Error('CONSENSUS_JOURNAL_EXHAUSTED')
     const bytes = wrap(head)

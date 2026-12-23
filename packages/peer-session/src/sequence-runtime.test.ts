@@ -1,5 +1,4 @@
-import { NO_STEP, type StepName } from '@chronolog/authority'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { cachedPinnedWasm, pinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import { describe, expect, it } from 'vitest'

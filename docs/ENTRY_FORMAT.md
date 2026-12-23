@@ -508,8 +508,9 @@ parts and nothing of their own kind. In the order of topic (`null` first), `afte
   the last two steps it can also be `null`: none in this try. It never says that nothing comes there.
 - **A proposal** also has `backed`, the earlier try whose prevotes back the answer, or `null`; the first votes it rests on, by their ids, ascending, each once
   and at least one (none where `from` is 0, see `under`); and T for a closing, otherwise `null`.
-- **Everybody judges a proposal by the votes it names,** never by what else they hold. So all come to the same answer, and whoever lacks one of these votes
-  fetches it. Which votes it has to name and which answer they allow is a rule for counting. A voter who sent two different first votes still counts once,
+- **Everybody judges a proposal by the votes it names,** never by what other votes they hold. Whoever lacks one of these fetches it. If more than half of
+  them name one entry, all come to the same answer. Otherwise each also goes by its own clock, on which of the entries are dated too far ahead, so one try can
+  end without an answer. A later one brings it, and never two. Which votes it has to name and which answer they allow is a rule for counting. A voter who sent two different first votes still counts once,
   with the one that is named: whoever proposes may know only that one, and one liar could otherwise stop every proposal.
 - **For a closing** a named vote speaks for its voter's chain up to it, and the closing follows from the named votes and T. So a list never travels, and
   whoever comes later checks one against the digest.

@@ -242,6 +242,97 @@ own clock before the binding arrived is folded and refused like any other write.
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
 
+### The edge of a window
+
+A fact that reaches half of the signers just before its window closes and the other half just after
+has neither quorum, votes never change, and it stays undecided for good, with everything after it.
+One author can do that on purpose, and a slow connection does it by itself: with two of three
+closers left, one lists a fact and the other signs past it.
+
+So what votes leave open is settled in a second part, by agreement (`vote-closing.ts`). The voters
+agree on one **closing**: a time, and what is in up to it since the closing before. All else is out.
+A consensus engine decides, and a closing is one question to it, however many facts it is about.
+
+- **A proposal names the time and votes:** of each voter one that closes that time, together weighing at
+  least `W - e`. What is in is not in it, everybody works it out from these votes, each with those before
+  it. So all come to the same answer, whatever else they hold, and a voter who is away holds nobody up.
+- **A fact is in** if more than `e` listed it in time, so at least one honest voter, and if nobody can
+  hold it to be refused, however those not named voted and whomever the liars showed something else.
+- **It never contradicts the votes.** What anybody holds to be accepted by votes is in every closing over
+  its time, what anybody holds to be refused is in none, and later votes change nothing about that. For
+  that, the weight that accepts and the weight that refuses must be more than `W + 3e` together
+  (`voteWeights`): `floor((W + 3e) / 2) + 1` accepts, unless the policy asks for more.
+- **More weight than before:** with four voters and one that may lie, votes alone settle a fact only if
+  all four say the same. The second part does it with three.
+- **Less than a third may lie,** or nothing could be settled. If voters leave and the policy's number no
+  longer fits, that many count as may lie as those who remain allow, `floor((W - 1) / 3)` at most
+  (`mayLie`), from the entry on that takes them out. Once enough are back, the policy's number holds
+  again. So a lost device can always be taken out. Each fact goes by the voters of its own time.
+- **A closing lies in one stretch of voters.** The chain of closings begins anew when the voters change.
+  Nobody votes for a closing of the new stretch, and nobody counts one, before all of the stretch before
+  is final. A device that is taken out counts until then.
+- **One that names a vote or a fact not held here** waits for it. Some honest voter has it.
+
+**Who holds back:** if voters weighing more than `e` stay away, neither part goes on until one is back.
+Nobody ever decides differently.
+
+**Not wired yet:** votes as entries, what counts of them and what makes a closing are built
+(`vote-book.ts`, `vote-decision.ts`, `vote-closing.ts`), and so is the driver that asks the engine
+([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)). No session uses them yet, and signers
+still sign statements. Those count by the policy's quorum alone, and what they leave open stays open.
+
+### Members who validate while present
+
+`presentSegments` (`member-presence.ts`) says who signs in each period, from the authority's final
+entries alone. Each member present signs one list a period of everybody who answered it. Whoever is
+on more lists than may lie is present in the next one, so the liars alone bring nobody in and keep
+nobody out. How many may lie (`L`) is a share of all enrolled, since those who lie may always be
+awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
+segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
+`(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+
+### Histories by topic
+
+`topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
+history of each topic an entry writes, each for the first entry it holds. A change of who may write comes
+first, a strong one (two keys, or switching a device off) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
+`n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
+one there can come next, and only if the application lets it stand there (`MayComeNext`), above all because its
+author may write the topic. A voter names an entry some time after its date, so that an earlier one can still come.
+Counted from when it arrived, somebody could put that off for good by sending one after another, each dated a little earlier.
+Where only the first one gets anything, as with a thing that is sold whole, it names one at once.
+An entry that may be much work waits longer (`workMs`), and smaller ones go past it meanwhile, so nobody else's payment stands behind it.
+Where a voter can't tell yet whether an entry may come next, it asks for what is missing. Such entries hold up the others only once,
+however many there are, or anybody could stop a topic with some that nobody can judge. The same goes for an entry that the voter has named in its author's topic
+and that isn't decided there yet, also where nothing else waits: otherwise whoever watches a buyer could be quicker each time.
+Once an entry over several things had a place there and came to nothing, whoever wants just this one goes first. An entry counts when it is final in every topic it writes. It is out as soon as
+one of them has gone past its date without it, and is then dated anew.
+An entry that writes two topics can wait up to 10 s after a strong change in one of them: it is dated after that change, and in the other topic nobody votes for it before its date. An ordinary entry may be dated up to
+now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing is an ordinary entry
+that writes every topic: once it is final, everything dated before it is in or out. A voter leaves a topic out of it as long as
+an entry for that topic is being decided in its author's, or the closing would overtake a payment.
+
+If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
+just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
+the entry with more than half of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
+votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
+together are Bosco (Song and van Renesse, 2008).
+
+One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
+results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
+when an entry may be voted for. **Not wired yet:** the
+second step has its driver ([one question at a time](CONSENSUS_ENGINES.md#one-question-at-a-time)), and no session opens it. A domain that takes entries written long ago keeps its windows, since a
+history does not go back.
+
+### The draw
+
+With many members each topic is decided by a group of them (`member-groups.ts`). Whoever enrols fixes a
+hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
+from all of them publish their next numbers, and the next seed is the hash of the last one and of the
+numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
+from, and the groups are large enough for that. **Not wired yet.** A domain that takes entries written long
+ago keeps its windows, since a history does not go back.
+
 ### Equivocating signers
 
 A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains

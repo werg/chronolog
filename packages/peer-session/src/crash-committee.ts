@@ -1,7 +1,7 @@
 /**
  * The producer of `crash-quorum` batches (docs/CONSENSUS_ENGINES.md): one member of a committee
  * running Raft over the batches of one `settled-sequence` domain, for servers that may stop but do
- * not lie. The host is the same as `SequenceCommittee`'s, and so is what it ends a height with: a
+ * not lie. The host is the same as `BatchVoter`'s, and so is what it ends a height with: a
  * `SequenceCertificate`, here a majority of the members' signed commits.
  *
  * ## What the certificate rests on
@@ -179,7 +179,7 @@ export class CrashCommittee {
     const d = this.#deciding
     const phase = this.#closed ? (this.#error === null ? 'closed' : 'failed')
       : this.#behind ? 'behind' : d === null ? 'idle' : d.certificate !== null ? 'decided' : 'deciding'
-    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.term ?? null, error: this.#error, appState: appStateStatus(this.#options, this.#mismatch) }
+    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.term ?? null, error: this.#error, waiting: null, appState: appStateStatus(this.#options, this.#mismatch) }
   }
 
   /** Look again: the chain moved, facts or authority cuts arrived, or there is something to settle. */

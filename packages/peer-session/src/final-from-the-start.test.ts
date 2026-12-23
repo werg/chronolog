@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { NO_STEP } from '@chronolog/authority'
-import { utf8 } from '@chronolog/canonical'
+import { utf8, NO_STEP } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { programsRoot } from './authority-roots.js'

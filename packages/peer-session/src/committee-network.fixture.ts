@@ -1,6 +1,5 @@
 import { expect } from 'vitest'
-import { NO_STEP } from '@chronolog/authority'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -15,7 +14,7 @@ import {
 
 export const LOG = 'a'.repeat(64), DOMAIN = 'pay'
 export const factId = (n: number) => n.toString(16).padStart(64, '0')
-export const keys = Array.from({ length: 5 }, (_, i) => {
+export const keys = Array.from({ length: 7 }, (_, i) => {
   const signingSeed = new Uint8Array(32).fill(i + 1)
   return { signingSeed, key: bytesToHex(mldsa65PublicKeyFromSeedSync(signingSeed)) }
 })
@@ -58,6 +57,8 @@ export interface Member<D extends Driver> {
   readonly facts: Set<string>
   readonly equivocations: MemberEquivocation[]
   driver: D | null
+  /** The number in the entry it wrote after it lost its journal. */
+  number: string | null
   /** The application's state at a height, where the policy asks for it; null while this member does not know it. */
   appState: (height: number) => string | null
   /** How far this member's clock is from the network's. */
@@ -89,7 +90,7 @@ export class Network<D extends Driver> {
     const policyKeys: SettlementKey[] = weights.map((weight, i) => weight === 1 ? keys[i]!.key : { key: keys[i]!.key, weight })
     this.policy = kind.policy(policyKeys, { intervalMs: 0, ...options })
     this.members = weights.map((_, index) => ({
-      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, appState: stateAt, skew: 0, ahead: 0,
+      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, number: null, appState: stateAt, skew: 0, ahead: 0,
     }))
   }
   get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, NO_STEP, 0) }
@@ -115,6 +116,11 @@ export class Network<D extends Driver> {
           for (const other of this.members) if (other !== m && (to === undefined || to === other.index)) this.frames.push({ from: index, to: other.index, frame })
         },
         equivocation: proof => { m.equivocations.push(proof) },
+        ownEntry: number => {
+          m.number = number
+          if (!m.facts.has(number)) for (const other of this.members) if (other === m || !this.cut(index, other.index)) { other.facts.add(number); other.driver?.poke() }
+          return m.settled.find(b => b.ids.includes(number))?.height ?? null
+        },
       },
     })
     return m.driver

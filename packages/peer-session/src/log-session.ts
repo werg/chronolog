@@ -51,10 +51,9 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, equalBytes, hexToBytes, isTemplate, optionKeys, templateOf, perfCount, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, hexToBytes, isTemplate, optionKeys, templateOf, perfCount, perfTimeAsync, sha256Sync, sameStep, type StepName } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
-import { sameStep, type StepName } from '@chronolog/authority'
 import { epochKeyCommitment, verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
@@ -8343,7 +8342,7 @@ export class LogSession {
   }
 
   /**
-   * This device's side of `domain` for a committee driver (`SequenceCommittee.open`'s `host`, without
+   * This device's side of `domain` for a committee driver (`BatchVoter.open`'s `host`, without
    * its transport): where the chain stands, the batch to propose, the judgement of a peer's, and
    * where a decided certificate goes. A driver has no other way in than its certificates.
    * `seat` is the committee that certifies the next height while this device's key is in it, and

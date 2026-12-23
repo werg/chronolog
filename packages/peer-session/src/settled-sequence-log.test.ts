@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { NO_STEP } from '@chronolog/authority'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
 import { computeFactId, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { authorityRoot, programsRoot } from './authority-roots.js'
