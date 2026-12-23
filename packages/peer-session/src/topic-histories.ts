@@ -1,5 +1,5 @@
 /**
- * The fast way (chronolog-ledger, docs/specs/10-MEMBER-CONSENSUS.md section 7). What takes time in
+ * In or out by topic (chronolog-ledger, docs/specs/10-MEMBER-CONSENSUS.md section 3). What takes time in
  * closing a window is to know that nothing earlier comes any more, in the whole domain. An entry only
  * has to know that for the topics it writes. So signers vote on what comes next in each topic's
  * history, and an entry is final as soon as enough of them agree, long before its window closes.
@@ -26,8 +26,8 @@ export interface TopicEntry {
   readonly writes: readonly string[]
 }
 
-/** One signer's votes for a place, by round: an entry's id, null for "none", undefined where it has not voted. */
-export type PlaceVotes = ReadonlyMap<string, readonly (string | null | undefined)[]>
+/** Each signer's one vote for a place: an entry's id, or null for "none". */
+export type PlaceVotes = ReadonlyMap<string, string | null>
 
 /** The order in every topic: by date, then id. */
 export const comesBefore = (a: Pick<TopicEntry, 'atMs' | 'id'>, b: Pick<TopicEntry, 'atMs' | 'id'>): boolean =>
@@ -38,96 +38,75 @@ export function placeWeight(policy: Quorums, seg: SignerSegment): number {
   return Math.floor((segmentWeight(seg) + 3 * liarsOf(policy, seg)) / 2) + 1
 }
 
-function tally(seg: SignerSegment, votes: PlaceVotes, round: number): { readonly weight: ReadonlyMap<string, number>; readonly voted: number } {
-  const weight = new Map<string, number>()
-  let voted = 0
+/** Whether `entry` can come next in a topic after `last`: it writes the topic and is dated later. So the dates rise in every history, one order fits them all, and what a history has passed never comes back. */
+export const comesNext = (entry: TopicEntry, topic: string, last: TopicEntry | null): boolean =>
+  entry.writes.includes(topic) && (last === null || comesBefore(last, entry))
+
+/** What a signer votes for in a place: the earliest entry it holds that can come next, or null while there is none. */
+export function placeVote(topic: string, last: TopicEntry | null, held: Iterable<TopicEntry>): TopicEntry | null {
+  let first: TopicEntry | null = null
+  for (const e of held) if (comesNext(e, topic, last) && (first === null || comesBefore(e, first))) first = e
+  return first
+}
+
+function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, number> {
+  const weights = new Map<string, number>()
   seg.signers.forEach((s, i) => {
-    const vote = votes.get(s)?.[round]
-    if (vote === undefined) return
-    voted += signerWeight(seg, i)
-    if (vote !== null) weight.set(vote, (weight.get(vote) ?? 0) + signerWeight(seg, i))
+    const vote = votes.get(s)
+    if (vote !== undefined && vote !== null) weights.set(vote, (weights.get(vote) ?? 0) + signerWeight(seg, i))
   })
-  return { weight, voted }
+  return weights
 }
 
 /**
- * The entry that is final in a place, or null. More votes never change it. It is dated after the last
- * one of the history, since honest signers vote for no other and liars alone are too few.
+ * The entry that enough signers voted for in a place, or null. More votes never change it. It can come
+ * next there, since honest signers vote for no other and liars alone are too few.
+ *
+ * Whoever sees a place final hands on the votes that made it so. A liar may have shown its own to
+ * some only, and where they were needed the others would wait for good.
  */
-export function finalInPlace(policy: Quorums, seg: SignerSegment, votes: PlaceVotes): string | null {
-  const need = placeWeight(policy, seg), rounds = Math.max(0, ...[...votes.values()].map(v => v.length))
-  for (let round = 0; round < rounds; round++) for (const [id, weight] of tally(seg, votes, round).weight) if (weight >= need) return id
+export function finalByVotes(policy: Quorums, seg: SignerSegment, votes: PlaceVotes): string | null {
+  const need = placeWeight(policy, seg)
+  for (const [id, weight] of weightsFor(seg, votes)) if (weight >= need) return id
   return null
 }
 
 /**
- * `me`'s next vote for a place, or null while there is none to cast. Each round is one of Bosco (Song
- * and van Renesse, 2008): more than `(n + 3 L) / 2` votes decide, and whoever sees more than
- * `(n - L) / 2` for an entry goes on with that one. There is at most one such entry, and one that is
- * final for anybody is always such a one. If there is none, nothing was final, and the signer takes
- * the earliest entry it knows of.
- *
- * It goes on when everybody has voted and there is such an entry, or else when `handedOn`: the rounds
- * have passed after which every honest signer holds the same votes and entries (`closingRounds`). Then all of them
- * take the same entry, and it is final. Before that nothing false happens, but nobody can say how many
- * rounds it takes.
- *
- * Only an entry that writes the topic and is dated after `last` can come next. A vote for any other
- * counts as one for none. So the dates rise in every topic's history, one order fits them all, and
- * what a history has passed never comes back.
+ * Whether `entry` may be proposed for a place on which the signers did not agree. They then settle it
+ * with a protocol that stands `L` liars of more than `3 L` (Malachite), and this is what makes a
+ * proposal valid: `votes` are those of just enough signers to leave out no more than may lie, and no
+ * other entry has more than `(n - L) / 2` of them. An entry that is final by votes for anybody has
+ * more than that in every such set, so nothing else can be proposed, however late messages are. Both
+ * steps together are Bosco (Song and van Renesse, 2008).
  */
-export function nextPlaceVote(input: {
+export function mayPropose(input: {
   readonly policy: Quorums
   readonly segment: SignerSegment
-  readonly me: string
   readonly topic: string
-  /** The last entry of the history before the place, or null. */
   readonly last: TopicEntry | null
+  readonly entry: TopicEntry
   readonly votes: PlaceVotes
-  /** The entries `me` holds that are in no history yet. */
-  readonly held: ReadonlyMap<string, TopicEntry>
-  readonly handedOn: boolean
-}): { readonly round: number; readonly entry: string | null } | null {
-  const { policy, segment: seg, votes, held, last } = input, round = votes.get(input.me)?.length ?? 0
-  const comesNext = (e: TopicEntry) => e.writes.includes(input.topic) && (last === null || comesBefore(last, e))
-  let first: TopicEntry | null = null
-  for (const e of held.values()) if (comesNext(e) && (first === null || comesBefore(e, first))) first = e
-  const all = segmentWeight(seg), liars = liarsOf(policy, seg)
-  if (round === 0) {
-    if (first !== null) return { round, entry: first.id }
-    // An honest signer has voted, and what it voted for has not come: it says that it has none
-    return input.handedOn && tally(seg, votes, 0).voted > liars ? { round, entry: null } : null
-  }
-  if (finalInPlace(policy, seg, votes) !== null) return null
-  const { weight, voted } = tally(seg, votes, round - 1)
-  if (voted < all - liars || (!input.handedOn && voted < all)) return null
-  for (const [id, w] of weight) {
-    if (2 * w <= all - liars) continue
-    const entry = held.get(id)
-    // An honest signer voted for it, so it comes
-    if (entry === undefined) return null
-    if (comesNext(entry)) return { round, entry: id }
-  }
-  // Which entry is the earliest all agree on only once they hold the same ones
-  return input.handedOn ? { round, entry: first?.id ?? null } : null
+}): boolean {
+  const { policy, segment: seg, votes, entry } = input, enough = segmentWeight(seg) - liarsOf(policy, seg)
+  if (!comesNext(entry, input.topic, input.last)) return false
+  const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [signerWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
+  if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return false
+  return [...weightsFor(seg, votes)].every(([id, w]) => id === entry.id || 2 * w <= enough)
 }
 
-/** The history of a topic as far as it is final, from the state at the last cut on. `next` links an entry to the history before it, `votes` gives those for the place after a history. */
+/** The history of a topic as far as it is final, from the state at the last closing on. `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */
 export function finalHistory(input: {
-  readonly policy: Quorums
-  readonly segment: SignerSegment
   readonly after: string
   readonly next: (after: string, id: string) => string
-  readonly votes: (after: string) => PlaceVotes | undefined
+  readonly final: (after: string) => string | null
 }): { readonly entries: readonly string[]; readonly after: string } {
   const entries: string[] = []
   let after = input.after
-  for (;;) {
-    const votes = input.votes(after), id = votes === undefined ? null : finalInPlace(input.policy, input.segment, votes)
-    if (id === null) return { entries, after }
+  for (let id = input.final(after); id !== null; id = input.final(after)) {
     entries.push(id)
     after = input.next(after, id)
   }
+  return { entries, after }
 }
 
 /**

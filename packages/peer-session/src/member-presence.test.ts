@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { acceptWeight, refuseWeight } from './log-anchors.js'
 import { liarsAmong, presentSegments, type PresenceList, type PresencePolicy } from './member-presence.js'
+import { placeWeight } from './topic-histories.js'
 
 const POLICY: PresencePolicy = { startMs: 1_000, periodMs: 100, settleMs: 30, oneLiarIn: 10, newForMs: 1_000 }
 const names = (n: number, prefix = 'm') => Array.from({ length: n }, (_, i) => prefix + String(i).padStart(3, '0'))
@@ -63,7 +63,7 @@ describe('members who validate while present', () => {
   it('works for one machine alone, which has nobody to answer', () => {
     const p = run([], 1_170, { first: ['a'], enrolled: ['a'] })
     expect(p.segments.map(s => s.signers)).toEqual([['a'], ['a'], ['a']])
-    expect(acceptWeight({ quorum: 'majority', equivocators: null }, p.segments[1]!)).toBe(1)
+    expect(placeWeight({ quorum: 'majority', equivocators: null }, p.segments[1]!)).toBe(1)
   })
   it('never changes a settled period when more becomes final, whatever order the lists come in', () => {
     let seed = 7
@@ -75,11 +75,10 @@ describe('members who validate while present', () => {
       expect(whole.segments.slice(0, early.segments.length)).toEqual(early.segments)
       // Two groups that decide always share more than may lie, and the honest ones alone can decide
       for (const seg of whole.segments) {
-        const n = seg.signers.length, liars = seg.liars ?? 0
-        const accept = acceptWeight({ quorum: 'majority', equivocators: null }, seg), refuse = refuseWeight({ quorum: 'majority', equivocators: null }, seg)
-        expect(accept + refuse - n).toBeGreaterThan(liars)
-        expect(accept).toBeLessThanOrEqual(n - liars)
-        expect(refuse).toBeLessThanOrEqual(n - liars)
+        // Two entries never both get enough votes, and what has them is all that can be proposed
+        const n = seg.signers.length, liars = seg.liars ?? 0, need = placeWeight({ quorum: 'majority', equivocators: null }, seg)
+        expect(2 * need - n).toBeGreaterThan(liars)
+        expect(2 * (need - 2 * liars)).toBeGreaterThan(n - liars)
       }
     }
   })

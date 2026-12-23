@@ -188,32 +188,10 @@ Signers never have to agree on a sequence, because the order is authored.
 A fact that reaches half of the signers just before its window closes and the other half just after
 has neither quorum, votes never change, and it stays undecided for good, with everything after it.
 One author can do that on purpose, and a slow connection does it by itself: with two of three
-closers left, one lists a fact and the other signs past it.
-
-So signers close a window in rounds (`window-rounds.ts`). **One vote a round, and nobody starts the
-next round before it has votes of this one from enough others to decide together with it.** With `L`
-the most signers that may lie (`mostLiars`), a window closes `2 (L + 1)` rounds after a signer's
-clock has passed it. While it is open a signer lists whatever it holds. After that it lists a fact
-only on the signed word of others: one of them in the first two rounds, two in the next two, and so
-on (`listersNeeded`). In the last two one of them is honest, and told everybody. So the honest
-signers all list it or none does (after Dolev and Strong), and what one of them had in time gets in.
-
-- While a connection is down, the rounds stand still. It holds things up for as long as it lasts.
-- After days in which nobody wrote, one round takes a signer to its present clock.
-- A signer that was away enters the round where enough others are, without going through those it
-  missed.
-- A round lasts at least `roundMs`, so that slower signers are heard as well.
-- Whose word a signer goes by includes signers that show two chains (`AnchorBook.listers`): one that
-  could take its word back that way would split the honest signers in the last round.
-
-**Decided for certain** is a fact if word between honest signers takes less than a round, or if just
-enough signers are left to decide and none of them lies or stops for good. If more are left and some
-are slower than a round, a fact can still stay undecided. No two replicas ever decide differently.
-
-**A log that stands still from before stays so.** Its votes are cast. It goes on when a missing
+closers left, one lists a fact and the other signs past it. **Nothing mends that yet.** Planned is
+that the same signers settle it as one question with Malachite, their first votes being what a
+proposal rests on, as for the histories below. A log that stands still already goes on when a missing
 signer comes back and votes, or by a recovery.
-
-**Not wired yet:** signers do not go by it, and a vote has no field yet for what it closes.
 
 ### Members who validate while present
 
@@ -228,16 +206,21 @@ segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is 
 ### Histories by topic
 
 `topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
-history of each topic an entry writes. More than `(n + 3 L) / 2` of `n` make it final at once, in one
-exchange. These are the rounds of Bosco (Song and van Renesse, 2008): if they do not agree, whoever sees
-more than `(n - L) / 2` for an entry goes on with it, and otherwise with the earliest it knows of. Only an
-entry that writes the topic and is dated after the last one there can come next. An entry counts when it is final in
-every topic it writes. It is out as soon as one of them has gone past its date without it, and is then
-dated anew. A closing is an ordinary entry that writes every topic: once it is final, everything dated
-before it is in or out.
+history of each topic an entry writes, each for the earliest entry it holds. More than `(n + 3 L) / 2` of
+`n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
+one there can come next. An entry counts when it is final in every topic it writes. It is out as soon as
+one of them has gone past its date without it, and is then dated anew. A closing is an ordinary entry
+that writes every topic: once it is final, everything dated before it is in or out.
 
-It needs `n > 5 L` where the liars do not help. Never two results, however late votes are: no step
-that keeps them apart goes by time. Two rounds decide if votes are handed on between them.
+If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
+just enough signers to leave out no more than may lie, and is valid only if no other entry has more
+than `(n - L) / 2` of them (`mayPropose`). So whatever is final by votes is all that can be proposed. Both
+steps together are Bosco (Song and van Renesse, 2008).
+
+One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
+results, however late votes are, since nothing that keeps them apart goes by time. **Not wired yet,** and the
+second step has no driver yet. A domain that takes entries written long ago keeps its windows, since a
+history does not go back.
 
 ### The draw
 

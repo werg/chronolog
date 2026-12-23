@@ -228,17 +228,6 @@ export function refuseQuorumOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equi
   return w - quorumOf(policy.quorum, w) + 1 + equivocatorsOf(policy, w)
 }
 
-/** The most signers of `seg` that may lie together: as many of the lightest as weigh at most what the policy tolerates. */
-export function mostLiars(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
-  let left = liarsOf(policy, seg), n = 0
-  for (const w of seg.signers.map((_, i) => signerWeight(seg, i)).sort((a, b) => a - b)) {
-    if (w > left) break
-    left -= w
-    n++
-  }
-  return n
-}
-
 // --- Statements ---
 
 /** At most this many entries per statement (a signer with more signs several). */
@@ -378,8 +367,6 @@ export class AnchorBook {
   readonly #held = new Map<string, AnchorStatement>()
   /** Hashes in the order taken, those no longer held included: a reader goes on from where it was (`heldSince`). */
   readonly #taken: string[] = []
-  /** Per id, a statement of each signer that listed it (`listers`). */
-  readonly #listers = new Map<string, Map<string, AnchorStatement>>()
   #version = 0
 
   /** Called with each item the book links (a statement appended to its chain, a fork found). */
@@ -443,11 +430,6 @@ export class AnchorBook {
     // The head a checkpoint named is that statement alone
     if (known?.head != null && s.seq === known.base && hash !== known.head.hash) return 'invalid'
     if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'
-    for (const [id] of s.covers) {
-      let by = this.#listers.get(id)
-      if (by === undefined) this.#listers.set(id, by = new Map<string, AnchorStatement>())
-      if (!by.has(s.signer)) by.set(s.signer, s)
-    }
     const c = this.#chain(s.signer)
     const held = c.waiting.get(s.seq)
     if (at < c.statements.length) {
@@ -586,17 +568,6 @@ export class AnchorBook {
     for (const signer of this.#chains.keys()) best = Math.max(best, this.latestAtMs(signer))
     return best
   }
-
-  /**
-   * Who signed a listing of `id`, each with a statement that shows it. Those of a forked chain and
-   * those past a gap count: a signer that could take its listing back by equivocating would have one
-   * honest signer list a fact on its word and another not. A signer that lists a fact after its
-   * window hands these on with its own statement.
-   */
-  listers(id: string): ReadonlyMap<string, AnchorStatement> { return this.#listers.get(id) ?? new Map<string, AnchorStatement>() }
-
-  /** Forget who listed `ids`: facts decided for good, which no signer lists any more. */
-  forgetListers(ids: Iterable<string>): void { for (const id of ids) this.#listers.delete(id) }
 
   /** Whether `signer` listed any of `aliases` in its usable chain. */
   listedBy(signer: string, aliases: readonly string[]): boolean {
@@ -959,7 +930,7 @@ function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0], slack: 
       const seg = segments[i]!
       const end = i + 1 < segments.length ? segments[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
       const w = segmentWeight(seg)
-      const bound = w === 0 ? Number.NEGATIVE_INFINITY : weightedAt(seg, s => book.vetoesThrough(s, id, slack), refuseWeight(policy, seg))
+      const bound = w === 0 ? Number.NEGATIVE_INFINITY : weightedAt(seg, s => book.vetoesThrough(s, id, slack), refuseQuorumOf(policy, w))
       if (Math.max(bound, free) < end) { through = Math.max(bound, seg.from - 1); break }
       through = end
     }
@@ -980,28 +951,13 @@ export interface SignerSegment {
   readonly signers: readonly string[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
-  /**
-   * The weight that may lie among these signers, where it follows from more than the policy (members
-   * present: a share of all enrolled, `presentSegments`). A fact then needs more than half of the
-   * signers and the liars together, in place of the policy's quorum.
-   */
+  /** The weight that may lie among these signers, where it follows from more than the policy (members present: a share of all enrolled, `presentSegments`). */
   readonly liars?: number
 }
 
 /** The weight among `seg`'s signers that may lie: the segment's own, else what the policy tolerates (`equivocatorsOf`). */
 export function liarsOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
   return seg.liars ?? equivocatorsOf(policy, segmentWeight(seg))
-}
-
-/** The weight that accepts a fact in `seg`. */
-export function acceptWeight(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
-  const w = segmentWeight(seg)
-  return seg.liars === undefined ? quorumOf(policy.quorum, w) : Math.floor((w + seg.liars) / 2) + 1
-}
-
-/** The weight that refuses a fact in `seg`, and that must be past a time's window for the cut to pass it (`refuseQuorumOf`). */
-export function refuseWeight(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
-  return segmentWeight(seg) - acceptWeight(policy, seg) + 1 + liarsOf(policy, seg)
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */
@@ -1097,7 +1053,7 @@ export function decideDomain(input: {
   const sealedBound = (seg: SignerSegment): number => {
     const w = segmentWeight(seg)
     if (w === 0) return Number.NEGATIVE_INFINITY
-    return weightedAt(seg, s => book.latestAtMs(s), refuseWeight(policy, seg)) - slack
+    return weightedAt(seg, s => book.latestAtMs(s), refuseQuorumOf(policy, w)) - slack
   }
   // The cut condition (ii): every time up to it is sealed by signers of its segment weighing the refusal quorum
   let sealedThrough = Math.min(input.ceiling ?? Number.POSITIVE_INFINITY, input.signersKnownThrough)
@@ -1131,8 +1087,8 @@ export function decideDomain(input: {
     if (determined) {
       const w = segmentWeight(seg)
       const { accepts, vetoes } = tally(seg, f.aliases, f.t)
-      if (w > 0 && accepts >= acceptWeight(policy, seg)) decision = 'accepted'
-      else if (w > 0 && vetoes >= refuseWeight(policy, seg)) decision = 'refused'
+      if (w > 0 && accepts >= quorumOf(policy.quorum, w)) decision = 'accepted'
+      else if (w > 0 && vetoes >= refuseQuorumOf(policy, w)) decision = 'refused'
     }
     decisions.set(f.id, decision)
     if (decision === 'undecided') {
@@ -1156,7 +1112,7 @@ export function decideDomain(input: {
       if (input.floor !== undefined && t <= input.floor) continue
       if (beforeGenesis(t)) continue
       const seg = segmentAt(t)
-      if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseWeight(policy, seg)) continue
+      if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, segmentWeight(seg))) continue
       cut = Math.min(cut, t - 1)
     }
   }
