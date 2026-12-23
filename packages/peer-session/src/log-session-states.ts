@@ -83,6 +83,12 @@ export class DomainStates {
   loadHere(domain: string, ref: StateRef, rows: DomainRows): Promise<void> { return this.#tree(domain, ref.epoch ?? PUBLIC).loadHere(rows) }
   open(domain: string, ref: StateRef): Promise<DomainRows> { return this.#tree(domain, ref.epoch ?? PUBLIC).open(ref) }
 
+  /** The state `ref` in a tree of its own, which tells of every part it reads. Whoever asked closes it. */
+  alone(domain: string, ref: StateRef, read: (hash: string) => void): DomainTree {
+    const nodes = (hashes: readonly string[]) => { hashes.forEach(read); return this.nodes(domain, hashes) }
+    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } })
+  }
+
   /** Whether the state as of `atMs` is still to be written under a new key. */
   anew(domain: string, atMs: number): boolean { return this.#trees.get(domain)?.has(this.#epoch(domain, atMs)) === false }
 

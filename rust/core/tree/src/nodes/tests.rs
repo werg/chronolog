@@ -422,6 +422,11 @@ fn names_are_found_without_what_stands_under_them() {
                     let mut found: Vec<Vec<u8>> = list[2..].chunks(4).map(<[u8]>::to_vec).collect();
                     found.sort();
                     assert_eq!(found, names);
+                    // And so are their digests
+                    for n in 10..90usize {
+                        let path = [layout::text("topic"), layout::text(&std::format!("t{n}"))];
+                        assert_eq!(cold.store.digest_at(theirs, &path).unwrap(), warm.store.digest_at(tree, &path).unwrap());
+                    }
                     break;
                 }
                 Whole::Lacking(digests) => for digest in digests {

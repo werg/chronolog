@@ -14,6 +14,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A small page has a checkpoint too.** An administrator's device published one after 256 settled entries, so a new device read a page with ten entries as a chain of signed entries, together with everything about its rights. Now it also publishes once nothing more has settled for 15 s (`checkpoints.quietMs`), and at once when somebody is invited or gets a key. Several administrators' devices take turns, so one of them does it.
 
+- **What a page asks first comes with the checkpoint.** `LogApplicationSession.open({ firstQueries: [{ topic, input }] })` names the queries a page runs when it opens. Whoever publishes a checkpoint runs them on its state as a new device would, and sends the parts of the state they read along. A new device then answers them without another request. A wrong list costs time and nothing else.
+
+- **A session that acts as a keyring gets the keys it makes itself.** A new key was sealed to every member but the one that made it. A keyring that lives for one session lost it when that session closed, and whoever came in as that keyring next waited with `AWAITING_GROUP_KEY`.
+
 - **An ordered domain has a final state before anything is ordered.** A domain on the `settled-sequence` lane answered `queryFinal` with `prefix-incomplete` until somebody wrote. Now the state its programs start with is final once their bindings are, at `cut.sequence.height` 0, and `finality(domain).sequence.atMs` names that moment. A device that knows of a batch it cannot settle yet still says `prefix-incomplete`. See docs/SOVEREIGN_DOMAINS.md §2.
 
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
@@ -22,8 +26,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
   - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
 - **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
-
-- **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 93 bytes that holds the ids by their hash, instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, and `headerNamesIds` checks the ids against it. The digest is new (`chronolog/sequence-header/v1`), and batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
   - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.

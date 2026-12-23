@@ -24,13 +24,13 @@ import { PAGE } from '@chronolog/authority'
 import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
 
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: '6e'.repeat(32),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 
 /** The same program, but yielding inside every reduce: concurrent rebuilds interleave on it. */
 const slowNotes: DomainProgram = {
-  hash: 's'.repeat(64),
+  hash: '73'.repeat(32),
   reduce: async (state, _command, input) => {
     await new Promise(resolve => setTimeout(resolve, 1))
     return { state: [...(Array.isArray(state) ? state : []), input] }
@@ -360,7 +360,7 @@ describe('log session robustness', () => {
     const owner = createLogIdentity()
     const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
     let reduces = 0
-    const counted: DomainProgram = { hash: 'c'.repeat(64), reduce: (state, command, input, read) => { reduces += 1; return slowNotes.reduce(state, command, input, read) } }
+    const counted: DomainProgram = { hash: '63'.repeat(32), reduce: (state, command, input, read) => { reduces += 1; return slowNotes.reduce(state, command, input, read) } }
     const open = (store: MemoryBytesStore) => LogSession.open({
       logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [counted], store,
       initialBindings: [{ domain: 'notes', topic: 'list', programHash: counted.hash, initialState: [] }],
@@ -396,7 +396,7 @@ describe('log session robustness', () => {
     const reached = new Promise<void>(resolve => { entered = resolve })
     const gate = new Promise<void>(resolve => { release = resolve })
     const gated: DomainProgram = {
-      hash: 'g'.repeat(64),
+      hash: '67'.repeat(32),
       reduce: async (state, _command, input) => {
         reduces += 1
         if (armed && input === 3) { entered(); await gate }

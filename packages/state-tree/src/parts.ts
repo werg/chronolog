@@ -78,10 +78,10 @@ export class StateParts {
   /** All that stands at `path`. What it lacks comes in one answer as far as it can be told, so it is loaded side by side. */
   whole(tree: PartsTree, path: Path): WholeAnswer { return this.#look(path, (e, at, size) => e.nodes_whole(at, tree.id, size)) }
 
-  /** The digest of what stands at `path`, or null. */
+  /** The digest of what stands at `path`, loaded or not, or null; or a part on the way there that is not loaded. */
   digest(tree: PartsTree, path: Path): Uint8Array | null | NotShown {
-    const answer = this.#module.get(tree.id, path)
-    return answer.found === false ? null : answer.found === 'missing' ? answer : answer.digest
+    const kind = this.#module.call(new Bytes().path(path), (e, size) => e.nodes_digest(tree.id, size))
+    return typeof kind !== 'number' ? kind : kind === 0 ? null : this.#module.output()
   }
 
   /** The keys of the map at `path` as a list in no order that means anything, without what stands under them. Otherwise like `whole`. */

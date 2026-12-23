@@ -393,6 +393,15 @@ mod parts {
             Whole::Lacking(digests) => { out.extend(digests.iter().flatten()); 2 }
         }
     }
+    /// `path`. Gives 0 nothing or 1 with the digest of what stands there, whether or not that is loaded.
+    #[no_mangle]
+    pub extern "C" fn nodes_digest(tree: u32, size: usize) -> i32 {
+        call(size, |args| args.path(), |store, path, out| {
+            let digest = store.digest_at(tree, &path)?;
+            out.extend(digest.iter().flatten());
+            Ok(digest.is_some() as i32)
+        })
+    }
     /// The new nodes: for each `digest (32) ‖ level (1) ‖ near (2) ‖ links (4) ‖ size (4)`, then the links, then its bytes. A link is the digest (32)
     /// of what it names, and where that is found: `0 ‖ number (4)`, `1 ‖ node (32) ‖ link (4)` or `2`.
     #[no_mangle]

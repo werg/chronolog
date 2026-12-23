@@ -424,7 +424,7 @@ export class ChannelFollowerPool {
         }
 
         // Read the latest exported view cut and fetch selective proofs for all wanted keys/prefixes
-        const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 1 })
+        const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 0 })
         const cut = page.cut
         if (entry.cut !== null && cut.cutTimeMs === entry.cut.cutTimeMs && cut.viewRoot === entry.cut.viewRoot) {
           entry.checkedAtMs = this.#now()

@@ -13,16 +13,16 @@ const SLACK = 1_000
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 
-async function page() {
+async function page(programs: Readonly<Record<string, string>> = { notes: LIST }) {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
+  for (const [topic, source] of Object.entries(programs)) expect((await setup.bindTopic({ domain: 'app', topic, module: `cas:sha256-${await cas.put(utf8(source), [], 'public')}`, initialState: null })).ok).toBe(true)
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
   const settle = async (...apps: LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
@@ -31,7 +31,7 @@ async function page() {
     for (const app of apps) await app.sync()
   }
   const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.claim))
-  return { clock, host, owner, second, writer, open, settle, published }
+  return { clock, host, genesis, owner, second, writer, open, settle, published }
 }
 
 it('a few entries are published once nothing more settles, and a new device folds and checks none of them', async () => {
@@ -63,6 +63,11 @@ it('a few entries are published once nothing more settles, and a new device fold
   // Quiet stays quiet
   for (let i = 0; i < 4; i++) { clock.t += DEFAULT_CHECKPOINT_QUIET_MS; await a.sync() }
   expect((await published()).map(claim => claim!.throughMs)).toEqual(first.map(claim => claim!.throughMs))
+  // Nothing under a root changes by time alone
+  const root = async () => (await a.session.exportCheckpoint('app'))!.header.state!.root, before = await root()
+  clock.t += 100 * 86_400_000
+  await settle(a)
+  expect(await root()).toBe(before)
   for (const app of [a, w, n]) await app.close()
 }, 120_000)
 
@@ -100,4 +105,28 @@ it('an invitation waits for no quiet', async () => {
   await a.sync()
   expect((await published())[1]).toBeDefined()
   await a.close()
+}, 120_000)
+
+/** 600 notes in one map, far more than goes along with a checkpoint, and a query for one of them. */
+const NOTES = `export default {
+  reduce(state, tx) { state ??= { notes: {} }; for (let i = 0; i < 100; i++) state.notes['n' + (tx.payload * 100 + i)] = ('note ' + (tx.payload * 100 + i) + ' ').repeat(100); return { ok: true, state } },
+  query(state, input) { if (input.bad) throw new Error('BAD'); return Object.keys(state.notes).filter(key => input.of.includes(key)).map(key => state.notes[key].slice(0, 12)) },
+}`
+
+it.each([['names what a page asks', [{ topic: 'big', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'big', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
+  const { clock, host, owner, genesis, settle } = await page({ big: NOTES })
+  const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now: () => clock.t, syncIntervalMs: 0, prefetch: false, residentTopics: [], topicAffinity: { mode: 'focused', always: [] }, firstQueries })
+  const a = await open(owner)
+  for (let i = 0; i < 6; i++) await a.write('big', 'add', i)
+  await settle(a)
+  const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
+  expect(bundle.answers).toEqual(helps ? [{ topic: 'big', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 note '] }] : [])
+  await a.publishCheckpoint('app')
+  const content = vi.spyOn(host, 'getContent'), n = await open()
+  await n.caughtUp()
+  expect(await n.query('big', { of: ['n7'] })).toEqual(['note 7 note '])
+  // Either way it is told the same
+  const asked = content.mock.calls.length
+  if (helps) expect(asked).toBe(0)
+  for (const app of [a, n]) await app.close()
 }, 120_000)

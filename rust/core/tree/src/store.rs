@@ -919,6 +919,20 @@ impl Store {
 
     /// The place at `path`, or NONE.
     pub(crate) fn at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Id> {
+        let place = self.closed_at(tree, path)?;
+        if place != NONE {
+            self.enter(place)?;
+        }
+        Ok(place)
+    }
+
+    /// The digest of what stands at `path`, which itself may be missing.
+    pub fn digest_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Option<Digest>> {
+        self.closed_at(tree, path).map(|place| (place != NONE).then(|| self.digest(place)))
+    }
+
+    /// The place at `path`, not looked into, or NONE.
+    fn closed_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Id> {
         steps_ok(path)?;
         // Nothing lies deeper
         if path.len() > MAX_DEPTH {
@@ -946,7 +960,6 @@ impl Store {
                 return Ok(NONE);
             }
         }
-        self.enter(node)?;
         Ok(node)
     }
 

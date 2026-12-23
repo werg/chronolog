@@ -7,6 +7,11 @@
  */
 export const BUDGET = {
   /**
+   * One opening of a log this device has, whatever its length (`saved-log.check.ts`; 2026-12-23, states in parts). Before, a private log of 800 entries
+   * read 2,524 rows and 14.3 MB, and wrote 1,653 times.
+   */
+  savedLog: { rows: 238, readBytes: 985_000, verifies: 0, reduces: 0, written: 0 },
+  /**
    * Per operation (`op-costs.check.ts`); upload and receipt counters are per fact carried.
    * `noticeTags` (2026-12-14, exact): change-notice tags (`noticeTag`, one SHA-256 block each), one
    * by the service per entry it stores and one by each device per entry it first takes, never one

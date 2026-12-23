@@ -680,7 +680,7 @@ of it.
 A device that starts a domain from a checkpoint reads the anchor statements after it, not every
 statement since the page began. The checkpoint's header (`anchorHeads`, signed through the
 claimed root) names each signer's chain head: the signer's last statement dated at or before the
-cut, by seq and hash, with the listings its earlier statements made that the checkpoint does not
+cut, by seq, time and hash, with the listings its earlier statements made that the checkpoint does not
 settle (`carried`: the first listing of each id its publisher cannot place as a fact dated at or
 before the cut, at the time the listing shows). The device starts each such chain there
 (`AnchorBook.startAt`):

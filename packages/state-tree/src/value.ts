@@ -257,9 +257,15 @@ export function decodeValue(bytes: Uint8Array): unknown {
         members.push([key, next()])
       }
       if (!texts) return new Map(members)
+      // A program sees this order: the one of canonical JSON, as on a device that has folded the state itself
+      const named = members as [string, unknown][]
+      if (named.some(([key], i) => i > 0 && key < named[i - 1]![0])) named.sort(([a], [b]) => a < b ? -1 : 1)
       const object: Record<string, unknown> = {}
-      // Not by assignment: that would run a setter for `__proto__`
-      for (const [key, value] of members) Object.defineProperty(object, key as string, { value, enumerable: true, writable: true, configurable: true })
+      for (const [key, value] of named) {
+        // By assignment that would run a setter
+        if (key === '__proto__') Object.defineProperty(object, key, { value, enumerable: true, writable: true, configurable: true })
+        else object[key] = value
+      }
       return object
     }
     const to = end(from)

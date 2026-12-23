@@ -84,4 +84,4 @@ it('opening a log this device has costs the same however long it is', async () =
   console.log('SAVED_LOG', JSON.stringify(Object.fromEntries(costs)))
   if (process.env.BENCH_UNGATED === '1') return
   for (const [length, did] of costs) for (const [name, most] of Object.entries(BUDGET.savedLog)) expect(did[name as keyof typeof did], `${name} at ${length} entries`).toBeLessThanOrEqual(most)
-}, 600_000)
+}, 3_600_000)

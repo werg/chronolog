@@ -193,11 +193,11 @@ describe('a device keeps its own fold across reopen', () => {
     const pageReads = partReads(store)
 
     // One stored fact goes missing (a torn write, a cleared record): the kept fold covers a fact not held
-    const factKeys = keys.filter(k => /\/f\/app\//u.test(k))
+    const factKeys = keys.filter(k => /^le\/[^/]+\/app\/.*\/f\//u.test(k))
     expect(factKeys.length).toBe(FACTS)
     // Held as stored and as received
     const id = factKeys[17]!.split('/').at(-1)!
-    const missing = keys.filter(k => k.endsWith(`/app/${id}`))
+    const missing = keys.filter(k => k.startsWith('le/') && k.endsWith(`/${id}`))
     expect(missing.length).toBe(2)
     const missingBytes = await Promise.all(missing.map(async k => (await store.get(k))!))
     for (const k of missing) await store.delete(k)
@@ -325,7 +325,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     const { open, settle, owner } = await page()
     const store = new MemoryBytesStore(), admin = await open(new MemoryBytesStore(), owner)
     let app = await open(store), old = ''
-    for (let i = 0; i < 200; i++) { const { factId } = await app.write('counter', 'inc', { i }); if (i === 5) old = factId }
+    for (let i = 0; i < 200; i++) { const { id } = await app.write('counter', 'inc', { i }); if (i === 5) old = id }
     await settle(app, admin)
     await app.close()
     await admin.withdraw([old], { domain: 'app' })

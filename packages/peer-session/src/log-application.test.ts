@@ -1113,7 +1113,7 @@ describe('keys of earlier epochs', () => {
     expect(d.topic('notes') ?? []).toEqual([])
     expect(d.status.awaitingKeys).toBe(true)
     await keysOut(a) // seals epochs 1 and 2 to Dave once his admission and wrap key are final
-    await d.sync()
+    await d.caughtUp()
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }])
     expect(d.status.awaitingKeys).toBe(false)
     for (const s of [a, c, d]) await s.close()
@@ -1412,12 +1412,47 @@ describe('keyrings', () => {
     expect(d.status.awaitingKeys).toBe(true)
     // The same secret derives the same keyring on Dave's device
     expect(await d.unlockWith(createLogIdentity(keyringSeeds))).toBe(2)
+    await d.caughtUp()
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }])
     expect(d.status.awaitingKeys).toBe(false)
     // A wrong secret opens nothing
     expect(await d.unlockWith(createLogIdentity())).toBe(0)
     await d.close()
   }, 60_000)
+  it('a session that acts as a keyring gets the keys it makes itself, so the next one that comes in as it has them', async () => {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), carol = createLogIdentity(), keyring = () => createLogIdentity({ signingSeed: new Uint8Array(32).fill(11), wrapSeed: new Uint8Array(64).fill(12) })
+    const group = 'e'.repeat(64), key = generateEpochKey()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const a = await open(owner)
+    a.session.setGroupKey(group, 1, key)
+    await a.sync()
+    await a.enrollKeyring(keyring(), { scope: 'home', role: 'owner' })
+    await a.admitMember({ principalHex: carol.publicKeyHex, role: 'reader' })
+    await a.close()
+    // Everybody else is offline from here on
+    const one = await open(keyring())
+    await one.caughtUp()
+    await one.removeMember(carol.publicKeyHex)
+    expect(one.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)
+    await (await one.write('notes', 'add', 'under the new key')).finalized()
+    await one.close()
+    const two = await open(keyring())
+    await two.caughtUp()
+    expect(await two.query('notes', null).catch(() => two.topic('notes'))).toEqual(['under the new key'])
+    expect(two.status.awaitingKeys).toBe(false)
+    await two.close()
+  }, 60_000)
+
   // Home recovery as Tendriller runs it (session/log-home.mjs): on an open Home the owner's new device
   // joins on its sign-in and takes the keys sealed to the code's keyring; on an approval-required Home
   // (every device waits, the owner's too) the keyring, an owner there, approves the device first. The
@@ -2514,7 +2549,7 @@ describe('a member who gets the key after writes were made', () => {
     await b.sync()
     expect(b.topic('notes')).toEqual([])
     await keysOut(a) // seals the key to its published wrap key once final
-    await b.sync()
+    await b.caughtUp()
     expect(b.topic('notes')).toEqual(['one', 'two', 'three'])
     await a.close()
     await b.close()
@@ -2930,7 +2965,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     // A grant lets the guest's account in: it gets every epoch of the personal group
     await a.grant({ subject: 'acct:acct:guest', role: 'reader', target: `keys:${personal}` })
     await keysOut(a) // once the grant is final
-    await gu.sync()
+    await gu.caughtUp()
     expect(gu.topic('diary')).toEqual([{ text: 'mine' }])
     // Revoked again: the group rotates (granting did not), and the guest's later diary is closed to it
     await a.revokeGrant({ subject: 'acct:acct:guest', role: 'reader', target: `keys:${personal}` })

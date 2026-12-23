@@ -107,10 +107,10 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     kept.keep(nodes)
     let wrong = true
     const reader = new DomainTree(key, { ...kept, all: async hashes => (await kept.all(hashes)).map(node => (wrong && hashes[0] !== ref.hash ? kept.nodes.get(ref.hash)! : node)) })
-    await expect(reader.open(ref)).rejects.toThrow()
+    const opened = await reader.open(ref), page = opened.topics.raw('big-1') as TopicPage
+    await expect(page.hydrate()).rejects.toThrow()
     wrong = false
-    const opened = await reader.open(ref)
-    await (opened.topics.raw('big-1') as TopicPage).hydrate()
+    await page.hydrate()
     expect(opened.topics.get('big-1')).toEqual(topics['big-1'])
     maker.close(); reader.close()
   })

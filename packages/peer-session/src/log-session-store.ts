@@ -3,7 +3,7 @@ import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
-import type { AnchorStatement } from './log-anchors.js'
+import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SequenceCertificate } from './settled-sequence.js'
 import type { SettledBatch } from './sequence-runtime.js'
@@ -133,8 +133,8 @@ export interface EarlierRows {
   readonly entries: readonly { readonly id: string; readonly t: number; readonly entry: StoredLogEntry }[]
   readonly statements: readonly AnchorStatement[]
 }
-/** A time and a height a domain is read after. */
-export interface LoadAfter { readonly throughMs: number; readonly height?: number }
+/** A time and a height a domain is read after, and the statements before them that its signers' chains start at. */
+export interface LoadAfter { readonly throughMs: number; readonly height?: number; readonly heads?: readonly AnchorChainHead[] }
 export interface LoadedSessionState {
   readonly domains: ReadonlyMap<string, LoadedDomain>
   /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
@@ -271,14 +271,19 @@ export class LogSessionStore {
     this.#delAt(this.#at(domain, fact.authorTime ?? 0, `f/${factId}`))
   }
 
-  /** Forget the log of `domain` up to a time and a batch: a published state stands for it now. */
-  forgetThrough(domain: string, { throughMs, height }: LoadAfter): void {
+  /** Where the statement a chain starts at stands. */
+  #headAt(domain: string, { atMs, signer, seq }: Pick<AnchorChainHead, 'atMs' | 'signer' | 'seq'>): string {
+    return `${this.#logPrefix(domain)}t${pad(atMs)}/a/${signer.slice(0, 64)}/${pad(seq)}-`
+  }
+
+  /** Forget the log of `domain` up to a time and a batch, but for the `heads`: a published state stands for it now. */
+  forgetThrough(domain: string, { throughMs, height, heads = [] }: LoadAfter): void {
     this.#write(async () => {
-      const prefix = this.#logPrefix(domain), gone: string[] = []
+      const prefix = this.#logPrefix(domain), gone: string[] = [], stay = heads.map(head => this.#headAt(domain, head))
       for (const [kind, last] of [['t', throughMs], ['h', height ?? -1]] as const) {
         for await (const { key } of this.#store.iteratePrefix!(prefix + kind)) {
           if (placeOf(key, prefix) > last) break
-          gone.push(key)
+          if (!stay.some(head => key.startsWith(head))) gone.push(key)
         }
       }
       await deleteBytesMany(this.#store, gone)
@@ -564,7 +569,9 @@ export class LogSessionStore {
         else if (of === 'sb') batches.push(value as SettledBatch)
       }
     }
-    await Promise.all([read('t', after?.throughMs), read('h', after?.height)])
+    await Promise.all([read('t', after?.throughMs), read('h', after?.height), ...(after?.heads ?? []).map(async head => {
+      for await (const { value } of this.#store.iteratePrefix!(this.#headAt(domain, head))) anchors.push(decodeKernelCbor(value) as AnchorStatement)
+    })])
     return { facts, received, origins, anchors, certificates, batches }
   }
 
@@ -668,4 +675,5 @@ export class LogSessionStore {
 }
 
 /** Where the log goes on after a base. */
-export const loadAfter = ({ throughMs, sequence }: Pick<LogCheckpointBase, 'throughMs' | 'sequence'>): LoadAfter => ({ throughMs, ...(sequence === undefined ? {} : { height: sequence.height }) })
+export const loadAfter = ({ throughMs, sequence, anchorHeads }: Pick<LogCheckpointBase, 'throughMs' | 'sequence' | 'anchorHeads'>): LoadAfter =>
+  ({ throughMs, ...(sequence === undefined ? {} : { height: sequence.height }), ...(anchorHeads === undefined ? {} : { heads: anchorHeads }) })

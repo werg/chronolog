@@ -90,11 +90,11 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     context.onTestFinished(() => writer.close())
     await writer.caughtUp()
 
-    // Populate 12 cold topics + 1 active topic with > 10 KiB each, plus 1 tiny topic (< 8 KiB).
-    const bigPayload = 'x'.repeat(10 * 1024)
+    // Populate 12 cold topics + 1 active topic with 40 KiB each, no two parts the same, plus 1 tiny topic
+    const body = (topic: string) => Array.from({ length: 4096 }, (_, i) => `${topic} ${i}`.padEnd(10)).join('')
     for (const t of ['active', ...Array.from({ length: 12 }, (_, i) => `cold-${i}`)]) {
       const op = await writer.submit({
-        updates: [{ topic: t, command: 'append', input: { tag: t, body: bigPayload } }],
+        updates: [{ topic: t, command: 'append', input: { tag: t, body: body(t) } }],
       })
       expect((await op.materialized()).outcome).toBe('accepted')
     }
@@ -154,7 +154,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     expect(loadedOf(reader, coldTopics)).toEqual(['cold-3'])
     const loaded = fetchedHashes.size
     expect(loaded).toBeGreaterThan(before)
-    expect(loaded - before).toBeLessThan(4)
+    expect(loaded - before).toBeLessThan(20)
 
     // Opened again from its own store, it asks the service for none of them
     await reader.close()

@@ -80,6 +80,15 @@ export interface GuestQuotaCarried {
   readonly limits: Required<GuestLimits>
 }
 
+/** A question every device of a page asks when it opens it (`OpenLogApplicationOptions.firstQueries`). */
+export interface FirstQuery { readonly topic: string; readonly input: unknown }
+/** What a new device reads until it has asked them, and what it is told (`LogSession.#askFirst`). */
+export interface FirstReads {
+  readonly parts: readonly string[]
+  /** `program`: the one that answered, by its hash. */
+  readonly answers: readonly { readonly topic: string; readonly input: unknown; readonly program: string; readonly result: unknown }[]
+}
+
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
 export interface LogCheckpointBundle {
   /** What has to be at the service before anybody can start from it: the state's top part, and the content it names. */
@@ -88,8 +97,10 @@ export interface LogCheckpointBundle {
   readonly content: readonly string[]
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
-  /** The parts of the state that lie on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
+  /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
   readonly first: readonly Uint8Array[]
+  /** What the page's first queries answered to this state. It stays on this device. */
+  readonly answers: FirstReads['answers']
   /** The content that the domain's programs are made of, for who does not have them yet. Nobody relies on it: another node than the one a binding names is passed over. */
   readonly programs: readonly Uint8Array[]
 }

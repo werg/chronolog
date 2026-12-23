@@ -1,6 +1,6 @@
 # One state tree for every domain
 
-Status: 2026-12-23. The tree is built and tested as a library of its own; nothing uses it yet, and storage (§3) and checkpoints (§4) are design. It is the first step of
+Status: 2026-12-23. The state of every domain is such a tree: its root is what checkpoints name, and its parts are what devices store and load (§3, §4). The exports in §5 are design. It is the first step of
 [What one log can believe about another](PROVEN_LOGS.md), and useful without the rest: smaller checkpoints,
 pages that open by loading only what they show, and short paths to single values. The layout is the joint
 recommendation of this design and the study of fast proofs in chronolog-ledger.
@@ -204,39 +204,36 @@ SHA-256 needs two steps for 64 bytes, because of its padding:
 
 ## 3. Storage
 
-A part of the tree makes one **page** in the content store, with small values inside it. A part goes into the page above it until that would pass
-about 16 KB; then the largest parts get pages of their own. This follows from the content alone, and does not change the root. A page has
-the *keys* of its entries, not only their hashes, or nobody could make the state from it again. A page's address is the digest of its own top node. So the tree that proves is also the tree that syncs: two
-versions share every page that did not change, and two devices compare roots and descend where they differ.
+A state lies in the content store in **parts** of a few KB, and a device loads those it looks into. A part is one piece of the tree, written out down to where the next
+parts begin. It has the *keys* of its entries, not only their hashes, or nobody could make the state from it again. `rust/core/tree/src/nodes.rs` has the form.
 
-- A store checks a page by hashing its nodes again. This is a new kind of address (`cas:tree1-…`), because it is not
-  the hash of the page's bytes.
-- In a private domain each page is encrypted by itself, under a name that only readers can compute. The host
-  cannot check it. The reader does, after decrypting. The host sees which pages are read, and their sizes.
-- **The host must still know which pages are in use**, or it would delete live ones or keep them all: it cannot read the links
-  between encrypted pages. So each checkpoint brings a list of its pages' names *in the clear*: what is new and what
-  fell away since the last one, and every so often the whole list. The list says no more than the host sees anyway. Readers
-  check it too: a page that the tree needs and the list lacks makes the checkpoint invalid.
-- **Pages travel in bundles.** Object stores charge by request, so the pages that one checkpoint changes are written as one
-  object with an index, and read by range (today one write makes 10 to 17 objects, §7). A bundle is deleted when none of its pages is in use, and one that is mostly
-  dead is written again. §7 has the numbers.
+- **Where it is cut follows from the content.** From below, a piece of at most 4,096 bytes becomes a part where the next piece above has more; then the same again with
+  links in its place. In a map that stands in the outermost map, such as the topics by name, every value of more than 512 bytes is a part of its own. So a device
+  finds the names of all topics close together, without having loaded one of them. A reader takes any other cut: **no root depends on it.**
+- **A part has two names.** The tree calls it by its digest, and the store by the SHA-256 of its bytes, like any content. `state-node.ts` keeps the store's names of the
+  parts below beside the bytes. So the service follows them as links of content, and knows what is still needed. Two versions of a state share every part that did not change.
+- **Who checks:** the store, that the bytes are those of the name asked for. The reader, that the digests made from them lead to the one above. A part that fails is
+  fetched once more from elsewhere. It is a bad copy, and never says anything about an entry.
+- **In a private domain** each part is sealed by itself, under a key that follows from the group's key and the part's digest. The host sees how many parts there are, how large
+  they are, which one names which, and which are read. A state is written under the group's key of its time. After a new key all of it is written once more, and until a
+  device holds that key or has loaded all of the state, it goes on under the key before and signs no root.
+- **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
+  states still named take up, what nobody names goes.
+
+**A device starts from a state of its own fold.** It keeps one every 64 settled entries, at least 32 of them back, with what became of each entry before it. Opened again, it reads the
+entries that follow. What lies before stays in its store, and is read when somebody asks for the past. Opening costs the same with 20 and with 800 entries (docs/PERFORMANCE.md).
 
 ## 4. Checkpoints
 
-Checkpoints v3 and v4 go in the same commit that brings this form, with their readers. A log has the tree from its first fact.
+A checkpoint is a header with the root of a domain's state at its final cut, signed by whoever may vouch for it, and the parts under that root. A log has the tree from its first entry.
 
-| | Today (v4) | Then |
-|---|---|---|
-| Root | SHA-256 of the header, with all small topics inside | Root of the tree, in a signed header |
-| Who signs | Any one owner or admin | The domain's finality signers; where these cannot read, an owner's or admin's device beside them |
-| Public domain | Topics of 8 KB and more are one node each | Pages |
-| Private domain | One encrypted block, read whole | Encrypted pages, read as needed |
-| Next checkpoint | Every changed topic whole; a private one whole | Changed pages only |
-| One value | Load the topic | A path |
-
-- The default stays: a device starts from a checkpoint and does not replay history.
-- Programs and files a domain needs travel beside the tree, as now. So does what a device needs to go on
-  with the signers' statements: it can differ between devices, so it must not be in the root.
+- **A device starts from the root alone.** It loads the names of the topics and the rows for judging the next entry, then the topics somebody looks at. It does not replay history.
+- **The first parts travel with the header**, up to 96 KB: those that the page's first queries read, in that order (`firstQueries`), then from the top down. They are a hint. A useless one costs
+  a new device another request, and changes nothing it shows.
+- **The next checkpoint** uploads the parts that are new.
+- **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the statement that a quiet log is
+  still up to date, stands in the signed header and not under the root.
+- Beside the root the header has what a device needs to go on with the signers' statements (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
 
 ## 5. What a page author or an agent notices
 

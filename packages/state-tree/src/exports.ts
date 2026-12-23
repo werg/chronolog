@@ -22,6 +22,7 @@ export interface TreeExports extends CheckExports {
   nodes_begin(nodes: number, tree: number): number
   nodes_load(nodes: number, size: number): number
   nodes_place(nodes: number, size: number): number
+  nodes_digest(tree: number, size: number): number
   nodes_build(nodes: number, size: number): number
   nodes_edit(nodes: number, tree: number, size: number): number
   nodes_whole(nodes: number, tree: number, size: number): number

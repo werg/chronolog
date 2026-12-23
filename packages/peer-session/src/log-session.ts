@@ -12,7 +12,7 @@ import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenA
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import { checkpointPosition, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
+import { checkpointPosition, type FirstQuery, type FirstReads, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 import type { BatchVerdict } from './sequence-committee.js'
 import { authorityRoot, programsRoot } from './authority-roots.js'
@@ -1973,23 +1973,49 @@ export class LogSession {
         this.#settledEngines.set(domain, base)
       }
       if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
-      const hash = base.engine.getBinding(topic)
-      // A topic bound since the fold's last fact has no fact of its program yet: its initial state
-      const latest = this.#authorityView?.atTime(position).registers.bindings.get(topic)
-      const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
-        : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
-      if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
-      const read = this.#programReadContext(base.engine, position)
-      await base.engine.hydrateTopics([topic])
-      const state = hash !== undefined ? base.engine.getTopicState(topic) : structuredClone(latest!.initialState)
-      if (hash === undefined) {
-        read.topics[topic] = state
-        read.topicPrograms.set(topic, program.hash)
-      }
-      const value = await this.#faultingIn(base.engine, () => program.query(state, input, { ...read, results: base.engine.getTopicResults(topic) }))
+      const answer = await this.#answer(base.engine, domain, topic, input, position)
+      if (answer === null) return { kind: 'pending', reason: 'topic-not-bound' } as const
+      const { value, program } = answer
       const cut: FinalCut = { throughMs, ...(lane !== undefined && (lane.chain.height > 0 || start !== null) ? { sequence: { height: lane.chain.height, head: lane.chain.head } } : {}) }
       return { kind: 'final', value, binding: program.binding, cut } as const
     })
+  }
+
+  /** What the program of `topic` answers to the state in `engine`, as of `position`; null where none runs it. */
+  async #answer(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: ModuleProgram } | null> {
+    const hash = engine.getBinding(topic)
+    // A topic bound since the fold's last fact has no fact of its program yet: its initial state
+    const latest = this.#authorityView?.atTime(position).registers.bindings.get(topic)
+    const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
+      : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
+    if (program === undefined) return null
+    const read = this.#programReadContext(engine, position)
+    await engine.hydrateTopics([topic])
+    const state = hash !== undefined ? engine.getTopicState(topic) : structuredClone(latest!.initialState)
+    if (hash === undefined) {
+      read.topics[topic] = state
+      read.topicPrograms.set(topic, program.hash)
+    }
+    return { value: await this.#faultingIn(engine, () => program.query(state, input, { ...read, results: engine.getTopicResults(topic) })), program }
+  }
+
+  /** Runs `queries` on the state `ref` of `domain` as of `atMs` as a device does that has nothing yet: the parts it reads for them, in that order, and the answers. One that fails is left out. */
+  async #askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads> {
+    const parts = new Set<string>(), answers: FirstReads['answers'][number][] = [], bindings = this.#authorityView!.bindings(atMs)
+    const tree = this.#states.alone(domain, ref, hash => { parts.add(hash) })
+    try {
+      const engine = this.#freshEngine(domain)
+      engine.start(await tree.open(ref))
+      await this.#registerStatePrograms(engine, domain)
+      for (const { topic, input } of queries) {
+        if (bindings.get(topic)?.domain !== domain) continue
+        try {
+          const answer = await this.#answer(engine, domain, topic, input, atMs)
+          if (answer !== null) answers.push({ topic, input, program: answer.program.hash, result: answer.value })
+        } catch { perfCount('checkpoint.first-query.failed') }
+      }
+    } finally { tree.close() }
+    return { parts: [...parts], answers }
   }
 
   /** Resolve once the session's local writes are durable. */
@@ -2763,8 +2789,8 @@ export class LogSession {
    * `throughMs`, when that is earlier). Null for a domain while the authority's history it is judged
    * by is not held (`DomainFinality.lacking`).
    */
-  exportCheckpoint(domain: string, throughMs?: number): Promise<LogCheckpointBundle | null> {
-    return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs))
+  exportCheckpoint(domain: string, { throughMs, firstQueries }: { readonly throughMs?: number; readonly firstQueries?: readonly FirstQuery[] } = {}): Promise<LogCheckpointBundle | null> {
+    return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs, firstQueries))
   }
 
   /** Verify the signed fold commitment and publisher role at the authority cut before installing the base. Refused domains replay instead. */
@@ -7534,7 +7560,7 @@ export class LogSession {
   /** A sibling tab wrote `moved.factId` again: its new facts stand for it here too, and go from here where the old one did. */
   #takeMoved({ domain, factId, fact, code = 'late', reason = '', movedTo = [] }: StoredQuotaRefusal, loaded: LoadedSessionState): boolean {
     const known = this.#knownFacts.get(domain)
-    const forgotten = known?.has(factId) === true && loaded.facts.get(domain)?.has(factId) !== true
+    const forgotten = known?.has(factId) === true && loaded.domains.get(domain)?.facts.has(factId) !== true
     const queued = this.#pendingOutbox.some(item => item.factId === factId)
     if (!forgotten && !queued) return false
     this.#noteMoved(domain, factId, fact, code, reason)
@@ -7543,7 +7569,7 @@ export class LogSession {
       if (!movedTo.includes(item.factId) || this.#pendingOutbox.some(i => i.factId === item.factId)) continue
       known?.set(item.factId, item.fact)
       this.#pendingOutbox.push(item)
-      const origin = loaded.origins.get(item.factId)
+      const origin = loaded.domains.get(domain)?.origins.get(item.factId)
       if (origin !== undefined) this.#noteOwnWrite(domain, item.factId, origin)
     }
     return true
@@ -11267,6 +11293,7 @@ export class LogSession {
       decide: domain => this.#decide(domain),
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       anchorHeads: (domain, throughMs) => this.#anchorHeads(domain, throughMs),
+      askFirst: (domain, ref, atMs, queries) => this.#askFirst(domain, ref, atMs, queries),
       settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
       hasOwnUndecided: (domain, throughMs) => this.hasOwnUndecided(domain, throughMs),
       keepRefusals: (domain, throughMs) => this.#keepRefusals(domain, throughMs),

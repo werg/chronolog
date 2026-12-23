@@ -146,6 +146,9 @@ describe('finality with no service', () => {
     const late = await write(w, 'backdated', cut - 5)
     await gossip(a, w)
     await settle(clock, 10, a, w)
+    // Two devices that decided that time hand each other nothing dated in it
+    expect(a.factStatus('notes', late)).toBe('unknown')
+    await a.ingestPeerFacts('notes', (await w.peerFacts('notes', [late])).facts)
     for (const s of [a, w]) {
       expect(s.factStatus('notes', late)).toBe('refused')
       expect(s.refusalOf(late)?.code).toBe('late')
@@ -204,7 +207,7 @@ describe('finality with no service', () => {
     const stop = a.onChange(domains => { announced.push(...domains) })
     const root = a.computeStateRoot()
     const late = await write(w, 'backdated', cut - 5)
-    await gossip(a, w)
+    await a.ingestPeerFacts('notes', (await w.peerFacts('notes', [late])).facts)
     stop()
     expect(a.factStatus('notes', late)).toBe('refused')
     expect(a.computeStateRoot()).toBe(root)
@@ -379,6 +382,7 @@ describe('finality with no service', () => {
     for (const s of [a, w]) expect(s.factStatus('notes', meanwhile)).toBe('final')
     // Dated as long ago, but reaching the signer after it signed past that time: vetoed
     const behind = await write(w, 'behind', clock.t - SLACK * 3)
+    await a.ingestPeerFacts('notes', (await w.peerFacts('notes', [behind])).facts)
     await gossip(a, w)
     await settle(clock, 10, a, w)
     for (const s of [a, w]) expect(s.refusalOf(behind)?.code).toBe('late')

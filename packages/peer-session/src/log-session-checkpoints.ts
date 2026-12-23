@@ -2,7 +2,7 @@ import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
-import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
+import type { FirstQuery, FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import type { DomainStates } from './log-session-states.js'
@@ -82,6 +82,8 @@ export interface LogSessionCheckpointsAccess {
   forgetFolds(domain: string): void
   /** Check an installed authority base against the authority history, in the background (`LogSession`). */
   checkAuthorityBase(): void
+  /** Runs a page's first queries on a state as a new device does (`LogSession`). */
+  askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
 }
@@ -106,7 +108,7 @@ export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' |
 }
 
 /** Export the final fold and referenced content at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
-export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY): Promise<LogCheckpointBundle | null> {
+export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY, firstQueries: readonly FirstQuery[] = []): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
     if (view === null) return null
@@ -157,7 +159,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
-    return { header, stateRoot: checkpointStateRoot(header), first: [], programs: [], publish: { parts: [], content: [] }, content: [] }
+    return { header, stateRoot: checkpointStateRoot(header), first: [], answers: [], programs: [], publish: { parts: [], content: [] }, content: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -185,22 +187,30 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const named = contentResourceHashes(values)
       const sealed = isPublic ? {} : await session.sealContent(domain, state.epoch!, named.filter(hash => !sealedContentIds(values).includes(hash)))
       const header = stateHeader(session, domain, throughMs, rows.length, standing, state, sealed)
-      const first: Uint8Array[] = []
+      // What the page asks first, then from the top down as much as there is room for
+      const asked = firstQueries.length > 0 ? await session.askFirst(domain, state, position, firstQueries) : { parts: [], answers: [] }
+      const first = new Map<string, Uint8Array>()
       let bytes = 0
-      for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) {
-        const nodes = await parts.read(next)
-        next = []
-        for (const node of nodes) if (node !== null) {
-          const encoded = encodeCasNode(node.bytes, node.links)
-          if ((bytes += encoded.length) > FIRST_PARTS_BYTES) break
-          first.push(encoded)
-          next.push(...node.links)
-        }
+      const take = async (hashes: readonly string[]): Promise<string[]> => {
+        const nodes = await parts.read(hashes), below: string[] = []
+        nodes.forEach((node, i) => {
+          if (node === null) return
+          const hash = hashes[i]!, encoded = first.get(hash) ?? encodeCasNode(node.bytes, node.links)
+          if (!first.has(hash)) {
+            if (bytes + encoded.length > FIRST_PARTS_BYTES) return
+            bytes += encoded.length
+            first.set(hash, encoded)
+          }
+          below.push(...node.links)
+        })
+        return below
       }
+      await take(asked.parts)
+      for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) next = await take(next)
       const cas = session.modulePrograms?.options.cas
       const programs = cas === undefined ? [] : await programsOf(session, domain, position, hash => cas.getRaw(hash, 'public'))
       const content = [...new Set([...isPublic ? named : [], ...Object.values(sealed), ...sealedContentIds(values)])].sort()
-      return { header, first, programs, stateRoot: checkpointStateRoot(header), content, publish: { parts: [state.hash, ...Object.values(sealed)], content: isPublic ? named : [] } }
+      return { header, first: [...first.values()], answers: asked.answers, programs, stateRoot: checkpointStateRoot(header), content, publish: { parts: [state.hash, ...Object.values(sealed)], content: isPublic ? named : [] } }
   })
 }
 
