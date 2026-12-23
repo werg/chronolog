@@ -134,3 +134,22 @@ fn the_honest_ways_still_work() {
     let tree = store.build(&[0x82, 5, 6], None).unwrap();
     assert!(matches!(store.get(tree, &[num(1)]), Ok(Answer::Value(_, [6]))));
 }
+
+/// A reader takes no count over 2^53 - 1, but an edit makes one: the state that comes out has a root and no proof. Only a list whose root says it has that
+/// many items gets there, so only dishonest signers do.
+#[test]
+fn an_edit_does_not_count_further_than_a_reader() {
+    use common::{Parse, N};
+    let last = (1u64 << 53) - 2;
+    let count = last + 1;
+    let edge = (0..53).fold(N::Value(None, vec![1]), |below, level| if last >> level & 1 == 1 { N::LInner(Box::new(N::Stub([5; 32])), Some(Box::new(below))) } else { N::LInner(Box::new(below), None) });
+    let list = N::List(count, None, Some(Box::new(edge)));
+    assert_eq!(Parse::whole(&list.bytes(false)), list);
+    let mut store = Store::new();
+    let tree = store.open_witness(&list.digest(0), &list.bytes(false), WIDE).unwrap();
+    let path = [num(count as i64)];
+    if let Ok(after) = store.edit(tree, &[Edit { path: &path, what: ONE }], None) {
+        let (root, proof) = (store.digest(after), store.prove(after, &path, None).unwrap());
+        assert_eq!(store.open_witness(&root, &proof, WIDE).map(|_| ()), Ok(()));
+    }
+}

@@ -81,6 +81,12 @@ describe('holes', () => {
     }
   })
 
+  it('a key may begin with U+FEFF, as a value may', () => {
+    // A key that is not ASCII is written by the kernel's encoder, whose check for well-formed text drops the mark and then finds another text
+    expect(() => Tree.of('\ufeffa')).not.toThrow()
+    expect(() => Tree.of({ '\ufeffa': 1 })).not.toThrow()
+  })
+
   it('works on when the memory passes 2 GB', () => {
     // The module starts with 2 GB that nobody touched, so what it asks for lies above. Its addresses come back as negative numbers there
     const bytes = new Uint8Array(readFileSync(new URL('../wasm/tree.wasm', import.meta.url)))
