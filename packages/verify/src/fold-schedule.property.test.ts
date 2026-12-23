@@ -1,4 +1,4 @@
-import { signFact, computeFactId, DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type FoldRow, type SignedFact } from '@chronolog/kernel'
+import { signFact, computeFactId, DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type FoldedFact, type FoldRow, type SignedFact } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
 import { createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -208,5 +208,41 @@ describe('a parallel fold is the fold of its facts one by one', () => {
       expect(statesOf(e)).toEqual(model(writes).state)
     }
     expect(shownPast).toBeGreaterThan(20)
+  }, 120_000)
+
+  it('another engine that takes over what facts came to is the one that folded them, wherever it stops taking over', async () => {
+    let taken = 0, foldedAgain = 0, all = 0
+    for (let seed = 200; seed < 240; seed++) {
+      const random = mulberry(seed)
+      const writes = writesOf(random, 24)
+      // Those it does not have, as a session keeps only some: it folds them itself between the others
+      const folded = new Map<string, FoldedFact>(), share = seed % 2 === 0 ? 1 : 0.9
+      const first = engine(random, new Map()).e
+      const outcomes = await first.fold(rowsOf(writes).map((row, i) => ({ ...row, committed: one => { if (random() < share) folded.set(writes[i]!.id, one) } })))
+      const second = engine(random, new Map())
+      const ran: string[] = []
+      const rows = rowsOf(writes).map((row, i): FoldRow => {
+        const { id } = writes[i]!, one = folded.get(id)
+        return { ...row, begin: () => { ran.push(id) }, ...(one !== undefined ? { folded: one } : {}) }
+      })
+      const again: CommandOutcomeRecord[] = []
+      for (let at = 0; at < rows.length;) {
+        const n = 1 + Math.floor(random() * 9)
+        again.push(...await second.e.fold(rows.slice(at, at + n)))
+        at += n
+        // What it holds in between is the fold of just those: nothing of later facts came along
+        expect(statesOf(second.e), `seed ${seed}`).toEqual(model(writes.slice(0, at)).state)
+      }
+      // One it folded itself made a state of its own: what read that ran again too
+      if (share === 1) { expect(ran, `seed ${seed}`).toEqual([]); all += folded.size }
+      expect(again).toEqual(outcomes)
+      expect(second.e.exportState()).toEqual(first.exportState())
+      expect(second.e.computeStateRoot()).toBe(first.computeStateRoot())
+      taken += [...folded.keys()].filter(id => !ran.includes(id)).length
+      foldedAgain += ran.length
+    }
+    expect(all).toBe(20 * 24)
+    expect(taken).toBeGreaterThan(all + 100)
+    expect(foldedAgain).toBeGreaterThan(40)
   }, 120_000)
 })

@@ -690,7 +690,7 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
     if (!held) throw new Error('CHANNEL_PRIVATE_EPOCH_REQUIRED')
     const verified = verifyPrivateChannelTrackPayload({ committedViewRoot: cut.viewRoot, viewName: cut.viewName, rule, bundle: proofs })
     if (!verified.ok) throw new Error(verified.reason)
-    const bound = page.session.bindings().find(b => b.topic === topic)
+    const bound = page.session.bindings().find(b => b.topics.includes(topic))
     if (!bound) {
       const { seedStandardModules } = await import('@chronolog/materializer/std-modules')
       const module = (await seedStandardModules(page.cas, ['chronolog/private-track']))['chronolog/private-track']!

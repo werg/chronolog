@@ -257,6 +257,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
       const reader = await open(writer)
       expect(reader.session.checkpointBaseOf('app')).toBeDefined()
       registration.mockRestore()
+      // Its bindings were never brought to the log's, as after a restore
+      reader.session.getEngine('app').broughtTo = undefined
       await reader.simulate({updates:[{topic:'counter',command:'inc',input:{}}]})
       const op = await reader.write('counter', 'inc', {})
       await settle(reader)
@@ -1412,11 +1414,11 @@ describe('checkpoints with no service: peers only', () => {
     // And binds a topic with no host: a takes the bind fact from b as a peer
     const module = `cas:sha256-${await bCas.put(new TextEncoder().encode(COUNTER.replace('n + 1', 'n + 2')), [], 'public')}`
     expect(await b.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 100 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
-    expect(b.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
+    expect(b.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
     const fresh = b.heldFacts(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
     expect(fresh).toHaveLength(1)
     expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
-    expect(a.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
+    expect(a.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
   }, 120_000)
 })
 
@@ -1440,7 +1442,7 @@ it('accepts progress on the statement cursor alone and rejects a double stall', 
   await expect(app.session.syncWithHost()).rejects.toThrow('LOG_PAGE_STALLED')
 })
 
-it('keeps instance-template children queryable across root reducer upgrade and authority+domain checkpoints', async context => {
+it('keeps the topics a template made queryable across its upgrade and authority and domain checkpoints', async context => {
   const { host, owner, writer, genesis, now, settle } = await publicPage()
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({
@@ -1463,10 +1465,10 @@ it('keeps instance-template children queryable across root reducer upgrade and a
     return 'cas:sha256-' + await ownerApp.cas.put(new TextEncoder().encode(code), [], 'public')
   }
 
-  // 1. Bind `jobs` v1 with instanceCommands and create dynamic child `jobs/tpl-1`.
+  // 1. Bind `jobs/*` to v1, and let a command make `jobs/tpl-1`.
   const modV1 = await putJobMod('1.0.0')
   expect((await ownerApp.session.bindTopic({
-    domain: 'app', topic: 'jobs', module: modV1, config: { instanceCommands: ['spawn'] },
+    domain: 'app', topic: 'jobs/*', module: modV1, config: { instanceCommands: ['spawn'] },
   })).ok).toBe(true)
   await settle(ownerApp)
   const op = await ownerApp.submit({
@@ -1475,19 +1477,19 @@ it('keeps instance-template children queryable across root reducer upgrade and a
   await settle(ownerApp)
   expect((await op.finalized()).outcome).toBe('accepted')
 
-  // 2. Checkpoint `app` while `jobs` and `jobs/tpl-1` are both on v1.
+  // 2. Checkpoint `app` while `jobs/tpl-1` is on v1.
   expect(await ownerApp.publishCheckpoint('app')).not.toBeNull()
 
-  // 3. Upgrade root `jobs` to v2 and checkpoint `authority` (dropping v1 from authority checkpoint).
+  // 3. Upgrade `jobs/*` to v2 and checkpoint `authority` (dropping v1 from authority checkpoint).
   const modV2 = await putJobMod('2.0.0')
   expect((await ownerApp.session.bindTopic({
-    domain: 'app', topic: 'jobs', module: modV2, config: { instanceCommands: ['spawn'] },
+    domain: 'app', topic: 'jobs/*', module: modV2, config: { instanceCommands: ['spawn'] },
   })).ok).toBe(true)
   await settle(ownerApp)
   expect(await ownerApp.publishCheckpoint(AUTHORITY_DOMAIN)).not.toBeNull()
 
   // 4. Cold-boot a new reader from both checkpoints; both session.query and branch.query on `jobs/tpl-1`
-  // must succeed (rebound from v1 -> v2 alongside root `jobs`) and match ownerApp's stateRoot.
+  // must succeed (rebound from v1 -> v2 with `jobs/*`) and match ownerApp's stateRoot.
   const cold = await open(writer)
   expect(cold.session.checkpointBaseOf('app')).toBeDefined()
   expect(await cold.query('jobs/tpl-1', null)).toEqual({ items: ['tpl-1'], ver: '1.0.0' })

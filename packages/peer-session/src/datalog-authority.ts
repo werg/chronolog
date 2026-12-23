@@ -26,22 +26,25 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, isBindName, principalIdHexSync, templateOf, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ANYONE,
   authorityInputFacts,
   authorityRuleSet,
+  branchTarget,
   can as canOn,
   accountSubject,
   capsOf as capsOn,
   capabilityProblem,
   checkGrant,
   derivedFromResult,
+  domainTarget,
   governable,
   isRuntimeCapability,
   isUnboundedSubject,
   keyringSubject,
+  keysTarget,
   MAX_GROUP_DEPTH,
   namedOnPage,
   NEVER,
@@ -55,6 +58,8 @@ import {
   subjectsOf,
   sv,
   targetKind,
+  targetParent,
+  topicTarget,
   undominated,
   type AuthorityInputData,
   type AuthorityRuleSet,
@@ -119,12 +124,20 @@ function sealTarget(action: string, resource: string): string {
 }
 const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
 
-/** A topic's on-log program binding. */
+/** The most topics one binding names. */
+export const MAX_BIND_TOPICS = 64
+
+/** Whether `v` lists what one binding names: distinct names in order. */
+const isBindTopics = (v: unknown): v is readonly string[] =>
+  Array.isArray(v) && v.length > 0 && v.length <= MAX_BIND_TOPICS && v.every((t: unknown, i) => typeof t === 'string' && isBindName(t) && (i === 0 || (v[i - 1] as string) < t))
+
+/** The on-log program binding of one topic, or of several that run one program and are bound together. */
 export interface BindRegister {
   readonly tracked?: boolean
   readonly migrations?: readonly TrackedMigration[]
   readonly migrationDepths?: Readonly<Record<string, number>>
-  readonly topic: string
+  /** What it binds, in order: topics, and names like `account/*` for every topic a command makes there (`templateOf`). */
+  readonly topics: readonly string[]
   readonly domain: string
   readonly module: string
   readonly exportName: string
@@ -145,11 +158,13 @@ export interface BindRegister {
    * an earlier program (A→B→A) is still told apart from the one its author saw.
    */
   readonly revision: number
-  /** When the log first bound the topic (the author time of its `bind`): a command dated before finds it unbound. */
-  readonly boundMs: number
-  /** When it got this program or initial state (the author time of its `bind`, or of the last change). */
+  /** When the log first bound each of `topics` (the author time of that act): a command dated before finds it unbound. */
+  readonly boundMs: readonly number[]
+  /** When they got this program or initial state (the author time of their `bind`, or of the last change). */
   readonly sinceMs: number
 }
+
+const sameNames = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
 
 /** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
 function sameInitialState(a: unknown, b: unknown): boolean {
@@ -851,8 +866,10 @@ export type AuthorityAssertion =
       readonly delegation: { readonly map: Readonly<Record<string, string>>; readonly max: string; readonly maxStalenessMs?: number } | null
     }
   /**
-   * Bind `topic` in `domain` to a pinned program (needs `bind`; refused once `bind` on the topic is
-   * sealed). `module` is a content address (`cas:sha256-<hex>`) resolved against `imports`;
+   * Bind `topics` in `domain` to a pinned program (needs `bind` on each; refused once `bind` on one is
+   * sealed). A name like `account/*` binds every topic a command makes there, so none of those can be
+   * bound by itself any more (`AUTHORITY_BIND_EXISTS`). What is bound together changes together: a
+   * program over several topics needs that. `module` is a content address (`cas:sha256-<hex>`) resolved against `imports`;
    * `initialState` is the topic's state before its first command. `bind` only creates a topic: on a
    * bound topic it is accepted and changes nothing when it names the same program (`programHash`)
    * and initial state, and is refused otherwise (`AUTHORITY_BIND_EXISTS`); `rebind` changes a
@@ -860,7 +877,8 @@ export type AuthorityAssertion =
    */
   | {
       readonly relation: 'bind'
-      readonly topic: string
+      /** What it binds (`BindRegister.topics`). */
+      readonly topics: readonly string[]
       readonly domain: string
       readonly module: string
       readonly exportName: string
@@ -877,8 +895,9 @@ export type AuthorityAssertion =
       readonly interpreter?: string
     }
   /**
-   * Rebind a bound `topic` to another pinned program (needs `bind` on the topic; refused once `bind`
-   * on it is sealed, `AUTHORITY_SEALED`). The topic keeps its domain, its `initialState` and its
+   * Rebind bound `topics` to another pinned program (needs `bind` on each; refused once `bind` on one is
+   * sealed, `AUTHORITY_SEALED`). It names all that is bound together, and may add names that are not
+   * bound yet. A topic keeps its domain, its `initialState` and its
    * state, and runs the new program from this fact's authority position on. `from` is the binding the
    * author saw: its program hash (`bindingProgramHash`) and `revision`. A rebind to the program the
    * topic already runs is accepted and changes nothing (a repeat, or the twin of a raced rebind);
@@ -892,7 +911,8 @@ export type AuthorityAssertion =
    */
   | {
       readonly relation: 'rebind'
-      readonly topic: string
+      /** All that is bound together, and what comes to it. */
+      readonly topics: readonly string[]
       readonly module: string
       readonly exportName: string
       readonly imports: Readonly<Record<string, string>>
@@ -1568,14 +1588,14 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return {
         kind: 'assertion',
         relation: 'bind',
-        tuple: [a.topic, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null,
+        tuple: [a.topics, a.domain, a.module, a.exportName, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins, initialState: a.initialState ?? null,
           interpreter: a.interpreter ?? DEFAULT_INTERPRETER, ...(a.config === undefined || a.config === null ? {} : { config: a.config }) }))],
       }
     case 'rebind':
       return {
         kind: 'assertion',
         relation: 'rebind',
-        tuple: [a.topic, a.module, a.exportName, a.from.programHash, a.from.revision, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins,
+        tuple: [a.topics, a.module, a.exportName, a.from.programHash, a.from.revision, bytesToHex(encodeKernelCbor({ imports: a.imports, builtins: a.builtins,
           interpreter: a.interpreter ?? DEFAULT_INTERPRETER,
           ...(a.config === undefined || a.config === null ? {} : { config: a.config }), ...(a.initialState === undefined ? {} : { initialState: a.initialState }) }))],
       }
@@ -1879,7 +1899,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       return delegation === null ? null : { relation: 'delegate', alias: t[0], delegation }
     }
     case 'bind': {
-      if (t.length !== 5 || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || !MODULE_REF.test(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
+      if (t.length !== 5 || !isBindTopics(t[0]) || !isStr(t[1]) || !isStr(t[2]) || !MODULE_REF.test(t[2]) || !isStr(t[3]) || !isStr(t[4])) return null
       try {
         const rest = decodeKernelCbor(hexToBytes(t[4])) as { imports?: unknown; builtins?: unknown; initialState?: unknown; config?: unknown; interpreter?: unknown }
         if (!isStringRecord(rest.imports) || !isStringRecord(rest.builtins)) return null
@@ -1887,7 +1907,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         if (typeof rest.interpreter !== 'string' || !REGISTRY_NAME.test(rest.interpreter)) return null
         return {
           relation: 'bind',
-          topic: t[0],
+          topics: t[0],
           domain: t[1],
           module: t[2],
           exportName: t[3],
@@ -1902,7 +1922,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       }
     }
     case 'rebind': {
-      if (t.length !== 6 || !isStr(t[0]) || !isStr(t[1]) || !MODULE_REF.test(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !HEX32.test(t[3])
+      if (t.length !== 6 || !isBindTopics(t[0]) || !isStr(t[1]) || !MODULE_REF.test(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !HEX32.test(t[3])
         || !isInt(t[4]) || t[4] < 0 || !isStr(t[5])) return null
       try {
         const rest = decodeKernelCbor(hexToBytes(t[5])) as { imports?: unknown; builtins?: unknown; config?: unknown; initialState?: unknown; interpreter?: unknown }
@@ -1912,7 +1932,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
         return {
           relation: 'rebind',
           ...(Object.hasOwn(rest, 'initialState') ? { initialState: rest.initialState } : {}),
-          topic: t[0],
+          topics: t[0],
           module: t[1],
           exportName: t[2],
           imports: rest.imports,
@@ -2765,10 +2785,22 @@ function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: str
       if (d.isDefaultDomain) marked ??= d.domain
     }
     const fallback = marked ?? first
-    f = topic => byTopic.get(topic) ?? fallback
+    f = topic => byTopic.get(topic) ?? byTopic.get(templateOf(topic) ?? '') ?? fallback
     TOPIC_DOMAINS.set(genesis, f)
   }
   return f
+}
+
+/**
+ * Topic to domain: one bound after genesis is where its binding says (as the session routes it), one
+ * that a command made where its template is; otherwise the genesis records decide.
+ */
+function topicDomains(genesis: AuthorityGenesis, regs: AuthorityRegisters): (topic: string) => string | undefined {
+  const listedIn = topicDomainsOf(genesis)
+  return topic => {
+    const { boundIn } = indexesOf(regs)
+    return boundIn.get(topic) ?? boundIn.get(templateOf(topic) ?? '') ?? listedIn(topic)
+  }
 }
 
 /** What an agent's account looks like: its issuer names it `agent:` or `mcp:` (a hosted connection). */
@@ -2784,6 +2816,8 @@ interface RegisterIndexes {
   readonly otherKeys: ReadonlyMap<string, string>
   /** Every finite expiry of a grant (delegated ones too) or a group membership, sorted and distinct. */
   readonly expiries: readonly number[]
+  /** The domain of everything a binding names. */
+  readonly boundIn: ReadonlyMap<string, string>
 }
 const INDEXES = new WeakMap<AuthorityRegisters, RegisterIndexes>()
 function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
@@ -2811,7 +2845,8 @@ function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
     for (const [, , , until] of grantTuples(regs)) if (until !== NEVER) untils.add(until)
     for (const m of regs.groupMembers.values()) if (m.untilMs !== undefined && m.untilMs !== NEVER) untils.add(m.untilMs)
     const expiries = [...untils].sort((a, b) => a - b)
-    ix = { devicesByAccount, devicesByKeyring, membersByGroup, grantsBySubjectTarget, otherKeys, expiries }
+    const boundIn = new Map([...regs.bindings.values()].flatMap(b => b.topics.map(t => [t, b.domain] as const)))
+    ix = { devicesByAccount, devicesByKeyring, membersByGroup, grantsBySubjectTarget, otherKeys, expiries, boundIn }
     INDEXES.set(regs, ix)
   }
   return ix
@@ -2843,10 +2878,7 @@ function buildAuthorityState(
   lookupSource: Pick<ReferenceResult, 'lookup'>,
 ): AuthorityState {
   const derived = derivedFromResult(lookupSource)
-  // A topic bound after genesis is in the domain its binding names (as the session routes it);
-  // otherwise the genesis records decide
-  const genesisDomainOf = topicDomainsOf(genesis)
-  const domainOfTopic = (topic: string): string | undefined => regs.bindings.get(topic)?.domain ?? genesisDomainOf(topic)
+  const domainOfTopic = topicDomains(genesis, regs)
   const hexOf = (device: string): string | undefined => regs.devices.get(device) ?? indexesOf(regs).otherKeys.get(device)
   return {
     ...derived,
@@ -3243,7 +3275,7 @@ export class AuthorityRegisters {
   readonly groups: Map<string, GroupEpochRegister>
   /** Active imports by alias. */
   readonly imports: Map<string, ImportRegister>
-  /** On-log program bindings by topic. */
+  /** On-log program bindings, each by the first of its `topics` (`bindingOf`). */
   readonly bindings: Map<string, BindRegister>
   /** Seals, as `${action}:${resource}`; never removed. */
   readonly seals: Set<string>
@@ -3416,6 +3448,21 @@ export class AuthorityRegisters {
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
+  }
+
+  /** Whether no binding may name `name` any more, nor change what it runs. */
+  isBindSealed(name: string): boolean {
+    return this.isSealed('bind', name) || this.isSealed('bind', templateOf(name) ?? '')
+  }
+
+  /** The binding that names `name`: a topic, or `account/*`. One that a command made is in its template's (`templateOf`). */
+  bindingOf(name: string): BindRegister | undefined {
+    return this.bindingsOf([name])[0]
+  }
+
+  /** Every binding that names any of `names`. */
+  bindingsOf(names: readonly string[]): readonly BindRegister[] {
+    return [...this.bindings.values()].filter(b => b.topics.some(t => names.includes(t)))
   }
 
   /** The registers a genesis seeds: its creator's key, role definitions and grants. */
@@ -3779,20 +3826,26 @@ export class AuthorityFoldSession {
   }
 }
 
-/** The parent of every target the page names (`target_parent`), for a rule set that reads it. */
+/** The parent of every target the page names (`target_parent`), and of theirs, for a rule set that reads it. */
 function targetParentsOf(genesis: AuthorityGenesis, regs: AuthorityRegisters): (readonly [string, string])[] {
-  const out: [string, string][] = []
-  const topicParents = new Map<string, string>()
-  for (const d of genesis.domains ?? []) {
-    out.push([`domain:${d.domain}`, PAGE])
-    for (const t of d.topics) topicParents.set(t, `domain:${d.domain}`)
+  const domainOfTopic = topicDomains(genesis, regs)
+  const parents = new Map<string, string>()
+  const add = (target: string): void => {
+    for (let t = target; !parents.has(t);) {
+      const parent = targetParent(t, domainOfTopic)
+      if (parent === null) return
+      parents.set(t, parent)
+      t = parent
+    }
   }
-  // A binding names its topic's domain (the one the session routes it to)
-  for (const [t, b] of regs.bindings) topicParents.set(t, `domain:${b.domain}`)
-  for (const [t, parent] of [...topicParents].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) out.push([`topic:${t}`, parent])
-  for (const g of regs.groups.keys()) out.push([`keys:${g}`, PAGE])
-  for (const b of regs.releases.keys()) out.push([`branch:${b}`, PAGE])
-  return out
+  for (const d of genesis.domains ?? []) { add(domainTarget(d.domain)); for (const t of d.topics) add(topicTarget(t)) }
+  for (const b of regs.bindings.values()) for (const t of b.topics) add(topicTarget(t))
+  // A right on one topic that a command made
+  for (const [, , target] of grantTuples(regs)) add(target)
+  for (const target of regs.cuts) add(target)
+  for (const g of regs.groups.keys()) add(keysTarget(g))
+  for (const b of regs.releases.keys()) add(branchTarget(b))
+  return [...parents].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
 }
 
 /**
@@ -4131,7 +4184,7 @@ function applyTrackedCut(regs: AuthorityRegisters, tr: TrackRegister, now: numbe
     const raw = items.get(key)
     const entry = raw && parseReleaseChannelEntry(raw)
     if (!entry || (delayed && entry.seq !== delayed.seq)) continue
-    const bound = scope === 'std' ? regs.bindings.get(name) : undefined
+    const bound = scope === 'std' ? regs.bindingOf(name) : undefined
     const current = activeEntries.get(key)
     const config = bound?.config as { version?: unknown; stateSchemaVersion?: unknown } | undefined
     const currentVersion = current?.version ?? (typeof config?.version === 'string' ? config.version : undefined)
@@ -4144,7 +4197,7 @@ function applyTrackedCut(regs: AuthorityRegisters, tr: TrackRegister, now: numbe
       ...(bound ? { currentInterpreterRef: bound.interpreterRef } : {}),
       authorityFinalThroughMs: delayed?.through ?? -1,
       isSealed: regs.isSealed('track', tr.id) || regs.isSealed('track', PAGE) ||
-        (scope === 'std' && regs.isSealed('bind', name)) || (scope === 'template' && regs.isSealed('release', name)),
+        (scope === 'std' && regs.isBindSealed(name)) || (scope === 'template' && regs.isSealed('release', name)),
       isDetached: tr.detachedTargets.has(target) || tr.detachedTargets.has(key),
     })
     if (decision.action === 'soaking') {
@@ -4184,8 +4237,8 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
   if (!entry.pkgRef || (scope !== 'std' && scope !== 'pkg')) return false
   const ref = entry.pkgRef
   const spec = scope === 'pkg' ? '/pkg/' + name : name.startsWith('chronolog/') ? name : 'chronolog/' + name
-  const targets = [...regs.bindings.values()].filter(b => (scope === 'std' && b.topic === name) || Object.hasOwn(b.imports, spec))
-  if (!targets.length || targets.some(b => regs.isSealed('bind', b.topic) || tr.detachedTargets.has('topic:' + b.topic) ||
+  const targets = [...regs.bindings.values()].filter(b => (scope === 'std' && b.topics.includes(name)) || Object.hasOwn(b.imports, spec))
+  if (!targets.length || targets.some(b => b.topics.some(t => regs.isBindSealed(t) || tr.detachedTargets.has(topicTarget(t))) ||
       (entry.requiredInterpreter !== undefined && b.interpreterRef !== entry.requiredInterpreter))) return false
   const migration = entry.migration === 'auto-drv' ? entry.migrationProgram : undefined
   if (migration && (targets.length !== 1 || !currentSchema || !migration.fromSchemaVersions.includes(currentSchema) ||
@@ -4194,11 +4247,11 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
     const updated = { ...bound, tracked: true,
       ...(migration && currentSchema ? { migrations: [...bound.migrations ?? [], { program: migration, from: currentSchema, config: bound.config ?? null }] } : {}),
       ...(migration || bound.migrations ? { migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations?.length ?? 0 } } : {}),
-      module: scope === 'std' && bound.topic === name ? ref : bound.module,
+      module: scope === 'std' && bound.topics.includes(name) ? ref : bound.module,
       imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
     }
     const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topic, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now })
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now })
   }
   return true
 }
@@ -4411,6 +4464,19 @@ export function applyAuthorityFact(
     const laned = new Set<string>()
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
+    const mayBind = (topics: readonly string[]): AuthorityRejected | null => {
+      for (const t of topics) {
+        const refused = need('bind', topicTarget(t), `binding ${t}`)
+        if (refused !== null) return refused
+        if (next.isBindSealed(t)) return reject('AUTHORITY_SEALED', `bind on ${t} is sealed`)
+      }
+      return null
+    }
+    // One topic of a kind never runs something else than the others: whoever may bind it alone could change its rules alone
+    const madeByTemplate = (topics: readonly string[]): AuthorityRejected | null => {
+      const of = topics.map(templateOf).find(t => t !== undefined && next.bindingOf(t) !== undefined)
+      return of === undefined ? null : reject('AUTHORITY_BIND_EXISTS', `${of} is bound, and so is every topic of that name`)
+    }
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
     // is a proposal's (`holds` says so), even for a holder
     const gated = regs.quorum?.gated ?? []
@@ -4420,11 +4486,11 @@ export function applyAuthorityFact(
       for (const cap of gated) if (canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
       return null
     }
-    /** A grant's dominance verdict, with each gated capability of the role judged by `holds`. */
+    /** A grant's dominance verdict, with `admit` and each capability of the role judged by `holds` where they are gated. */
     const grantable = (grant: { readonly subject: string; readonly role: string; readonly target: string }, what: string, revoke = false): AuthorityRejected | null => {
       const verdict = checkGrant(state, me, grant, at, { revoke })
       if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code, verdict.reason)
-      for (const cap of state.roleCaps(grant.role) ?? []) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
+      for (const cap of ['admit', ...state.roleCaps(grant.role) ?? []]) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
       return null
     }
     /**
@@ -5085,26 +5151,24 @@ export function applyAuthorityFact(
           break
         }
         case 'bind': {
-          const refused = need('bind', `topic:${a.topic}`, `binding ${a.topic}`)
+          const refused = mayBind(a.topics)
           if (refused !== null) return refused
-          if (next.isSealed('bind', a.topic)) return reject('AUTHORITY_SEALED', `bind on ${a.topic} is sealed`)
-          const bound = next.bindings.get(a.topic)
-          if (bound !== undefined && bound.domain !== a.domain) {
-            return reject('AUTHORITY_MALFORMED', `${a.topic} is bound in domain ${bound.domain}`)
-          }
+          const held = next.bindingsOf(a.topics)
+          const elsewhere = held.find(b => b.domain !== a.domain)
+          if (elsewhere !== undefined) return reject('AUTHORITY_MALFORMED', `${elsewhere.topics.join(', ')} is bound in domain ${elsewhere.domain}`)
           // The interpreter as its name resolves here: its ref is part of the program hash
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
           const programHash = bindingProgramHash({ ...a, interpreterRef })
-          if (bound !== undefined) {
-            // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
-            if (bound.programHash === programHash && sameInitialState(bound.initialState, a.initialState)) break
-            return reject('AUTHORITY_BIND_EXISTS', `${a.topic} is already bound; change its program with rebind`)
-          }
+          // A topic is created once: the same binding again changes nothing, a different one is a rebind's job
+          if (held.length === 1 && sameNames(held[0]!.topics, a.topics) && held[0]!.programHash === programHash && sameInitialState(held[0]!.initialState, a.initialState)) break
+          if (held.length > 0) return reject('AUTHORITY_BIND_EXISTS', `${held.flatMap(b => b.topics).join(', ')} is already bound; change its program with rebind`)
+          const made = madeByTemplate(a.topics)
+          if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, a.domain, nowMs + 1)
           if (named !== null) return named
-          next.bindings.set(a.topic, {
-            topic: a.topic,
+          next.bindings.set(a.topics[0]!, {
+            topics: a.topics,
             domain: a.domain,
             module: a.module,
             exportName: a.exportName,
@@ -5116,29 +5180,34 @@ export function applyAuthorityFact(
             interpreterRef,
             programHash,
             revision: 0,
-            boundMs: nowMs,
+            boundMs: a.topics.map(() => nowMs),
             sinceMs: nowMs,
           })
           break
         }
         case 'rebind': {
-          const refused = need('bind', `topic:${a.topic}`, `rebinding ${a.topic}`)
+          const refused = mayBind(a.topics)
           if (refused !== null) return refused
-          if (next.isSealed('bind', a.topic)) return reject('AUTHORITY_SEALED', `bind on ${a.topic} is sealed`)
-          const bound = next.bindings.get(a.topic)
-          if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topic} is not bound`)
+          const held = next.bindingsOf(a.topics), bound = held[0]
+          if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topics.join(', ')} is not bound`)
+          if (held.length > 1) return reject('AUTHORITY_BIND_EXISTS', `${held.map(b => b.topics.join(', ')).join(' and ')} are bound apart from each other`)
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
           const programHash = bindingProgramHash({ ...a, interpreterRef, ...(bound.migrations ? { migrations: bound.migrations } : {}) })
           // Already running it: a repeat or a raced twin changes nothing
-          if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
+          if (sameNames(bound.topics, a.topics) && bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
           if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
-            return reject('AUTHORITY_REBIND_STALE', `${a.topic} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
+            return reject('AUTHORITY_REBIND_STALE', `${bound.topics.join(', ')} is no longer ${a.from.programHash} at revision ${a.from.revision}`)
           }
+          const left = bound.topics.filter(t => !a.topics.includes(t)), added = a.topics.filter(t => !bound.topics.includes(t))
+          if (left.length > 0) return reject('AUTHORITY_MALFORMED', `what is bound together stays together: name ${left.join(', ')} too`)
+          const made = madeByTemplate(added)
+          if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1)
           if (named !== null) return named
-          next.bindings.set(a.topic, {
-            topic: a.topic,
+          next.bindings.delete(bound.topics[0]!)
+          next.bindings.set(a.topics[0]!, {
+            topics: a.topics,
             domain: bound.domain,
             module: a.module,
             exportName: a.exportName,
@@ -5151,15 +5220,13 @@ export function applyAuthorityFact(
             programHash,
             ...(bound.migrations ? { migrations: bound.migrations, migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations.length } } : {}),
             revision: bound.revision + 1,
-            boundMs: bound.boundMs,
+            boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
             sinceMs: nowMs,
           })
-          // Local override auto-detaches this topic from any release track with `detachOnLocalOverride: true`.
+          // Local override auto-detaches these topics from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {
             if (!tr.rule.detachOnLocalOverride) continue
-            const detached = new Set(tr.detachedTargets)
-            detached.add(`topic:${a.topic}`)
-            next.tracks.set(trackId, { ...tr, detachedTargets: detached })
+            next.tracks.set(trackId, { ...tr, detachedTargets: new Set([...tr.detachedTargets, ...a.topics.map(topicTarget)]) })
           }
           break
         }
@@ -5224,9 +5291,10 @@ export function applyAuthorityFact(
         case 'revoke_invite': {
           const inv = next.invites.get(a.inviteId)
           if (inv === undefined) return reject('AUTHORITY_MALFORMED', 'no such invite')
-          const verdict = checkGrant(state, me, { subject: INVITEE, role: inv.role, target: PAGE }, at, { revoke: true })
-          if (!verdict.ok && verdict.code !== 'AUTHORITY_ROLE_UNKNOWN') return reject(verdict.code, verdict.reason)
-          if (!verdict.ok && !holds('admit')) return reject('AUTHORITY_UNAUTHORIZED', 'withdrawing an invite needs admit')
+          // As revoking a grant of its role; one to a role that is gone gives nothing, so `admit` is enough
+          const refused = state.roleCaps(inv.role) === undefined ? need('admit', PAGE, 'withdrawing an invite')
+            : grantable({ subject: INVITEE, role: inv.role, target: PAGE }, `withdrawing an invite as ${inv.role}`, true)
+          if (refused !== null) return refused
           next.invites.set(a.inviteId, { ...inv, revoked: true })
           break
         }

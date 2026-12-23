@@ -332,7 +332,7 @@ export function anchorStatementHash(s: AnchorStatementBody): string {
 
 export function signAnchorStatement(signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, body: Omit<AnchorStatementBody, 'signer'>): AnchorStatement {
   const full: AnchorStatementBody = { ...body, signer: bytesToHex(signer.publicKey), covers: [...body.covers].sort((a, b) => (a[0] < b[0] ? -1 : 1)) }
-  const statement: AnchorStatement = { v: 1, ...full, signature: signMLDSA65Sync(signer.signingSeed, statementBytes(full)) }
+  const statement: AnchorStatement = { v: 1, ...full, signature: signMLDSA65Sync(signer.signingSeed, statementBytes(full), signer.publicKey) }
   const problem = anchorStatementProblem(statement)
   if (problem !== null) throw new Error(`ANCHOR_STATEMENT_INVALID: ${problem}`)
   return statement

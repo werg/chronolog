@@ -1,7 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { FoldInterruptedError, type DomainFoldEngine, type PendingStep } from '@chronolog/kernel'
+import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
   computeIntentId,
@@ -147,6 +147,7 @@ export interface PreparedFold {
   readonly engine: DomainFoldEngine
   readonly authorityVersion: number
   readonly result: readonly CommandOutcomeRecord[]
+  readonly folded: FoldedFact
   readonly tables: Map<string, DerivationTable>
 }
 
@@ -189,6 +190,7 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
   const factId = computeFactId(fact)
   const tables = new Map<string, DerivationTable>()
   let result: readonly CommandOutcomeRecord[]
+  const folded: FoldedFact[] = []
   session.derivationUses.set(factId, { answers: used, tables })
   if (signal !== undefined) session.abortable.set(factId, signal)
   try {
@@ -200,6 +202,7 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
       authorityPosition: position,
       authority: session.makeAuthorityOracle(),
       timeMs: at,
+      committed: one => { folded.push(one) },
     }])
   } finally {
     session.derivationUses.delete(factId)
@@ -208,8 +211,8 @@ async function attestNow(session: LogSessionDerivationsAccess, domain: string, f
   for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
   // Claim ingestion may change a trusted answer. Only executed answers
   // are stable across admission of this very fact.
-  return { answers: used, ...(current && items !== null && tables.size === used.size && {
-    prepared: { factId, base: live, items, engine, result, tables, authorityVersion },
+  return { answers: used, ...(current && items !== null && folded[0] !== undefined && tables.size === used.size && {
+    prepared: { factId, base: live, items, engine, result, folded: folded[0], tables, authorityVersion },
   }) }
 }
 

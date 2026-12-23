@@ -380,7 +380,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       await app.close()
       return
     }
-    expect(app.session.bindings().find(b => b.topic === 'notes')?.module).toBe(stdEntry.pkgRef)
+    expect(app.session.bindings().find(b => b.topics.includes('notes'))?.module).toBe(stdEntry.pkgRef)
     expect((await (await app.submit({ updates: [{ topic: 'notes', command: 'add', input: {} }] })).materialized()).outcome).toBe('accepted')
     expect(await app.query('notes', {})).toBe(12)
     await app.sync()

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { NO_STEP } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, type DomainProgram } from '@chronolog/kernel'
@@ -215,6 +215,24 @@ describe('a domain its sequencer orders', () => {
     expect([live(cold), finalTexts(cold)]).toEqual([['x', 'wait'], ['x', 'wait']])
     expect([live(r), finalTexts(r)]).toEqual([['x', 'wait'], ['x', 'wait']])
     expect((await r.exportCheckpoint('notes'))!.stateRoot).toBe((await cold.exportCheckpoint('notes'))!.stateRoot)
+  }, 120_000)
+
+  it.each(['in authored order', 'in its sequencer’s order'])('runs a fact’s program once on each device, though it turns final under newer writes, %s', async order => {
+    const reduce = vi.spyOn(LIST, 'reduce')
+    try {
+      const { clock, a, q } = await sequencedLog(order === 'in authored order' ? { domain: { finality: POLICY } } : {})
+      const written: string[] = []
+      // Never a pause as long as the window: whatever turns final has newer facts folded on top
+      for (let i = 0; i < 20; i++) {
+        clock.t += SLACK / 4
+        written.push(await write(a, String(i)))
+        await settle(clock, 1, a, q)
+      }
+      const runs = new Map<string, number>()
+      for (const [, , , ctx] of reduce.mock.calls) runs.set(ctx.factId, (runs.get(ctx.factId) ?? 0) + 1)
+      expect([finalTexts(a).length, finalTexts(q).length].every(n => n >= 10 && n < 20)).toBe(true)
+      expect(written.map(id => runs.get(id))).toEqual(written.map(() => 2))
+    } finally { reduce.mockRestore() }
   }, 120_000)
 
   it('refuses a fact dated before a closed window everywhere, with no new batch, and the others stay', async () => {

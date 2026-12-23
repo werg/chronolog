@@ -5,7 +5,7 @@
  * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
  * kernel worker alike.
  */
-import { encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
+import { encodeCanonicalCbor, templateOf, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 
@@ -119,12 +119,15 @@ export const targetName = (target: string): string => (target === PAGE ? PAGE : 
 
 /**
  * A target's parent: a topic's is its domain (the page when the topic is in none), every other
- * target's is the page, and the page has none.
+ * target's is the page, and the page has none. Between `account/7f` and its domain stands
+ * `account/*`, where that is in the same domain: what somebody may do there, they may do on every
+ * topic of that kind, and a cut there cuts for all of them.
  */
 export function targetParent(target: string, domainOfTopic: (topic: string) => string | undefined): string | null {
   if (target === PAGE) return null
   if (target.startsWith('topic:')) {
-    const domain = domainOfTopic(target.slice(6))
+    const topic = target.slice(6), domain = domainOfTopic(topic), template = templateOf(topic)
+    if (template !== undefined && domainOfTopic(template) === domain) return topicTarget(template)
     return domain === undefined ? PAGE : domainTarget(domain)
   }
   return PAGE

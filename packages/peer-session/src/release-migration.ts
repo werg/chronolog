@@ -1,4 +1,4 @@
-import { utf8 } from '@chronolog/canonical'
+import { isTemplate, utf8 } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -123,63 +123,38 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
   return after
 }
 
-function hasInstanceCommands(binding: BindRegister): boolean {
-  const instances = (binding.config as { readonly instanceCommands?: unknown } | null | undefined)?.instanceCommands
-  return Array.isArray(instances) && instances.length > 0 && instances.every(v => typeof v === 'string')
+/** Whether `engine` doesn't run `binding`'s program where it was bound. */
+export function needsTrackedBindingSync(engine: DomainFoldEngine, binding: BindRegister): boolean {
+  return !engine.hasProgram(binding.programHash) || binding.topics.some(t => engine.getBinding(t) !== binding.programHash)
 }
 
-function staleInstanceChildren(
-  engine: DomainFoldEngine,
-  binding: BindRegister,
-  explicitTopics?: ReadonlySet<string>,
-): string[] {
-  const prefix = `${binding.topic}/`
-  const out: string[] = []
-  for (const topic of engine.topics) {
-    if (!topic.startsWith(prefix) || topic.indexOf('/', prefix.length) !== -1) continue
-    if (explicitTopics?.has(topic)) continue
-    if (engine.getBinding(topic) !== binding.programHash) out.push(topic)
-  }
-  return out
+/** The topics `bindings` name themselves: no template takes these along. */
+export function exactNames(bindings: Iterable<BindRegister>): ReadonlySet<string> {
+  return new Set([...bindings].flatMap(b => b.topics.filter(t => !isTemplate(t))))
 }
 
-export function needsTrackedBindingSync(
-  engine: DomainFoldEngine,
-  binding: BindRegister,
-  explicitTopics?: ReadonlySet<string>,
-): boolean {
-  if (engine.getBinding(binding.topic) !== binding.programHash || !engine.hasProgram(binding.programHash)) return true
-  if (!hasInstanceCommands(binding)) return false
-  return staleInstanceChildren(engine, binding, explicitTopics).length > 0
-}
-
+/** Run `binding`'s program where it was bound: on its topics, and, for `account/*`, on every topic made by it that no binding names (`exact`). States are converted on the way. */
 export async function syncTrackedBinding(
   engine: DomainFoldEngine,
   binding: BindRegister,
   programs: ModulePrograms,
-  explicitTopics?: ReadonlySet<string>,
+  exact: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<void> {
-  const syncOne = async (topic: string, initialState: unknown): Promise<void> => {
-    const held = engine.getBinding(topic)
-    const steps = binding.migrations ?? []
-    const start = held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0
-    if (held === binding.programHash) return
-    if (start >= steps.length) {
-      engine.rebind(topic, binding.programHash, initialState)
-      return
+  const steps = binding.migrations ?? []
+  for (const name of binding.topics) {
+    const held = engine.getBinding(name)
+    if (held === binding.programHash) continue
+    const due = steps.slice(held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0)
+    const convert = async (topic: string, initialState: unknown): Promise<void> => {
+      if (due.length === 0) { engine.rebind(topic, binding.programHash, initialState); return }
+      await engine.hydrateTopics([topic])
+      let state = (held === undefined ? initialState : engine.getTopicState(topic)) as JsonValue
+      for (const step of due) state = await runStep(programs, engine, step, state)
+      engine.bindMigrated(topic, binding.programHash, state)
     }
-    await engine.hydrateTopics([topic])
-    let state = (held === undefined ? initialState : engine.getTopicState(topic)) as JsonValue
-    for (const step of steps.slice(start)) state = await runStep(programs, engine, step, state)
-    engine.bindMigrated(topic, binding.programHash, state)
-  }
-  await syncOne(binding.topic, binding.initialState)
-  // Instance-template children (e.g. `proc-tree/<pid>`) inherit their root topic's program and
-  // have no authority binding of their own. Keep them aligned when the root upgrades so neither
-  // replay nor checkpoint-booted replicas strand children on retired program hashes.
-  if (hasInstanceCommands(binding)) {
-    for (const child of staleInstanceChildren(engine, binding, explicitTopics)) {
-      await syncOne(child, {})
-    }
+    if (!isTemplate(name)) { await convert(name, binding.initialState); continue }
+    // One that was converted before something stopped this runs the new program already
+    if (held !== undefined && due.length > 0) for (const topic of [...engine.topicsOf(name)]) if (engine.getBinding(topic) === held && !exact.has(topic)) await convert(topic, {})
+    engine.bindTemplate(name, binding.programHash, exact)
   }
 }

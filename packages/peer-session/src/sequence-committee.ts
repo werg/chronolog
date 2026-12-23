@@ -732,7 +732,7 @@ export class SequenceCommittee {
   #say(d: Deciding, body: EngineBody): void {
     const unsigned = this.#messageOf(d, body, new Uint8Array())
     if (d.messages.has(placeOf(unsigned))) return
-    const message: Signed = { ...unsigned, signature: signMLDSA65Sync(this.#options.signer.signingSeed, signedBytes(this.#committee, unsigned)) }
+    const message: Signed = { ...unsigned, signature: signMLDSA65Sync(this.#options.signer.signingSeed, signedBytes(this.#committee, unsigned), this.#keys[this.#self]) }
     this.#offer(d, message)
     this.#host.send(encodeMessage(this.#committee, message))
   }

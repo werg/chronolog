@@ -12,7 +12,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
@@ -68,7 +68,7 @@ import {
   WasmSandbox,
 } from './wasm-sandbox.js'
 import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
-import { TopicPageMiss, authorHeadKey } from '@chronolog/kernel'
+import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -384,6 +384,8 @@ export interface ReducerInvocationInput {
    */
   readonly logId: string | null
   readonly state: JsonValue
+  /** The topic `state` is, if the caller knows: a worker that holds it isn't sent it again. */
+  readonly stateTopic?: string
   readonly payload: JsonValue
   readonly tx?: {
     readonly logId?: string
@@ -404,6 +406,8 @@ export interface ReducerInvocationInput {
   }
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
+  /** Those the entry names. A WASM program is handed the states of these and no others, since it can't ask for one. */
+  readonly named?: readonly string[]
   /**
    * What content the invocation may read, so that what it reads is a function of its inputs and not
    * of what this device happens to hold. Given, every content root it opens (`chronolog:cas` reads,
@@ -607,6 +611,13 @@ ${VIEW_PRELUDE}
  * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`) nor one the log declares is a
  * program error, not a no.
  */
+/** The states of the topics `names` lists that are there. Only these are read. */
+function statesOf(topics: Readonly<Record<string, JsonValue>>, names: readonly string[] = []): Record<string, JsonValue> {
+  const out: Record<string, JsonValue> = {}
+  for (const name of names) if (Object.hasOwn(topics, name)) setOwn(out, name, topics[name]!)
+  return out
+}
+
 function programCan(input: ReducerInvocationInput, capability: string, actor: string): boolean {
   const { authorityGrants: grants, declaredCapabilities: declared = [] } = input
   if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability)) {
@@ -1192,7 +1203,7 @@ export class QuickJsSandbox {
                 state: input.state,
                 payload: input.payload,
                 ...(input.tx === undefined ? {} : { tx: input.tx }),
-                topics: input.topics,
+                topics: statesOf(input.topics, input.named),
                 ...(input.config === undefined ? {} : { config: input.config }),
                 host: {
                   cas: this.#guardCas(input.cas),
@@ -1517,7 +1528,8 @@ export class QuickJsSandbox {
     const contentScope = input.contentReads
     let declaredContent: ReadonlySet<string> | null = null
     let stateContent: ReadonlySet<string> | null = null
-    let topicContent: ReadonlySet<string> | null = null
+    let topicContent: ReadonlySet<string> | null = null, topicsScanned = 0
+    const readContent = new Set<string>()
     let configContent: ReadonlySet<string> | null = null
     /** Links of nodes this invocation read: reachable from content it was allowed to open. */
     const linkedContent = new Set<string>()
@@ -1526,7 +1538,10 @@ export class QuickJsSandbox {
       if ((declaredContent ??= new Set(contentScope.declared)).has(hash)) return true
       if ((stateContent ??= new Set(contentResourceHashes([input.state]))).has(hash)) return true
       if ((configContent ??= new Set(contentResourceHashes([input.config ?? null]))).has(hash)) return true
-      return (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
+      // What the invocation read of the topics names it, nearly always: only then are all of them gone through
+      const read = [...readSoFar(input.topics)?.values() ?? []]
+      for (; topicsScanned < read.length; topicsScanned++) for (const h of contentResourceHashes([read[topicsScanned]])) readContent.add(h)
+      return readContent.has(hash) || (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
     }
     /** Before any read: content outside the scope ends the call, whatever this device holds. */
     const admitContent = (hash: string): void => {

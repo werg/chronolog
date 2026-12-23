@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
@@ -189,6 +189,25 @@ describe('a crash-quorum domain in a log session', () => {
     await mesh.settle()
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['one', 'two', 'three', 'four'])
     expect(sessions[0]!.finality('pay').sequence!.policy).toEqual(next)
+    await mesh.close()
+  }, 60_000)
+})
+
+describe('a committee in one process', () => {
+  // Its members share what the process knows of signatures: one the signer knows, nobody checks
+  it.each([['bft-qc', bftPolicy], ['crash-quorum', crashQuorumPolicy]] as const)('no member checks its own closing or vote again: %s', async (_, policy) => {
+    const { sessions, mesh } = await committeeLog(4, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: policy(policy === bftPolicy ? keys : keys.slice(0, 3), TIMING) }])
+    mesh.all(...sessions)
+    for (const s of sessions) await mesh.seat(s, 'pay')
+    resetPerfCounters()
+    await write(sessions[1]!, 'pay', 'one')
+    await mesh.exchange()
+    await mesh.settle()
+    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['one'])
+    const counts = Object.entries(perfCounters()).filter(([name]) => /:chronolog\/(anchor|bft|crash|raft-commit)/u.test(name) && !name.endsWith('.ms'))
+    expect(counts.some(([name]) => name.startsWith('mldsa65.sign:'))).toBe(true)
+    expect(counts.some(([name]) => name.startsWith('mldsa65.memo:'))).toBe(true)
+    expect(counts.filter(([name]) => name.startsWith('mldsa65.verify:'))).toEqual([])
     await mesh.close()
   }, 60_000)
 })

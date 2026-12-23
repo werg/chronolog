@@ -781,7 +781,7 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
     throw new Error('PLAN_UPGRADE_CURRENT_REQUIRED: pass --current <reducers-state.json>')
   }
   // Accept an exported session.bindings() array or a single binding's import map.
-  type Binding = Pick<BindRegister, 'topic' | 'module' | 'imports'>
+  type Binding = Pick<BindRegister, 'topics' | 'module' | 'imports'>
   const current = JSON.parse(await readFile(resolve(cwd, parsed.values.current), 'utf8')) as Binding[] | Pick<Binding, 'imports'>
   const bindings = Array.isArray(current) ? current : []
   const maps = Array.isArray(current) ? bindings.map(binding => binding.imports) : [current.imports]
@@ -815,7 +815,7 @@ async function cmdPlanUpgrade(args: readonly string[], cwd: string, out: (s: str
   }).sort()
   const changedTopics: string[] = []
   for (const binding of bindings) {
-    if (changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) changedTopics.push(binding.topic)
+    if (changedImports.some(alias => Object.hasOwn(binding.imports, alias) && binding.imports[alias] !== wanted.get(alias))) changedTopics.push(...binding.topics)
   }
   const report = {
     upToDate: changedImports.length === 0, changedImports, changedTopics,

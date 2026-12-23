@@ -1,5 +1,5 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
-import type { DomainRows } from '@chronolog/kernel'
+import type { DomainRows, SharedMap } from '@chronolog/kernel'
 import { MemoryBytesStore, type CasNode } from '@chronolog/records'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
@@ -80,7 +80,7 @@ export class DomainStates {
   }
 
   root(domain: string, rows: DomainRows, atMs: number): Uint8Array { return this.#for(domain, rows, atMs).root(rows) }
-  topicRoot(domain: string, rows: DomainRows, topic: string, atMs: number): string { return this.#for(domain, rows, atMs).topicRoot(rows, topic) }
+  topicRoots(domain: string, rows: DomainRows, atMs: number): SharedMap<string> { return this.#for(domain, rows, atMs).topicRoots(rows) }
   /** Loads what is on this device of a state that was opened here. */
   loadHere(domain: string, ref: StateRef, rows: DomainRows): Promise<void> { return this.#tree(domain, ref.epoch ?? PUBLIC).loadHere(rows) }
   open(domain: string, ref: StateRef): Promise<DomainRows> { return this.#tree(domain, ref.epoch ?? PUBLIC).open(ref) }

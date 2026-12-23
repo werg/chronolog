@@ -34,6 +34,6 @@ export function authorityRoot(registers: { toRecord(): AuthorityRegistersRecord 
 
 /** The root of `domain`'s topics with the program each is bound to. */
 export function programsRoot(bindings: ReadonlyMap<string, BindRegister>, domain: string): string {
-  const tree = Tree.of(new Map([...bindings.values()].filter(b => b.domain === domain).map(b => [b.topic, hexToBytes(b.programHash)])))
+  const tree = Tree.of(new Map([...bindings.values()].filter(b => b.domain === domain).flatMap(b => b.topics.map(t => [t, hexToBytes(b.programHash)] as const))))
   try { return bytesToHex(tree.root) } finally { tree.release() }
 }
