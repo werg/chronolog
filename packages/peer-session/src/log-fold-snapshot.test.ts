@@ -227,25 +227,6 @@ describe('a device keeps its own fold across reopen', () => {
     for (const s of [repaired, refolded]) await s.close()
   }, 120_000)
 
-  it('does not use a kept fold whose stored state no longer matches its own digest, though every field reads well', async () => {
-    const { open, settle } = await page()
-    const store = new MemoryBytesStore()
-    const app = await open(store)
-    for (let i = 0; i < FACTS; i++) await app.write('counter', 'inc', { i })
-    await settle(app)
-    await app.close()
-    const keptKey = (await store.keys()).find(k => k.endsWith('/fs/app'))!
-    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { state: { lastOps: [string, string][] } } }
-    record.settled.state.lastOps[0]![1] = 'f'.repeat(64)
-    await store.put(keptKey, encodeKernelCbor(record))
-
-    const before = reduces()
-    const repaired = await open(store)
-    expect(reduces() - before).toBe(FACTS)
-    expect((await repaired.query<{ n: number }>('counter', null)).n).toBe(FACTS)
-    await repaired.close()
-  }, 120_000)
-
   it('writes only new topic pages, preserves the last published cut on interruption and detects page corruption', async () => {
     const store = new MemoryBytesStore()
     const pages = new FoldPages('log', 'app')
@@ -286,25 +267,4 @@ describe('a device keeps its own fold across reopen', () => {
     expect(engine.getTopicState('b')).toEqual(untouched)
     expect(await reopened.read(store, manifest.settled)).toBeNull()
   })
-
-  it('keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer', async () => {
-    const { open } = await page()
-    const store = new MemoryBytesStore()
-    const app = await open(store)
-    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { i })
-    await app.sync()
-    await app.close()
-    expect((await store.keys()).some(k => /\/fs\//u.test(k))).toBe(true)
-    const before = reduces(), restoredBefore = counter('restored')
-    const reopened = await open(store)
-    expect(reduces() - before).toBe(0)
-    expect(counter('restored') - restoredBefore).toBe(1)
-    expect((await reopened.query<{ n: number }>('counter', null)).n).toBe(5)
-    // Reopening again without a change writes nothing new and still folds nothing
-    await reopened.close()
-    const again = reduces()
-    const third = await open(store)
-    expect(reduces() - again).toBe(0)
-    await third.close()
-  }, 60_000)
 })

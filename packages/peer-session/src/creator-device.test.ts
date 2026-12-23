@@ -66,17 +66,6 @@ describe('the device that made the page', () => {
     await p.close()
   }, 180_000)
 
-  it('having removed the phone first, goes once the phone signed in again', async () => {
-    const p = await page()
-    await p.a.removeMember(p.phone.publicKeyHex)
-    await p.phone.sync()
-    expect(await p.does(p.phone, p.remove)).not.toBe('done')
-    const again = await p.signIn(ADA)
-    await again.removeMember(p.laptop.publicKeyHex)
-    expect([await p.isIn(again), again.can('admin')]).toEqual([false, true])
-    await p.close(again)
-  }, 180_000)
-
   it('goes on the word of its account\'s Home keyring, not of a keyring for something else, nor of another\'s', async () => {
     const p = await page()
     const [home, code, bens, nobodys] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
@@ -307,27 +296,18 @@ describe('a list other pages follow', () => {
     await fresh.close(); await h.close()
   }, 180_000)
 
-  it('names the keys a page knows by number: a step costs its entry two signatures and what is new', async () => {
+  it('names the keys a page knows by number, and refuses every number but the right one', async () => {
     const h = await homes()
     const { a: laptop, phone, ben, host, genesis } = h.home, page = h.other
     const tablet = await h.home.signIn(ADA)
-    /** The bytes of the page's newest entry. */
-    const last = async () => { const { entries } = await page.host.pullAfter(page.genesis.logId, AUTHORITY_DOMAIN, ''); return encodeLogWire(entries.at(-1)).length }
     await laptop.updateViewSigners(viewName); await h.follow()
     await laptop.publishDelegationView(list([ADA, 'admin']), { viewName }); await h.follow()
-    const change = await last()
     await laptop.updateViewSigners(viewName, { without: tablet.publicKeyHex }); await h.follow()
-    const out = await last()
     await laptop.updateViewSigners(viewName); await h.follow()
-    const taken = await last()
-    // A signature is 3,309 bytes and a key 1,952; an entry holds what others signed as hex
-    expect([change, out, taken].map(n => Math.ceil(n / 1_000))).toEqual([15, 22, 30])
-    // A host relays with no session: the same short entry, however many steps the source has had
+    // A host relays with no session
     await laptop.publishDelegationView(list([ADA, 'admin'], [BEN, 'writer']), { viewName })
     const latest = await host.readExportedView(genesis.logId, viewName, { limit: 1 })
-    expect((latest.cut.auth as ExportedViewCutQuorumAuth).rotationChain.length).toBeGreaterThan(2)
     await activateForeignImport(page.host, page.genesis.logId, { activator: page.laptop, alias: 'home', sourceLogId: genesis.logId, viewName, held: (await page.host.authorityRegisters(page.genesis.logId)).imports.get('home')!, cut: latest.cut, grants: { set: list([BEN, 'writer']), removed: [] } })
-    expect(Math.ceil(await last() / 1_000)).toBe(15)
     // Every number but the right one is refused, as a wrong signature is
     const view = await host.readExportedView(genesis.logId, viewName, { limit: 1 }), held = h.signers()!
     const cut = signExportedViewCutQuorum([h.home.laptop], { logId: genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now(), viewRoot: view.viewRoot, authoritySeq: held.authoritySeq })

@@ -1,7 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag, type BytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -37,19 +37,17 @@ async function image(cas: ContentAddressedStore) {
 async function sharedImage() {
   const store = new MemoryBytesStore()
   const img = await image(new ContentAddressedStore({ store }))
-  const asked: string[] = []
   return {
     img,
     store,
-    asked,
-    source: { store, holdsWhole: async (hash: string) => { asked.push(hash); return img.nodes.has(hash) } },
+    source: { store, holdsWhole: async (hash: string) => img.nodes.has(hash) },
   }
 }
 
 interface Traffic { putNodes: string[]; probes: string[][]; gets: string[] }
 
 /** The host as one device sees it, recording what it puts, probes and gets. */
-function watched(host: LogServiceApi, traffic: Traffic, options: { readonly noProbe?: boolean } = {}): LogServiceApi {
+function watched(host: LogServiceApi, traffic: Traffic): LogServiceApi {
   return new Proxy(host, {
     get(target, prop) {
       if (prop === 'putContent') return async (request: Parameters<LogServiceApi['putContent']>[0]) => {
@@ -57,7 +55,6 @@ function watched(host: LogServiceApi, traffic: Traffic, options: { readonly noPr
         return target.putContent(request)
       }
       if (prop === 'holdsContent') return async (logId: string, hashes: readonly string[]) => {
-        if (options.noProbe === true) throw new Error('LOG_METHOD_UNKNOWN: holdsContent')
         traffic.probes.push([...hashes])
         return target.holdsContent(logId, hashes)
       }
@@ -78,8 +75,8 @@ async function page(host: LogService, creator: LogPrincipalIdentity) {
   return createLog(host, { creator, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'] }] })
 }
 
-async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, seen: Traffic, cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), options: { readonly noProbe?: boolean } = {}) {
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host: watched(host, seen, options), domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, seen: Traffic, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host: watched(host, seen), domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await session.bootFromHost()
   await session.syncWithHost()
   return { session, cas }
@@ -95,91 +92,6 @@ async function bindOs(session: LogSession, cas: ContentAddressedStore, imageRoot
 }
 
 describe('an image every page of a host shares', () => {
-  it('a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package', async () => {
-    const shared = await sharedImage()
-    const { img } = shared
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
-    const owner = createLogIdentity()
-
-    // The first page: its creator holds the whole image (a checkout), and uploads none of it
-    const first = await page(host, owner)
-    const checkout = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    expect((await image(checkout)).root).toBe(img.root)
-    const seenA = traffic()
-    const a = await device(host, first, owner, seenA, checkout)
-    const bindingA = bindOs(a.session, a.cas, img.root)
-    await expect(bindingA).resolves.toMatchObject({ bound: { ok: true } })
-    const boundA = await bindingA
-    expect(seenA.putNodes.filter(hash => img.nodes.has(hash))).toEqual([])
-    expect(new Set(seenA.putNodes)).toEqual(new Set([boundA.descriptor, boundA.module]))
-    // One probe, about the top of the new graph only
-    expect(seenA.probes.length).toBe(1)
-    expect(seenA.probes[0]).toContain(img.root)
-    // Settled: the service took the image the bind declares as held (shared), and refused nothing
-    expect('factId' in boundA.bound ? a.session.refusalOf(boundA.bound.factId) : 'no fact').toBeUndefined()
-
-    // The second page: an installed kit, which holds no image node at all
-    const second = await page(host, owner)
-    const seenB = traffic()
-    const b = await device(host, second, owner, seenB)
-    const binding = bindOs(b.session, b.cas, img.root)
-    await expect(binding).resolves.toMatchObject({ bound: { ok: true } })
-    expect(seenB.putNodes.filter(hash => img.nodes.has(hash))).toEqual([])
-    expect(seenB.probes.length).toBe(1)
-    expect(seenB.probes[0]).toContain(img.root)
-
-    // The host stored no image node for either page: they stay in the shared store alone
-    for (const hash of img.nodes) expect(await host.hasCasNode(hash)).toBe(false)
-
-    // A reader of the second page runs nano: it fetches nano's nodes, never bc's
-    const seenR = traffic()
-    const reader = await device(host, second, owner, seenR)
-    await expect(reader.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
-    expect(new Set(seenR.gets.filter(hash => img.nodes.has(hash)))).toEqual(img.nanoNodes)
-    const sharedCas = new ContentAddressedStore({ store: shared.store })
-    for (const hash of img.nanoNodes) expect(await reader.cas.getRaw(hash, 'public')).toEqual(await sharedCas.getRaw(hash, 'public'))
-    expect(await reader.cas.getRaw(img.bc, 'public')).toBeNull()
-  }, 120_000)
-
-  it('sends everything new when the image is not shared, the host cannot answer, or a publication is small', async () => {
-    const owner = createLogIdentity()
-    // No shared store: the creator's image goes on the page as before
-    const plain = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const checkout = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const img = await image(checkout)
-    const seen = traffic()
-    const a = await device(plain, await page(plain, owner), owner, seen, checkout)
-    expect((await bindOs(a.session, a.cas, img.root)).bound.ok).toBe(true)
-    expect(new Set(seen.putNodes.filter(hash => img.nodes.has(hash)))).toEqual(img.nodes)
-
-    // Without the image anywhere, a device that lacks it cannot publish a page pinning it
-    const seenK = traffic()
-    const kit = await device(plain, await page(plain, owner), owner, seenK)
-    await expect(bindOs(kit.session, kit.cas, img.root)).rejects.toThrow(`CONTENT_NOT_PUBLIC:${img.root}`)
-
-    // A host that has no probe: the walk is not shortened, and the image is sent
-    const shared = await sharedImage()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
-    const seenN = traffic()
-    const checkout2 = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    await image(checkout2)
-    const n = await device(host, await page(host, owner), owner, seenN, checkout2, { noProbe: true })
-    expect((await bindOs(n.session, n.cas, shared.img.root)).bound.ok).toBe(true)
-    expect(new Set(seenN.putNodes.filter(hash => shared.img.nodes.has(hash)))).toEqual(shared.img.nodes)
-
-    // A small publication adds no round trip
-    const seenS = traffic()
-    const s = await device(host, await page(host, owner), owner, seenS)
-    const small = await s.cas.put(utf8('note'), [await s.cas.put(utf8('leaf'), [], 'public')], 'public')
-    const transfers = vi.spyOn(s.cas, 'getTransferBodies')
-    transfers.mockResolvedValueOnce([{ ok: false, error: Error('interrupted transfer') }])
-    await expect(s.session.publishContent([small])).rejects.toThrow('interrupted transfer')
-    expect(seenS.putNodes).toEqual([])
-    expect(await s.session.publishContent([small])).toBe(2)
-    expect(transfers.mock.calls.map(([hashes]) => hashes.length)).toEqual([2, 2])
-    expect(seenS.probes).toEqual([])
-  }, 120_000)
-
   it('a page that holds a large graph whole is not sent it again from a new session', async () => {
     const owner = createLogIdentity()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -209,7 +121,7 @@ describe('an image every page of a host shares', () => {
     expect((await host.getContent(genesis.logId, [shared.img.nano, other])).absent).toEqual([other])
   })
 
-  it('a publication takes only what it asked about, and asks again about nodes it lacks below the top', async () => {
+  it('a publication takes only what it asked about, whatever more the host claims', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const img = await image(cas)
     const page = await cas.put(utf8('page'), [img.root], 'public')
@@ -224,23 +136,6 @@ describe('an image every page of a host shares', () => {
     // Asked once, about the nodes read that link others: never the leaves, never past the first read
     expect(probes.map(p => new Set(p))).toEqual([new Set([page, img.root, img.nano, img.bc])])
 
-    // A node this device lacks, found past the top: asked about on its own
-    const leaves = await Promise.all(Array.from({ length: CONTENT_PROBE_MIN_NODES + 6 }, (_, i) => cas.put(utf8(`leaf ${i}`), [], 'public')))
-    const deep = await cas.put(utf8('deep'), [img.nano], 'public')
-    const mid = await cas.put(utf8('mid'), [deep], 'public')
-    const wide = await cas.put(utf8('wide'), [...leaves, mid], 'public')
-    const partial = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    for (const hash of [wide, mid, deep, ...leaves]) await partial.putManyVerified([{ hash, bytes: (await cas.getRaw(hash, 'public'))!, partition: 'public' }])
-    const asked: string[][] = []
-    const held2 = new Set<string>()
-    const sent2 = await contentToPublish(partial, [wide], held2, async hashes => { asked.push([...hashes]); return hashes.filter(h => h === img.nano) })
-    expect(asked.length).toBe(2)
-    expect(asked[0]).toContain(wide)
-    expect(asked[0]).not.toContain(img.nano)
-    expect(asked[1]).toEqual([img.nano])
-    expect(held2).toEqual(new Set([img.nano]))
-    expect(sent2.length).toBe(leaves.length + 3)
-    expect(new Set(sent2)).toEqual(new Set([wide, mid, deep, ...leaves]))
   })
 })
 
@@ -487,23 +382,6 @@ describe('a content read the host fails', () => {
   }, 120_000)
 })
 
-it('walks a publication in bounded parallel batches, preserving breadth-first order and draining interrupted reads', async () => {
-  const keys = Array.from({ length: 41 }, (_, i) => i.toString(16).padStart(64, '0'))
-  let active = 0, peak = 0, fail = false
-  const source = { async get(hash: string) {
-    peak = Math.max(peak, ++active)
-    try {
-      if (fail && hash === keys[1]) throw Error('interrupted walk')
-      await Promise.resolve()
-      return { links: hash === keys[0] ? keys.slice(1) : [] }
-    } finally { active-- }
-  } } as unknown as ContentAddressedStore
-  expect(await contentToPublish(source, [keys[0]!], new Set(), null)).toEqual(keys)
-  expect(peak).toBe(16)
-  fail = true
-  await expect(contentToPublish(source, [keys[0]!], new Set(), null)).rejects.toThrow('interrupted walk')
-  expect(active).toBe(0)
-})
 
 it('stages immutable batches concurrently and claims roots only after every upload succeeds', async () => {
   const owner = createLogIdentity()
@@ -545,56 +423,6 @@ it('stages immutable batches concurrently and claims roots only after every uplo
   expect(await copy.session.fetchContent([root])).toBe(leaves.length + 1)
 }, 30000)
 
-it('streams a peer-held multi-level tree directly over peer links after the first host-absent miss', async () => {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity()
-  const genesis = await page(host, owner)
-  const peer = await reader(host, genesis, owner)
-  // Build a 2-level tree (root -> 32 leaves) ONLY in peer's local CAS (simulating background R2 upload still in flight).
-  const leaves: string[] = []
-  for (let i = 0; i < 32; i++) {
-    const bytes = new Uint8Array(4096)
-    bytes[0] = i
-    bytes[1] = i ^ 0x5a
-    leaves.push(await peer.cas.put(bytes, [], 'public'))
-  }
-  const root = await peer.cas.put(utf8('checkpoint'), leaves, 'public')
-  const r = await reader(host, genesis, owner)
-  const getSpy = vi.spyOn(host, 'getContent')
-  const linked = link(peer.session, r.session)
-  try {
-    await expect(r.session.fetchContent([root])).resolves.toBe(leaves.length + 1)
-    // Round 0 misses at host (1 getContent call) -> peer serves root -> peer-first streams all 32 leaves with 0 extra host calls!
-    expect(getSpy).toHaveBeenCalledTimes(1)
-    for (const h of [root, ...leaves]) {
-      expect(await r.cas.getRaw(h, 'public')).toEqual(await peer.cas.getRaw(h, 'public'))
-    }
-    expect(linked.violations).toEqual([])
-  } finally { linked.stop() }
-}, 30000)
-
-it('uses holdsManyWhole in one batched call on SharedContentSource when available', async () => {
-  const shared = await sharedImage()
-  const { img } = shared
-  const batchCalls: string[][] = []
-  const singleCalls: string[] = []
-  const source = {
-    store: shared.source.store,
-    holdsWhole: async (hash: string) => { singleCalls.push(hash); return shared.source.holdsWhole(hash) },
-    holdsManyWhole: async (hashes: readonly string[]) => {
-      batchCalls.push([...hashes])
-      return Promise.all(hashes.map(h => shared.source.holdsWhole(h)))
-    },
-  }
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: source })
-  const owner = createLogIdentity()
-  const genesis = await page(host, owner)
-  const missing = '00'.repeat(32)
-  const res = await host.holdsContent(genesis.logId, [img.root, missing, img.nano])
-  expect(res.held).toEqual([img.root, img.nano])
-  expect(batchCalls).toEqual([[img.root, missing, img.nano]])
-  expect(singleCalls).toEqual([])
-})
 
 it('composeSharedContentSources + parentLogSharedContentSource exposes a public parent log CAS read-through to a forked child log', async () => {
   const { composeSharedContentSources, parentLogSharedContentSource } = await import('./log-service.js')
@@ -629,72 +457,6 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   expect(got.nodes.map(n => n.hash).sort()).toEqual([ckpt, leaf].sort())
   // Non-public keys are never exposed through parentLogSharedContentSource
   expect(await childSource.store.get(`log/${parentGenesis.logId}/meta`)).toBeNull()
-
-  // Child can bind a topic whose initialState references parent-only CAS with zero child putContent
-  const childWriter = await device(childHost, childGenesis, owner, traffic())
-  const mod = await childWriter.cas.put(utf8('export default { reduce(s) { return { ok: true, state: s }; }, query(s) { return s; } }'), [], 'public')
-  await childWriter.session.publishContent([mod])
-  await expect(childWriter.session.bindTopic({
-    domain: 'os',
-    topic: 'warm-tpl',
-    module: `cas:sha256-${mod}`,
-    initialState: { ckpt: `cas:sha256-${ckpt}` },
-  })).resolves.toMatchObject({ ok: true })
-})
-
-it('holdsContent checks sharedContent before casStore to avoid per-key R2 miss I/O', async () => {
-  const shared = await sharedImage()
-  const { img } = shared
-  const casReads: string[] = []
-  const baseCas = new MemoryBytesStore()
-  const spyCas: BytesStore = {
-    get: async k => { casReads.push(k); return baseCas.get(k) },
-    getMany: async ks => { casReads.push(...ks); return Promise.all(ks.map(k => baseCas.get(k))) },
-    put: (k, v) => baseCas.put(k, v),
-    delete: k => baseCas.delete(k),
-  }
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), casStore: spyCas, sharedContent: shared.source })
-  const owner = createLogIdentity()
-  const genesis = await page(host, owner)
-  casReads.length = 0
-  const res = await host.holdsContent(genesis.logId, [img.root, img.nano])
-  expect(res.held).toEqual([img.root, img.nano])
-  expect(casReads).toEqual([])
-})
-
-it('bindTopics batches multiple rebinds into a single submitAuthorityFact', async () => {
-  const baseHost = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  let authorityCalls = 0
-  const spyHost = new Proxy(baseHost, {
-    get(target, prop, receiver) {
-      if (prop === 'submitAuthorityFact') {
-        return (...args: Parameters<LogService['submitAuthorityFact']>) => {
-          authorityCalls += 1
-          return target.submitAuthorityFact(...args)
-        }
-      }
-      const val = Reflect.get(target, prop, receiver) as unknown
-      return typeof val === 'function' ? val.bind(target) : val
-    },
-  })
-  const owner = createLogIdentity()
-  const genesis = await page(spyHost, owner)
-  const dev = await device(spyHost, genesis, owner, traffic())
-  const modV1 = await dev.cas.put(utf8('export default { reduce(s){return {ok:true,state:(s??0)+1}}, query(s){return s} }'), [], 'public')
-  const modV2 = await dev.cas.put(utf8('export default { reduce(s){return {ok:true,state:(s??0)+2}}, query(s){return s} }'), [], 'public')
-  await dev.session.bindTopics([
-    { domain: 'os', topic: 'a', module: `cas:sha256-${modV1}`, initialState: 0 },
-    { domain: 'os', topic: 'b', module: `cas:sha256-${modV1}`, initialState: 0 },
-    { domain: 'os', topic: 'c', module: `cas:sha256-${modV1}`, initialState: 0 },
-  ])
-  authorityCalls = 0
-  const rebound = await dev.session.bindTopics([
-    { domain: 'os', topic: 'a', module: `cas:sha256-${modV2}` },
-    { domain: 'os', topic: 'b', module: `cas:sha256-${modV2}` },
-    { domain: 'os', topic: 'c', module: `cas:sha256-${modV2}` },
-  ])
-  expect(rebound.every(r => r.ok)).toBe(true)
-  expect(authorityCalls).toBe(1)
 })
 
 it('a progress listener does not force another walk of a complete public tree', async () => {

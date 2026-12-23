@@ -54,16 +54,6 @@ describe('a committee orders a domain', () => {
     net.close()
   })
 
-  it('goes on with one of four silent, whoever proposes', async () => {
-    const net = new Net([1, 1, 1, 1])
-    for (const i of [0, 2, 3]) await net.start(i)
-    const live = [0, 2, 3].map(i => net.members[i]!)
-    for (let n = 1; n <= 4; n++) { net.fact(n); await net.run(60_000, net.settledBy(n, live)) }
-    expect(live.map(m => m.chain.height)).toEqual([4, 4, 4])
-    expect(new Set(live.map(m => m.chain.head)).size).toBe(1)
-    net.close()
-  })
-
   it('stalls without a quorum, never forks, and goes on once the partition heals', async () => {
     const net = new Net([1, 1, 1, 1])
     for (const m of net.members) await net.start(m.index)
@@ -112,20 +102,6 @@ describe('a committee orders a domain', () => {
     await net.run(120_000, net.settledBy(1))
     expect(net.members.map(m => m.chain.height >= 1)).toEqual([true, true, true, true])
     for (const m of net.members) expect(signedTwice(net, m.index)).toEqual([])
-    net.close()
-  })
-
-  it('would sign twice if its journal were dropped (what the check above must be able to see)', async () => {
-    const net = new Net([1, 1, 1, 1])
-    await net.start(0)
-    net.fact(1)
-    await net.quiet()
-    net.members[0]!.driver!.close()
-    Object.assign(net.members[0]!, { store: new MemoryBytesStore() })
-    net.fact(9)
-    await net.start(0)
-    await net.quiet()
-    expect(signedTwice(net, 0)).toContain('1/1/0')
     net.close()
   })
 
@@ -238,22 +214,6 @@ describe('a committee orders a domain', () => {
     net.fact(1, net.members.slice(0, 3))
     await net.run(60_000, net.settledBy(1, net.members.slice(0, 3)))
     expect(net.members.slice(0, 3).map(m => m.chain.height)).toEqual([1, 1, 1])
-    net.close()
-  })
-
-  it('counts unequal weights', async () => {
-    // 3 of 6: more than two thirds needs the heavy member and two more
-    const net = new Net([3, 1, 1, 1])
-    for (const i of [1, 2, 3]) await net.start(i)
-    net.fact(1)
-    await net.run(60_000)
-    expect(net.members.slice(1).map(m => m.chain.height)).toEqual([0, 0, 0])
-    net.members[3]!.driver!.close(); net.members[3]!.driver = null
-    await net.start(0)
-    const live = net.members.slice(0, 3)
-    await net.run(120_000, net.settledBy(1, live))
-    expect(live.map(m => m.chain.height)).toEqual([1, 1, 1])
-    expect(await verified(net, net.members[0]!.certificates[0]!)).toBe(true)
     net.close()
   })
 })

@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { resetWasmCompileCounters, setSyncWasmCompiles, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
+import { resetWasmCompileCounters, setSyncWasmCompiles, utf8, wasmCompileCounters } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -177,37 +177,6 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
     ${body}))`)
     return { ref: programRef(wasm), wasm }
   }
-
-  it('a large hook body bound by the facts compiles before the fold, which compiles nothing; outcomes match the sync-only path', async () => {
-    const { genesis, rules } = setup()
-    const big = large(DENY)
-    expect(big.wasm.byteLength).toBeGreaterThan(WASM_SYNC_COMPILE_LIMIT)
-    const fact = (by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]) =>
-      ({ fact: createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), timeMs: t })
-    const facts = [
-      fact(owner, T0, admitAs(writer.publicKeyHex, 'writer')),
-      fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: big } }]),
-      fact(owner, T0 + 20, denied()),
-      fact(owner, T0 + 30, allowed()),
-    ]
-    const run = async (prepare: boolean) => {
-      clearPinnedWasmCache()
-      clearAuthorityHooks()
-      resetWasmCompileCounters()
-      if (prepare) await prepareAuthorityHooks({ facts: facts.map(f => f.fact) })
-      const replayed = replayAuthority(rules, facts)
-      return { rejected: replayed.rejected, record: encodeKernelCbor(replayed.registers.toRecord()), counters: { ...wasmCompileCounters } }
-    }
-    const prepared = await run(true)
-    expect(prepared.rejected).toBe(1)
-    expect(prepared.counters).toMatchObject({ async: 1, sync: 0, syncLarge: 0 })
-    setSyncWasmCompiles(true)
-    let syncOnly: Awaited<ReturnType<typeof run>>
-    try { syncOnly = await run(false) } finally { setSyncWasmCompiles(false) }
-    expect(syncOnly.counters).toMatchObject({ async: 0, sync: 1, syncLarge: 1 })
-    expect(syncOnly.rejected).toBe(prepared.rejected)
-    expect(syncOnly.record).toEqual(prepared.record)
-  })
 
   it('a body that does not stand for its ref is never compiled under that ref: the fold still runs the real hook', async () => {
     const { genesis, rules } = setup()

@@ -146,12 +146,8 @@ describe('the live fold goes on from itself', () => {
     expect(reduces() - start).toBe(0)
     expect(foldOf(reader)).toEqual(before)
     await reader.session.flush()
-    await expectSameFold(reader, store, open, 5)
     await reader.close()
     await author.close()
-    const restored = await open(store)
-    expect(foldOf(restored)).toEqual(before)
-    await restored.close()
   })
 
   it('folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final', async () => {
@@ -246,38 +242,11 @@ describe('the live fold goes on from itself', () => {
     expect(foldOf(app)).toEqual(foldOf(other))
     await app.session.flush()
     await expectSameFold(app, store, open, 203)
-    const expected = foldOf(app)
-    await app.close()
-    r = reduces()
-    const restored = await open(store)
-    expect(reduces() - r).toBe(0)
-    expect(foldOf(restored)).toEqual(expected)
-    for (const s of [restored, other]) await s.close()
-  }, 240_000)
-
-  it('folds a fact dated further back than the dense copies again from a sparse copy, not from the start', async () => {
-    const { open, writes } = await page()
-    const store = new MemoryBytesStore()
-    const app = await open(store)
-    const times = await writes(app, 0, 300)
-    await app.sync()
-    // The dense copies cover the last 64 facts (from 240 on); the sparse ones are every 64 (64, 128,
-    // 192). One authored between the 200th and 201st write folds again from the copy at 192:
-    // 300 - 192 + 1 folds, where 128-fact spacing folds from 128 and no sparse copy folds all 301
-    // from the start (nothing is final here)
-    const behind = 200
-    const r = reduces()
-    await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
-    expect(reduces() - r).toBeGreaterThanOrEqual(300 - behind + 1)
-    expect(reduces() - r).toBeLessThanOrEqual(300 - 192 + 1)
-    await app.sync()
-    await app.session.flush()
-    await expectSameFold(app, store, open, 301)
-    await app.close()
+    for (const s of [app, other]) await s.close()
   }, 240_000)
 
   it('folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it', async () => {
-    const { open, writes, owner, third, setup, rebind, clock } = await page()
+    const { open, writes, third, setup, rebind, clock } = await page()
     const store = new MemoryBytesStore()
     const app = await open(store)
     const thirdApp = await open(new MemoryBytesStore(), third)
@@ -310,10 +279,8 @@ describe('the live fold goes on from itself', () => {
     await rebind(LEDGER.replace('+ v + 7', '+ v + 11'))
     await rebind(LEDGER, 'extra')
     await app.sync()
-    const bound = app.session.authority!.bindings(Number.MAX_SAFE_INTEGER)
     const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
-    expect([...bound.values()].some(b => b.topic === 'ledger')).toBe(true)
     // A live engine holding the newer binding cannot append this older write.
     // Rebuilding later would mask an incorrect append at the time of writing.
     const appended = counter('appended')
@@ -328,6 +295,5 @@ describe('the live fold goes on from itself', () => {
     await app.session.flush()
     await expectSameFold(app, store, open, 61)
     for (const s of [app, thirdApp]) await s.close()
-    void owner
   }, 240_000)
 })

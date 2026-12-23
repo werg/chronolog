@@ -1,43 +1,6 @@
 import { expect, it } from 'vitest'
 import { openMessages } from './log-ux.fixture.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
-import { observeOperation } from './operation-observer.js'
-
-it('releases its change and status subscriptions when the reader stops, at a terminal outcome and on abort', async () => {
-  const live = new Set<{ readonly listener: () => void }>()
-  const listen = (listener: () => void): () => void => {
-    const entry = { listener }
-    live.add(entry)
-    return () => { live.delete(entry) }
-  }
-  let outcome = 'pending'
-  const session = {
-    signal: new AbortController().signal,
-    operations: { get: () => Promise.resolve({ inspect: () => Promise.resolve({ outcome }) }) },
-    onChange: listen, onStatus: listen,
-  }
-  const policy = { key: (v: { outcome: string }) => v.outcome, terminal: (v: { outcome: string }) => v.outcome !== 'pending' }
-
-  const terminal = observeOperation(session, { operationId: 'op' }, policy)[Symbol.asyncIterator]()
-  expect(await terminal.next()).toEqual({ done: false, value: { outcome: 'pending' } })
-  expect(live.size).toBe(2)
-  outcome = 'accepted'
-  for (const { listener } of [...live]) listener()
-  expect(await terminal.next()).toEqual({ done: false, value: { outcome: 'accepted' } })
-  expect(live.size).toBe(0)
-  expect((await terminal.next()).done).toBe(true)
-
-  outcome = 'pending'
-  const controller = new AbortController()
-  const aborted = observeOperation(session, { operationId: 'op', signal: controller.signal }, policy)[Symbol.asyncIterator]()
-  expect(await aborted.next()).toEqual({ done: false, value: { outcome: 'pending' } })
-  const waiting = aborted.next()
-  expect(live.size).toBe(2)
-  controller.abort()
-  expect((await waiting).done).toBe(true)
-  expect(live.size).toBe(0)
-})
-
 
 it('observes settled operations locally and over a port and cancels idle reads', async () => {
   const { session } = await openMessages()

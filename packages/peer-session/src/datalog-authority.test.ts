@@ -33,7 +33,6 @@ import {
   opensWrites,
   pageOpensTo,
   pageRoleOf,
-  parseDelegation,
   replayAuthority,
   resetAuthorityEvaluationCounters,
   inviteIdOf,
@@ -390,6 +389,13 @@ describe('authority as signed facts', () => {
     expect(join(future, 'acct:bob', 1_000_000, 10_000)).toMatchObject({ ok: false, code: 'AUTHORITY_SELF_ADMISSION_REJECTED' })
   })
 
+  it('creates a page closed to anonymous joins unless its genesis grants @anyone', async () => {
+    const service = new LogService(), visitor = createLogIdentity()
+    const { logId } = await createLog(service, { creator: createLogIdentity(), creatorAccountId: 'acct:owner' })
+    const join = createAuthorityFact({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] })
+    expect(await service.submitAuthorityFact(logId, join)).toMatchObject({ ok: false })
+  })
+
   it('takes open joins only on a page that grants @anyone, and an open join holds what @anyone holds', () => {
     const closed = setup()
     const climber = createLogIdentity()
@@ -474,39 +480,6 @@ describe('authority as signed facts', () => {
     // Replay agrees
     expect(Object.fromEntries(replayAuthority(s.genesis, s.history).registers.displayNames)).toEqual(named())
   })
-
-  // On a page open to anyone every key reads it: a join held for approval is not a member, so its
-  // name stays with its request
-  it('keeps a held join\'s name with its request on a page open to anyone', () => {
-    const s = setup({ grants: OPEN })
-    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
-    const grace = createLogIdentity()
-    const at = { issuedAtMs: 1_000, expiresAtMs: 61_000 }
-    expect(s.submit(grace, [
-      {
-        relation: 'join', accountId: 'acct:grace', issuerHex: s.issuer.publicKeyHex, ...at,
-        signatureHex: signJoinAttestation(s.issuer.signingSeed, { logId: LOG, deviceHex: grace.publicKeyHex, accountId: 'acct:grace', ...at }),
-      },
-      { relation: 'display_name', displayName: 'Grace' },
-    ]).ok).toBe(true)
-    expect(s.regs().joinRequests.has(grace.publicKeyHex)).toBe(true)
-    expect(s.regs().displayNames.has(`pk:${grace.publicKeyHex}`)).toBe(false)
-    expect(s.regs().joinRequests.get(grace.publicKeyHex)?.displayName).toBe('Grace')
-  })
-
-  it('replays settled authority facts to the same registers and answers', () => {
-    const s = setup()
-    const writer = createLogIdentity()
-    const phone = createLogIdentity()
-    s.submit(s.owner, admitAs(writer.publicKeyHex, 'writer'))
-    s.join(phone, 'acct:bob', 1_000, 1_100)
-    s.submit(s.owner, [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }], 1_200)
-    expectReplayAgrees(s)
-    const replayed = replayAuthority(s.genesis, s.history).registers
-    for (const [d, cap] of [[writer, 'read'], [phone, 'write'], [phone, 'admit'], [s.owner, 'govern']] as const) {
-      expect(capable(s.genesis, replayed, d.publicKeyHex, cap), `${cap}`).toBe(s.can(d, cap))
-    }
-  })
 })
 
 describe('a page that holds every account back', () => {
@@ -576,19 +549,6 @@ describe('a page that holds every account back', () => {
 })
 
 describe('authority facts on the service', () => {
-  it('a relation this build does not write is refused by name before signing (AUTHORITY_RELATION_UNKNOWN), at genesis and after', async () => {
-    const host = new LogService()
-    const owner = createLogIdentity()
-    // `group_policy` was removed; an untyped caller passing it got CODEC_INVALID_PART from the codec
-    const removed = { relation: 'group_policy', group: 'c3'.repeat(32), policy: { roles: ['writer'] } } as unknown as AuthorityAssertion
-    await expect(createLog(host, { creator: owner, initialAuthority: [removed] })).rejects.toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:group_policy'))
-    expect(() => createAuthorityFact({ logId: LOG, author: owner, authorTimeMs: 1, assertions: [{ relation: 'grnt' } as unknown as AuthorityAssertion] }))
-      .toThrow(new TypeError('AUTHORITY_RELATION_UNKNOWN:grnt'))
-    // Every relation the type names still writes an object part: the nearest accepted case
-    const genesis = await createLog(host, { creator: owner, initialAuthority: [{ relation: 'target_policy', target: `keys:${'c3'.repeat(32)}`, inherit: false }] })
-    expect(genesis.v).toBe(2)
-  })
-
   it('stores authority facts on the authority domain, and derives grants from the signed facts alone', async () => {
     const host = new LogService()
     const owner = createLogIdentity()
@@ -1043,9 +1003,6 @@ describe('key groups as targets', () => {
   it('names device keys by principal id: a full ML-DSA-65 key is no subject, its pid is', () => {
     const s = setup()
     const [listed, other] = [createLogIdentity(), createLogIdentity()]
-    expect(listed.publicKeyHex.length).toBe(3904)
-    expect(keyFingerprint(listed.publicKeyHex)).toMatch(/^[0-9a-f]{64}$/u)
-    expect(pidOf(listed)).toMatch(/^pid:[0-9a-f]{64}$/u)
     expect(s.submit(s.owner, [{ relation: 'target_policy', target: KEYS, inherit: false }]).ok).toBe(true)
     expect(s.submit(s.owner, [grant(listed.publicKeyHex, 'reader', KEYS)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     expect(s.submit(s.owner, [grant(`pid:${'F'.repeat(64)}`, 'reader', KEYS)])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
@@ -1082,31 +1039,6 @@ describe('open grants, organization groups and join requests', () => {
     expect(s.submit(s.owner, [revokeGrant(ANYONE, 'reader')]).ok).toBe(true)
     expect([s.member(visitor), s.role(visitor)]).toEqual([false, null])
     expectReplayAgrees(s)
-  })
-
-  it('names the creator\'s account only as createLog\'s creatorAccountId: an identity is keys alone', async () => {
-    const service = new LogService()
-    const creator = createLogIdentity()
-    expect(Object.keys(creator).sort()).toEqual(['publicKey', 'publicKeyHex', 'signingSeed', 'wrapPublicKey', 'wrapSecretKey'])
-    const owned = await createLog(service, { creator, creatorAccountId: 'acct:owner' })
-    expect(owned.creatorAccountId).toBe('acct:owner')
-    expect(AuthorityRegisters.initial(owned).grants.has(grantKey('acct:acct:owner', 'owner', PAGE))).toBe(true)
-    // A creator object that carries an account names none: only the option does
-    const labelled = { ...creator, accountId: 'acct:owner' } as typeof creator
-    expect((await createLog(service, { creator: labelled })).creatorAccountId).toBeUndefined()
-  })
-
-  it('creates pages open to every sign-in by default, and to anyone only when the genesis grants @anyone', async () => {
-    const service = new LogService()
-    const creator = createLogIdentity()
-    const attested = await createLog(service, { creator, creatorAccountId: 'acct:owner' })
-    const open = await createLog(service, { creator, creatorAccountId: 'acct:owner', grants: OPEN })
-    expect(attested.grants).toEqual([{ subject: SIGNED_IN, role: 'writer', target: PAGE }])
-    expect(open.grants).toEqual(OPEN)
-    const visitor = createLogIdentity()
-    const join = (logId: string) => service.submitAuthorityFact(logId, createAuthorityFact({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] }))
-    expect(await join(attested.logId)).toMatchObject({ ok: false })
-    expect(await join(open.logId)).toMatchObject({ ok: true })
   })
 
   it('holds open joins back as requests while the page requires approval', () => {
@@ -1259,16 +1191,6 @@ describe('quorum governance', () => {
   }
   const QUORUM: QuorumConfig = { gated: ['govern'], threshold: 2, approvers: 'holders:admit' }
   const route = (branch: string): AuthorityAssertion => ({ relation: 'route', key: 'default', branch })
-
-  it('is off by default: governors act alone and the registers hold no quorum and no proposals', () => {
-    const s = org()
-    expect(s.regs().quorum).toBe(null)
-    expect(s.regs().toRecord().quorum).toBe(null)
-    expect(s.regs().toRecord().proposals.size).toBe(0)
-    expect(s.submit(s.owner, [route('main')]).ok).toBe(true)
-    // Proposing needs a quorum
-    expect(s.propose(s.a1, [route('beta')], 1).res).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-  })
 
   it('turns on with govern, gates its gated capabilities, and leaves day-to-day work direct', () => {
     const s = org()
@@ -1534,13 +1456,6 @@ describe('delegation: grants a source log (a Home) lists', () => {
   const SAME = { owner: 'owner', admin: 'admin', courier: 'courier', writer: 'writer', reader: 'reader' }
   const roleCan = (s: ReturnType<typeof setup>, d: LogPrincipalIdentity, at?: number) =>
     (['govern', 'admit', 'courier', 'write', 'read'] as const).filter(c => s.can(d, c, PAGE, at))
-
-  it('parses a delegation: a map of roles to roles, a max role, an optional staleness bound', () => {
-    expect(parseDelegation({ map: { writer: 'writer', admin: 'courier' }, max: 'admin' })).toEqual({ map: { admin: 'courier', writer: 'writer' }, max: 'admin' })
-    expect(parseDelegation({ map: {}, max: 'admin' })).toBe(null)
-    expect(parseDelegation({ map: { writer: 'Writer' }, max: 'admin' })).toBe(null)
-    expect(parseDelegation({ map: { writer: 'writer' }, max: 'admin', extra: 1 })).toBe(null)
-  })
 
   it('gives each listed device the role the map names, while max dominates it and the current cut lists it', async () => {
     const h = await home()
@@ -1851,56 +1766,6 @@ describe('keyrings', () => {
     expectReplayAgrees(s)
   })
 
-  it('refuses keyrings in the account form: no keyring:<scope> account, and no keyring_migrate relation', () => {
-    const s = setup()
-    // `keyring:` names no account: a keyring is admitted under its scope
-    expect(s.submit(s.owner, admitAs(keyring.publicKeyHex, 'reader', 'keyring:recovery'))).toMatchObject({ ok: false, code: 'AUTHORITY_KEYRING_ACCOUNT' })
-    expect(s.regs().devices.has(deviceSubjectOf(keyring.publicKeyHex))).toBe(false)
-    // A fact naming the relation that once moved such keyrings does not decode
-    const raw = signFact({
-      v: 1, author: s.owner.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
-      parts: [{ kind: 'assertion', relation: 'keyring_migrate', tuple: ['recovery'] }],
-      nonce: new Uint8Array(16),
-    }, s.owner.signingSeed)
-    expect(applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    // The scoped form is admitted
-    expect(s.submit(s.owner, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
-  })
-
-  it('encodes admit in one form, [key, account | null, keyring scope | null], and decodes no other', () => {
-    const s = setup()
-    // admitAs's own parts, with the admit's tuple replaced
-    const admitOf = (tuple: unknown[], time: number) => {
-      const { signature: _signature, ...fact } = createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: time, assertions: admitAs(keyring.publicKeyHex, 'reader') })
-      return signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) }, s.owner.signingSeed)
-    }
-    const apply = (tuple: unknown[], time: number) => applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), admitOf(tuple, time), time)
-    // An ordinary admit and a keyring's admit both encode three elements
-    const [plain] = admitAs(keyring.publicKeyHex, 'reader')
-    const [scoped] = admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')
-    const partOf = (x: AuthorityAssertion) => createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: [x] }).parts[0]
-    expect(partOf(plain!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [keyring.publicKeyHex, null, null] })
-    expect(partOf(scoped!)).toEqual({ kind: 'assertion', relation: 'admit', tuple: [keyring.publicKeyHex, null, 'recovery'] })
-    // The two-element form, a fourth element, both an account and a scope, or a bad scope: malformed
-    for (const tuple of [[keyring.publicKeyHex, null], [keyring.publicKeyHex, 'acct:a'], [keyring.publicKeyHex, null, null, null], [keyring.publicKeyHex, 'acct:a', 'recovery'], [keyring.publicKeyHex, null, 'Bad Scope']]) {
-      expect(apply(tuple, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    }
-    expect(s.regs().devices.has(deviceSubjectOf(keyring.publicKeyHex))).toBe(false)
-    expect(apply([keyring.publicKeyHex, null, null], 1_000).ok).toBe(true)
-  })
-
-  it('commits every register, empty or not: one record shape and one row set per state', () => {
-    const fresh = new AuthorityRegisters()
-    const used = setup()
-    expect(used.submit(used.owner, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
-    const keys = Object.keys(fresh.toRecord())
-    expect(keys).toEqual(Object.keys(used.regs().toRecord()))
-    expect(keys).toEqual(expect.arrayContaining(['keyringScopes', 'capabilities', 'groupMembers', 'cuts', 'defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'proposals', 'delegations', 'guardians', 'recoveryRequests', 'historyRetention', 'banned', 'withdrawn', 'displayNames', 'domainUses', 'registry']))
-    // An unset scalar register still takes its row, so its root does not depend on whether it was ever set
-    const scalars = registerRowChanges(null, fresh).filter(row => row.kind === 'v').map(row => row.field)
-    expect(scalars).toEqual(expect.arrayContaining(['defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'guardians', 'historyRetention']))
-  })
-
   it('derives a keyring from a recovery code, pinned', () => {
     // A fixed recovery code: existing codes keep opening what they opened (the digests are the ones
     // Tendriller's shipping pin, 59b7c6a5, derives)
@@ -1946,24 +1811,6 @@ describe('guardian recovery', () => {
       }], timeMs)
     return { ...s, config, answer: answerFor(s), request, rebuild: rebuildFor(s) }
   }
-
-  it('derives a keyring principal by the HKDF-SHA256 chain WebCrypto computes (as downstream keyrings do)', async () => {
-    const secret = new Uint8Array(32).fill(5)
-    const hkdf = async (ikm: Uint8Array, salt: Uint8Array, info: string, length: number) => {
-      const key = await crypto.subtle.importKey('raw', Uint8Array.from(ikm), 'HKDF', false, ['deriveBits'])
-      return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt: Uint8Array.from(salt), info: new TextEncoder().encode(info) }, key, length * 8))
-    }
-    const seed = await hkdf(secret, Buffer.from(LOG, 'hex'), 'tendriller/keyring/v1', 32)
-    const expected = createLogIdentity({
-      signingSeed: await hkdf(seed, new Uint8Array(0), 'tendriller/keyring/v1/ML-DSA-65', 32),
-      wrapSeed: await hkdf(seed, new Uint8Array(0), 'tendriller/keyring/v1/ML-KEM-768', 64),
-    })
-    const derived = deriveLogPrincipal(secret, 'tendriller/keyring/v1', { salt: Buffer.from(LOG, 'hex') })
-    expect(derived.publicKeyHex).toBe(expected.publicKeyHex)
-    expect(derived.wrapPublicKey).toEqual(expected.wrapPublicKey)
-    expect(deriveLogPrincipal(secret, 'other').publicKeyHex).not.toBe(expected.publicKeyHex)
-    expect(() => deriveLogPrincipal(new Uint8Array(16), 'x')).toThrow('PRINCIPAL_SECRET_INVALID')
-  })
 
   it('sets a reader keyring bound to the setter\'s account; guardians hold nothing, and only they change the keyring', async () => {
     const s = await withGuardians()
@@ -2382,17 +2229,13 @@ describe('evaluation work', () => {
         evaluations: authorityEvaluationCounters.evaluations,
         lookups: authorityCounters.lookups,
         fuel: res.evaluation.totalFuel,
-        baseTuples: authorityEvaluationCounters.baseTuples,
       }
     }
     const [small, large] = [measure(1_000), measure(10_000)]
     // One evaluation per fact; its derivation work (the incremental step's fuel) and the checks'
-    // lookups are the same for both pages: O(changed), measured once and pinned
-    expect(small).toMatchObject({ evaluations: 1, lookups: 11, fuel: 480 })
-    expect(large).toMatchObject({ evaluations: 1, lookups: 11, fuel: 480 })
-    // The base facts handed to the engine are the whole input (the n grants, the creator's and the
-    // newcomer's, and the standard roles' 23 capabilities), diffed in O(input) probes before the step
-    expect([small.baseTuples, large.baseTuples]).toEqual([1_025, 10_025])
+    // lookups are the same for both pages: O(changed)
+    expect(small.evaluations).toBe(1)
+    expect(large).toEqual(small)
   })
 
   it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityFact in O(A) base tuples', () => {

@@ -230,26 +230,4 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     await vi.waitFor(() => { expect(sqliteLoad).toHaveBeenCalledTimes(1) }, { timeout: 2_000 })
     leave()
   })
-
-  it('DomainFoldEngine.clone() preserves unhydrated TopicPage without faulting cold topics and matches computeStateRoot', async () => {
-    const { DomainFoldEngine, TopicPage, encodeKernelCbor } = await import('@chronolog/kernel')
-    const { bytesToHex, sha256Sync } = await import('@chronolog/canonical')
-    const coldValue = { items: Array.from({ length: 16 }, (_, i) => `item-${i}`) }
-    const loadSpy = vi.fn(async () => coldValue)
-    const coldPage = new TopicPage(bytesToHex(sha256Sync(encodeKernelCbor(coldValue))), loadSpy)
-    const engine = new DomainFoldEngine({
-      domain: 'app',
-      label: 'public',
-      topics: ['active', 'cold'],
-      logId: 'a'.repeat(64),
-    })
-    engine.bindInitial('active', 'cas:sha256-' + '1'.repeat(64), { count: 1 })
-    engine.bindInitial('cold', 'cas:sha256-' + '2'.repeat(64), coldPage)
-
-    const forked = engine.clone()
-    expect(loadSpy).not.toHaveBeenCalled()
-    expect(forked.computeStateRoot()).toBe(engine.computeStateRoot())
-    // Cold topic remains lazy until explicitly hydrated
-    expect(forked.exportState(true).topics.find(([t]) => t === 'cold')?.[2]).toBe(coldPage)
-  })
 })

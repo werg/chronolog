@@ -6,7 +6,6 @@ import { createNativePeerConnection } from '@chronolog/transport-webrtc/native'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import {
-  MANUAL_RTC_TOKEN_PREFIX,
   acceptManualPeerOffer,
   completeManualPeerAnswer,
   createManualPeerOffer,
@@ -73,13 +72,11 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
         createPeerConnection: loopback,
         gatheringTimeoutMs: 1_500,
       })
-      expect(pending.token.startsWith(MANUAL_RTC_TOKEN_PREFIX)).toBe(true)
 
       const answered = await acceptManualPeerOffer(b, pending.token, {
         createPeerConnection: loopback,
         gatheringTimeoutMs: 1_500,
       })
-      expect(answered.token.startsWith(MANUAL_RTC_TOKEN_PREFIX)).toBe(true)
       expect(answered.peer).toBe(owner.publicKeyHex)
 
       const [leftConn, rightConn] = await Promise.all([

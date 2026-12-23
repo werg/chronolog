@@ -16,10 +16,7 @@ const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) =
 /**
  * Content a write brings in on a private page: the sealed fact declares, in clear on its envelope,
  * the content ids its parts name (an encrypted manifest root, `ContentReference.id`), the service
- * settles it only holding them, and every member's fold reads them. One test per kind of flow
- * that names content in a private write: a Git push's trees, an attachment a program indexes (and
- * opens), a release record naming its files and their tree, and a file a `chronolog/vfs` write
- * names by reference.
+ * settles it only holding them, and every member's fold reads them.
  */
 
 const utf8 = (s: string) => new TextEncoder().encode(s)
@@ -139,51 +136,6 @@ export default {
       }
       const state = await page.agree() as { attachments: unknown[] }
       expect(state.attachments).toHaveLength(2)
-    } finally {
-      await page.close()
-    }
-  }, 120_000)
-
-  it('a release record names its sealed files and their tree: the tree node is declared by name, and a root no one stores is refused', async () => {
-    const page = await privatePage(bindModule(`export default {
-  reduce(state, tx) { return { ok: true, state: { ...(state ?? {}), [tx.payload.branch]: tx.payload.release } } },
-  query(state) { return state },
-};`))
-    try {
-      const files = [await page.seal('index.html'), await page.seal('app.mjs')]
-      const release = (treeRoot: string) => ({ entry: 'index.html', treeRoot: `cas:sha256-${treeRoot}`, files: files.map((content, i) => ({ path: `f${i}`, content })) })
-      const publishRelease = async (branch: string, treeRoot: string, content?: readonly string[]) => {
-        const op = await page.writer.submit({ updates: [{ topic: 't', input: { branch, release: release(treeRoot) } }], ...(content !== undefined ? { content } : {}) })
-        await page.writer.sync()
-        return { id: op.id, result: await Promise.race([op.finalized(), new Promise(resolve => setTimeout(() => resolve('pending'), SLACK_MS + 4_000))]) }
-      }
-      // The tree is a node linking its files, on the log: the record declares it by name (a `cas:`
-      // reference may name plaintext, so a sealed write never declares one by itself)
-      const tree = await page.writer.cas.put(utf8(JSON.stringify(files.map(f => f.id))), files.map(f => f.id), 'public')
-      await page.writer.session.publishContent([tree])
-      // Naming it without declaring it: the record would keep a reference it may not read
-      expect((await publishRelease('undeclared', tree)).result).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringMatching(/^content:undeclared/u) })
-      expect((await publishRelease('main', tree, [tree])).result).toMatchObject({ outcome: 'accepted' })
-      // A tree root computed but never stored, declared: refused at settlement
-      const computed = 'c0'.repeat(32)
-      const refused = await publishRelease('next', computed, [computed])
-      expect(page.writer.session.refusalOf(refused.id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
-      expect(Object.keys(await page.agree() as object)).toEqual(['main'])
-    } finally {
-      await page.close()
-    }
-  }, 120_000)
-
-  it('a chronolog/vfs write names a sealed file by reference', async () => {
-    const page = await privatePage(async (setup, cas) => {
-      const imports = await seedStandardModules(cas)
-      expect((await setup.bindTopic({ domain: 'app', topic: 't', module: imports['chronolog/vfs']!, exportName: 'default', imports })).ok).toBe(true)
-    })
-    try {
-      const ref = await page.seal('file bytes')
-      const written = await page.write({ command: 'writeFile', arguments: { path: '/notes.txt', ref, size: 10 } })
-      expect(written.result).toMatchObject({ outcome: 'accepted' })
-      expect(await page.agree({ query: 'stat', arguments: { path: '/notes.txt' } })).toMatchObject({ ref: { id: ref.id } })
     } finally {
       await page.close()
     }

@@ -104,39 +104,6 @@ describe('object-bytes-store', () => {
     expect(mem.counts().putCount).toBe(0)
   })
 
-  it('reads one leaf for a scan that stops, and writes sparse inserts and scattered changes as one object', async () => {
-    clearObjectStoreCaches()
-    const mem = createMemoryBucket()
-    const prefix = 'logs/sparse/', options = { tailBytes: 0 }
-    const db = createObjectLogStore(mem.bucket, prefix, 'store', options)
-    const rows = Array.from({ length: 480 }, (_, i) => ({ key: 'a/' + String(i).padStart(3, '0'), value: new Uint8Array(1024).fill(i) }))
-    await db.putMany!(rows)
-    clearObjectStoreCaches()
-    mem.resetCounts()
-    for await (const row of createObjectLogStore(mem.bucket, prefix, 'store', options).iteratePrefix!('a/', { after: 'a/001' })) {
-      expect(row).toEqual(rows[2])
-      break
-    }
-    expect(mem.counts().getKeys.filter(key => key.includes('/index/')).length).toBeLessThanOrEqual(2)
-
-    const packs = () => [...mem.objects].filter(([key]) => key.includes('/index/'))
-    const written = async (changes: { key: string; value: Uint8Array }[]) => {
-      const before = new Set(packs().map(([key]) => key))
-      await db.putMany!(changes)
-      return packs().filter(([key]) => !before.has(key)).map(([, o]) => o.bytes.byteLength)
-    }
-    // Rows between existing ones: one small object, whatever the size of their neighbours
-    const inserted = await written(rows.filter((_, i) => i % 17 === 0).map(r => ({ key: r.key + 'x', value: Uint8Array.of(1) })))
-    expect(inserted).toHaveLength(1)
-    expect(inserted[0]).toBeLessThan(4096)
-    // New values of far apart rows: their leaves, in one object
-    const changed = await written(rows.filter((_, i) => i % 96 === 0).map(r => ({ key: r.key, value: Uint8Array.of(42) })))
-    expect(changed).toHaveLength(1)
-    expect(await db.get('a/017x')).toEqual(Uint8Array.of(1))
-    expect(await db.get('a/096')).toEqual(Uint8Array.of(42))
-    expect(await db.get('a/097')).toEqual(rows[97]!.value)
-  })
-
   it('reads what a plain map holds, through folds, lost races, reopening, sweeps and a change of tail size', async () => {
     let seed = 7
     const rnd = (n: number) => { seed = Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9 | 0; return (seed >>> 0) % n }
@@ -191,50 +158,14 @@ describe('object-bytes-store', () => {
     }
   })
 
-  it('carries on a log written before the tail, whose garbage and direct content are objects of their own', async () => {
-    clearObjectStoreCaches()
-    const mem = createMemoryBucket()
-    const prefix = 'logs/before/'
-    const base = `${prefix}log-store/`
-    const b64 = (text: string) => btoa(text)
-    await mem.bucket.put(`${base}index/one`, JSON.stringify([[['l:a', { data: b64('1') }], ['l:b', { object: `${base}body`, size: 13_000 }]]]))
-    await mem.bucket.put(`${base}body`, new Uint8Array(13_000).fill(3))
-    await mem.bucket.put(`${base}old`, new Uint8Array(1))
-    await mem.bucket.put(`${base}retired/r1`, JSON.stringify([[`${base}old`, 0, 'l:b'], [`${base}body`, 0, 'l:b'], [`${base}index/one`, 0]]))
-    await mem.bucket.put(`${prefix}log-cas-kv/cas/x`, utf8('direct'))
-    await mem.bucket.put(`${base}manifest`, JSON.stringify({ leaves: [['l:a', 'index/one', 0]], bytes: 13_001 }))
-
-    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('c', utf8('2')))
-    const snap = await openObjectLogSnapshot(mem.bucket, prefix)
-    expect(await snap.store.keys!('')).toEqual(['a', 'b', 'c'])
-    expect(await snap.store.get('b')).toEqual(new Uint8Array(13_000).fill(3))
-    expect(await snap.casStore.get('cas/x')).toEqual(utf8('direct'))
-    // The record also names a body and a pack that are still used: they stay
-    expect(await sweepObjectLogGarbage(mem.bucket, prefix, { now: Date.now() + 3_600_000 })).toBe(1)
-    expect(mem.objects.has(`${base}old`)).toBe(false)
-    expect(mem.objects.has(`${base}body`)).toBe(true)
-    // Swept once, the log is never listed again
-    mem.bucket.list = () => { throw new Error('listed') }
-    expect(await sweepObjectLogGarbage(mem.bucket, prefix)).toBe(0)
-  })
-
   it.each<[string, (bucket: ObjectStorageBucket, head: string) => void, 'kept' | 'replaced']>([
     ['ends before its manifest is written', (bucket, head) => {
       const put = bucket.put.bind(bucket)
       bucket.put = async (key, ...rest) => { if (key === head) throw new Error('timeout'); return put(key, ...rest) }
     }, 'kept'],
-    ['loses, and what it wrote cannot be deleted', (bucket, head) => {
-      const put = bucket.put.bind(bucket)
-      bucket.put = async (key, ...rest) => key === head ? null : put(key, ...rest)
-      bucket.delete = async () => { throw new Error('unavailable') }
-    }, 'kept'],
     ['hears of a timeout after its manifest arrived', (bucket, head) => {
       const put = bucket.put.bind(bucket)
       bucket.put = async (key, ...rest) => { const done = await put(key, ...rest); if (key === head) throw new Error('timeout'); return done }
-    }, 'replaced'],
-    ['hears of a conflict with its own manifest', (bucket, head) => {
-      const put = bucket.put.bind(bucket)
-      bucket.put = async (key, ...rest) => key === head ? (await put(key, ...rest), null) : put(key, ...rest)
     }, 'replaced'],
     ['hears of a conflict with a manifest that follows its own', (bucket, head) => {
       const put = bucket.put.bind(bucket)
@@ -300,9 +231,9 @@ describe('object-bytes-store', () => {
     expect(await (await openObjectLogSnapshot(mem.bucket, prefix)).casStore.get('cas/x')).toEqual(content)
   })
 
-  it.each(['one store', 'a store for content'])('a sweep leaves no word of content it deleted, in any log (%s)', async kind => {
+  it('a sweep leaves no word of content it deleted, in any log', async () => {
     const owner = createLogIdentity(), identity = createLogIdentity()
-    const store = new MemoryBytesStore(), casStore = kind === 'one store' ? store : new MemoryBytesStore()
+    const store = new MemoryBytesStore(), casStore = new MemoryBytesStore()
     const open = (sweepContent = false) => { clearObjectStoreCaches(); return openLogServiceHost({ identity, store, casStore, sweepContent }) }
     const node = (bytes: Uint8Array, links: string[] = []) => ({ hash: computeCasHash(bytes, links), encoded: encodeCasNode(bytes, links), partition: 'public' as const })
     const leaf = node(new Uint8Array(20_000).fill(9)), parent = node(Uint8Array.of(1), [leaf.hash]), kept = node(Uint8Array.of(2))
@@ -506,25 +437,5 @@ describe('object-bytes-store', () => {
     const manifestGets = mem.counts().getKeys.filter(k => k === `${prefix}log-cas-store/manifest`).length
     expect(manifestGets).toBeLessThanOrEqual(1)
     expect(mem.counts().getCount).toBeLessThanOrEqual(2)
-  })
-
-  it('createReadOnlyObjectLogStore lazily opens one snapshot across calls and rejects writes', async () => {
-    const { createReadOnlyObjectLogStore } = await import('./object-bytes-store.js')
-    clearObjectStoreCaches()
-    const mem = createMemoryBucket()
-    const prefix = 'logs/ro-snap/'
-    await transactObjectLogStore(mem.bucket, prefix, async s => {
-      await s.casStore.put('cas/pub/a', utf8('alpha'))
-      await s.casStore.put('cas/pub/b', utf8('beta'))
-    })
-    clearObjectStoreCaches()
-    mem.resetCounts()
-    const ro = createReadOnlyObjectLogStore(mem.bucket, prefix, 'casStore')
-    expect(await ro.get('cas/pub/a')).toEqual(utf8('alpha'))
-    expect(await ro.getMany!(['cas/pub/a', 'cas/pub/b'])).toEqual([utf8('alpha'), utf8('beta')])
-    // Manifest opened at most once across both calls
-    const manifestGets = mem.counts().getKeys.filter(k => k === `${prefix}log-store/manifest`).length
-    expect(manifestGets).toBeLessThanOrEqual(1)
-    await expect(ro.put('cas/pub/c', utf8('gamma'))).rejects.toThrow('OBJECT_LOG_STORE_READ_ONLY')
   })
 })

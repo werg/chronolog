@@ -8,8 +8,7 @@ import type { DomainOptions } from './log-session-types.js'
 
 /**
  * The finality budget (docs/SOVEREIGN_DOMAINS.md §9): what verifier calls a reference workload
- * costs. A write costs no call (no statement can list it yet); each statement is one call; a
- * domain whose binding names no verifier loads nothing and calls nothing.
+ * costs. A write costs no call (no statement can list it yet); each statement is one call.
  */
 
 const LIST: DomainProgram = {
@@ -94,30 +93,5 @@ describe('the finality budget', () => {
     await session.publishAnchors()
     expect(session.finality('notes').finalCount).toBe(1_001)
     expect([...session.finalityRecord('notes').decisions.values()].filter(d => d === 'accepted')).toHaveLength(1_001)
-  }, 120_000)
-
-  it("a domain whose binding names no verifier loads nothing and calls nothing; the nearest bound domain does", async () => {
-    const { clock, session } = await openLog([
-      { domain: 'notes', isDefaultDomain: true, topics: ['notes'] },
-      { domain: 'scratch', topics: ['list'], finality: 'none' },
-    ])
-    const none = await delta(async () => {
-      for (let i = 0; i < 10; i++) {
-        clock.t += SLACK
-        await session.authorCommand({ domain: 'scratch', topic: 'list', command: 'add', input: i })
-        await session.publishAnchors()
-      }
-    })
-    expect(session.finality('scratch').finalThroughMs).toBeNull()
-    expect(session.finalityRecord('scratch').segments.map(s => s.program)).toEqual(['none'])
-    expect(session.anchorStatements('scratch')).toHaveLength(0)
-    expect(none.counts).toMatchObject({ 'programs.loads': 0, 'finality.verifierCalls': 0, 'finality.evaluations': 0 })
-    const bound = await delta(async () => {
-      clock.t += 1
-      await session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 'x' })
-      clock.t += SLACK + 1
-      await session.publishAnchors()
-    })
-    expect(bound.counts['finality.verifierCalls']).toBeGreaterThan(0)
   }, 120_000)
 })

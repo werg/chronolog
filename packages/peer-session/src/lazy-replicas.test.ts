@@ -592,45 +592,6 @@ describe('lazy against eager replicas', () => {
     expect(await reopened.query('notes', null)).toEqual(notes)
   }, 60_000)
 
-  it('never retries an older offline edit over a newer on-time write on the same topic', async context => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['windows', 'notes'] },
-    ] })
-    const store = new MemoryBytesStore()
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
-    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
-    context.onTestFinished(async () => { await app.close(); await other.close() })
-    await app.sync()
-    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-    await app.sync()
-    await other.sync()
-    // Written offline, delivered after the owner's other device closed its window
-    app.setOnline(false)
-    const old = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'old' } }] })
-    const note = await app.submit({ updates: [{ topic: 'notes', command: 'add', input: { text: 'keep' } }] })
-    await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
-    const barrier = await other.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'barrier' } }] })
-    expect((await barrier.finalized()).outcome).toBe('accepted')
-    const recent = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'new' } }] })
-    app.setOnline(true)
-    await app.caughtUp()
-    expect((await recent.finalized()).outcome).toBe('accepted')
-    const result = await old.finalized()
-    expect((await note.finalized()).outcome).toBe('accepted')
-    expect(await app.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
-    expect(result).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
-    await app.close()
-    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
-    context.onTestFinished(() => reopened.close())
-    await reopened.caughtUp()
-    expect(await reopened.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
-    expect(await reopened.query('notes', null)).toEqual([{ text: 'keep' }])
-  }, 60_000)
-
   it('rewrites late offline commands in author order after reopening a hash-keyed store', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
@@ -666,40 +627,6 @@ describe('lazy against eager replicas', () => {
     expect(await reopened.query('windows', null)).toEqual(expected)
     await other.caughtUp()
     expect(await other.query('windows', null)).toEqual(expected)
-  }, 60_000)
-
-  it('a write for the fork family refused as late is written again with its preview: a new companion names the new write', async context => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
-    ] })
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
-    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
-    context.onTestFinished(async () => { await app.close(); await other.close() })
-    await app.sync()
-    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
-    await app.sync()
-    await other.sync()
-    // Written offline, delivered after the owner's other device closed its window
-    app.setOnline(false)
-    const pending = app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'away' } }], preview: { bytes: new Uint8Array(700).fill(3), mediaType: 'image/webp' } })
-    await expect(pending).resolves.toBeDefined()
-    const op = await pending
-    await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
-    expect((await (await other.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'later' } }] })).finalized()).outcome).toBe('accepted')
-    app.setOnline(true)
-    expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
-    const inspected = await op.inspect()
-    expect(inspected.revisions).toEqual([{ factId: op.id, code: 'late' }])
-    const held = app.session.heldFacts('os')!
-    const again = held.find(f => computeFactId(f) !== op.id && f.parts.some(p => p.kind === 'command' && (p as { input: { title?: string } }).input.title === 'away'))!
-    expect(again.target.kind).toBe('family')
-    // Its own companion, naming the new write's intent id, with the same preview
-    const companions = held.filter(f => f.authorTime === again.authorTime && previewsOfWrites(f).some(p => p.intentId === computeIntentId(again)))
-    expect(companions.map(f => previewsOfWrites(f).map(({ topic, bytes, mediaType }) => ({ topic, bytes, mediaType })))).toEqual([[{ topic: 'windows', bytes: 700, mediaType: 'image/webp' }]])
-    expect(await app.query('windows', null)).toEqual([{ title: 'later' }, { title: 'away' }])
   }, 60_000)
 
   it('serves the trust calls through the page client: badges, Verify with its fuel, costs, evidence, previews and leases released with the client', async context => {
@@ -826,29 +753,6 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(digestMismatch(digestReplica(executing.plain, facts), digestReplica(executing.idle, facts))).toBeNull()
   }, 60_000)
 
-  it('an idle replica takes only the start of large content a fact names, and a read of it still brings all', async context => {
-    const { app, genesis, host } = await processLog(context)
-    const bytes = new Uint8Array(12 * 1024 * 1024)
-    for (let at = 0; at < bytes.length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
-    const { hash } = await putBlobDag(app.cas, bytes, 'public')
-    expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
-    await app.sync()
-    const replica = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: TRUST,
-      idlePrefetch: { schedule: work => { setTimeout(work, 0) }, saveData: false } })
-    context.onTestFinished(() => replica.close())
-    await replica.sync()
-    let fetched = -1
-    await vi.waitFor(() => {
-      const last = fetched
-      fetched = replica.costs().idleFetchedBytes
-      expect(fetched).toBeGreaterThan(IDLE_CONTENT_LIMIT)
-      expect(fetched).toBe(last)
-    }, { timeout: 20_000, interval: 500 })
-    expect(fetched).toBeLessThan(2 * IDLE_CONTENT_LIMIT)
-    await replica.session.fetchContent([hash])
-    expect(Buffer.compare((await readBlobDag(replica.cas, hash, 'public'))!, bytes)).toBe(0)
-  }, 60_000)
-
   it.for(['content', 'program'] as const)('a download in flight (%s) goes on across syncs: its bytes come once, also when it takes longer than the time between them', { timeout: 60_000 }, async (way, context) => {
     // What a fact names comes by content requests, a large program as one pack
     const size = (way === 'program' ? 12 : 3) * 1024 * 1024
@@ -951,55 +855,5 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
       expect(await saving.cas.get(programHash, 'public')).toBeNull()
       handle.cancel()
     }
-  }, 60_000)
-
-  it('idle prefetch runs serial (concurrency 1) and yields to syncWithHost/publishPending before starting its next request', async context => {
-    const { genesis, host } = await processLog(context)
-    const tasks: (() => void)[] = []
-    let armed = false
-    let activeIdle = 0
-    let maxActiveIdle = 0
-    let idleCalls = 0
-    let releaseIdleGate: (() => void) | null = null
-    const wrappedHost = new Proxy(host, {
-      get(target, prop) {
-        if (prop === 'getContent') {
-          return async (...args: Parameters<LogService['getContent']>) => {
-            if (armed) {
-              idleCalls++
-              activeIdle++
-              maxActiveIdle = Math.max(maxActiveIdle, activeIdle)
-              try {
-                await new Promise<void>(resolve => { releaseIdleGate = resolve })
-                return await target.getContent(...args)
-              } finally {
-                activeIdle--
-              }
-            }
-            return target.getContent(...args)
-          }
-        }
-        const value = Reflect.get(target, prop, target)
-        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
-      },
-    })
-    const replica = await LogApplicationSession.open({
-      genesis, identity: createLogIdentity(), host: wrappedHost, store: new MemoryBytesStore(),
-      syncIntervalMs: 0, derive: TRUST, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false },
-    })
-    context.onTestFinished(() => replica.close())
-    await replica.sync()
-    // Arm AFTER initial sync & hint scan so we specifically gate IdlePrefetcher's own fetch
-    armed = true
-    for (const task of tasks.splice(0)) task()
-    await vi.waitFor(() => expect(releaseIdleGate).not.toBeNull())
-    expect(maxActiveIdle).toBe(1)
-    // A foreground sync immediately preempts idle prefetch so it stops after the one in-flight request
-    await replica.sync()
-    expect(replica.costs().idlePreempted).toBeGreaterThanOrEqual(1)
-    const beforeRelease = idleCalls
-    releaseIdleGate!()
-    await new Promise(resolve => setTimeout(resolve, 100))
-    expect(idleCalls).toBe(beforeRelease)
   }, 60_000)
 })

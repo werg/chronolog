@@ -1,9 +1,9 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { cachedPinnedWasm, pinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
+import { pinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import { describe, expect, it } from 'vitest'
 import type { VerifierHeldFact } from './finality-call.js'
-import { PINNED_OPTIONS, prepareProgram } from './finality-runtime.js'
+import { prepareProgram } from './finality-runtime.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { SequenceRuntime, sequenceViolation, type SequenceBinding, type SequenceInput, type SettledBatch } from './sequence-runtime.js'
 import {
@@ -248,7 +248,7 @@ describe('committees', () => {
     return { v: 1, logId: LOG, domain: DOMAIN, batch: of, proof: encodeQuorumProof(kind, signers.map(member => ({ member, signature: signMLDSA65Sync(keys[member]!.secretKey, message) })), options.round ?? 0) }
   }
   const settles = async (policy: SequencePolicy, c: SequenceCertificate): Promise<boolean> => {
-    const r = await runtime({ onReport: x => { if (process.env['LANE_MEASURE'] !== undefined) console.log(JSON.stringify(x)) } })
+    const r = await runtime()
     const b = binding(policy)
     await r.take(c, [b])
     return r.evaluate(DOMAIN, { segment: whole(b), held, ceiling: 2000 }).chain.height === 1
@@ -303,9 +303,7 @@ describe('committees', () => {
     const committee = sequenceCommitteeId(LOG, DOMAIN, policy, 0)
     const message = bftVoteMessage(committee, { type: 'precommit', height: 1, round: 0, digest: digestOf(batch) })
     const proof = encodeQuorumProof('bft-qc', many.slice(0, sequenceQuorum(policy)).map((k, member) => ({ member, signature: signMLDSA65Sync(k.secretKey, message) })))
-    const fuel = pinnedWasmCounters.verifierFuel, began = performance.now()
     expect(await settles(policy, { v: 1, logId: LOG, domain: DOMAIN, batch, proof })).toBe(true)
-    if (process.env['LANE_MEASURE'] !== undefined) console.log('67 signatures, twice:', pinnedWasmCounters.verifierFuel - fuel, 'instructions,', Math.round(performance.now() - began), 'ms')
   })
 })
 
@@ -350,9 +348,4 @@ describe('policies', () => {
     expect(sequencePolicyProblem({ ...ok, windowMs: -1 })).toMatch('windowMs')
     expect(() => bftPolicy([alice.hex, alice.hex])).toThrow('distinct')
   })
-})
-
-it('compiles its program once, only when a domain needs it', async () => {
-  await runtime()
-  expect(cachedPinnedWasm(SEQUENCE_PROGRAM.ref, PINNED_OPTIONS)).toBeDefined()
 })

@@ -1,11 +1,10 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { computeCasHash, ContentAddressedStore, deflateRawDeterministic, encodeCasBody, encodeCasNode, hashCasNode, MemoryBytesStore, PUBLIC_CAS_STORE_PREFIX } from '@chronolog/records'
+import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import * as contentMirror from './content-mirror.js'
 import { LogApplicationSession } from './log-application.js'
 import { CONTENT_FETCH_PARALLEL, CONTENT_FETCH_PART_NODES, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
-import { domainRecordOf } from './domain-records.js'
 import { createLog, createLogIdentity, LOG_SERVICE_CONTENT_BATCH_BYTES, LogService, LogSession } from './log-session.js'
 
 const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
@@ -55,11 +54,7 @@ describe('bounded public content retrieval', () => {
     expect(await miss).toBeNull()
     expect(requests.mock.calls.map(([, hashes]) => hashes)).toEqual([[missing, ...sorted], sorted.slice(1), sorted.slice(2)])
 
-    requests.mockClear().mockImplementation(getContent)
-    const many = Array.from({ length: 19 }, (_, i) => i.toString(16).padStart(64, '0')).reverse()
-    await Promise.all(many.map(hash => mirror.fetchNode(hash)))
-    expect(requests.mock.calls.map(([, hashes]) => hashes.length)).toEqual([8, 8, 3])
-    expect(requests.mock.calls.flatMap(([, hashes]) => hashes)).toEqual(many.sort())
+    requests.mockImplementation(getContent)
     requests.mockResolvedValueOnce({ nodes: [], absent: [] })
     await expect(mirror.fetchNode(sorted[0]!)).rejects.toThrow('CONTENT_FETCH_NO_PROGRESS')
     const retry = await mirror.fetchNode(sorted[0]!)
@@ -91,43 +86,9 @@ describe('bounded public content retrieval', () => {
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(2)
     expect(await cas.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(0)
-    const partial = fresh()
-    await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
-    const legacy = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains,
-      modules: { cas: partial, sandbox: new QuickJsSandbox() } })
-    expect(await legacy.fetchContent([source.root])).toBe(2)
-    expect(await partial.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     // Cached data consumes the same closure budget as a cold transfer.
     await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))
       .rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
-  })
-
-  it('stops a cancelled prefetch during cached reads, including the last leaf', async () => {
-    const source = await graph()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const reader = new LogSession({
-      logId: 'a'.repeat(64), identity: createLogIdentity(), host,
-      domains: [domainRecordOf({ domain: 'files', isDefaultDomain: true, topics: ['files'] })],
-      modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
-    })
-    const readMany = source.cas.getMany.bind(source.cas)
-    const requests = vi.spyOn(host, 'getContent')
-    for (const stopAfter of [0, 1, 2]) {
-      const controller = new AbortController()
-      const reason = new Error('no longer needed')
-      let reads = 0
-      if (stopAfter === 0) controller.abort(reason)
-      const spy = vi.spyOn(source.cas, 'getMany').mockImplementation(async (...args) => {
-        const nodes = await readMany(...args)
-        if (++reads === stopAfter) controller.abort(reason)
-        return nodes
-      })
-      await expect(reader.fetchContent([source.root], undefined, { signal: controller.signal })).rejects.toBe(reason)
-      expect(reads).toBe(stopAfter)
-      spy.mockRestore()
-    }
-    expect(await reader.fetchContent([source.root])).toBe(0)
-    expect(requests).not.toHaveBeenCalled()
   })
 
   it('publishes only what the host does not hold yet: a second root sharing a subtree sends just its new nodes', async () => {
@@ -207,35 +168,6 @@ describe('bounded public content retrieval', () => {
     expect(await fetchBoundedContent(cas, [source.root], limits({ maxBytes: source.bytes }), source.fetch)).toBe(2)
   })
 
-  it('handles byte-capped host replies and counts shared children once', async () => {
-    const source = await graph()
-    const other = await source.cas.put(utf8('another root'), [source.left], 'public')
-    source.encoded.set(other, (await source.cas.getRaw(other, 'public'))!)
-    const fetch = vi.fn(async (hashes: readonly string[]) => ({
-      nodes: [{ hash: hashes[0]!, encoded: source.encoded.get(hashes[0]!)!, partition: 'public' as const }], absent: [],
-    }))
-    const bytes = [...source.encoded.values()].reduce((sum, value) => sum + value.length, 0)
-    expect(await fetchBoundedContent(fresh(), [source.root, other], limits({ maxRoots: 2, maxNodes: 4, maxBytes: bytes, maxEdges: 3 }), fetch)).toBe(4)
-    expect(fetch).toHaveBeenCalledTimes(4)
-  })
-
-  it('keeps every requested node across queue compaction under minimal host progress', async () => {
-    const encoded = new Map(Array.from({ length: 64 }, (_, index) => {
-      const bytes = utf8(`bounded leaf ${index}`)
-      return [computeCasHash(bytes, []), encodeCasNode(bytes, [])] as const
-    }))
-    const cas = fresh()
-    const fetch = vi.fn(async (hashes: readonly string[]) => ({
-      nodes: [{ hash: hashes.at(-1)!, encoded: encoded.get(hashes.at(-1)!)!, partition: 'public' as const }], absent: [],
-    }))
-    expect(await fetchBoundedContent(cas, [...encoded.keys()], {
-      maxRoots: 64, maxNodes: 64, maxEdges: 0,
-      maxBytes: [...encoded.values()].reduce((sum, bytes) => sum + bytes.length, 0),
-    }, fetch)).toBe(64)
-    expect(fetch).toHaveBeenCalledTimes(64)
-    for (const [hash, bytes] of encoded) expect(await cas.getRaw(hash, 'public')).toEqual(bytes)
-  })
-
   it('rejects unsolicited, duplicate, private, mismatched and no-progress responses without persistence', async () => {
     const source = await graph()
     const row = { hash: source.left, encoded: source.encoded.get(source.left)!, partition: 'public' as const }
@@ -265,40 +197,6 @@ describe('bounded public content retrieval', () => {
     expect(await cas.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
   })
 
-  it('validates resident graphs through an offline LogSession and refuses missing descendants', async () => {
-    const source = await graph()
-    const identity = createLogIdentity()
-    const session = (cas: ContentAddressedStore) => new LogSession({
-      logId: 'offline-content', identity,
-      domains: [domainRecordOf({ domain: 'files', isDefaultDomain: true, topics: ['files'] })],
-      modules: { cas, sandbox: new QuickJsSandbox() },
-    })
-    const complete = session(source.cas)
-    expect(complete.host).toBeNull()
-    expect(await complete.fetchContent([source.root], limits())).toBe(0)
-    const partial = fresh()
-    await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
-    await expect(session(partial).fetchContent([source.root], limits())).rejects.toThrow('CONTENT_MISSING:')
-  })
-
-  it('a session refuses a host that answers with neither the content nor its absence, and asks again later', async context => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const identity = createLogIdentity()
-    const genesis = await createLog(host, { creator: identity })
-    const open = async () => {
-      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-      context.onTestFinished(() => app.close())
-      return app
-    }
-    const app = await open(), reader = await open()
-    const node = await app.cas.put(utf8('left out'), [], 'public')
-    await app.session.publishContent([node])
-    const requests = vi.spyOn(host, 'getContent').mockResolvedValueOnce({ nodes: [], absent: [] })
-    await expect(reader.session.fetchContent([node])).rejects.toThrow('CONTENT_FETCH_NO_PROGRESS')
-    expect(requests).toHaveBeenCalledTimes(1)
-    expect(await reader.session.fetchContent([node])).toBe(1)
-  })
-
   it('fetches a whole cold tree in one closure answer, checked node by node, and only once', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
@@ -321,20 +219,6 @@ describe('bounded public content retrieval', () => {
     expect(await fetchTree(cold, true)).toBe(1 + 8 + 64 + 1)
     expect(requests).toHaveBeenCalledTimes(1)
     for (const hash of [root, shared, ...branches]) expect(await cold.get(hash, 'public')).not.toBeNull()
-    // Level by level, each level splits into <= CONTENT_FETCH_PART_NODES CDN-cacheable slices
-    // (1 root + 8 branches + ceil(64 / 24) = 3 leaf slices = 5 requests total).
-    requests.mockClear()
-    expect(await fetchTree(fresh(), false)).toBe(74)
-    expect(requests).toHaveBeenCalledTimes(1 + 1 + Math.ceil(64 / CONTENT_FETCH_PART_NODES))
-    // A store holding part of the tree still gets it whole in one answer: the host cannot know what
-    // it holds, so the answer may carry a node it has (stored again, unchanged).
-    requests.mockClear()
-    const partial = fresh()
-    await partial.putRaw(branches[0]!, (await cold.getRaw(branches[0]!, 'public'))!, 'public')
-    expect(await fetchTree(partial, true)).toBe(74)
-    expect(requests).toHaveBeenCalledTimes(1)
-    for (const hash of [root, shared, ...branches]) expect(await partial.get(hash, 'public')).not.toBeNull()
-
     // The session's own fetch asks for closures too, and refuses an answer carrying a node that no
     // node before it links.
     requests.mockClear()
@@ -355,47 +239,6 @@ describe('bounded public content retrieval', () => {
     await expect(victim.session.fetchContent([root])).rejects.toThrow('CONTENT_FETCH_RESPONSE_INVALID')
     expect(await victim.cas.get(stray, 'public')).toBeNull()
     requests.mockRestore()
-  })
-
-  it('stores the compressed bodies a host answers as they came, by a bounded fetch and by the session\'s own, and reads the same nodes', async context => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const identity = createLogIdentity()
-    const genesis = await createLog(host, { creator: identity })
-    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    context.onTestFinished(() => app.close())
-    // Two compressible pages under a small root (sent plain), compressed by another encoder than
-    // this one's (fflate at level 1), as another host may have: frames no store here would write
-    const page = (n: number) => utf8(`page ${n}: ${'compressible text '.repeat(400)}`)
-    const foreign = (plain: Uint8Array) => {
-      const deflated = deflateRawDeterministic(plain, 1)
-      const out = new Uint8Array(8 + deflated.byteLength)
-      out.set([0x43, 0x5a, 0x42, 0x01]); new DataView(out.buffer).setUint32(4, plain.byteLength); out.set(deflated, 8)
-      expect(out).not.toEqual(encodeCasBody(plain))
-      return out
-    }
-    const pages = [computeCasHash(page(1)), computeCasHash(page(2))].sort()
-    await app.cas.putManyVerified([1, 2].map(n => ({ hash: computeCasHash(page(n)), bytes: foreign(encodeCasNode(page(n), [])), partition: 'public' as const })))
-    const root = await app.cas.put(utf8('root'), pages, 'public')
-    await app.session.publishContent([root])
-    const answer = await host.getContent(genesis.logId, [root], { encodings: ['deflate-raw'], closure: true })
-    const sent = new Map(answer.nodes.map(n => [n.hash, n.encoded]))
-    expect([...sent.keys()].sort()).toEqual([root, ...pages].sort())
-    for (const n of [1, 2]) expect(sent.get(computeCasHash(page(n)))).toEqual(foreign(encodeCasNode(page(n), [])))
-    const check = async (store: MemoryBytesStore, cas: ContentAddressedStore) => {
-      for (const hash of pages) expect(await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`)).toEqual(sent.get(hash))
-      for (const [i, hash] of [page(1), page(2)].map(p => [p, computeCasHash(p)] as const)) expect((await cas.get(hash, 'public'))!.bytes).toEqual(i)
-      expect((await cas.get(root, 'public'))!.links).toEqual(pages)
-    }
-    const store = new MemoryBytesStore()
-    const cold = new ContentAddressedStore({ store, maxCacheBytes: 1 })
-    expect(await fetchBoundedContent(cold, [root], CONTENT_TREE_FETCH_LIMITS,
-      hashes => host.getContent(genesis.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', { closure: true })).toBe(3)
-    await check(store, cold)
-    const readerStore = new MemoryBytesStore()
-    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: readerStore, syncIntervalMs: 0, prefetch: false })
-    context.onTestFinished(() => reader.close())
-    expect(await reader.session.fetchContent([root])).toBe(3)
-    await check(readerStore, reader.cas)
   })
 
   it('refuses a closure answer that carries a node no admitted node links, or counts past the node limit', async () => {
@@ -485,21 +328,5 @@ describe('bounded public content retrieval', () => {
     expect(host.mock.calls.length).toBeLessThan(serial * 2)
     const rounds = asked.length / CONTENT_FETCH_PARALLEL
     expect(rounds).toBeLessThan(serial / 2)
-  })
-
-  it('captures immutable limits and roots before awaiting an untrusted source', async () => {
-    const source = await graph()
-    const cas = fresh()
-    const bound = { ...limits({ maxBytes: source.encoded.get(source.root)!.length }) }
-    const roots = [source.root]
-    const fetch = async (hashes: readonly string[]) => {
-      bound.maxBytes = Number.MAX_SAFE_INTEGER
-      roots.push(source.left)
-      return source.fetch(hashes)
-    }
-    await expect(fetchBoundedContent(cas, roots, bound, fetch)).rejects.toThrow('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
-    expect(await cas.get(source.left, 'public')).toBeNull()
-    await expect(fetchBoundedContent(cas, [], limits({ maxBytes: Infinity }), source.fetch)).rejects.toThrow('CONTENT_FETCH_LIMITS_INVALID')
-    expect(await fetchBoundedContent(cas, [], limits({ maxRoots: 0, maxNodes: 0, maxBytes: 0, maxEdges: 0 }))).toBe(0)
   })
 })

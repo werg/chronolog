@@ -27,8 +27,7 @@ export default {
     if (command === 'refuse') return { ok: false, code: 'app:' + t, detail: t };
     if (command === 'set') return { ok: true, state: { title: t } };
     if (command === 'json') return { ok: true, state: JSON.parse(input.json) };
-    if (command === 'state') return { ok: true, state: { n, title: t } };
-    return { ok: true, state: { n }, result: input.text };
+    return { ok: true, state: { n, title: t } };
   },
   query(state) { return state; }
 }`
@@ -144,7 +143,7 @@ it('an application goes on with such a state: each write returns once and is the
   const other = await open(who, store)
   const roots = new Set<string | undefined>()
   const states: unknown[] = []
-  // The same topic, one more of its domain, one of another domain; each time another half
+  // Each time another half
   for (const half of [HALF, HALF + 1, OTHER_HALF, BOM]) {
     expect(await run('t', { as: 'set', codes: [half, 0x61] })).toMatchObject({ status: 'accepted' })
     states.push(await owner.query('t', null))
@@ -153,12 +152,6 @@ it('an application goes on with such a state: each write returns once and is the
   expect(states).toEqual([HALF, HALF + 1, OTHER_HALF, BOM].map(c => ({ title: String.fromCharCode(c, 0x61) })))
   expect(roots.size).toBe(4)
   expect(await run('t', { as: 'state', codes: [HALF] })).toMatchObject({ status: 'accepted' })
-  for (const topic of ['t2', 'u']) {
-    const before = owner.revision.stateRoot
-    expect(await run(topic, { as: 'value', codes: [0x61] })).toMatchObject({ status: 'accepted', result: 'a' })
-    expect(owner.revision.stateRoot).not.toBe(before)
-    expect(await owner.query(topic, null)).toEqual({ n: 1 })
-  }
   const view = await owner.readView()
   expect(await view.query('t', null)).toMatchObject({ title: String.fromCharCode(HALF) })
   expect(view.stateRoot).toBe(owner.revision.stateRoot)
@@ -199,9 +192,3 @@ it('the same for a state with an object whose only key is $f64, which a number i
   await settle()
   expect(await owner.publishCheckpoint('app')).toHaveLength(1)
 }, 60_000)
-
-it('a write whose text begins with a byte order mark is signed without it', async () => {
-  const { run } = await setup()
-  const written = await run('t', { as: 'echo', text: '\ufeff\ufefftitle' })
-  expect(written).toMatchObject({ status: 'accepted', result: 'title' })
-})

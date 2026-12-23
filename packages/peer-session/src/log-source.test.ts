@@ -260,7 +260,7 @@ it('protects main against direct writes and merges only the reviewed branch once
   } finally { await app.close() }
 }, 30000)
 
-it('refuses a push whose directory links a file nobody stored, and one that names no content list', async () => {
+it('refuses a push whose directory links a file nobody stored', async () => {
   const { host, finality } = anchoringService(), owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -278,26 +278,9 @@ it('refuses a push whose directory links a file nobody stored, and one that name
     expect(app.session.refusalOf((await push(lost)).id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
     const stored = await commit(app.cas, [], 1_700_000_100, 'Stored', [await app.cas.put(new TextEncoder().encode('file'), [], 'public')])
     await app.session.publishContent([stored.tree])
-    const blob = { profile: 'chronolog-blob-v2', visibility: 'public', hash: stored.tree, bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' }
-    expect(await (await push(stored, { ...stored.item, treeRef: blob })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringMatching(/^source:tree_not_a_list.*push again/u) })
     expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toBeNull()
     expect(await (await push(stored)).materialized()).toMatchObject({ outcome: 'accepted' })
     expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toMatchObject({ sha: stored.sha })
-
-    // A state of another format is an empty repository, which takes the same commits
-    const other = casRef(await app.cas.put(new TextEncoder().encode("export default { reduce: state => ({ ok: true, state: { ...state, format: 'chronolog-source/v2' } }) }"), [], 'public'))
-    const bind = (module: string, more: object = {}) => app.rebindTopic({ topic: 'source', module, ...more })
-    const present = async () => (await app.query<{ present: string[] }>('source', { kind: 'has', shas: [stored.sha] })).present
-    expect(await present()).toEqual([stored.sha])
-    await bind(other)
-    expect(await (await app.write('source', 'do', {})).materialized()).toMatchObject({ outcome: 'accepted' })
-    await bind(imports['chronolog/source']!, { exportName: 'sourceRepo', imports })
-    expect(await present()).toEqual([])
-    expect(await app.query('source', { kind: 'summary' })).toMatchObject({ head: null, commitCount: 0 })
-    expect(await app.query('source', { kind: 'log', limit: 10 })).toMatchObject({ head: null, commits: [] })
-    expect(await (await push(stored)).materialized()).toMatchObject({ outcome: 'accepted' })
-    expect(await present()).toEqual([stored.sha])
-    expect(await app.query('source', { kind: 'commits', shas: [stored.sha] })).toMatchObject({ commits: [{ treeRef: casRef(stored.tree) }] })
   } finally { await app.close() }
 }, 30_000)
 

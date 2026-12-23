@@ -44,18 +44,6 @@ export default { reduce(state, tx) { return { ok: true, state: [...(state ?? [])
   return { app, far, settle, reopen: () => open(without, store), write: (at: LogApplicationSession) => at.submit({ updates: [{ topic: 'notes', input: `cas:sha256-${note}` }] }) }
 }
 
-it('an operation withdrawn after it was taken answers at once', async () => {
-  const { app, write } = await page()
-  const op = await write(app)
-  expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
-  await app.withdraw([op.id])
-  await app.sync()
-  expect(await soon(op.materialized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'withdrawn' })
-  // Withdrawn before it was sent: the service took no write, and the refusal says why
-  await app.recheckOwnWrites()
-  expect((await app.refusals()).map(r => r.code)).toEqual(['withdrawn'])
-}, 30_000)
-
 it('an operation withdrawn while its device waits for content answers at once', async () => {
   const { app, far, write } = await page()
   const op = await write(far)

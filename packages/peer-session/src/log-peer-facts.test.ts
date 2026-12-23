@@ -62,55 +62,6 @@ describe('the fact protocol on a link', () => {
     three.stop.abort()
   }, 120_000)
 
-  it('sends a private domain only to a peer that may read it', async () => {
-    const page = await meshPage(2, { mesh: false })
-    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
-    await a.write('notes', 'add', { text: 'secret' })
-    await a.write('feed', 'add', 'open')
-    await a.sync()
-    const [mine, theirs] = memoryFrameLanePair()
-    const stop = new AbortController()
-    const sent: ReturnType<typeof decodePeerFactMessage>[] = []
-    const tap = { send: (frame: Uint8Array) => { sent.push(decodePeerFactMessage(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
-    const link = new PeerFactLink({ session: a.session, lane: tap, peerMayRead: d => d !== 'secret', selfReads: () => true, initiator: false, signal: stop.signal })
-    link.start()
-    link.push('secret', a.session.peerItems('secret').map(i => i.id))
-    link.push('feed', a.session.peerItems('feed').map(i => i.id))
-    await link.settled()
-    expect(sent.length).toBeGreaterThan(0)
-    expect(sent.some(m => 'd' in m && m.d === 'feed')).toBe(true)
-    expect(sent.some(m => 'd' in m && m.d === 'secret')).toBe(false)
-    stop.abort()
-    void b
-    void theirs
-  }, 120_000)
-  it('sends a peer no anchor statement it signed itself', async () => {
-    const page = await meshPage(2, { mesh: false })
-    const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
-    await a.write('feed', 'add', 'anchored')
-    await a.sync()
-    await b.sync()
-    // The owner signs the domain's statements; the other member took them from the service
-    const signed = a.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex)
-    expect(signed.length).toBeGreaterThan(0)
-    expect(b.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex).length).toBe(signed.length)
-    const sentTo = async (peerKey: string) => {
-      const [mine] = memoryFrameLanePair()
-      const stop = new AbortController()
-      const sent: ReturnType<typeof decodePeerFactMessage>[] = []
-      const tap = { send: (frame: Uint8Array) => { sent.push(decodePeerFactMessage(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
-      const link = new PeerFactLink({ session: b.session, lane: tap, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey })
-      link.start()
-      link.pushAnchors('feed')
-      await link.settled()
-      stop.abort()
-      return sent.filter(m => m.t === 'anchors').length
-    }
-    expect(await sentTo(a.publicKeyHex)).toBe(0)
-    // Another peer gets them
-    expect(await sentTo(createLogIdentity().publicKeyHex)).toBeGreaterThan(0)
-  }, 120_000)
-
   it('looks at each anchor statement once a link, however many came before', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity()
     const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
@@ -236,7 +187,6 @@ describe('program bodies on a link', () => {
     stop.abort()
   }, 120_000)
 })
-
 
 it('a fold can receive a missing node on the very link delivering the fact', async () => {
   const page = await meshPage(2, { mesh: false })

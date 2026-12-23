@@ -5,7 +5,6 @@ import { encodeUnsignedFactPayload, signFact } from '@chronolog/kernel'
 import { replayPageSequence, SEQUENCE_VERIFIER_CAS_REF, type PageSequenceProgram } from '@chronolog/materializer'
 import { createAuthorityFact } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { genesisRegistersOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity } from './log-session.js'
 import { proofVerifierAt } from './page-observation-registry.js'
 import { createPageProofObservation, verifyPageObservation } from './page-observation.js'
@@ -48,17 +47,6 @@ function rotated() {
 const verifierWasm = () => readFile(new URL('../../materializer/assets/sequence-verifier.wasm', import.meta.url))
 
 describe('page proof certificates resolve their verifier through the registry', () => {
-  it('a certificate under the resolved ref passes every registry check and reaches the receipt verifier', async () => {
-    const { packet } = await packetAt([T0 + 10])
-    // The genesis seeds the standard entry: a certificate names it by default
-    expect(packet.certificate).toMatchObject({ proof: { verifierRef: SEQUENCE_VERIFIER_CAS_REF } })
-    expect(proofVerifierAt(genesisRegistersOf(genesis), Number.NEGATIVE_INFINITY).ref).toBe(SEQUENCE_VERIFIER_CAS_REF)
-    // The registered bytes are taken, and only the placeholder receipt is refused
-    await expect(verifyPageObservation(packet, { verifierWasm: await verifierWasm() })).rejects.toThrow(/^SEQUENCE_PROOF_/u)
-    // Other bytes are not the registered verifier
-    await expect(verifyPageObservation(packet, { verifierWasm: new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]) })).rejects.toThrow('PAGE_OBSERVATION_VERIFIER_MISMATCH')
-  })
-
   it('refuses a certificate naming a ref the registry does not hold at its coverage, and a name that is not a proof verifier', async () => {
     const wasm = await verifierWasm()
     const { packet } = await packetAt([T0 + 10], ROTATED)

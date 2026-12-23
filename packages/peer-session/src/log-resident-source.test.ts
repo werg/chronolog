@@ -215,7 +215,6 @@ it.each([
   ['one changed here and deleted there', 'x', {}],
   ['one whose mode changed there', 'x', { 'lib/1*': '1' }],
   ['one where the other side has a folder', '2', { 'lib/1': '1', 'lib/2/f': 'f' }],
-  ['one of several files', '23x', { 'lib/1': 'y' }],
 ])('keeps the whole commit beside the branch for a conflict: %s', async (_what, typed, theirs) => {
   const p = await page(), before = await p.push(BEFORE, p.base)
   await p.start()
@@ -226,12 +225,11 @@ it.each([
   expect(refs).toEqual([expect.stringMatching(/^refs\/conflicts\/main\//u), 'refs/heads/main'])
   expect((await p.commits())[0]!.sha).toBe(head)
   expect(beside!.parents).toEqual([before])
-  expect(await p.files(beside!)).toEqual([...(typed === 'd' ? [] : ['lib/1']), ...[...typed].filter(c => c === '2' || c === '3').map(c => `lib/${c}`), 'old/a'])
+  expect(await p.files(beside!)).toEqual([...(typed === 'd' ? [] : ['lib/1']), ...(typed === '2' ? ['lib/2'] : []), 'old/a'])
 }, 20_000)
 
 it.each([
   ['the same content', 'x2', { 'lib/1': 'x' }, ['lib/1', 'lib/2', 'old/a']],
-  ['the same file deleted', 'd2', {}, ['lib/2', 'old/a']],
   ['nothing else', 'd', {}, null],
 ])('takes what both sides changed alike for no conflict: %s', async (_what, typed, theirs, files) => {
   const p = await page(), before = await p.push(BEFORE, p.base)

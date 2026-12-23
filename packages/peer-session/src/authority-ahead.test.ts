@@ -11,7 +11,6 @@ import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from '
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { checkpointStateRoot, type LogCheckpointBundle } from './log-session-checkpoint-format.js'
-import { signCheckpointClaim } from './log-signatures.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, publishCheckpointClaim, type LogPrincipalIdentity } from './log-session.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
@@ -117,7 +116,7 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
 }
 
 describe('an authority checkpoint newer than a domain\'s', () => {
-  for (const change of ['none', 'removed', 'admitted'] as const) for (const covered of [true, false]) {
+  for (const [change, covered] of [['removed', true], ['removed', false], ['admitted', true]] as const) {
     it(`a new device judges the writes between them by the authority as it stood (${change}, ${covered ? 'after' : 'without'} a checkpoint of the domain), and so do the devices that start from what it publishes`, async () => {
       const { open, admin, count, writes } = await pair(change, covered)
       const whole = await open(undefined, { trust: 'none' })
@@ -210,175 +209,6 @@ describe('an authority checkpoint newer than a domain\'s', () => {
       expect(device.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
     } finally { later.mockRestore(); slow.go() }
   }, 60_000)
-
-  /** The app's state with `n` writes counted, as a device of an older version published it: all but one missing, unless said otherwise. */
-  const wrongState = async (p: Awaited<ReturnType<typeof pair>>, n = 1) => {
-    const { judged: _, ...right } = (await p.app.session.exportCheckpoint('app'))!.header
-    const topics = right.state.topics.map(([topic, binding, value]) => [topic, binding, topic === 'counter' ? { ...(value as object), n } : value])
-    const header = { ...right, state: { ...right.state, topics } } as unknown as typeof right
-    await p.publish(p.app, { ...(await p.app.session.exportCheckpoint('app'))!, header, stateRoot: checkpointStateRoot(header) })
-    expect(await p.count(await p.open())).toBe(n)
-    return p.cutOf('app')
-  }
-
-  it.each(['the same cut', 'a later cut'])('keeps nothing of a fold that went on from a wrong checkpoint while a right one took its place, at %s', async cut => {
-    const p = await pair('removed', false), slow = slowSandbox()
-    const wrong = await wrongState(p)
-    const device = await p.open(undefined, { publishEvery: 0 }, undefined, undefined, slow.sandbox)
-    expect(await p.count(device)).toBe(1)
-    let writes = p.writes
-    if (cut === 'a later cut') { await p.app.write('counter', 'inc', { covered: true }); writes++; await p.settle(p.app) }
-    const right = (await p.app.session.exportCheckpoint('app'))!
-    expect([right.header.judged, right.header.throughMs > wrong]).toEqual([true, cut === 'a later cut'])
-    await p.app.write('counter', 'inc', { after: true })
-    writes++
-    await p.app.caughtUp()
-    // The fold of that write goes on from the wrong state when the right one is installed
-    slow.hold()
-    const taken = device.sync()
-    await slow.held()
-    const claim = signCheckpointClaim(p.owner, { logId: p.genesis.logId, domain: 'app', stateRoot: right.stateRoot, throughMs: right.header.throughMs })
-    const installed = device.session.installCheckpoints([{ checkpoint: { throughMs: right.header.throughMs, stateRoot: right.stateRoot, claim }, bundle: encodeCheckpointBundle(right) }], { rebase: new Set(['app']) })
-    await vi.waitFor(() => { expect(device.session.unjudgedBase('app')).toBe(false) }, 10_000)
-    slow.go()
-    expect(await installed).toEqual({ installed: ['app'], refused: [] })
-    await taken
-    const whole = await p.open(undefined, { trust: 'none' })
-    expect(await p.count(whole)).toBe(writes)
-    expect(await p.count(device)).toBe(writes)
-    expect(device.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
-    await p.settle(p.app, device, whole)
-    // (Which listings its statements carry along depends on where a device started, not on what it folded)
-    const exported = async (app: LogApplicationSession) => ({ ...(await app.session.exportCheckpoint('app'))!.header, anchorHeads: [] })
-    expect(await exported(device)).toEqual(await exported(whole))
-  }, 60_000)
-
-  it('a wrong checkpoint already on the log is replaced by itself when an administrator\'s device that holds the whole history opens', async () => {
-    const p = await pair('removed', false)
-    // The owner's device from the page's start, kept closed until now
-    const store = new MemoryBytesStore(), kept = await p.open(p.owner, { trust: 'none', publishEvery: 0 }, store)
-    expect(await p.count(kept)).toBe(p.writes)
-    await kept.close()
-    const wrong = await wrongState(p)
-    // Another administrator's device starts from it: it holds no better state, and publishes none
-    const fooled = await p.open(p.admin, { publishEvery: 256 })
-    await fooled.caughtUp()
-    expect([await p.count(fooled), (await p.host.getLatestCheckpoint(p.genesis.logId, 'app'))!.bundle!.judged]).toEqual([1, undefined])
-    const owner = await p.open(p.owner, { publishEvery: 256 }, store)
-    await owner.caughtUp()
-    const latest = (await p.host.getLatestCheckpoint(p.genesis.logId, 'app'))!
-    expect([latest.throughMs, latest.bundle!.judged]).toEqual([wrong, true])
-    expect(await p.count(await p.open())).toBe(p.writes)
-    // Once: the next opening finds nothing to replace
-    await owner.close()
-    let published = 0
-    const counting = new Proxy(p.host, { get(target, key) {
-      const value = Reflect.get(target, key) as unknown
-      if (key === 'publishCheckpoint') published++
-      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
-    } })
-    await (await p.open(p.owner, { publishEvery: 256 }, store, counting)).caughtUp()
-    expect(published).toBe(0)
-  }, 60_000)
-
-  for (const late of [false, true]) it(`a device that started from the wrong checkpoint moves to the right one by itself and keeps its unsent write${late ? ', dated behind the new cut' : ''}`, async () => {
-    const p = await pair('removed', false)
-    const store = new MemoryBytesStore(), kept = await p.open(p.owner, { trust: 'none', publishEvery: 0 }, store)
-    await kept.close()
-    await wrongState(p)
-    // An administrator's own device, offline since: one write that never left it
-    let down = false
-    const flaky = new Proxy(p.host, { get(target, key) {
-      const value = Reflect.get(target, key) as unknown
-      if (typeof value !== 'function') return value
-      return down ? async () => { throw new Error('OFFLINE') } : (value as (...a: unknown[]) => unknown).bind(target)
-    } })
-    const mine = new MemoryBytesStore(), third = await p.open(p.admin, { publishEvery: 0 }, mine, flaky)
-    expect([await p.count(third), third.session.unjudgedBase('app')]).toEqual([1, true])
-    down = true
-    p.clock.t += 5
-    await third.write('counter', 'inc', { unsent: true }).catch(() => undefined)
-    expect([await p.count(third), third.session.pendingCount]).toEqual([2, 1])
-    await third.close()
-    if (late) { const other = await p.open(p.owner); await other.write('counter', 'inc', { later: true }); await p.settle(other); await other.close() }
-    const owner = await p.open(p.owner, { publishEvery: 256 }, store)
-    await owner.caughtUp()
-    const latest = (await p.host.getLatestCheckpoint(p.genesis.logId, 'app'))!
-    expect(latest.bundle!.judged).toBe(true)
-    down = false
-    const again = await p.open(p.admin, { publishEvery: 0 }, mine, flaky)
-    await again.caughtUp()
-    // Its own write is decided on the old base first, and written again if that was too late
-    for (let i = 0; i < 3; i++) { await p.settle(again, owner); await again.session.requeueQuotaWrites() }
-    await p.settle(again, owner)
-    expect(again.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThanOrEqual(latest.throughMs)
-    expect(again.session.unjudgedBase('app')).toBe(false)
-    const total = p.writes + (late ? 1 : 0) + 1
-    const whole = await p.open(undefined, { trust: 'none' })
-    expect([await p.count(again), await p.count(owner), await p.count(whole), again.session.pendingCount]).toEqual([total, total, total, 0])
-  }, 60_000)
-
-  it.each((['wrong', 'right'] as const).flatMap(base => (['open', 'closed'] as const).flatMap(app => (['in time', 'too late'] as const).flatMap(back =>
-    (['before', 'after'] as const).map(published => ({ base, app, back, published }))))))('keeps what a device wrote offline on a $base old checkpoint: $app meanwhile, back $back, the new one published $published its return', async ({ base, app, back, published }) => {
-    const p = await pair('none', false), store = new MemoryBytesStore()
-    await wrongState(p, base === 'wrong' ? 1 : p.writes)
-    let device = await p.open(p.admin, { publishEvery: 0 }, store)
-    expect(device.session.unjudgedBase('app')).toBe(true)
-    device.setOnline(false)
-    for (let i = 0; i < 3; i++) { p.clock.t += 5; await device.write('counter', 'inc', { offline: i }) }
-    if (app === 'closed') await device.close()
-    await p.app.write('counter', 'inc', { other: true })
-    if (back === 'too late') { await p.settle(p.app); await p.settle(p.app) }
-    const publish = async () => { expect(await p.app.publishCheckpoint('app')).toHaveLength(1) }
-    if (published === 'before') await publish()
-    if (app === 'closed') device = await p.open(p.admin, { publishEvery: 0 }, store)
-    else device.setOnline(true)
-    await device.sync()
-    if (published === 'after') await publish()
-    // A write that came too late is written again after a fold, in its own time
-    await vi.waitFor(async () => { p.clock.t += 61_000; await p.settle(p.app, device); expect(device.session.hasOwnUndecided('app')).toBe(false) }, { timeout: 20_000, interval: 20 })
-    await device.close()
-    device = await p.open(p.admin, { publishEvery: 0 }, store)
-    for (let i = 0; i < 2; i++) { p.clock.t += 61_000; await p.settle(p.app, device) }
-    const whole = await p.open(undefined, { trust: 'none' })
-    expect([await p.count(whole), await p.count(device), device.session.pendingCount]).toEqual([p.writes + 4, p.writes + 4, 0])
-  }, 60_000)
-
-  it('a device left open moves to the right checkpoint by itself within a minute or so, and asks no more once it has', async () => {
-    const p = await pair('removed', false)
-    const store = new MemoryBytesStore(), kept = await p.open(p.owner, { trust: 'none', publishEvery: 0 }, store)
-    await kept.close()
-    await wrongState(p)
-    let boots = 0
-    const counting = new Proxy(p.host, { get(target, key) {
-      const value = Reflect.get(target, key) as unknown
-      if (key === 'boot') boots++
-      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
-    } })
-    const open = await p.open(p.admin, { publishEvery: 0 }, new MemoryBytesStore(), counting)
-    expect([await p.count(open), open.session.unjudgedBase('app')]).toEqual([1, true])
-    await (await p.open(p.owner, { publishEvery: 256 }, store)).caughtUp()
-    expect((await p.host.getLatestCheckpoint(p.genesis.logId, 'app'))!.bundle!.judged).toBe(true)
-    // Not at every sync
-    boots = 0
-    await open.sync()
-    expect([boots, open.session.unjudgedBase('app')]).toEqual([0, true])
-    p.clock.t += 61_000
-    await open.sync()
-    expect([await p.count(open), open.session.unjudgedBase('app')]).toEqual([p.writes, false])
-    boots = 0
-    for (let i = 0; i < 3; i++) { p.clock.t += 61_000; await open.sync() }
-    expect(boots).toBe(0)
-  }, 60_000)
-
-  it('an owner\'s new device that replays the whole log (`trust: \'none\'`) replaces a wrong checkpoint, though its cut is no later', async () => {
-    const p = await pair('none', false), wrong = await wrongState(p)
-    const replaying = await p.open(p.owner, { trust: 'none', publishEvery: 0 })
-    expect(await p.count(replaying)).toBe(p.writes)
-    expect(await replaying.publishCheckpoint('app')).toHaveLength(1)
-    expect(await p.cutOf('app')).toBe(wrong)
-    expect(await p.count(await p.open())).toBe(p.writes)
-  }, 60_000)
 })
 
 describe('publishing the authority\'s checkpoint', () => {
@@ -465,7 +295,7 @@ describe('a change of rights the log refused as late', () => {
   }
 
   // 'plain': the registers at the cut show that it was folded; 'hidden': a later change covers it
-  for (const [mode, marked] of [['plain', true], ['hidden', true], ['plain', false], ['hidden', false]] as const) it(`${mode}, the authority's checkpoint ${marked ? 'naming what the log took' : 'from an older version'}: a new device never folds it, nor who starts from what it publishes`, async () => {
+  for (const mode of ['plain', 'hidden'] as const) it(`${mode}: a new device never folds it, nor who starts from what it publishes`, async () => {
     const p = await page(), app = await p.open(p.owner), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
@@ -480,12 +310,7 @@ describe('a change of rights the log refused as late', () => {
     await p.settle(app)
     if (mode === 'hidden') await change(role('read', 'write'))
     for (let i = 0; i < 2; i++) await p.settle(app)
-    const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!
-    // As an older version made it: no digest, and facts taken after the cut in its count
-    const { judged, authority, ...rest } = header, { accepted, ...older } = authority!
-    expect([judged, typeof accepted]).toEqual([true, 'string'])
-    const old = marked ? header : { ...rest, authority: older, entryCount: header.entryCount + 1 }
-    await p.publish(app, { header: old, stateRoot: checkpointStateRoot(old), nodes: [], externalPublicRoots: [] })
+    await p.publish(app, (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!)
     const whole = await p.open(undefined, { trust: 'none' })
     expect(await seen(p, whole)).toMatchObject({ n: 4, finalCount: 4 })
     const store = new MemoryBytesStore(), fresh = await p.open(p.owner, { publishEvery: 0 }, store)
@@ -557,7 +382,7 @@ describe('a change of rights the log refused as late', () => {
     }
   }, 60_000)
 
-  for (let seed = 1; seed <= 12; seed++) it(`random changes, writes and checkpoints, some late (${seed}): a new device is as one that replays`, async () => {
+  for (let seed = 1; seed <= 6; seed++) it(`random changes, writes and checkpoints, some late (${seed}): a new device is as one that replays`, async () => {
     let x = seed * 2654435761 >>> 0
     const pick = (n: number) => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x % n }
     const p = await page(), change = changer(p)

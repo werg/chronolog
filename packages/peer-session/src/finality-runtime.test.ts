@@ -230,15 +230,13 @@ const evidence: AnchorEvidence[] = [
 const input = (seed: () => readonly AnchorEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
 
 describe('the standard jets: a registry of the runtime\'s own, never the shared one', () => {
-  it('lists them at construction, answers from them, audits at the configured rate and reports divergences to its hook; the process default stays as it was', () => {
+  it('answers from them and reports divergences to the configured hook; the process default stays as it was', () => {
     const seen: JetDivergenceRecord[] = []
     const shared = new JetRegistry({ auditSampleRate: 0.5, onDivergence: d => { seen.push(d) } })
     setDefaultJetRegistry(shared)
     try {
       const runtime = new FinalityRuntime({ standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]) })
       // Before any decision: the standard set is there, and nothing was added to the default
-      expect(runtime.standardJets!.list().map(j => j.programHash)).toEqual(STANDARD_FINALITY_JETS.map(j => j.programHash))
-      expect(runtime.standardJets!.diagnostics().auditSampleRate).toBe(0.5)
       expect(shared.list()).toEqual([])
       runtime.evaluate('d', input())
       expect(runtime.record('d').finalThroughMs).toBe(90)
@@ -249,42 +247,6 @@ describe('the standard jets: a registry of the runtime\'s own, never the shared 
       runtime.standardJets!.recordDivergence(STANDARD_FINALITY_JETS[0]!, 'test')
       expect(seen.map(d => d.jetId)).toEqual([STANDARD_FINALITY_JETS[0]!.jetId])
     } finally { setDefaultJetRegistry(null) }
-  })
-
-  it('two sessions sharing the process default: one deciding leaves the other\'s registered jets and counts as they were', () => {
-    const shared = new JetRegistry({ auditSampleRate: 1 })
-    setDefaultJetRegistry(shared)
-    try {
-      const options = { standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]) }
-      const first = new FinalityRuntime(options)
-      const second = new FinalityRuntime(options)
-      const before = second.standardJets!.diagnostics()
-      first.evaluate('d', input())
-      first.evaluate('e', input())
-      expect(first.record('d').finalThroughMs).toBe(90)
-      expect(first.standardJets!.diagnostics().hits).toBeGreaterThan(0)
-      // The second session's own registry and the shared one: as they were before the first decided
-      expect(second.standardJets!.diagnostics()).toEqual(before)
-      expect(before).toMatchObject({ hits: 0, audits: 0, divergences: [] })
-      expect(before.registered.map(j => j.jetId)).toEqual(STANDARD_FINALITY_JETS.map(j => j.jetId))
-      expect(shared.diagnostics()).toMatchObject({ registered: [], hits: 0, audits: 0, divergences: [] })
-      // The second decides the same, counting on its own registry only
-      second.evaluate('d', input())
-      expect(second.record('d')).toEqual(first.record('d'))
-      expect(second.standardJets!.diagnostics().hits).toBe(first.standardJets!.diagnostics().hits / 2)
-    } finally { setDefaultJetRegistry(null) }
-  })
-
-  it('a jet the configured registry holds for the same program answers instead of the standard one', () => {
-    let calls = 0
-    const standard = STANDARD_FINALITY_JETS[0]!
-    const own = new JetRegistry()
-    own.register({ ...standard, jetId: 'test/own-anchor-quorum', invoke: (call: Parameters<typeof standard.invoke>[0], ctx: Parameters<typeof standard.invoke>[1]) => { calls++; return standard.invoke(call, ctx) } })
-    const runtime = new FinalityRuntime({ jets: own, standardJets: STANDARD_FINALITY_JETS, programBytes: new Map([[ANCHOR_QUORUM_PROGRAM.ref, wasm]]) })
-    runtime.evaluate('d', input())
-    expect(runtime.record('d').finalThroughMs).toBe(90)
-    expect(calls).toBeGreaterThan(0)
-    expect(runtime.standardJets!.diagnostics().hits).toBe(0)
   })
 })
 

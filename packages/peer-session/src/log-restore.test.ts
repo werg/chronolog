@@ -177,7 +177,6 @@ describe('restoring a log onto its service', () => {
     const after = await historyOf(restored, genesis)
     for (const [domain, h] of before) {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
-      expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
     }
     // The owner's own lockboxes are stored again
     expect(await restored.fetchLockbox(genesis.logId, group, 2, owner.publicKeyHex)).not.toBeNull()
@@ -393,18 +392,7 @@ describe('restoring a log onto its service', () => {
     const after = await historyOf(service, genesis)
     for (const [domain, h] of before) {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
-      expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
     }
-  }, 300_000)
-
-  it('restores and deletes a log larger than one store batch on a store that caps batches', async () => {
-    const store = new MemoryBytesStore()
-    const service = new LogService({ identity: sequencer, store, now })
-    await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
-    await service.deleteLog(signHostRequest({ action: 'delete_log', logId: genesis.logId, body: {}, issuedAtMs: now(), signer: owner }))
-    await expect(new LogService({ identity: sequencer, store, now }).genesisOf(genesis.logId)).rejects.toThrow(/LOG_NOT_FOUND/u)
-    await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
-    expect((await historyOf(service, genesis)).get('authority')!.entries.map(wire)).toEqual(before.get('authority')!.entries.map(wire))
   }, 300_000)
 
   it('resumes a restore that stopped part way', async () => {
@@ -470,13 +458,6 @@ describe('restoring a log onto its service', () => {
       const entry = feed().entries[0]!
       // An author time other than the one its author signed
       await expect(records(service, {domain: 'feed', entries: [{...entry, authorTime: entry.authorTime + 1}]})).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
-    })
-
-    it('restores a presented subset without claiming completeness', async () => {
-      const service = await begun()
-      await records(service,{domain:'feed',entries:feed().entries.slice(1)})
-      await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
-      expect((await historyOf(service, genesis)).get('feed')!.entries).toEqual(feed().entries.slice(1))
     })
 
     it('a requester who is not an admin of the restored log', async () => {

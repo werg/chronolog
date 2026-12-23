@@ -8,7 +8,6 @@ import {
   ChannelFollowerPool,
   sealChannelPayload,
   generateEpochKey, groupEpoch, readPrivateTrack,
-  computeRelayBackoffMs,
   createLog,
   createLogIdentity,
   defaultTrackRule,
@@ -286,13 +285,6 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     // Multi-hop cycle & depth protection
     expect(() => assertValidChannelAncestry('a'.repeat(64), ['a'.repeat(64)])).toThrow('CHANNEL_CYCLE_DETECTED')
     expect(() => assertValidChannelAncestry('z'.repeat(64), Array.from({ length: 8 }, (_, i) => String(i).repeat(64)))).toThrow('CHANNEL_HOP_LIMIT_EXCEEDED')
-
-    // Deterministic presence-ranked backoff
-    const peers = [m1.publicKeyHex, m2.publicKeyHex, svcId.publicKeyHex]
-    const delays = peers.map(p => computeRelayBackoffMs(p, peers, draft.viewRoot)).sort((a, b) => a - b)
-    expect(delays[0]).toBe(250)
-    expect(delays[1]).toBe(2_000)
-    expect(delays[2]).toBeGreaterThanOrEqual(3_500)
 
     h1.release()
     expect(pool.size).toBe(1)

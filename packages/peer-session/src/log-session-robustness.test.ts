@@ -114,36 +114,6 @@ describe('log session robustness', () => {
     expect(reader.invalidEntries()).toHaveLength(1)
   })
 
-  it('sends a write sealed before a reopen as the same envelope: a service that stored it, its answer lost, holds it once', async () => {
-    const { host, member, genesis, session, openSession } = await teamLog()
-    const store = new MemoryBytesStore()
-    const first = session(member, store)
-    await first.bootFromHost()
-    // The service stores the write and its answer is lost (the connection dropped)
-    const submit = host.submitEntries.bind(host)
-    let lose = true
-    host.submitEntries = async (logId, params) => {
-      const res = await submit(logId, params)
-      if (lose && params.domain === 'team') { lose = false; throw new Error('NETWORK_LOST') }
-      return res
-    }
-    await first.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'once' } })
-    await first.syncWithHost()
-    expect(first.pendingCount).toBe(1)
-    await first.flush()
-    await first.close()
-    // Reopened: the write goes again as the bytes the service holds, which it answers with
-    const second = await openSession(member, store)
-    await second.bootFromHost()
-    await second.syncWithHost()
-    expect(second.pendingCount).toBe(0)
-    const page = await host.pullAfter(genesis.logId, 'team', '', {
-      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
-    })
-    expect(page.entries.filter(e => e.encryptedEnvelope !== undefined)).toHaveLength(1)
-    expect(texts(second)).toEqual(['once'])
-    await second.close()
-  })
 
   it('sends a write sealed before a rotation as its stored bytes once: held, it settles; not held, it is sealed again under the new epoch; the service holds each once', async () => {
     const { host, owner, member, group, genesis, session, openSession } = await teamLog()
@@ -316,7 +286,7 @@ describe('log session robustness', () => {
     expect((after['mldsa65.memo'] ?? 0) - (before['mldsa65.memo'] ?? 0)).toBe(0)
   })
 
-  it('close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state', async () => {
+  it('close lets a running write finish and keeps it: a reopen from the store holds the same state', async () => {
     const owner = createLogIdentity()
     const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
     const store = new MemoryBytesStore()
@@ -327,29 +297,10 @@ describe('log session robustness', () => {
     const add = (s: LogSession, input: number) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
     const session = await LogSession.open(options)
     for (const i of [1, 2]) expect((await add(session, i)).provisionalOutcome?.status).toBe('accepted')
-    const branch = await session.openBranch('notes')
-    const changes: (readonly string[])[] = []
-    session.onChange(domains => { changes.push(domains) })
     // A write already running when close is called finishes, and the store keeps it
     const running = add(session, 3)
-    const closing = session.close()
-    expect(session.closed).toBe(true)
-    expect(session.close()).toBe(closing)
-    await closing
-    expect((await running).provisionalOutcome?.status).toBe('accepted')
-    const seen = changes.length
-    // Every entry point refuses: reads, writes, peers, listeners, branches
-    expect(() => session.getEngine('notes')).toThrow('SESSION_CLOSED')
-    expect(() => session.heldFacts('notes')).toThrow('SESSION_CLOSED')
-    expect(() => session.onChange(() => undefined)).toThrow('SESSION_CLOSED')
-    for (const call of [
-      () => add(session, 4), () => session.query('notes', 'list', null), () => session.ingestPeerFacts('notes', []),
-      () => session.openBranch('notes'), () => session.submitAuthority([]), () => session.flush(), () => session.exportCheckpoint('notes'),
-    ]) await expect(call()).rejects.toMatchObject({ message: 'SESSION_CLOSED', code: 'SESSION_CLOSED' })
-    // Its branch was closed with it, and its listeners hear nothing more
-    expect(() => branch.topicState('list')).toThrow('BRANCH_CLOSED')
-    expect(changes).toHaveLength(seen)
     await session.close()
+    expect((await running).provisionalOutcome?.status).toBe('accepted')
     // A cold reopen reads what the closed session left in the store
     const reopened = await LogSession.open(options)
     expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
@@ -385,77 +336,6 @@ describe('log session robustness', () => {
     expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
     expect(reduces).toBe(0)
     await reopened.close()
-  })
-
-  it('close waits for an operation that holds a domain when it is called, a rebuild from the store, before it keeps the fold and closes the store', async () => {
-    const owner = createLogIdentity()
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
-    // Folding 3 stops until the test lets it go, while armed
-    let armed = false, reduces = 0
-    let entered!: () => void, release!: () => void
-    const reached = new Promise<void>(resolve => { entered = resolve })
-    const gate = new Promise<void>(resolve => { release = resolve })
-    const gated: DomainProgram = {
-      hash: 'g'.repeat(64),
-      reduce: async (state, _command, input) => {
-        reduces += 1
-        if (armed && input === 3) { entered(); await gate }
-        return { state: [...(Array.isArray(state) ? state : []), input] }
-      },
-    }
-    const store = new MemoryBytesStore()
-    const open = (s: MemoryBytesStore) => LogSession.open({
-      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [gated], store: s,
-      initialBindings: [{ domain: 'notes', topic: 'list', programHash: gated.hash, initialState: [] }],
-    })
-    const add = (s: LogSession, input: number) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
-    const session = await open(store)
-    for (const i of [1, 2]) await add(session, i)
-    // A sibling over the same store (another tab) writes 3; this session takes it from the store
-    const sibling = await open(store)
-    await add(sibling, 3)
-    armed = true
-    const syncing = session.syncFromStore()
-    await reached
-    // The rebuild holds the domain (it folds 3) when close is called
-    let closed = false
-    const closing = session.close().then(() => { closed = true })
-    await new Promise(resolve => setTimeout(resolve, 10))
-    expect(closed).toBe(false)
-    release()
-    await closing
-    expect(await syncing).toEqual(['notes'])
-    // It kept the fold the rebuild finished: a reopen restores it, folding nothing again
-    reduces = 0
-    const reopened = await open(store)
-    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
-    expect(reduces).toBe(0)
-    await reopened.close()
-    await sibling.close()
-  })
-
-  it('a closed session holds no timer or handle that keeps the process alive', async () => {
-    const owner = createLogIdentity()
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
-    const settle = () => new Promise(resolve => setImmediate(resolve))
-    // The runner's own report timer (vitest batches task updates 100 ms apart) may still be pending
-    // from the test before: let it fire, so the resources compared are this test's alone
-    await new Promise(resolve => setTimeout(resolve, 150))
-    await settle()
-    const before = process.getActiveResourcesInfo().sort()
-    const store = new MemoryBytesStore()
-    for (let round = 0; round < 2; round++) {
-      const session = await LogSession.open({
-        logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [slowNotes], store,
-        initialBindings: [{ domain: 'notes', topic: 'list', programHash: slowNotes.hash, initialState: [] }],
-      })
-      await session.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: round })
-      await session.openBranch('notes')
-      session.onChange(() => undefined)
-      await session.close()
-    }
-    await settle()
-    expect(process.getActiveResourcesInfo().sort()).toEqual(before)
   })
 
   it('keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices', async () => {

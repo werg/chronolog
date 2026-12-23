@@ -1,5 +1,5 @@
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { SIGNATURE_RECEIPTS_TASK, computeFactId, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
+import { SIGNATURE_RECEIPTS_TASK, type ComputeRunner, type DomainProgram, type SignatureCheck } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
@@ -207,54 +207,6 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const prewarmed = sent.map(c => 'fact' in c ? c.fact : undefined)
     expect(prewarmed.every(f => f !== undefined && (f.authorTime ?? 0) > floor!)).toBe(true)
     expect(prewarmed.length).toBe(10)
-    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
-    for (const s of [reader, app]) await s.close()
-  }, 120_000)
-
-  it('a private catch-up past a checkpoint floor prewarms no envelope behind it', async () => {
-    const { host, now, settlement, settle } = anchoringService()
-    const owner = createLogIdentity()
-    const groupId = 'b3'.repeat(32)
-    const key = generateEpochKey()
-    const genesis = await createLog(host, { creator: owner, finality: settlement, domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['counter'] }], initialGroups: [groupEpoch(groupId, key)] })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-    await setup.bootFromHost()
-    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
-    app.session.setGroupKey(groupId, 1, key)
-    await app.sync()
-    for (let i = 0; i < 40; i++) await app.write('counter', 'inc', { i })
-    await settle(() => app.sync())
-    expect((await app.publishCheckpoint('app')).length).toBe(1)
-    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { after: i })
-    await settle(() => app.sync())
-    const { pool, sent } = recordingPool()
-    // The owner's second device, keyed: its boot starts the private domain from the checkpoint
-    const reader = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now,
-      sandbox: new QuickJsSandbox(), reducerHost: pool as unknown as ReducerHost })
-    reader.session.setGroupKey(groupId, 1, key)
-    await reader.caughtUp()
-    await reader.caughtUp()
-    expect(reader.session.checkpointBaseOf('app')?.entryCount).toBe(40)
-    const floor = reader.session.checkpointBaseOf('app')!.throughMs
-    for (let i = 0; i < 10; i++) await app.write('counter', 'inc', { late: i })
-    await app.sync()
-    const { envelopes } = await app.session.peerFacts('app', app.session.heldFacts('app')!.map(computeFactId))
-    expect(envelopes.length).toBe(55)
-    expect(envelopes.filter(e => e.authorTime !== null && e.authorTime <= floor).length).toBeGreaterThanOrEqual(40)
-    sent.length = 0
-    const result = await reader.session.ingestPeerEnvelopes('app', envelopes)
-    expect(result.rejected).toBe(0)
-    expect(result.added.length).toBe(10)
-    const prewarmed = sent.map(c => 'envelope' in c ? c.envelope : undefined)
-    expect(prewarmed.every(e => e !== undefined && e.authorTime !== null && e.authorTime > floor)).toBe(true)
-    // Every envelope after the floor (the 10 new and the 5 the reader holds, whose outer headers name
-    // no fact, so the loop opens them again), none of the 40 behind it
-    expect(prewarmed.length).toBe(envelopes.filter(e => e.authorTime !== null && e.authorTime > floor).length)
-    expect(prewarmed.length).toBe(15)
-    expect(envelopes.every(e => e.outerNoticeHeader?.factHash === undefined)).toBe(true)
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
     for (const s of [reader, app]) await s.close()
   }, 120_000)

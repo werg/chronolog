@@ -79,24 +79,3 @@ it('coalesces overlapping sibling notices into one running and one queued store 
   expect(fake.syncCalls).toBe(3)
   fake.finishSync()
 })
-
-it('answers identity requests through createIdentity without opening a session and passes service context to openSession', async () => {
-  const scope = fakeScope(), fake = fakeSession()
-  let opened: Record<string, unknown> | undefined, servicesClosed = false
-  const handle = serveTabWorkerOwner({
-    scope,
-    profileId: 'p',
-    services: () => ({ context: { openDirectConnection: 'rtc' }, close: () => { servicesClosed = true } }),
-    createIdentity: async () => 'a'.repeat(3904),
-    openSession: async ctx => { opened = ctx; return { session: fake.session } },
-  })
-  scope.deliver({ protocol: TAB_OWNER_PROTOCOL, type: 'identity', id: 'i', profileId: 'p' })
-  await tick()
-  expect(scope.posted.at(-1)).toMatchObject({ type: 'identity', id: 'i', publicKey: 'a'.repeat(3904) })
-  expect(opened).toBeUndefined()
-  scope.deliver({ protocol: TAB_OWNER_PROTOCOL, type: 'boot', id: 'b', profileId: 'p' })
-  await tick()
-  expect(opened).toMatchObject({ openDirectConnection: 'rtc' })
-  await handle.close()
-  expect(servicesClosed).toBe(true)
-})

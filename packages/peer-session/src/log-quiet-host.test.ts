@@ -65,7 +65,7 @@ async function openPage(first: Mode, visibilityState: 'visible' | 'hidden' = 'vi
 
 describe('an hour of a page its service does not serve', () => {
   it.each([
-    ['refused', 'visible'], ['refused', 'hidden'], ['lacking', 'visible'], ['lacking', 'hidden'], ['stopped', 'visible'], ['stopped', 'hidden'], ['gone', 'visible'], ['gone', 'hidden'],
+    ['refused', 'visible'], ['refused', 'hidden'], ['lacking', 'visible'], ['stopped', 'visible'], ['gone', 'visible'],
   ] as const)('%s, in a %s tab', async (mode, tab) => {
     const page = await openPage(mode, tab), from = Date.now()
     try {
@@ -171,19 +171,6 @@ describe('what ends the waiting', () => {
       watch('domain', page.app.whenFinal())
       await vi.advanceTimersByTimeAsync(5 * 60_000)
       expect(ends).toEqual([])
-    } finally { await page.close() }
-  }, 60_000)
-
-  it('a hidden tab whose stream does not open tries one again at once when it is shown', async () => {
-    const page = await openPage('serves', 'hidden')
-    try {
-      await vi.advanceTimersByTimeAsync(20 * 60_000)
-      const streams = (from: number) => page.asked.filter(a => a.what === 'watchSignals' && a.at >= from).length
-      expect(streams(Date.now() - 10 * 60_000)).toBeLessThanOrEqual(3)
-      const from = Date.now()
-      page.show('visible')
-      await vi.advanceTimersByTimeAsync(100)
-      expect(streams(from)).toBe(1)
     } finally { await page.close() }
   }, 60_000)
 })

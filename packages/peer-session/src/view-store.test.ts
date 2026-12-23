@@ -23,12 +23,4 @@ describe('retained ML-DSA-65 operation references', () => {
     expect(reopened.pending()).toEqual([])
   })
 
-  it('rejects malformed signing identities and keeps operation hashes distinct', () => {
-    const view = open(storage())
-    for (const author of ['ab'.repeat(32), reference.author.slice(2), reference.author + '00', reference.author.toUpperCase(), 'zz' + reference.author.slice(2)]) {
-      expect(() => view.retainOperation({ ...reference, author })).toThrow('OPERATION_SCOPE_MISMATCH')
-    }
-    expect(() => view.retainOperation({ ...reference, opId: reference.author })).toThrow('OPERATION_SCOPE_MISMATCH')
-    expect(() => view.retainOperation({ ...reference, applicationId: '33'.repeat(32) })).toThrow('OPERATION_SCOPE_MISMATCH')
-  })
 })

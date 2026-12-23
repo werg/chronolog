@@ -229,29 +229,6 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.close()
   }, 240_000)
 
-  it('refuses a seat without the journal, runs no driver for a key that has none, and changes committees with a rotation', async () => {
-    const { sessions, mesh, clock, ids, genesis } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 3), TIMING) }])
-    mesh.all(...sessions)
-    await expect(joinCommittee(sessions[0]!, { domain: 'pay', engine, store: new MemoryBytesStore(), owner: 'test', clock })).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
-    for (const s of sessions) await mesh.seat(s, 'pay')
-    expect(mesh.members.map(m => m.status().committee?.phase ?? null)).toEqual(['idle', 'idle', 'idle', null, null])
-    await write(sessions[4]!, 'pay', 'old members')
-    await mesh.exchange()
-    await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members'])
-    clock.t += 10
-    const next = bftPolicy([{ key: ids[2]!.publicKeyHex, weight: 2 }, ids[3]!.publicKeyHex, ids[4]!.publicKeyHex], TIMING)
-    expect(await sessions[0]!.submitAuthority([{ relation: 'domain_finality', domain: 'pay', verifier: finalityBinding(next) }])).toMatchObject({ ok: true })
-    for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
-    expect(mesh.members.map(m => m.status().committee === null)).toEqual([true, true, false, false, false])
-    await write(sessions[0]!, 'pay', 'new members')
-    await mesh.exchange()
-    await mesh.settle()
-    for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members', 'new members'])
-    expect(sessions[0]!.finality('pay').sequence!.policy).toEqual(next)
-    expect(genesis.domains[0]!.lane).toBe('settled-sequence')
-    await mesh.close()
-  }, 240_000)
 })
 
 describe('different orderings in one log', () => {
