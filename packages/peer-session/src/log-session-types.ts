@@ -329,6 +329,8 @@ export interface PublishedExportView {
   readonly quorumState?: QuorumState
 }
 export interface ExportedViewPage extends PublishedExportView {
+  /** The genesis of the log, which the cut is checked against. Whoever publishes a view of a private log shows it with the view. */
+  readonly genesis: DomainLogGenesis
   readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
   readonly next: Uint8Array | null
 }
@@ -478,6 +480,8 @@ export type AuthorityFactResult =
   | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
+  /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
+  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
 
 /**
  * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no

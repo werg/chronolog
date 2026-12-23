@@ -28,6 +28,7 @@ import {
   type RestoreStep,
   type StoredLogEntry,
 } from './log-session.js'
+import { keptLockbox } from './log-testing.js'
 
 /**
  * A service that lost a log's store (or deleted the log) gets the log back from a device that holds
@@ -180,7 +181,7 @@ describe('restoring a log onto its service', () => {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
     }
     // The owner's own lockboxes are stored again
-    expect(await restored.fetchLockbox(genesis.logId, group, 2, owner.publicKeyHex)).not.toBeNull()
+    expect(await keptLockbox(restored, genesis.logId, group, 2, owner.publicKeyHex, owner, now())).not.toBeNull()
     // Again: the service holds the log now
     expect((await ownerSession.restoreHost()).restored).toBe(false)
 

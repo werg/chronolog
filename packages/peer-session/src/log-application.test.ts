@@ -10,6 +10,9 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
+import { LogEntrance } from './log-entrance.js'
+import { recoveryMatchCode } from './log-recovery.js'
+import { keptLockbox } from './log-testing.js'
 
 /**
  * Every session a test opens is closed after it, also when an assertion stopped the test before its
@@ -1078,7 +1081,7 @@ it('delivers an epoch key as soon as the admission and wrap key are seen, before
   ms += 51
   await app.admitMember({principalHex:member.publicKeyHex,role:'reader',wrapKeyHex:bytesToHex(member.wrapPublicKey)})
   expect(app.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(app.session.authority!.latest().timeMs)
-  expect(await host.fetchLockbox(genesis.logId,group,1,member.publicKeyHex)).not.toBeNull()
+  expect(await keptLockbox(host, genesis.logId,group,1,member.publicKeyHex, owner)).not.toBeNull()
 })
 
 describe('keys of earlier epochs', () => {
@@ -1218,7 +1221,7 @@ describe('a key epoch this device starts', () => {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        if (key === 'fetchLockbox') return async (...args: unknown[]) => delivered !== null && args[1] === p.group && args[2] === 2 && args[3] === p.owner.publicKeyHex ? delivered : fn(...args)
+        if (key === 'fetchLockbox') return async (...args: Parameters<LogServiceApi['fetchLockbox']>) => delivered !== null && args[1].body.group === p.group && args[1].body.epoch === 2 && args[1].body.recipientHex === p.owner.publicKeyHex ? delivered : fn(...args)
         return fn
       },
     }) as unknown as LogServiceApi
@@ -1258,7 +1261,7 @@ describe('a key epoch this device starts', () => {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        if (key === 'fetchLockbox') return async (...args: unknown[]) => delivered !== null && args[1] === p.group && args[2] === 2 && args[3] === p.owner.publicKeyHex ? delivered : fn(...args)
+        if (key === 'fetchLockbox') return async (...args: Parameters<LogServiceApi['fetchLockbox']>) => delivered !== null && args[1].body.group === p.group && args[1].body.epoch === 2 && args[1].body.recipientHex === p.owner.publicKeyHex ? delivered : fn(...args)
         return fn
       },
     }) as unknown as LogServiceApi
@@ -1309,7 +1312,7 @@ describe('missing keys', () => {
         const value = Reflect.get(target, key, target) as unknown
         if (typeof value !== 'function') return value
         const fn = (value as (...args: unknown[]) => unknown).bind(target)
-        if (key === 'fetchLockbox') return async (...args: unknown[]) => withhold && args[2] === 2 ? null : fn(...args)
+        if (key === 'fetchLockbox') return async (...args: Parameters<LogServiceApi['fetchLockbox']>) => withhold && args[1].body.epoch === 2 ? null : fn(...args)
         if (key === 'listLockboxes') return async (...args: unknown[]) => (await fn(...args) as { epoch: number }[]).filter(lb => !withhold || lb.epoch !== 2)
         if (key === 'boot') {
           return async (...args: unknown[]) => {
@@ -1552,7 +1555,7 @@ describe('enrolling a keyring again', () => {
     a.session.setGroupKey(group, 1, key)
     await a.sync()
     /** The keyring's lockbox of epoch 1, as the host keeps it. */
-    const lockboxOf = (principalHex: string) => host.fetchLockbox(genesis.logId, group, 1, principalHex)
+    const lockboxOf = (principalHex: string) => keptLockbox(host, genesis.logId, group, 1, principalHex, owner)
     /** The host loses every lockbox it holds for `principalHex`. */
     const loseLockboxes = async (principalHex: string) => {
       for (const { key: k } of await hostStore.entries()) if (/\/lbr?\//u.test(k) && k.includes(principalHex)) await hostStore.delete(k)
@@ -1696,9 +1699,11 @@ describe('guardian recovery', () => {
     await expect(d.requestRecovery()).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
     await expect(d.requestRecovery({ attestation: signIn(device, 'acct:eve') })).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
     const { matchCode } = await d.requestRecovery({ label: 'new laptop', attestation: signIn(device, 'acct:owner') })
-    const g0 = await open(guardians[0]!)
-    expect(g0.recoveryMatchCode(device.publicKeyHex)).toBe(matchCode)
-    await expect(g0.approveRecovery(device.publicKeyHex, guardians[0]!)).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
+    // A guardian is nobody on this log: it opens nothing, and sees the requests its share is asked for
+    const [g0, g2, other] = [guardians[0]!, guardians[2]!, stranger].map(identity => new LogEntrance({ host, logId: genesis.logId, identity }))
+    expect(recoveryMatchCode(genesis.logId, device.publicKeyHex)).toBe(matchCode)
+    expect((await g0!.standing()).guards?.requests).toMatchObject([{ principalHex: device.publicKeyHex, label: 'new laptop', answered: false }])
+    await expect(g0!.approveRecovery(device.publicKeyHex)).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
     // A live device of the account sees the request and cancels it
     await a.sync()
     expect(a.recoveryRequests()).toMatchObject([{ principalHex: device.publicKeyHex, label: 'new laptop', shares: 0, threshold: 2, matchCode }])
@@ -1716,12 +1721,11 @@ describe('guardian recovery', () => {
     await a.close() // nobody online who holds a key
 
     await d.requestRecovery({ attestation: signIn(device, 'acct:owner') })
-    await g0.approveRecovery(device.publicKeyHex, guardians[0]!)
-    await expect(g0.approveRecovery(device.publicKeyHex, stranger)).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
+    await g0!.approveRecovery(device.publicKeyHex)
+    await expect(other!.approveRecovery(device.publicKeyHex)).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
     // One share is below the threshold
     await expect(d.completeRecovery()).rejects.toThrow('RECOVERY_SHARES_BELOW_THRESHOLD')
-    const g2 = await open(guardians[2]!)
-    await g2.approveRecovery(device.publicKeyHex, guardians[2]!)
+    await g2!.approveRecovery(device.publicKeyHex)
     // It joins the account, so it holds the account's grants: the owner's
     expect(await d.completeRecovery()).toEqual({ role: 'owner', keys: 3 })
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }, { text: 'epoch three' }])
@@ -1729,9 +1733,9 @@ describe('guardian recovery', () => {
     expect(d.recoveryRequests()).toEqual([])
     expect(d.status.awaitingKeys).toBe(false)
     // Guardians never became members, and the recovered device writes
-    expect(g2.isMember(guardians[2]!.publicKeyHex)).toBe(false)
+    expect(d.isMember(guardians[2]!.publicKeyHex)).toBe(false)
     expect((await (await d.write('notes', 'add', { text: 'recovered' })).finalized()).outcome).toBe('accepted')
-    for (const s of [d, g0, g2]) await s.close()
+    await d.close()
   }, 120_000)
 })
 
@@ -2111,8 +2115,9 @@ describe('approval mode and the owner account', () => {
     await a.admitMember({ principalHex: second.publicKeyHex, role: 'owner', accountId: 'acct:second' })
     const bs = await open(second)
     await bs.sync()
-    await bs.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })
-    await a.sync()
+    // Another owner may not lower the account that made the page: its own devices may
+    await expect(bs.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })).rejects.toThrow('AUTHORITY_UNAUTHORIZED')
+    await a.revokeGrant({ subject: 'acct:acct:owner', role: 'owner' })
     const bp = await open(phone)
     await bp.join(attested(phone, 'acct:owner'))
     expect(bp.isWriter()).toBe(true)

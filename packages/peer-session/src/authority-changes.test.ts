@@ -12,6 +12,7 @@ import {
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { notaryPolicy } from './log-anchors.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
+import { recoveryOf } from './authority-standing.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { programRef } from './program-bodies.js'
@@ -202,7 +203,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   },
   recover: {
     atOnce: after(async log => { await asksBack(log); await share(log) }, async log => {
-      const keyring = await rebuildRecoveryKeyring({ logId: log.genesis.logId, guardians: log.regs.guardians!, shares: log.regs.recoveryRequests.get(phone.publicKeyHex)!.shares, recipient: phone })
+      const keyring = await rebuildRecoveryKeyring({ logId: log.genesis.logId, recovery: recoveryOf(log.regs, phone.publicKeyHex)!, recipient: phone })
       log.act(keyring, [{ relation: 'recover', principalHex: phone.publicKeyHex }])
       return keyring
     }),

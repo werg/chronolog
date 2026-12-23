@@ -640,7 +640,7 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store })
     const owner = createLogIdentity()
     try {
-      const { logId } = await createLog(host, { creator: owner })
+      const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }, { domain: 'inner', privacy: { content: { group: 'd4'.repeat(32) } }, topics: ['notes'] }] })
       const bytes = new Uint8Array([42]), hash = computeCasHash(bytes)
       const signed = { logId, signer: owner, issuedAtMs: Date.now() }
       const put = () => signHostRequest({ ...signed, action: 'put_content', body: { nodes: [{ hash, encoded: encodeCasNode(bytes), partition: 'public' as const }], roots: [hash] } })
@@ -657,15 +657,15 @@ describe('hosted log service', () => {
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, reader: bootAs(owner, logId, signed.issuedAtMs) })
-      const signPull = () => signHostRequest({ ...signed, action: 'pull', body: { domain: 'authority' } })
+      const signPull = () => signHostRequest({ ...signed, action: 'pull', body: { domain: 'inner' } })
       const reader = signPull()
-      await host.pullAfter(logId, 'authority', '', { reader })
-      await expect(host.pullAfter(logId, 'authority', '', { reader })).rejects.toThrow('REQUEST_REPLAYED')
-      await host.pullAfter(logId, 'authority', '', { reader: signPull() })
-      await host.reconcileUnsequenced(logId, 'authority', { v: 1, ranges: [] }, { reader: signPull() })
-      await host.getEntriesByFactIds(logId, 'authority', [], { reader: signPull() })
+      await host.pullAfter(logId, 'inner', '', { reader })
+      await expect(host.pullAfter(logId, 'inner', '', { reader })).rejects.toThrow('REQUEST_REPLAYED')
+      await host.pullAfter(logId, 'inner', '', { reader: signPull() })
+      await host.reconcileUnsequenced(logId, 'inner', { v: 1, ranges: [] }, { reader: signPull() })
+      await host.getEntriesByFactIds(logId, 'inner', [], { reader: signPull() })
       const box = { group: 'team', epoch: 1, recipientHex: owner.publicKeyHex }
-      await host.fetchLockbox(logId, box.group, box.epoch, box.recipientHex, { reader: signHostRequest({ ...signed, action: 'fetch_lockbox', body: box }) })
+      await host.fetchLockbox(logId, signHostRequest({ ...signed, action: 'fetch_lockbox', body: box }))
       await host.lockboxPresence(logId, signHostRequest({ ...signed, action: 'lockbox_presence', body: { epochs: [] } }))
       await host.listLockboxes(logId, signHostRequest({ ...signed, action: 'list_lockboxes', body: { recipientHex: owner.publicKeyHex } }))
       expect(writes).toBe(0)

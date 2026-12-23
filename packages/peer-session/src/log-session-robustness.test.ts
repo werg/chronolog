@@ -588,14 +588,13 @@ describe('log session robustness', () => {
       admitter: owner, principalHex: member.publicKeyHex, role: 'writer',
       lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })],
     })
-    // Unsigned, or signed by someone else: no answer about who is in the group
-    await expect(host.fetchLockbox(genesis.logId, group, 1, member.publicKeyHex)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
+    // Signed by someone else: no answer about who is in the group
     const session = (who: LogPrincipalIdentity) => new LogSession({
       logId: genesis.logId, identity: who, host, domains: genesis.domains, programs: [notes],
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
     })
     const prober = session(stranger)
-    await prober.bootFromHost({ authenticated: false })
+    await expect(prober.bootFromHost({ authenticated: false })).rejects.toThrow('LOG_PRIVATE')
     await expect(prober.fetchLockbox(group, 1, member.publicKeyHex)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
     // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
     const own = session(member)

@@ -39,6 +39,10 @@ interface DomainRecord {
 }
 ```
 
+**One public domain opens the log's rights to everybody**: who is on it, in which groups, under what names. They stay
+with the log's readers only where every domain is private ([authority model](AUTHORITY_MODEL.md) §11). So something
+public and something private go in one log only if everybody may see who takes part in it.
+
 These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) and each sealable
 (like `bind`) so a log can freeze a choice for good:
 
@@ -567,8 +571,7 @@ A privacy change applies to facts authored after the governance cut. It never ap
 - **time shown → sealed:** future facts only. The time of already-shown facts is public history.
 - **sealed → shown:** future facts only.
 
-The authority fact carrying the change is itself public (the authority domain is public), so the
-existence of a privacy change is never hidden.
+Whoever reads the rights sees the authority fact that carries the change, so a privacy change is never hidden from them.
 
 ## 7. Governance rotation
 

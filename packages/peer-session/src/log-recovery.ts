@@ -9,6 +9,7 @@
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { combineShares, mlkemOpenBase, mlkemSealBase, splitSecret } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
+import type { StandingRecovery } from './authority-standing.js'
 import type { LogGuardian, LogGuardiansConfig, SealedRecoveryShare } from './datalog-authority.js'
 import { deriveLogPrincipal, type LogPrincipalIdentity } from './log-session.js'
 
@@ -129,29 +130,26 @@ export async function createGuardians(params: {
 }
 
 /**
- * Rebuild the recovery keyring from the shares guardians resealed to `recipient`: open each,
+ * Rebuild the recovery keyring from the shares guardians resealed to `recipient` (`LogStanding.recovery`): open each,
  * keep those matching their on-log commitment, combine `threshold` of them and check the keyring
  * they derive is the guardians'. Throws `RECOVERY_SHARES_BELOW_THRESHOLD` with too few good shares.
  */
 export async function rebuildRecoveryKeyring(params: {
   readonly logId: string
-  readonly guardians: LogGuardiansConfig
-  readonly shares: Readonly<Record<string, SealedRecoveryShare>>
+  readonly recovery: Pick<StandingRecovery, 'keyringHex' | 'threshold' | 'shares'>
   readonly recipient: LogPrincipalIdentity
 }): Promise<LogPrincipalIdentity> {
-  const { guardians: g } = params
+  const { recovery: g } = params
   const good: { index: number; bytes: Uint8Array }[] = []
-  for (const guardian of g.guardians) {
-    const sealed = params.shares[guardian.principalHex]
-    if (sealed === undefined) continue
+  for (const { shareIndex, shareCommitment, sealed } of g.shares) {
     let share: Uint8Array
     try {
-      share = await openRecoveryShare({ logId: params.logId, keyringHex: g.keyringHex, shareIndex: guardian.shareIndex, sealed, recipient: params.recipient })
+      share = await openRecoveryShare({ logId: params.logId, keyringHex: g.keyringHex, shareIndex, sealed, recipient: params.recipient })
     } catch {
       continue
     }
-    if (recoveryShareCommitment(params.logId, g.keyringHex, guardian.shareIndex, share) !== guardian.shareCommitment) continue
-    good.push({ index: guardian.shareIndex, bytes: share })
+    if (recoveryShareCommitment(params.logId, g.keyringHex, shareIndex, share) !== shareCommitment) continue
+    good.push({ index: shareIndex, bytes: share })
     if (good.length === g.threshold) break
   }
   if (good.length < g.threshold) {

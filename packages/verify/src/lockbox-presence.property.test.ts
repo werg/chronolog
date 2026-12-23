@@ -26,6 +26,7 @@ import {
   type HostRequestAction,
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUPS = ['a'.repeat(64), 'b'.repeat(64)] as const
 const owner = createLogIdentity()
@@ -102,7 +103,7 @@ describe('batched lockbox questions (Layer 3)', () => {
         expect(listed.map(lb => `${lb.group}@${lb.epoch}`).sort()).toEqual(want.sort())
         for (const lb of listed) {
           expect(lb.recipientHex).toBe(member.publicKeyHex)
-          expect(await host.fetchLockbox(logId, lb.group, lb.epoch, member.publicKeyHex)).toEqual(lb)
+          expect(await keptLockbox(host, logId, lb.group, lb.epoch, member.publicKeyHex, member)).toEqual(lb)
         }
         // Another member (no key courier) is refused; the owner (a key courier) is answered
         await expect(host.listLockboxes(logId, req(members[(m + 1) % members.length]!, 'list_lockboxes', { recipientHex: member.publicKeyHex }))).rejects.toThrow(/LOCKBOX_FETCH_UNAUTHORIZED/u)

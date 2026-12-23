@@ -14,6 +14,7 @@ import { assertKnownOptions, optionKeys, setOwn } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions } from './content.js'
+import type { LogJoin } from './log-entrance.js'
 import type {
   LogApplicationSession,
   LogApplicationStatus,
@@ -25,7 +26,6 @@ import type {
   LogSimulation,
   OpenedCell,
   LogInvitation,
-  LogJoin,
   LogMaterialized,
   LogMember,
   LogOperationInspection,

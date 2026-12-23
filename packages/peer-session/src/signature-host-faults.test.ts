@@ -77,7 +77,7 @@ describe('a signature that this device could not check', () => {
     const input: ReducerInvocationInput = {
       imports: { 'app/m': `cas:sha256-${module}` }, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
       method: 'reduce', state: null, payload: null, tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), authorTimestampMs: 5, operationId: 'op' }, topics: {}, cas,
-      casPartition: 'private', readOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000,
+      casPartition: 'private', readOnly: false, publicOnly: false, maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000,
     }
     const call = () => new QuickJsSandbox().invoke(input)
     failAfter(0)

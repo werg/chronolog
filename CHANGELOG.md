@@ -20,6 +20,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - Breaking for branches: the `states` that `submit` on a branch gives back are those of the topics it names, as `app.simulate` does it. They were all topics of the domain. `branch.topicState(topic)` gives any other.
   - Breaking for WASM programs: a pure WASM reducer is handed the states of the topics its entry names, no longer of all. A write that needs another topic's state names it in `assumes`.
 
+- **The rights of a private page are for its readers only.** Breaking. Members, names, roles and helpers of a log without a public domain were given to anybody who asked for them. Now only its readers get them, from the service as well as from other devices, and a stranger gets the same refusal for everything. A log with one public domain still shows its rights to everybody. See `docs/AUTHORITY_MODEL.md`, chapter 11.
+  - *First join, then read:* `new LogEntrance({ host, logId, identity }).join(how, seat)` brings the genesis and the keys, and `LogApplicationSession.open({ genesis, lockboxes, … })` opens the log with them. Recovery and a helper's answer are calls of `LogEntrance` too, so a helper needs no session.
+  - *`standing`* tells a key what the log says about it: whether it reads, waits, was removed, and what lets it in. `app.status.standing` has it while the device isn't on the log. It replaces `getGroupEpochInfo`.
+  - *A device that was removed* gets the entries up to its removal, so its person hears which writes are not in the log.
+  - *Gone from the wire:* `getGroupEpochInfo`, `hasCasNode`, unsigned `fetchLockbox`. `genesisOf` takes a reader. A host in the same process uses `heldGenesis(logId)`.
+
 - **Circles: cells that only a few members can read.** A few members of a page share a key that nobody else has, not even whoever governs the page. `startCircle`, `changeCircle`, `sealFor`, `openSealed`, `shareCircleHistory` and `circles`, also on a tab's client. A program asks with `ctx.can('circle:…')` or `chronolog_can` whether the writer is in one. A circle is a key group like a private domain's, whose members its own keepers list. See `docs/AUTHORITY_MODEL.md`, 2.12.
 
 - **A binding's program hash names config and migrations always.** Breaking: every hash differs. They were left out when empty.

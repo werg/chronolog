@@ -1104,7 +1104,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     expect([...app.checkpointNotes]).toEqual([])
-    const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
+    const latest = await host.getLatestCheckpoint(genesis.logId, 'app', app.session.reader('app'))
     expect(latest?.bundle).toBeDefined()
 
     // A signed-out reader of a private page has no key: it cannot open the bundle (nor the facts)

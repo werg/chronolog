@@ -1240,6 +1240,8 @@ const MAX_PROPOSAL_ASSERTIONS = 32
 const MAX_PROPOSALS = 64
 export const MAX_PROPOSALS_PER_ACCOUNT = 8
 /** How far ahead (authority time) a proposal may lapse. */
+/** How long a proposal stands where its maker says nothing else. */
+export const PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
@@ -6357,6 +6359,7 @@ export type HostRequestAction =
   | 'fetch_lockbox'
   | 'list_lockboxes'
   | 'lockbox_presence'
+  | 'standing'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction

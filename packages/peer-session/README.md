@@ -24,6 +24,18 @@ CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStore
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.
 
+## Who reads the rights
+
+The members, names and roles of a log are open to everybody if one of its domains is public.
+If all are private, only its readers see them, and a new device joins before it can read anything:
+
+```ts
+const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
+if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
+```
+
+More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
+
 ## Application reads and writes
 
 ### First reads and writes

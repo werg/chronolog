@@ -225,7 +225,7 @@ import {
   createPseudonym,
   decryptFactFromGroup,
 } from './log-session-identity.js'
-import { admitsFact, familyRootOf, familyTarget, targetMatchesLog, computeGenesisLogId, assertGenesisV2 } from './log-session-genesis.js'
+import { admitsFact, familyRootOf, familyTarget, isOpen, targetMatchesLog, computeGenesisLogId, assertGenesisV2 } from './log-session-genesis.js'
 import type {
   DomainRecord,
   DomainPrivacy,
@@ -279,7 +279,9 @@ import {
   noticeTag,
 } from './log-session-wire-limits.js'
 import { type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, encodeCheckpointHeader, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
-import type { LogServiceApi } from './log-service-runtime.js'
+import type { DomainReader, LogServiceApi } from './log-service-runtime.js'
+import { LogEntrance, type LogJoin } from './log-entrance.js'
+import type { LogStanding } from './authority-standing.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
 /** The live fold keeps a copy of its engine every this many facts, and the last LIVE_KEPT_COPIES copies. */
@@ -2221,6 +2223,8 @@ export class LogSession {
     // Folded again after the pull has ended: a fold may have to wait for the next one
     return this.#pullAuthorityFacts(reply).then(async ({ added, withdrew }) => {
       if (withdrew) await foldWithoutWithdrawn(this.#authorityAccess)
+      // Boxes a link or the join's answer brought before the epoch they key was here
+      await this.#openHeldPeerLockboxes()
       // Votes may have waited for the one who signed them to be known
       if (added > 0) await this.#entries.lookAgain()
       return added
@@ -2229,7 +2233,7 @@ export class LogSession {
 
   #pullAuthorityFacts(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): ReturnType<typeof pullAuthorityNow> {
     const run = this.#authorityPull.then(() => {
-      const current = this.#authorityCursor()
+      const current = this.#authorityPosition()
       // A pull that ran while the request was in flight may have advanced either cursor.
       const page = reply !== undefined && reply.from.entries === current.entries && reply.from.anchors === current.anchors && reply.from.votes === current.votes
         ? reply.page : undefined
@@ -2429,7 +2433,7 @@ export class LogSession {
     let cursor = ''
     for (let pages = 0; ; pages++) {
       if (this.#closing !== null) throw new Error('SESSION_CLOSED')
-      const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }))
+      const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '', ...this.#reader(AUTHORITY_DOMAIN) }))
       for (const e of page.entries) if (e.publicFact !== undefined && e.authorTime <= base.throughMs) entries.push(e)
       if (!page.more) break
       // Never folded in part: that would look like a forged checkpoint
@@ -2532,7 +2536,11 @@ export class LogSession {
     await this.#authorityPull
   }
 
-  #authorityCursor(): ServiceCursor {
+  #authorityCursor(): ServiceCursor & DomainReader {
+    return { ...this.#authorityPosition(), ...this.#reader(AUTHORITY_DOMAIN) }
+  }
+
+  #authorityPosition(): ServiceCursor {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', anchors: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
@@ -5172,7 +5180,13 @@ export class LogSession {
     readonly response: BootResponse
     readonly unwrappedLockboxCount: number
   }> {
-    return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options))
+    return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options)).then(booted => {
+      this.#outside = null
+      return booted
+    }, async (err: unknown) => {
+      if (this.#shutOut(err)) await this.standing()
+      throw err
+    })
   }
 
   /**
@@ -5195,41 +5209,68 @@ export class LogSession {
     })
   }
 
+  /** Join as this device (`LogEntrance.join`): the log decides its role. */
+  selfAdmit(how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{ readonly unwrappedLockboxCount: number }> {
+    return this.#whileOpen(() => selfAdmit(this.#authorityAccess, how))
+  }
+
+  #entrance: LogEntrance | null = null
+
+  /** The ways into the log for this device while it does not read it. */
+  get entrance(): LogEntrance {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    return this.#entrance ??= new LogEntrance({ host: this.host, logId: this.logId, identity: this.identity, now: () => this.#hostNow() })
+  }
+
+  #outside: LogStanding | null = null
+
+  /** What the service last said of this device while it may not read the log (`standing`); null while it reads, and before it was asked. */
+  get outside(): LogStanding | null { return this.#outside }
+
   /**
-   * RTT #2 self-admission for a brand-new device after unauthenticated RTT #1 boot: the device
-   * signs a `join` fact carrying the issuer's attestation; the log decides its role.
+   * Ask what the log holds of this device (`LogService.standing`), as whoever is refused its rights must. Of a device that was
+   * removed the service shows the entries that did it: they are folded here, so the device takes nobody's word for it. What it
+   * wrote since and had not sent the service refuses then, each by itself, so that its person hears of it.
    */
-  selfAdmit(params: (
-    | {
-        readonly accountId: string
-        readonly attestation: {
-          readonly issuerHex: string
-          readonly issuedAtMs: number
-          readonly expiresAtMs: number
-          readonly signatureHex: string
-        }
+  async standing(): Promise<LogStanding> {
+    const standing = await this.#askStanding()
+    if (standing.removed && !standing.reads && this.pendingCount > 0) await this.publishPending()
+    return standing
+  }
+
+  async #askStanding(): Promise<LogStanding> {
+    if (!this.host) throw new Error('SESSION_NO_HOST')
+    for (let sinceMs = -1; ;) {
+      const since = Math.max(0, ...[...this.#authorityView?.facts().values() ?? []].map(f => f.authorTime ?? 0))
+      const { removal, nowMs: _nowMs, ...standing } = await this.#withHostClock(() => this.host!.standing(this.logId, this.#request('standing', this.logId, { sinceMs: since })))
+      if (removal.length > 0 && this.#authorityView !== null && since !== sinceMs) {
+        await this.#ingestEntries(AUTHORITY_DOMAIN, removal)
+        sinceMs = since
+        continue
       }
-    /**
-     * Join with an invitation: the invite key's signature over this log, the invite and this device.
-     * An invite bound to an account also needs that account's attested join, sent in the same fact.
-     */
-    | {
-        readonly invite: { readonly inviteId: string; readonly signatureHex: string }
-        readonly accountId?: string
-        readonly attestation?: JoinAttestation
-      }
-    /** Join an open log with one of its open roles. */
-    | { readonly open: true }
-  ) & {
-    readonly lockboxes?: readonly GroupLockbox[]
-    /** The name the device's person confirmed (`validDisplayName`): it rides with the join (`display_name`). */
-    readonly displayName?: string
-  }): Promise<{
-    readonly ok: boolean
-    readonly unwrappedLockboxCount: number
-    readonly reason?: string
-  }> {
-    return this.#whileOpen(() => selfAdmit(this.#authorityAccess, params))
+      this.takeStanding(standing)
+      return standing
+    }
+  }
+
+  /** What a way into the log heard of this device (`LogEntrance`); null: it is in. */
+  takeStanding(standing: LogStanding | null): void { this.#outside = standing === null || standing.reads ? null : standing }
+
+  /** The newest authority the service shows this device: all of it, or, where it is shut out, what the log holds of it. Whether it reads. */
+  async #refreshAuthority(): Promise<boolean> {
+    try {
+      await this.#pullAuthority()
+      this.#outside = null
+    } catch (err) {
+      if (!this.#shutOut(err)) throw err
+      await this.#askStanding()
+    }
+    return this.#outside === null
+  }
+
+  /** Whether `err` is the refusal of a private log to one who does not read it. */
+  #shutOut(err: unknown): boolean {
+    return err instanceof Error && /^(?:LOG_PRIVATE|PULL_UNAUTHORIZED:REQUEST_UNAUTHORIZED)\b/u.test(err.message)
   }
 
   /** For a copy of this log: the family root, when this log is itself a copy (else the copy's parent is the root). */
@@ -5249,12 +5290,16 @@ export class LogSession {
   /** The log's genesis, checked against its id (from the boot, else read once from the service). */
   async #logGenesis(): Promise<DomainLogGenesis> {
     if (this.#genesis !== null) return this.#genesis
-    const genesis = this.#lastBootResponse?.genesis ?? (await this.host!.genesisOf(this.logId))
+    this.#takeGenesis(this.#lastBootResponse?.genesis ?? (await this.#withHostClock(() => this.host!.genesisOf(this.logId, this.#reader(AUTHORITY_DOMAIN)))))
+    return this.#genesis!
+  }
+
+  #takeGenesis(genesis: DomainLogGenesis): void {
+    if (this.#genesis !== null) return
     assertGenesisV2(genesis)
     if (genesis.logId !== this.logId || computeGenesisLogId(genesis) !== this.logId) throw new Error('SESSION_GENESIS_MISMATCH')
     this.#genesis = genesis
     this.#store?.putGenesis(genesis)
-    return genesis
   }
 
   /** How far the service's clock is ahead of this device's: requests are signed in its time. */
@@ -5308,9 +5353,9 @@ export class LogSession {
    */
   fetchLockbox(group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity = this.identity): Promise<GroupLockbox | null> {
     if (!this.host) return Promise.resolve(null)
-    return this.#withHostClock(() => this.host!.fetchLockbox(this.logId, group, epoch, recipientHex, {
-      reader: signHostRequest({ action: 'fetch_lockbox', logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer }),
-    }))
+    return this.#withHostClock(() => this.host!.fetchLockbox(this.logId, signHostRequest({
+      action: 'fetch_lockbox', logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer,
+    })))
   }
 
   /** Every lockbox sealed to `recipientHex`, asked as `signer` (this device by default). */
@@ -5361,8 +5406,20 @@ export class LogSession {
     this.#skewMs = info.nowMs - Math.round((sentAt + this.#now()) / 2)
   }
 
+  /** Who asks for `domain`, where not anybody may read it (`isOpen`). */
+  reader(domain: string): DomainReader { return this.#reader(domain) }
+
+  #reader(domain: string): DomainReader {
+    return this.#genesis !== null && isOpen(this.#genesis, domain) ? {} : { reader: this.#request('pull', this.logId, { domain }) }
+  }
+
   #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
     return signHostRequest({ action, logId, body, issuedAtMs: this.#hostNow(), signer: this.identity })
+  }
+
+  /** Whether this device may show `who` the log's rights: they are open to anybody, or `who` reads the log. A device that holds none has none to show. */
+  showsRightsTo(who: string): boolean {
+    return this.#genesis !== null && isOpen(this.#genesis) || (this.#authorityView?.can(who, 'read', this.logId, Number.MAX_SAFE_INTEGER) ?? true)
   }
 
   /** Whether the log's latest authority lets this device `action` on the log. */
@@ -6513,7 +6570,7 @@ export class LogSession {
       const from = this.#anchorsFrom.get(domain)
       const response = initialPage ?? await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter, votesAfter,
         ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
-        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+        ...this.#reader(domain) }))
       initialPage = undefined
       checkPullProgress(response, cursor, anchorsAfter, votesAfter)
       if (response.anchors.length > 0) {
@@ -7272,7 +7329,7 @@ export class LogSession {
       const after = this.#anchorCursors.get(domain) ?? '', votesAfter = this.#voteCursors.get(domain) ?? '', from = this.#anchorsFrom.get(domain)
       const page = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, entries, { limit: PULL_PAGE_ENTRIES, anchorsAfter: after, votesAfter,
         ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
-        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+        ...this.#reader(domain) }))
       if (page.anchors.length > 0) {
         await this.#prewarm(this.#anchorChecks(page.anchors), 'ingest')
         this.#keepAnchors(page.anchors)
@@ -7457,8 +7514,10 @@ export class LogSession {
     const old = new Set(this.#pendingOutbox.filter(item => this.#agedAt(item, at)).map(item => item.domain))
     // A request that says nothing about the writes goes first: while it fails, none of them counts as given away
     if (old.size > 0 || (!this.#serviceAnswers && this.#pendingOutbox.length > 0)) {
-      await this.#pullAuthority()
+      const reads = await this.#refreshAuthority()
       this.#serviceAnswers = true
+      // The service refuses each write by itself: nothing of the log can be read first
+      if (!reads) return at
     }
     for (const domain of old) {
       try {
@@ -8791,10 +8850,9 @@ export class LogSession {
   async #pullCertificates(domain: string): Promise<void> {
     const host = this.host
     if (host === null || this.#laneSegments(domain) === null) return
-    const isPublic = domainLabel(this.#domainSpecs.get(domain)) === 'public'
     for (let asked: number | null = this.certificateReach(domain).height; asked !== null;) {
       const from: number = asked
-      const page: CertificatePage = await this.#withHostClock(() => host.certificatesAfter(this.logId, domain, from, isPublic ? {} : { reader: this.#request('pull', this.logId, { domain }) }))
+      const page: CertificatePage = await this.#withHostClock(() => host.certificatesAfter(this.logId, domain, from, this.#reader(domain)))
       const certificates = [...page.evidence, ...page.certificates].flatMap(c => {
         try { return [unpackCertificate(this.logId, domain, c)] } catch { return [] }
       })
@@ -11622,7 +11680,8 @@ export class LogSession {
       noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
       clearHostHolds: () => { this.#hostHolds.clear() },
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
-      pullAuthority: (...args) => this.#pullAuthority(...args),
+      refreshAuthority: () => this.#refreshAuthority(),
+      get outside() { return session.outside },
       get authorityView() { return session.#authorityView },
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
       get rewrappedTotal() { return session.#rewrappedTotal },
@@ -11670,7 +11729,9 @@ export class LogSession {
       get skewMs() { return session.#skewMs },
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
-      makeSeatSecret: () => this.seatSecrets.make(),
+      get entrance() { return session.entrance },
+      seatSecrets: this.seatSecrets,
+      takeGenesis: genesis => { this.#takeGenesis(genesis) },
       pullAuthority: (...args) => this.#pullAuthority(...args),
       bindingsAfterCheckpoint: this.#bindingsAfterCheckpoint,
       applyNewBindings: async () => { this.#onBindings?.(); await this.#applyNewBindings() },
@@ -11699,6 +11760,7 @@ export class LogSession {
       unrestorable: (...args) => this.#unrestorable(...args),
       syncClock: (...args) => this.#syncClock(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
+      request: (action, logId, body) => this.#request(action, logId, body),
       identity: this.identity,
       hostNow: (...args) => this.#hostNow(...args),
       groupKeys: this.#groupKeys,

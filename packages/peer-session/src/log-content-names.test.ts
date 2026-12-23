@@ -287,6 +287,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     const group = 'a'.repeat(64), key = generateEpochKey(), clock = t.clock
     const { logId } = await createLog(t.host, { creator: t.owner, domains: [
       { domain: 'app', isDefaultDomain: true, topics: ['book'] }, { domain: 'inner', privacy: { content: { group } }, topics: ['note'] }] })
+    const epochs = async (host: LogServiceHost) => (await host.standing(logId, signHostRequest({ action: 'standing', logId, body: {}, issuedAtMs: clock.ms, signer: t.owner }))).epochs
     const starts = (epochKey: Uint8Array, author = t.owner): SignedFact => {
       clock.ms++
       return createAuthorityFact({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
@@ -313,7 +314,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       const content = t.put([file], [file], logId)
       expect(await t.host.submitTogether(logId, { entries: entries.toSpliced(at, 0, bad), content })).toMatchObject({ ok: false, index: at, refusal: { code: 'UNAUTHORIZED' } })
       expect(await rows()).toEqual(before)
-      expect((await t.host.getGroupEpochInfo(logId, group)).currentEpoch).toBe(0)
+      expect(await epochs(t.host)).toEqual({})
     }
     // Sealed ahead of its key: refused, since each is judged after the ones before it
     expect(await t.host.submitTogether(logId, { entries: [entries[1]!, entries[0]!] })).toMatchObject({ ok: false, index: 0 })
@@ -325,7 +326,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await rows()).toEqual(after)
     for (const domain of ['app', 'inner']) expect((await t.open().getEntriesByFactIds(logId, domain, [], domain === 'app' ? undefined : {
       reader: signHostRequest({ action: 'pull', logId, signer: t.owner, issuedAtMs: clock.ms, body: { domain } }) }))).toBeDefined()
-    expect(await t.open().getGroupEpochInfo(logId, group)).toMatchObject({ currentEpoch: 1 })
+    expect(await epochs(t.open())).toMatchObject({ [group]: { currentEpoch: 1 } })
   })
 })
 

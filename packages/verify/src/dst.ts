@@ -1,7 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
 import type { DomainProgram, EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate, stateRootOf } from '@chronolog/peer-session'
+import { AUTHORITY_DOMAIN, LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate, stateRootOf } from '@chronolog/peer-session'
 import { TraceRecorder } from './tla.js'
 
 /** Deterministic Mulberry32 PRNG for 100% seed-reproducible simulations. */
@@ -298,9 +298,10 @@ export class DstCluster {
     return out
   }
 
-  /** As the peer fact protocol decides (`reconcilePeerSessions`): a domain goes only to a peer that reads it. */
+  /** As the peer fact protocol decides (`reconcilePeerSessions`): a domain goes only to a peer that reads it, and the rights of a private log only to those on it. */
   static reads(session: LogSession, domain: string): boolean {
     const spec = session.peerDomain(domain)
+    if (domain === AUTHORITY_DOMAIN && session.outside !== null) return false
     return spec !== undefined && (domainLabel(spec) === 'public' || session.getGroupKey(domainLabel(spec)) !== null)
   }
 

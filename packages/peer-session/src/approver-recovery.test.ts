@@ -3,6 +3,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { admitAs, createAuthorityFact, deviceSubjectOf, quorumApproves, type AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
+import { LogEntrance } from './log-entrance.js'
 import { LogApplicationSession, isQuorumRequired } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { createLog, createLogIdentity, deriveLogPrincipal, LogService, type LogPrincipalIdentity } from './log-session.js'
@@ -29,6 +30,8 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
     await app.sync()
     return app
   }
+  /** A device of `identity` that has not opened the log. */
+  const enter = (identity: LogPrincipalIdentity) => new LogEntrance({ host, logId: genesis.logId, identity })
   const code = (n: number) => deriveLogPrincipal(new Uint8Array(32).fill(n), 'tendriller/keyring/v1', { salt: hexToBytes(genesis.logId) })
   const [adaCode, benCode, cemCode] = [code(1), code(2), code(3)]
   const a = await open(ada)
@@ -61,7 +64,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   }
   const approves = (app: LogApplicationSession, hex: string = app.publicKeyHex) => quorumApproves(rules, app.session.authority!.latest().registers, hex)
   const close = async (...apps: LogApplicationSession[]) => { for (const s of [a, b, c, ...apps]) await s.close() }
-  return { host, genesis, open, ada, ben, cem, a, b, c, adaCode, benCode, cemCode, attest, waiting, approves, close, must }
+  return { host, genesis, open, enter, ada, ben, cem, a, b, c, adaCode, benCode, cemCode, attest, waiting, approves, close, must }
 }
 
 const change: AuthorityAssertion = { relation: 'default_role', role: 'reader' }
@@ -582,7 +585,7 @@ describe('helpers', () => {
     const laptop = createLogIdentity()
     const n = await p.open(laptop)
     await n.requestRecovery({ attestation: p.attest(laptop, ADA) })
-    for (const h of helpers) { const g = await p.open(h); await g.approveRecovery(laptop.publicKeyHex, h); await g.close() }
+    for (const h of helpers) await p.enter(h).approveRecovery(laptop.publicKeyHex)
     await n.completeRecovery()
     expect([n.isMember(), p.approves(n)]).toEqual([true, true])
     expect((await n.propose([change])).applied).toBe(true)

@@ -991,13 +991,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           ),
         )
         clock.set((logicalTime += 500))
-        const rot = await removeDeviceAndRotateGroup(host, genesis.logId, {
+        await removeDeviceAndRotateGroup(host, genesis.logId, {
           remover: admin,
           removedPrincipalHex: removedId.publicKeyHex,
           next: groupEpoch(groupId, nextKey, currentEpoch),
           newLockboxes: lockboxes,
         })
-        expect(rot.minWriteEpoch).toBe(currentEpoch)
+        expect((await host.authorityRegisters(genesis.logId)).groups.get(groupId)?.minWriteEpoch).toBe(currentEpoch)
         adminS.setGroupKey(groupId, currentEpoch, nextKey)
         totalEpochsRotated += 1
 

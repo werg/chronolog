@@ -7,6 +7,7 @@ import { createLog, createLogIdentity, LogService, LogSession } from './log-sess
 import { AUTHORITY_DOMAIN, signJoinAttestation } from './datalog-authority.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { notaryPolicy } from './log-anchors.js'
+import { keptLockbox } from './log-testing.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -170,7 +171,7 @@ describe('Milestone 3: narrow courier role', () => {
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
     await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'courier', keyringScope: 'home', wrapKeyHex })
-    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
+    expect(await keptLockbox(host, genesis.logId, 'default', 1, keyring.publicKeyHex, keyring)).not.toBeNull()
     // A wrap key the member published itself is never replaced
     const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])
     expect(stated.ok).toBe(true)

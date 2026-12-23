@@ -135,9 +135,6 @@ export async function publishCheckpointClaim(
     readonly state: string | null
   },
 ): Promise<LogCheckpoint> {
-  const genesis = await service.genesisOf(logId)
-  const validDomain = params.domain === AUTHORITY_DOMAIN || genesis.domains.some(d => d.domain === params.domain)
-  if (!validDomain) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
   const { domain, stateRoot, throughMs, bundle, state } = params
   const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
   return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, state, ...(bundle ? { bundle } : {}) })
@@ -182,7 +179,7 @@ async function rotate(
     readonly removedPrincipalHex?: string
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   const { next } = params
   const lockboxes = params.newLockboxes.filter(lb => lb.group === next.group && lb.epoch === next.epoch)
   if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
@@ -201,8 +198,7 @@ async function rotate(
     assertions,
   })
   const res = await settleAuthorityFact(service, logId, fact, lockboxes)
-  const epochs = await service.getGroupEpochInfo(logId, next.group)
-  return { authorityTimeMs: res.entry.authorTime, minWriteEpoch: epochs.minWriteEpoch }
+  return { authorityTimeMs: res.entry.authorTime }
 }
 
 /** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`), storing its lockboxes with it. */
@@ -216,7 +212,7 @@ export async function rotateGroupEpoch(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   return rotate(service, logId, {
     signer: params.rotator,
     next: params.next,
@@ -239,7 +235,7 @@ export async function removeDeviceAndRotateGroup(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   return rotate(service, logId, {
     signer: params.remover,
     next: params.next,

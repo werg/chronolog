@@ -127,9 +127,9 @@ describe('live page-log traces against the TLA+ specifications', () => {
     // c is removed: the group rotates to epoch 2, sealed only to the survivors
     cluster.advanceTime(100)
     keys.set(2, generateEpochKey())
-    const rotated = await removeDeviceAndRotateGroup(host, genesis.logId, { remover: a, removedPrincipalHex: c.publicKeyHex,
+    await removeDeviceAndRotateGroup(host, genesis.logId, { remover: a, removedPrincipalHex: c.publicKeyHex,
       next: groupEpoch(group, keys.get(2)!, 2), newLockboxes: await seal(2, [a, b]) })
-    expect(rotated.minWriteEpoch).toBe(2)
+    expect((await host.authorityRegisters(genesis.logId)).groups.get(group)?.minWriteEpoch).toBe(2)
     pa.session.setGroupKey(group, 2, keys.get(2)!)
     trace.record('RemoveDevice', { member: 'c' }, await project())
 

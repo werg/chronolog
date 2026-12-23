@@ -8,7 +8,7 @@ import type { AnchorStatement } from './log-anchors.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
-import {signHostRequest} from './datalog-authority.js'
+import {signHostRequest, type HostRequestAction, type SignedHostRequest} from './datalog-authority.js'
 import {RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
 import type {LogServiceApi} from './log-service-runtime.js'
 import type {RestoreStep,StoredLogEntry} from './log-session-types.js'
@@ -31,6 +31,7 @@ export interface LogSessionRecoveryAccess {
   unrestorable(): string | null
   syncClock(): Promise<void>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
+  request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
   readonly identity: LogSession['identity']
   hostNow(): number
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
@@ -151,7 +152,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   const host = session.host
   if (host === null) throw new Error('SESSION_NO_HOST')
   try {
-    await host.genesisOf(session.logId)
+    await session.withHostClock(() => host.genesisOf(session.logId, { reader: session.request('pull', session.logId, { domain: AUTHORITY_DOMAIN }) }))
     return { restored: false, entries: 0, lockboxes: 0 }
   } catch (err) {
     if (!errorMessage(err).startsWith('LOG_NOT_FOUND')) throw err

@@ -114,7 +114,7 @@ const bobFirstBoot = new LogSession({
     { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
-const admitted = await bobFirstBoot.selfAdmit({
+await bobFirstBoot.selfAdmit({
   accountId: 'acct:bob',
   // The host's sign-in service attests that this device key acts for acct:bob on this log
   attestation: host.issueJoinAttestation(genesis.logId, {
@@ -124,7 +124,6 @@ const admitted = await bobFirstBoot.selfAdmit({
   }),
   lockboxes: [bobBox],
 })
-assert.equal(admitted.ok, true)
 
 // Returning 1-RTT boot: catches up Datalog authority & decrypts private notes
 const bobReturning = new LogSession({
