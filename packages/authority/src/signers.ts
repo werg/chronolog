@@ -10,12 +10,12 @@
  *
  * Purposes:
  *
- *     roots       the roots of the log's state, and with them the views it exports
+ *     roots       the roots of the log's state, and with them the views it exports. The first list is the creator's key alone
  *     closings    what closes a time
  *     list        Home's list of its owners' keys, any one of them signs. It says nothing of roots or closings:
  *                 a recovery key kept with the account signs here, so that whoever lost all devices is known to other pages at once
  *
- * `roots:<domain>` and `closings:<domain>` where a domain's record names signers of its own.
+ * `closings:<domain>` where a domain's record names signers of its own.
  *
  * Every yes and every no is a fact of its own, and the one that is still missing makes the step. Whoever loses a
  * right in the authority stays a signer until a step takes them off: else one admin would decide who has more

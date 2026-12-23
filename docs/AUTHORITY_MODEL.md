@@ -530,11 +530,12 @@ Each secret travels in a lockbox of its own, `seat:<its digest>`, which the serv
 
 ### 2.11 Who signs for the log
 
-Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and `roots:<domain>` or
-`closings:<domain>` where a domain has its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
+Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and
+`closings:<domain>` where a domain names its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
 log form one chain, whatever they change, so two of them are never in force side by side unnoticed.
 
-The first lists come from the genesis (`signers`). After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
+The first lists come from the genesis. `closings` is whom the finality names. **`roots` is the creator's key alone, also where a service closes:** a new device believes only the genesis at first, and a service that signs roots could show it anything.
+Where a domain has an order, whoever orders signs its roots. After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
 
 - **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
