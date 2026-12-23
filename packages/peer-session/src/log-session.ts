@@ -6441,10 +6441,13 @@ export class LogSession {
     }
   }
 
-  /** Bring `domain`'s fold to what this device holds: joined to the fold going on, when it can be. */
-  async #rebuildDomainEngine(domain: string): Promise<void> {
+  /**
+   * Bring `domain`'s fold to what this device holds: joined to the fold going on, when it can be.
+   * Ends with the fold at rest; with `joining`, once what is held now is folded, though more may join.
+   */
+  async #rebuildDomainEngine(domain: string, joining = false): Promise<void> {
     const got = await this.#inDomain(domain, () => this.#foldHeld(domain))
-    if (got !== null) return got.done
+    if (got !== null) return joining && got.held !== undefined ? got.held() : got.done
     await this.#withDomainLock(domain, () => this.#rebuildDomainEngineNow(domain))
   }
 
@@ -8512,6 +8515,32 @@ export class LogSession {
     return run
   }
 
+  /**
+   * `done`, the end of `run`, or sooner: once everything it holds now is folded and shown, while it
+   * goes on with facts that joined since. Those may never stop coming.
+   */
+  #foldedThrough(domain: string, run: LiveRun, done: Promise<void>): Promise<void> {
+    const last = run.items.at(-1)?.id
+    if (last === undefined || run.committed === run.items.length) return done
+    let at = run.committed, ended = false
+    const shown = async (): Promise<void> => {
+      // What is folded stays at its place: facts join behind it
+      for (let passed = false; ;) {
+        while (!passed && at < run.committed) passed = run.items[at++]!.id === last
+        if (passed && run.committed < run.items.length) {
+          // One that folds again what readers see is shown when it ends: nothing more joins it now
+          if (!run.visible) await this.#inDomain(domain, () => run.over)
+          return run.visible ? undefined : done
+        }
+        const moved = ended || this.#runs.get(domain) !== run ? undefined : this.#nextFoldMove(domain)
+        if (moved === undefined) return done
+        await moved
+      }
+    }
+    done.then(() => { ended = true }, () => { ended = true })
+    return Promise.race([done, shown()])
+  }
+
   /** How often each domain's fold moved on, and who waits for it to. */
   readonly #foldMoves = new Map<string, { count: number; waiting: (() => void)[] }>()
 
@@ -8709,10 +8738,12 @@ export class LogSession {
   }
 
   /**
-   * Bring the domain's fold to what is held: `done` resolves when it is. Under the domain's lock
-   * only until the fold goes on. Null when one goes on that cannot take the change: it ends first.
+   * Bring the domain's fold to what is held: `done` resolves when it is and the fold is at rest,
+   * facts that joined it meanwhile included; `held` as soon as it is (`#foldedThrough`). Under the
+   * domain's lock only until the fold goes on. Null when one goes on that cannot take the change: it
+   * ends first.
    */
-  async #foldHeld(domain: string): Promise<{ readonly done: Promise<void> } | null> {
+  async #foldHeld(domain: string): Promise<{ readonly done: Promise<void>; held?(): Promise<void> } | null> {
     if (this.#authorityView?.history === null && this.#behindAuthorityBase(domain)) await this.#haveAuthorityHistory(domain)
     const view = this.#authorityView
     const { rows, finalCount, base } = this.#heldRows(domain)
@@ -8732,7 +8763,8 @@ export class LogSession {
       if (fresh.length > 0 && !this.#join(domain, going, fresh)) return null
       if (fresh.length === 0 && this.#liveStanding(domain, going) !== going.items.length) return null
       // What turned final meanwhile is kept apart once the fold is at rest
-      return { done: going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) }) }
+      const done = going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) })
+      return { done, held: () => this.#foldedThrough(domain, going, done) }
     }
     const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain)
     // A withdrawal takes a fact out of the final prefix too, whenever it came
@@ -8849,7 +8881,7 @@ export class LogSession {
         // A fact turned final or refused, or the cut moved, with the state unchanged: what the state rests on did change
         if (this.#evidenceMoved(domain) || !unchanged || interruption) this.#notifyChange([domain])
       })
-      return { done: run.done }
+      return { done: run.done, held: () => this.#foldedThrough(domain, run, run.done) }
     } catch (err) {
       this.#liveFolds.delete(domain)
       this.#folding.delete(domain)
@@ -9484,7 +9516,7 @@ export class LogSession {
    * are not sent back over it. A close called meanwhile waits for it.
    */
   ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object, results?: readonly ResultNode[]): Promise<PeerIngestResult> {
-    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from, results)))
+    return this.#whileOpen(() => this.#whileRunning(() => this.#whileTaking(domain, () => this.#ingestPeerFactsNow(domain, facts, from, results))))
   }
 
   /** Run `run`, counted as running (`#startRunning`) from this call until it settles. */
@@ -9495,6 +9527,37 @@ export class LogSession {
     } finally {
       ended()
     }
+  }
+
+  /** By domain, how many operations are taking facts into it and have not folded them yet (the authority domain: into any). */
+  readonly #taking = new Map<string, number>()
+
+  async #whileTaking<T>(domain: string, take: () => Promise<T>): Promise<T> {
+    this.#taking.set(domain, (this.#taking.get(domain) ?? 0) + 1)
+    try {
+      return await take()
+    } finally {
+      const left = this.#taking.get(domain)! - 1
+      if (left === 0) this.#taking.delete(domain)
+      else this.#taking.set(domain, left)
+    }
+  }
+
+  /**
+   * Resolves once every fact this device holds now is folded and shown, whoever brought it; those
+   * that come meanwhile are not waited for. A fold that cannot go on (content nobody gives, a key or
+   * a derivation missing) ends the wait too: `interruptedFolds` says what it stopped at. Free where
+   * nothing is being taken or folded.
+   */
+  async foldsHeld(): Promise<void> {
+    if (this.#closing !== null) return
+    const any = this.#taking.has(AUTHORITY_DOMAIN)
+    const behind = [...this.#domainSpecs.keys()].filter(d => !this.#heldForCheckpoint.has(d) &&
+      (any || this.#taking.has(d) || this.#runs.has(d) || this.#domainLocks.has(d) || this.#deferredFoldDomains.has(d)))
+    await Promise.all(behind.map(d => {
+      this.#deferredFoldDomains.delete(d)
+      return this.#rebuildDomainEngine(d, true)
+    }))
   }
 
   /** Command topics touched by stored fact `factId` in `domain` (`null` for encrypted envelopes or unknown facts). */
@@ -9633,7 +9696,7 @@ export class LogSession {
    * `from` as for `ingestPeerFacts`; a close called meanwhile waits for it too.
    */
   ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[], from?: object): Promise<PeerIngestResult> {
-    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerEnvelopesNow(domain, envelopes, from)))
+    return this.#whileOpen(() => this.#whileRunning(() => this.#whileTaking(domain, () => this.#ingestPeerEnvelopesNow(domain, envelopes, from))))
   }
 
   async #ingestPeerEnvelopesNow(domain: string, envelopes: readonly EncryptedFactEnvelope[], from: object | undefined): Promise<PeerIngestResult> {
@@ -9717,7 +9780,8 @@ export class LogSession {
    * changed, and notifies change listeners about them.
    */
   syncFromStore(): Promise<readonly string[]> {
-    return this.#whileOpen(() => syncFromStore(this.#persistenceAccess))
+    // It may bring facts of every domain, as a change of the authority does
+    return this.#whileOpen(() => this.#whileTaking(AUTHORITY_DOMAIN, () => syncFromStore(this.#persistenceAccess)))
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
