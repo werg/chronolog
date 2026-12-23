@@ -22,7 +22,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, mayRemove, viewSigners, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -1082,7 +1082,7 @@ export class LogService {
   /** Whether the host suspended the account `principalHex` acts for on this log. */
   #isSuspended(log: HostLogState, principalHex: string): boolean {
     if (this.#suspendedAccount === null) return false
-    const account = log.authority.accounts.get(principalHex) ?? log.authority.settledJoins.get(principalHex)
+    const account = log.authority.accounts.get(principalHex)
     return account !== undefined && this.#suspendedAccount(log.genesis.logId, account)
   }
 
@@ -3339,6 +3339,7 @@ export class LogService {
         throw new Error('EXPORT_CUT_INVALID: cut header does not match exported view')
       }
       let verifiedQuorumState: QuorumState | undefined
+      let chained = signed
       if (signed.v === 2 && signed.auth.kind === 'quorum') {
         const latestPrevTime = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
         const prevView = latestPrevTime !== null ? await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, latestPrevTime)) : null
@@ -3346,6 +3347,20 @@ export class LogService {
         const verified = verifyExportedViewCutQuorum(signed, heldQuorum)
         if (!verified.ok) throw new Error(`EXPORT_CUT_INVALID: ${verified.reason}`)
         verifiedQuorumState = verified.state
+        if (!viewName.startsWith('channel/')) {
+          // Who signs next follows from the log, not from who signs now: whoever may remove a device leaves it out
+          if (verified.state.authoritySeq > heldQuorum.authoritySeq) {
+            const rules = authorityGenesisOf(log.genesis), { registers } = await this.#authorityAt(log), next = verified.state
+            const all = viewSigners(rules, registers), out = all.filter(p => !next.signers.includes(p))
+            if (next.authoritySeq !== heldQuorum.authoritySeq + 1 || next.threshold !== 1 || next.signers.some(p => !all.includes(p)) ||
+                out.length > 1 || (out.length === 1 && !mayRemove(rules, registers, bytesToHex(request.signer), out[0]!, this.#now()))) {
+              throw new Error('EXPORT_SIGNERS_INVALID: not the set of signers the log gives')
+            }
+          }
+          // The publisher sends its own step; the whole chain, for whoever follows from the start, is kept here
+          const prior = prevView?.cut.auth.kind === 'quorum' ? prevView.cut.auth.rotationChain : []
+          chained = { ...signed, auth: { ...signed.auth, rotationChain: [...prior, ...signed.auth.rotationChain.filter(c => c.authoritySeq > heldQuorum.authoritySeq)] } }
+        }
       } else if (signed.v === 2 && signed.auth.kind === 'observation') {
         if (!isWellFormedObservationCut(signed)) throw new Error('EXPORT_CUT_INVALID: malformed observation cut')
         const obs = await verifyReleaseObservation(this.cas, signed.auth.certificateRef, {
@@ -3376,7 +3391,7 @@ export class LogService {
         cutTimeMs,
         viewRoot,
         keyMode,
-        cut: signed,
+        cut: chained,
         ...(verifiedQuorumState !== undefined ? { quorumState: verifiedQuorumState } : {}),
       }
       this.#put(key, published)
@@ -3567,8 +3582,8 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
       const { genesis } = staged
       const state = await this.#authorityAt({genesis})
-      if (signerHex !== genesis.creatorPublicKeyHex && !capable(authorityGenesisOf(genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
-        throw new Error('RESTORE_UNAUTHORIZED: only the creator or an admin of the restored log opens it')
+      if (!capable(authorityGenesisOf(genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
+        throw new Error('RESTORE_UNAUTHORIZED: only who governs the restored log opens it')
       }
       for (const {domain} of genesis.domains) {
         for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
@@ -3578,7 +3593,7 @@ export class LogService {
         }
       }
       this.#put(LogStoreKeys.meta(logId),{genesis,deleted:false} satisfies StoredLogMeta)
-      this.#put(LogStoreKeys.auth(logId),{root: bytesToHex(sha256Sync(utf8(encodeLogWire(state.registers.toRecord()))))})
+      this.#put(LogStoreKeys.auth(logId),{root: bytesToHex(sha256Sync(utf8(encodeLogWire(state.registers.toRecord()))))} satisfies StoredAuthority)
       this.#putRegisterRows(logId,null,state.registers)
       this.#logs.delete(logId)
       this.#del(LogStoreKeys.restoring(logId))
@@ -3621,7 +3636,7 @@ export class LogService {
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.publicKeyHex) {
         const state = await this.#authorityAt(staged)
-        if (signerHex !== staged.genesis.creatorPublicKeyHex && !capable(authorityGenesisOf(staged.genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
+        if (!capable(authorityGenesisOf(staged.genesis), state.registers, signerHex, 'govern', PAGE, this.#now())) {
           throw new Error('RESTORE_UNAUTHORIZED')
         }
       }

@@ -28,7 +28,7 @@ import {
 export const AUTHORITY_INDEX_DOMAIN = 'authority:caps'
 
 /** The derivation function an authority index root is the output of (its entry layout). */
-export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v7'
+export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v8'
 
 /** The index key of a group epoch's on-log keys (`proveGroupEpoch`). */
 export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {

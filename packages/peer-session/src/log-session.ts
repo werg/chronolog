@@ -143,6 +143,7 @@ import {
   unsubscribeForeignExport,
   processForeignExportPush,
   publishDelegationView,
+  updateViewSigners,
   importExportedView,
   isForeignKeyIncludedAtCut,
   familyListing,
@@ -9991,6 +9992,11 @@ export class LogSession {
     options: { readonly viewName?: string; readonly domain?: string } = {},
   ): Promise<PublishedExportView> {
     return this.#whileOpen(() => publishDelegationView(this.#foreignAccess, grants, options))
+  }
+
+  /** Bring the signers of view `viewName` up to date with this log (`updateViewSigners` in log-session-foreign.ts). */
+  updateViewSigners(viewName: string, options: { readonly without?: string; readonly signer?: LogPrincipalIdentity; readonly domain?: string } = {}): Promise<{ readonly changed: boolean; readonly signers: readonly string[] }> {
+    return this.#whileOpen(() => updateViewSigners(this.#foreignAccess, viewName, options))
   }
 
   /**

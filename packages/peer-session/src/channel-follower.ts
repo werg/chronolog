@@ -19,6 +19,7 @@ import {
   verifyExportedViewCutQuorum,
   type ExportedViewCut,
   type QuorumState,
+  briefCut,
 } from './log-signatures.js'
 import {
   deriveInitialQuorumFromGenesis, parseReleaseChannelEntry,
@@ -35,7 +36,7 @@ import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import { encodeLogWire, decodeLogWire } from './log-wire.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogApplicationSession } from './log-application.js'
-import { signHostRequest, domainPrivacyAt, type SourceGenesis } from './datalog-authority.js'
+import { signHostRequest, domainPrivacyAt, importSigners, type SourceGenesis } from './datalog-authority.js'
 
 export interface PrivateChannelEpoch {
   readonly group: string
@@ -735,7 +736,8 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
   }
   const result = await page.session.submitAuthority([{
     relation: 'import', alias: rule.alias, viewName: rule.viewName, sourceLogId: rule.sourceLogId,
-    sourceGenesis: genesis as unknown as SourceGenesis, cut,
+    sourceGenesis: genesis as unknown as SourceGenesis,
+    cut: briefCut(cut, importSigners(page.session.authority!.latest().registers, rule, genesis)!),
     proofs: group && sourceGroupId ? { opaquePrivateCommitment: { sourceGroupId } } : proofs,
   }])
   if (!result.ok) throw new Error(result.reason)
