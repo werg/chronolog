@@ -129,7 +129,7 @@ One signer's evidence is about 5 KB, three signers' about 15 KB, plus a few KB o
 
 **When signers are replaced by a recovery.** Keys apart from the signers can end them at a height and name new ones: two acts, *end* and
 *start* (`09-LEAST-WORK.md` §4). This is settled for ledgers under a committee. **For a page and its host it is open**; the aim is that an owner
-can always leave a host. The header carries the number of the recovery, points are ordered by *(recovery, height)*, and the first header
+can always leave a host. The header names the log's last step by number and hash ([SOVEREIGN_DOMAINS.md](SOVEREIGN_DOMAINS.md) §3, built), points go along the chain of steps and then by height, and the first header
 afterwards has the start act as its previous one. A reader whose last final point lies
 
 - **at or below the end** takes the acts as a link. The quorum that counts is the one the state there names, or the last start act.

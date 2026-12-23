@@ -103,7 +103,7 @@ Order is decided by evidence: certified batches of fact ids. The settled prefix 
 heights `1..H`, one after the other, in the certificates' order and not by author time.
 
 ```ts
-interface SequenceBatch { height; prev; recovery; atMs; authorityMs; programs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
+interface SequenceBatch { height; prev; step; atMs; authorityMs; programs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
 interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: the signatures the domain's policy asks for
 ```
 
@@ -141,14 +141,19 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   `authorityMs`, not at their own author times. So a program changes between two batches and never
   inside one. `programs` names what ran: the root of the domain's topics with the program each is
   bound to at that cut. A member that finds another root there refuses the batch.
-- **Recoveries are counted.** `recovery` is 0 until governance recovers the domain from a committee that
-  is lost, and each recovery adds one. A header with a lower number than the binding's is refused. One
-  with a higher number is not judged: the reader lacks the acts of that recovery
-  (`waiting: { kind: 'recovery', recovery }`, and `SEQUENCE_RECOVERY_UNKNOWN` from
-  `checkSequenceHeader`). A forged one costs nothing, because the chain goes on meanwhile.
+- **Every batch names the log's last step.** A step changes who signs or orders in the log. `step` is
+  `{ number, hash }`: how many there were, and the hash over the last one and all before it. Before the
+  first step they are 0 and 32 zero bytes. A header under another step than the binding's settles nothing there. If the
+  reader knows no such step, the facts that made it are missing here (`waiting: { kind: 'step', step }`). From
+  `checkSequenceHeader` it is an error of its own (`SEQUENCE_STEP_OTHER`). A forged one costs nothing,
+  because the chain goes on meanwhile.
+- **The hash tells steps apart, the number does not.** Two steps can follow the same one, and both can keep
+  the orderer. If it goes over from one to the other, it makes a batch of the same height under each,
+  and that is no contradiction. A device that goes over can also come from a longer chain of steps, so a lower
+  number is no sign of an earlier step.
 - **Facts first.** A replica that lacks a fact a batch names waits for it and does not decide without
   it. `finality(domain).sequence.waiting` says what the chain waits for: a certificate, the authority
-  domain, named facts, a verifier program, a conflict, a start height, a recovery it was not told of, the
+  domain, named facts, a verifier program, a conflict, a start height, a step it was not told of, the
   group's key, or the application's state (below).
 - **Two batches for one height** that both verify are a conflict. The replica keeps what it settled
   and stops there. Governance goes on with a binding whose policy names a `start` (`{ height, head }`):
@@ -292,14 +297,15 @@ seeds an entry only when one of its domains binds it (`SEQUENCE_REGISTRY`). Ther
 
 #### What the members sign
 
-The members sign the digest of a batch's header. The header is 129 bytes, or 229 with the
+The members sign the digest of a batch's header. The header is 161 bytes, or 261 with the
 root of the application's state, however many facts the batch names. Numbers are little-endian:
 
 | Bytes | Field |
 | --- | --- |
 | 8 | `height`, u64 |
 | 32 | `prev`, the digest of the batch before (`sequenceGenesisHead` at height 1) |
-| 4 | `recovery`, u32 |
+| 4 | `step.number`, u32 |
+| 32 | `step.hash` |
 | 8 | `atMs`, i64 |
 | 8 | `authorityMs`, i64 |
 | 32 | `programs`, the root of the domain's topics with the program each is bound to |
@@ -317,11 +323,11 @@ sequenceId = SHA-256("chronolog/sequence/v1" ‖ CBOR([logId, domain]))
 ```
 
 A sequencer signs the digest. A committee's members sign it with their committee's id, which covers
-the kind, log, domain, members with weights, and the position the binding is in force from.
+the kind, log, domain, the step's hash, members with weights, and the position the binding is in force from.
 
-`checkSequenceHeader({ logId, domain, policy, epoch, recovery, header, proof })` checks a certificate from its
+`checkSequenceHeader({ logId, domain, policy, epoch, step, header, proof })` checks a certificate from its
 header with the pinned verifier. It needs neither the ids nor the chain below. The caller must know
-that `policy` was in force at that height after `recovery` recoveries, and that the height follows a chain it trusts. Whoever has
+that `policy` was in force at that height under `step`, and that the height follows a chain it trusts. Whoever has
 the ids checks them with `headerNamesIds(header, ids)`. A header alone cannot show that the ids are
 distinct: a full replica checks that and refuses a batch with a duplicate. `proveBatchId(ids, index)`
 shows one id of a batch in at most about 0.5 KB, and `batchIdAt(header, index, proof)` reads it.
