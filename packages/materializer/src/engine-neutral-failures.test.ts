@@ -6,12 +6,13 @@ import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { WasmContinuationFailure } from './wasm-continuation-prototype.js'
 import { continuationRejection, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { QuickJsSandbox, WASM_BUILTIN_ID } from './quickjs-sandbox.js'
 import { FuelMeter, WasmSandbox, type WasmCallHostContext } from './wasm-sandbox.js'
 
 /** One failure as each engine words it (V8, SpiderMonkey, JavaScriptCore). */
@@ -104,5 +105,40 @@ describe('engine-neutral failure outcomes', () => {
       expect(results[2]).toEqual(results[0])
     }
     for (const make of WORDINGS.stack) await expect(throwing(make, reduce)).rejects.toBeInstanceOf(HostFaultError)
+  })
+
+  it('refuses a Wasm reducer the engine does not compile without the engine\'s words', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const hash = await cas.put(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), [], 'public')
+    const host: WasmCallHostContext = {
+      cas, readPartition: 'any', writePartition: 'private', readOnly: false, maxMemoryBytes: 1 << 20, fuel: new FuelMeter(1_000),
+      onMissingCas: h => { throw new Error(`missing ${h}`) },
+    }
+    vi.spyOn(WebAssembly, 'Module').mockImplementation(() => { throw new WebAssembly.CompileError('words of some engine') })
+    expect(new WasmSandbox().invokeReducer({ wasmHash: hash, method: 'reduce', logId: 'ab'.repeat(32), state: null, payload: null, topics: {}, host }))
+      .toEqual({ ok: false, code: 'vm:module_rejected', detail: 'invalid' })
+  })
+
+  it('gives a JavaScript reducer that catches a failed Wasm call the kind of failure, never the engine\'s words, and our own errors as they are', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const hash = await cas.put(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), [], 'public')
+    const reducer = await putPackageDag(cas, { name: 'test/catches', version: '1.0.0', runtime: 'hybrid', builtins: ['chronolog:wasm'],
+      files: { 'index.js': `import { invoke } from 'chronolog:wasm';
+        export default { reduce() { try { return { ok: true, state: invoke('${casRef(hash)}', 'run', []) } } catch (e) { return { ok: true, state: [e.name, e.message] } } } };` } }, 'public')
+    const sandbox = new QuickJsSandbox()
+    try {
+      const reduce = () => sandbox.invoke({
+        imports: { 'app/main': reducer.ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID }, moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce',
+        logId: 'ab'.repeat(32), tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 }, state: null, payload: null,
+        topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null, maxMemoryBytes: 32 << 20, maxFuel: 500_000,
+      })
+      expect(await reduce()).toMatchObject({ ok: true, value: { state: ['Error', 'WASM_EXPORT_NOT_FOUND:run'] } })
+      for (const [make, state] of [
+        [() => new WebAssembly.RuntimeError('words of some engine'), ['RuntimeError', 'WASM_TRAP']],
+        [() => new WebAssembly.LinkError('words of some engine'), ['LinkError', 'WASM_MODULE_INVALID']],
+        [() => new TypeError('words of some engine'), ['TypeError', 'HOST_CALL_ARGUMENT_INVALID']],
+        [() => new SyntaxError('words of some engine'), ['SyntaxError', 'HOST_CALL_SYNTAX_INVALID']],
+      ] as const) expect(await throwing(make, reduce)).toMatchObject({ ok: true, value: { state } })
+    } finally { sandbox.dispose() }
   })
 })

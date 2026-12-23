@@ -3,7 +3,7 @@ import { bytesToHex, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
-import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
+import { encodeKernelCbor, hasNoEncoding, TopicPage, unrecordableAt, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -54,6 +54,10 @@ export interface LogSessionCheckpointsAccess {
   anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
   /** The facts a checkpoint naming `heads` settles past them (`LogCheckpointHeader.settled`): undefined for none to name, null past the bound. */
   settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined
+  /** `LogSession.hasOwnUndecided`, of the writes dated at or before `throughMs`. */
+  hasOwnUndecided(domain: string, throughMs: number): boolean
+  /** Before the facts of `domain` at or before `throughMs` go: keep why this device's own there were refused, and send none of them any more. */
+  keepRefusals(domain: string, throughMs: number): void
   /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start them again at a later checkpoint's heads, the chains held already included (a rebase). */
@@ -72,6 +76,20 @@ export interface LogSessionCheckpointsAccess {
   checkAuthorityBase(): void
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
   coverAuthority(fromMs: number): Promise<void>
+}
+
+/**
+ * Why a domain has no checkpoint: a topic's state holds something that has no encoding
+ * (`hasNoEncoding`). A program's state is accepted with it, so nothing here changes it: the domain
+ * has a checkpoint again once a write replaces it.
+ */
+function unwritableState(engine: DomainFoldEngine | undefined, domain: string, error: unknown): unknown {
+  if (!hasNoEncoding(error)) return error
+  for (const [topic, , value] of engine?.exportState(true).topics ?? []) {
+    const at = value instanceof TopicPage ? null : unrecordableAt(value)
+    if (at !== null) return new Error(`CHECKPOINT_STATE_TEXT: ${domain} has no checkpoint while the state of ${topic} holds, at ${at === '' ? 'its top' : JSON.stringify(at)}, half of a character, text that begins with U+FEFF or an object whose only key is $f64; a write that replaces it brings checkpoints back`, { cause: error })
+  }
+  return error
 }
 
 /** Export the final fold and referenced content at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
@@ -208,7 +226,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
         ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
       return { header, nodes, externalPublicRoots: allExternalRoots, stateRoot: checkpointStateRoot(header) }
-  })
+  }).catch((error: unknown) => { throw unwritableState(session.settledEngines.get(domain)?.engine, domain, error) })
 }
 
 /** The bytes of working-set nodes a public checkpoint carries at most (`contentClosure`). */
@@ -430,6 +448,8 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+          // The facts behind its cut go: never one of this device's whose fate it does not know yet
+          if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
         } else if (session.checkpointBases.has(domain) || [...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
           // A fact past the cut folds on the base as one pulled after it would (a device writes
           // while it reads the checkpoint); one at or before it is history the base would hide
@@ -438,6 +458,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         await takeContent(session, header, nodes)
         const base = { ...header, stateRoot: claim.stateRoot }
         if (rebase.has(domain)) {
+          // One may have been written while the content came
+          if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
+          session.keepRefusals(domain, claim.throughMs)
           for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
             session.knownFacts.get(domain)?.delete(id)
             session.store?.deleteFact(domain,id)

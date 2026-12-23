@@ -13,8 +13,8 @@ import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  describeWasiProcV3Reads, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
-  WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
+  describeWasiProcV3Reads, fitsWasiProcV3Output, isWasiProcV3Refusal, namesNoReads, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
+  storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
 export { runDerivationJob }
@@ -400,6 +400,11 @@ function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
 }
 
+/** A `wasi-proc-v3` run from start to end, as opposed to a step of a resident process. */
+function isOneShot(d: DerivationDescriptor, request: DeriveRequest): boolean {
+  return d.profile === WASI_PROC_V3_PROFILE && !isWasiQuantum(request.inputs)
+}
+
 function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
@@ -430,7 +435,7 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
 }
 // A request context is bounded independently. Its recorded read-set adds exactly one
 // object, one depth level and twelve JSON bytes ({"context":...}).
-const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 32 + 1 }
+const READ_SET_LIMITS = WASI_PROC_V3_READ_SET_LIMITS
 
 /**
  * The host of `chronolog:derive` for a binding: answers requests from what it knows, and learns
@@ -639,9 +644,12 @@ export class DerivationTable implements DeriveHost {
     const d = await this.#descriptor(request.fn)
     const a = this.#answers.get(this.#keys(request, d).execKey)
     if (a === undefined || this.#readSets.has(a)) return
-    const reads = d.profile === WASI_PROC_V3_PROFILE
-      ? await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
-      : null
+    // A reducer can keep this in its state, so of a refusal it is told what Chronolog 0.3.5 told it:
+    // nothing it read, except of a run whose output was too large
+    const unread = isOneShot(d, request) && isWasiProcV3Refusal(a.output) && (a.output as { rejected: string }).rejected !== 'wasi:output_too_large'
+    const reads = d.profile !== WASI_PROC_V3_PROFILE ? null
+      : unread ? { entries: {}, pure: false }
+        : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
     this.#readSets.set(a, reads)
   }
 
@@ -764,7 +772,7 @@ export class DerivationTable implements DeriveHost {
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
       const programs = queryPrograms(view)
       if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
-      const valid = await this.#valid(d, request, known.reads, view, run)
+      const valid = await this.#holds(d, request, known, view, run)
       // A concurrent fold may have installed another answer while the query was running.
       if (this.#answers.get(keys.execKey) !== known) continue
       if (valid) {
@@ -788,7 +796,7 @@ export class DerivationTable implements DeriveHost {
     }
     const recorded = this.#options.recorded?.(keys.execKey)
     if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
-        (!doesQueryLog(d) || await this.#valid(d, request, recorded.reads, view))) {
+        (!doesQueryLog(d) || await this.#holds(d, request, recorded, view))) {
       this.#learn(doesQueryLog(d) ? { ...recorded, view } : recorded)
       return
     }
@@ -943,7 +951,7 @@ export class DerivationTable implements DeriveHost {
         const adopted = await adoptWasiProcessProof(this.#options.cas, readPart, d, request.inputs, proof, await this.#proofOptions())
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
         const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
-        const reads = adopted.reads as unknown as JsonValue
+        const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
         return {
           profile: d.profile, request, keys, output: adopted.output,
           outputRoot: `cas:sha256-${await store(adopted.output)}`,
@@ -1455,9 +1463,15 @@ export class DerivationTable implements DeriveHost {
       if (enough.length === 0) continue
       const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads, view, run))) continue
+      const unnamed = isOneShot(d, request) && namesNoReads(reads)
       for (const [outputRoot, signers] of enough) {
         const key = claimKey(keys, readsRoot, outputRoot)
         if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue
+        // Claims of Chronolog 0.3.5 and before: the refusal may be of another drive's files
+        if (unnamed) {
+          const output = await this.#readJson(outputRoot, strict)
+          if (output === undefined || isWasiProcV3Refusal(output)) continue
+        }
         qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
       }
     }
@@ -1501,7 +1515,7 @@ export class DerivationTable implements DeriveHost {
     for (let i = earlier.length - 1; i >= 0; i--) {
       const a = earlier[i]!
       if (a.keys.execKey === keys.execKey || this.#disprovedSince(a)) continue
-      if (!(await this.#valid(d, request, a.reads, view, run))) continue
+      if (!(await this.#holds(d, request, a, view, run))) continue
       return { ...a, request, keys, view: doesQueryLog(d) ? view : undefined }
     }
     return null
@@ -1786,6 +1800,15 @@ export class DerivationTable implements DeriveHost {
   }
 
   /**
+   * Whether `answer`, of this request's derivation in some context, is its answer in this one
+   * (`#valid`). A one-shot refusal that does not name what it read (`namesNoReads`) never is.
+   */
+  async #holds(d: DerivationDescriptor, request: DeriveRequest, answer: Pick<DerivationAnswer, 'output' | 'reads'>, view?: DeriveView, run?: DeriveScheduling): Promise<boolean> {
+    if (isOneShot(d, request) && isWasiProcV3Refusal(answer.output) && namesNoReads(answer.reads)) return false
+    return this.#valid(d, request, answer.reads, view, run)
+  }
+
+  /**
    * Whether a run that read `reads` would read the same in this request's context (and, for a
    * descriptor that queries the log, in this view): the descriptor's `valid` query decides.
    */
@@ -1829,8 +1852,9 @@ export class DerivationTable implements DeriveHost {
 
   /**
    * Run it: the descriptor's host `derive`, which answers `{ output, reads }`. A run that fails in
-   * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
-   * read set is the whole context.
+   * the guest is an output too (it fails for everyone who reads the same). A one-shot WASI run
+   * names what it had read by then; a machine host that fails names nothing, so its read set is the
+   * whole context.
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling, factId?: string): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[] }> {
     if (d.profile === CONTINUATION_PROFILE) {
@@ -1882,6 +1906,8 @@ export class DerivationTable implements DeriveHost {
         : res.reads!
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       if (usage !== undefined && typeof usage === 'object') this.#options.onUsage?.(usage)
+      // A resident process's step whose output is past the limits is refused, as a one-shot run is
+      if (!fitsWasiProcV3Output(res.output)) return { output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads as JsonValue, request.context) }
       // A resident process that resumed with no advice: the rest of its image may come while idle
       if ('workingSet' in res && res.workingSet !== undefined) {
         for (const r of resume) if (!advised.has(r.root)) this.#options.onBlindResume?.(r.root, r.bytes)
@@ -1889,7 +1915,7 @@ export class DerivationTable implements DeriveHost {
       // No cross-view reuse for a quantum that queried a log topic.
       const log = (res.reads as { log?: unknown } | undefined)?.log
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
-      return { output: res.output, reads: reads as JsonValue, observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
+      return { output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)

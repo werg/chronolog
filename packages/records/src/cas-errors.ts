@@ -36,3 +36,11 @@ export async function hydrateCasRead<T>(cas: ContentAddressedStore, read: () => 
     release()
   }
 }
+
+/**
+ * Content that is held and contradicts itself: a chunk that is not as long as its file says, a page
+ * tree with a node that is none. Its hash binds the bytes that show it, so every device that reads
+ * the same part finds the same. A node that is not held is a missing one, never this. Its `name`
+ * stays `Error`: a reducer that catches one sees that, and may have recorded it.
+ */
+export class CasContentInvalidError extends Error {}

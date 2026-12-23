@@ -45,6 +45,9 @@ export interface StoredQuotaRefusal {
   readonly factId: string
   readonly fact: SignedFact
   readonly requeued: boolean
+  /** Another refusal than the guest limits', kept because a later checkpoint took the fact's place (`LogSession.settleOwnWrites`). */
+  readonly code?: string
+  readonly reason?: string
 }
 
 /** A claim this device disproved by running it: never taken again, also after a reopen. */

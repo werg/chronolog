@@ -5,6 +5,7 @@
  */
 import type binaryen from 'binaryen'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { assertWasmEngineLimits } from './wasm-engine-limits.js'
 import { WASI_EXT_IMPORT_MODULE } from './wasm-instrumentation.js'
 import { instrumentWasmModule, lowerWasmExceptions, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { DYNAMIC_LINK_FUNCTIONS, isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
@@ -805,6 +806,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     }
     if (!module.validate()) throw new Error('WASM_CONTINUATION_TRANSFORM_INVALID')
     const bytes = new Uint8Array(module.emitBinary())
+    // Larger than any engine takes: the module's own refusal, on every device alike. Any other
+    // refusal of the engine is a feature it lacks, the device's failure.
+    assertWasmEngineLimits(bytes)
     if (!WebAssembly.validate(bytes)) throw new Error('WASM_CONTINUATION_ENGINE_FEATURES')
     return {
       format: resident !== null ? WASM_CONTINUATION_RESIDENT_TRANSFORM : WASM_CONTINUATION_TRANSFORM, sourceHash: hash(raw), moduleHash: hash(bytes), bytes,

@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { accountBanSubject, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
+import { accountBanSubject, createAuthorityFact, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { guestQuotaExcluded, type GuestQuotaItem } from './log-guest-quota.js'
 import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './datalog-authority.js'
@@ -804,7 +804,10 @@ describe('guest limits in the fold', () => {
     // Locally first: all three show, provisionally
     expect(await texts(guest)).toEqual(['a', 'b', 'c'])
     await guest.sync()
+    // Refused, or written again and waiting for its window: the log does not have it yet
+    expect(guest.status.pendingOperations).toBe(1)
     await guest.session.requeueQuotaWrites()
+    expect(guest.status.pendingOperations).toBe(1)
     // The service refused the third for good; the session wrote it again at the next window's start
     const third = await ops[2]!.inspect()
     expect(third.revisions).toEqual([{ factId: ops[2]!.id, code: 'quota' }])
@@ -844,6 +847,32 @@ describe('guest limits in the fold', () => {
     // The next window takes it
     clock.t = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
     expect((await restored.submitEntry(genesis.logId, { domain: 'app', publicFact: third() })).ok).toBe(true)
+    await Promise.all([guest.close(), owned.close()])
+  }, 60_000)
+
+  it.each(['taken', 'refused'])('a write past the limits whose withdrawal is open waits for the signers: the withdrawal is %s', async outcome => {
+    const { clock, owner, owned, genesis, open } = await limitedPage('owners')
+    const guest = await open(createLogIdentity(), 'acct:visitor')
+    const ops = []
+    for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
+    const third = (await ops[2]!.inspect()).opId
+    // The guest hears of the withdrawal before the signer does
+    clock.t += 10
+    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', factIds: [third] }] })
+    await guest.session.ingestPeerFacts(AUTHORITY_DOMAIN, [withdraw])
+    await guest.sync()
+    expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
+    expect([await guest.session.requeueQuotaWrites(), guest.session.requeuePending(third), guest.session.rewritesDue]).toEqual([0, true, 1])
+    if (outcome === 'taken') await owned.session.ingestPeerFacts(AUTHORITY_DOMAIN, [withdraw])
+    for (let i = 0; i < 2; i++) { await owned.session.publishAnchors(); await owned.sync(); clock.t += 1_500 }
+    await owned.session.publishAnchors()
+    await owned.sync()
+    await guest.sync()
+    await guest.session.requeueQuotaWrites()
+    expect(guest.session.authority!.latest().registers.withdrawn.has(third)).toBe(outcome === 'taken')
+    expect(guest.session.revisedWrite(third) !== undefined).toBe(outcome === 'refused')
+    expect(guest.session.requeuePending(third)).toBe(false)
+    expect(await texts(guest)).toEqual(outcome === 'refused' ? ['a', 'b', 'c'] : ['a', 'b'])
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 

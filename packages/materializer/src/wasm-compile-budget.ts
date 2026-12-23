@@ -19,6 +19,7 @@
  * with the same code, `wasi:module_too_complex`. A replica that trusts an attested result runs
  * nothing, so it compiles nothing either.
  */
+import { assertWasmEngineLimits } from './wasm-engine-limits.js'
 import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The most locals × control constructs (block, loop, if, try, try_table) one function may have. */
@@ -212,8 +213,13 @@ function scanFunctions(bytes: Uint8Array, read: (index: number, locals: number, 
   return null
 }
 
-/** Refuse a module over the compile budget (`WasmCompileBudgetError`) before any engine compiles it. */
-export function assertWasmCompileBudget(bytes: Uint8Array): void {
+/**
+ * Refuse, before any engine compiles it, a module over the compile budget (`WasmCompileBudgetError`)
+ * or over a limit every engine has (wasm-engine-limits.ts). `bytes` are the ones to be compiled, not
+ * the source they were made from. The budget goes first: it keeps the refusal it has always recorded.
+ */
+export function assertWasmCompilable(bytes: Uint8Array): void {
   const cost = wasmCompileCost(bytes)
   if (cost !== null) throw new WasmCompileBudgetError(cost)
+  assertWasmEngineLimits(bytes)
 }

@@ -1,6 +1,7 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, sha256Sync } from '@chronolog/canonical'
 import { ProllyMemoryTree, type ProllyEntry } from '@chronolog/prolly'
-import { encodeKernelCbor } from './cbor-helper.js'
+import { encodeKernelCbor, hasNoEncoding } from './cbor-helper.js'
+import { mapText } from './recordable-text.js'
 
 // Only local fold caches can supply these references. They never cross a
 // checkpoint, reducer or wire boundary. Cloned cuts share a single load.
@@ -27,8 +28,20 @@ export class TopicPageMiss extends Error {
   constructor(readonly page: TopicPage) { super('TOPIC_NOT_RESIDENT:' + page.digest) }
 }
 
+/**
+ * The digest of a topic's state: of its encoding, or, where it has none (`hasNoEncoding`), of 0xff
+ * and its encoding with every text and key as its JSON text: then only a real number is written with
+ * the key `$f64`. No CBOR value begins with 0xff, so the two never meet. Such a state has a root,
+ * and so a revision, but still no checkpoint.
+ */
 export function topicDigest(value: unknown): string {
-  return value instanceof TopicPage ? value.digest : bytesToHex(sha256Sync(encodeKernelCbor(value)))
+  if (value instanceof TopicPage) return value.digest
+  let bytes: Uint8Array
+  try { bytes = encodeKernelCbor(value) } catch (error) {
+    if (!hasNoEncoding(error)) throw error
+    bytes = concatBytes(Uint8Array.of(0xff), encodeKernelCbor(mapText(value, text => JSON.stringify(text))))
+  }
+  return bytesToHex(sha256Sync(bytes))
 }
 
 // Reducer hosts can mirror immutable values without invoking the isolation

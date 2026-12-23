@@ -1173,7 +1173,7 @@ same tree from scratch. This changes domain roots and requires a coordinated
 upgrade across readers and writers. The tree reuses unchanged chunks, though
 its in-memory index can still copy arrays of pointers.
 
-Device fold snapshots use `chronolog/fold-snapshot/v4`. A manifest under
+Device fold snapshots use `chronolog/fold-snapshot/v5`. A manifest under
 `ls/<log>/fs/<domain>` references content-addressed topic values and groups
 of up to 64 outcomes under `fold-pages/<log>/<domain>/`. The store writes
 pages before replacing the manifest and retires superseded pages afterwards.

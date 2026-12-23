@@ -7,6 +7,7 @@
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
 import { bytesToHex, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
+import { programErrorText } from './sandbox-errors.js'
 import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
@@ -750,8 +751,7 @@ export class DynamicLinker {
         // it interrupts the step, which runs again, and is never a refused dlopen.
         if (!isModuleRefusal(error)) throw error
         // The instrumentation's refusal, such as a forbidden instruction.
-        const reason = error instanceof Error ? error.message : String(error)
-        throw new DynamicLinkError(`${p.path}: refused (${reason})`)
+        throw new DynamicLinkError(`${p.path}: refused (${programErrorText(error)})`)
       }
     }
 
@@ -764,7 +764,7 @@ export class DynamicLinker {
       if (memSize !== 0 && memoryBase === 0) throw new DynamicLinkError(`${p.path}: out of memory`)
       const pad = (-this.state.tableSize >>> 0) % 2 ** tableAlign
       const tableBase = this.state.tableSize + pad
-      if (tableBase + tableSize - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError(`${p.path}: table over the limit`)
+      if (tableBase + tableSize - this.#mainTableEnd > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError(`${p.path}: table over the limit`)
       this.#grow(tableBase + tableSize)
       this.#host.touch?.(memoryBase, memSize)
       const memory = new Uint8Array(this.#memory.buffer)
@@ -895,7 +895,7 @@ export class DynamicLinker {
       if (own !== undefined) { this.#slotOf.set(key, own); return own }
     }
     const index = this.state.tableSize
-    if (index + 1 - this.#table.length > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError('table over the limit')
+    if (index + 1 - this.#mainTableEnd > MAX_DYNAMIC_TABLE_SLOTS) throw new DynamicLinkError('table over the limit')
     this.#grow(index + 1)
     this.#table.set(index, fn)
     this.state.slots.push([index, provider, name])

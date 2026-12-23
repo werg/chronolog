@@ -14,7 +14,7 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  * it; any difference discards it and the domain is folded again from the start. Each fact is
  * checked once, when it arrives; the snapshot spares the fold, not a check.
  */
-export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v4'
+export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v5'
 
 /**
  * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a

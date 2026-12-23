@@ -17,7 +17,9 @@ import {
   decodeSignedFact,
   encodeKernelCbor,
   encodeSignedFact,
+  mapText,
   signFact,
+  withoutByteOrderMark,
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
@@ -129,7 +131,7 @@ function buildIsolatedCore(
     target: options.target ?? { kind: 'log', logId: session.logId },
     ...(label !== 'public' && { epoch: session.getGroupKey(label)?.epoch ?? 1 }),
     parts: [
-      ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+      ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: mapText(p.input, withoutByteOrderMark) })),
       ...session.guestCredentialParts(spec),
     ],
     ...(commandId !== undefined && { commandId }),

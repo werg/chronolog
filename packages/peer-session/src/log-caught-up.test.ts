@@ -84,7 +84,7 @@ describe('what a link brought is shown', () => {
     expect(await p.shown()).toEqual([])
   }, 30_000)
 
-  it.each(['in order', 'the first one late'] as const)('also while more keeps arriving without a pause: %s', async order => {
+  it.each(['in order', 'the first one late'] as const)('offline too, and while more keeps arriving without a pause: %s', async order => {
     const total = 300
     let next = 3, reader: LogApplicationSession | null = null, facts: readonly SignedFact[] = []
     const p = await page(total, { step: async () => {
@@ -93,6 +93,8 @@ describe('what a link brought is shown', () => {
       await new Promise(resolve => { setTimeout(resolve, 3) })
     } })
     if (order !== 'in order') await p.reader.session.ingestPeerFacts('app', [p.facts[1]!])
+    // The wait for the folds alone: a pull from the service ends with its fold at rest
+    p.reader.setOnline(false)
     reader = p.reader
     facts = p.facts
     void reader.session.ingestPeerFacts('app', facts.slice(0, 3))

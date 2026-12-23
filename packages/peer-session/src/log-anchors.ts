@@ -618,6 +618,16 @@ export class AnchorBook {
     return lo < length ? lo : null
   }
 
+  /** The times usable chains list `id` at, each with the signers that name it (a hidden time names none). */
+  listedAt(id: string): ReadonlyMap<number, readonly string[]> {
+    const out = new Map<number, string[]>()
+    for (const signer of this.#chains.keys()) {
+      const u = this.#usable(signer)!, at = u.c.listed.get(id)
+      if (at !== undefined && at.seq < u.length && at.t !== null) out.set(at.t, [...out.get(at.t) ?? [], signer])
+    }
+    return out
+  }
+
   /** Every id any usable chain lists, with the times listed for it. */
   listed(): Map<string, Set<number | null>> {
     const out = new Map<string, Set<number | null>>()

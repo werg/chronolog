@@ -742,7 +742,7 @@ export interface LogApplicationStatus {
   readonly links: number
   /** Whether the service's signal stream is open (signals, presence and change notices arrive on it). */
   readonly signalStream: boolean
-  /** Writes authored here the service has not settled yet. */
+  /** Writes of this device the log does not have yet: not sent, or refused as late or past a guest limit and about to be written again. */
   readonly pendingOperations: number
   readonly lastSyncAtMs: number | null
   readonly syncError: string | null
@@ -3148,8 +3148,9 @@ export class LogApplicationSession {
   /**
    * Withdraw facts (needs `admin`): they never happened. Every device folds the log again without
    * them, an administrator's device publishes a checkpoint without them at its next sync, and the
-   * service drops their bodies and never sequences them again. Refused in a log with a domain whose
-   * batches name its state (`AUTHORITY_WITHDRAW_STATE_SIGNED`).
+   * service never sequences them again. It drops their bodies in public domains; in private ones the
+   * sealed entries stay readable for whoever holds the group's key (docs/FINALITY.md#bans-and-withdrawal).
+   * Refused in a log with a domain whose batches name its state (`AUTHORITY_WITHDRAW_STATE_SIGNED`).
    */
   async withdraw(factIds: readonly string[]): Promise<void> {
     const ids = [...new Set(factIds)].sort()
@@ -4187,7 +4188,7 @@ export class LogApplicationSession {
       network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',
       links: this.#mesh?.list().length ?? 0,
       signalStream: this.#pushed,
-      pendingOperations: this.session.pendingCount,
+      pendingOperations: this.session.pendingCount + this.session.rewritesDue,
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
@@ -4528,9 +4529,14 @@ export class LogApplicationSession {
     return out
   }
 
-  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content or a fault. */
+  /**
+   * Whether the last sync left work undone: writes not yet settled, an error, a missing key, a domain
+   * behind the service's kept history or a checkpoint waiting for this device's own writes, or a fold
+   * waiting for content or a fault.
+   */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 ||
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+      (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
   }
@@ -4677,7 +4683,7 @@ export class LogApplicationSession {
       if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
       this.#lastSyncAtMs = Date.now()
       this.#hints?.afterSync()
-      this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
+      this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#historyLost()
     } catch (err) {
       this.#noteRetryAfter(err)
       this.#syncError = err instanceof Error ? err.message : String(err)
@@ -4692,6 +4698,18 @@ export class LogApplicationSession {
    * claimer's role. A refused or missing checkpoint leaves the domain to replay from the genesis.
    */
   #readingCheckpoints = 0
+
+  /**
+   * Why domains here lack history nobody gives this device any more: the service dropped it, and no
+   * checkpoint took its place. What they show is not what the log holds, so it is an error, never
+   * just an empty or an older state. Null when none does.
+   */
+  #historyLost(): string | null {
+    const lost = this.session.prunedBehind().filter(d => this.#readable(d) && !this.session.settlesOwnWrites(d))
+    if (lost.length === 0) return null
+    const why = this.#checkpointTrust === 'none' ? 'this session takes no checkpoints (`checkpoints.trust`)' : lost.flatMap(d => this.checkpointNotes.get(d) ?? []).join(', ') || 'none is offered'
+    return `HISTORY_PRUNED: the service dropped history of ${lost.join(', ')} that this device never read, and no checkpoint replaces it here: ${why}`
+  }
 
   /** The background read and install of a boot answer's checkpoints (`#startFromBootCheckpoints`), while one runs. */
   #checkpointRun: Promise<void> | null = null
@@ -4812,8 +4830,11 @@ export class LogApplicationSession {
     const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
     for (const result of results) {
       if (result === undefined) continue
-      if (result.error !== undefined) this.checkpointNotes.set(result.domain, result.error)
-      else candidates.push(result)
+      if (result.error !== undefined) { this.checkpointNotes.set(result.domain, result.error); continue }
+      // Read, so it can take the base's place: first what this device wrote behind its cut. Until
+      // that is settled the base stays, and the next sync tries the same checkpoint again
+      const { domain, throughMs } = result.checkpoint.claim
+      if (rebase === undefined || domain === AUTHORITY_DOMAIN || await this.session.settleOwnWrites(domain, throughMs)) candidates.push(result)
     }
     if (candidates.length === 0) return
     await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
@@ -4835,7 +4856,12 @@ export class LogApplicationSession {
       if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
       const isPublic = isAuthority || domainLabel(spec!) === 'public'
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
-      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined)
+      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined).catch((error: unknown) => {
+        // One domain whose state has no encoding keeps no other from its checkpoint
+        if (domain !== undefined || !(error instanceof Error && error.message.startsWith('CHECKPOINT_STATE_TEXT:'))) throw error
+        this.checkpointNotes.set(d, error.message)
+        return null
+      })
       if (bundle === null) continue
       // A reducer can create new CAS nodes without a corresponding input
       // declaration. Readers must be able to fetch every omitted subtree

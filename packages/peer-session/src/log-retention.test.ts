@@ -110,7 +110,12 @@ describe('history retention', () => {
     const fresh = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms })
     await fresh.caughtUp()
     expect(await count(fresh)).toBe(1_118)
-    await Promise.all([reader.close(), fresh.close(), owned.close()])
+    // One that takes no checkpoints can't read the log any more, and says so
+    const alone = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms, checkpoints: { trust: 'none' } })
+    await alone.caughtUp()
+    expect(alone.session.prunedBehind()).toEqual(['app'])
+    expect(alone.status.syncError).toMatch(/^HISTORY_PRUNED: .*app.*checkpoints\.trust/u)
+    await Promise.all([reader.close(), fresh.close(), alone.close(), owned.close()])
   }, 300_000)
 
   it('a reader that started from a checkpoint and falls behind keeps that checkpoint to read the past from', async () => {

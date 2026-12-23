@@ -322,6 +322,43 @@ replica records the same outcome. A replica that adopts an attested outcome comp
 One-shot runs, proc-tree processes, side modules, `wasi-proc-v2` runs and Wasm reducers
 (`vm:module_rejected`, detail `compile_cost`) are all checked.
 
+### What every engine refuses
+
+The WebAssembly JavaScript Interface fixes [limits](https://webassembly.github.io/spec/js-api/#limits)
+that every engine enforces when it compiles: the size of a function and its locals, the numbers of
+types, functions, imports, exports, globals and segments. What a host compiles is the program as
+lowered, metered or transformed, which is larger than its source, so a program can pass admission
+and be over a limit only then. The host checks the module it is about to compile against the same
+numbers (`packages/materializer/src/wasm-engine-limits.ts`) wherever it checks the compile budget,
+and refuses it as `wasi:module_rejected` (`vm:module_rejected`, detail `wasm_limit_<name>`, for a
+Wasm reducer; a library fails its `dlopen`).
+
+One limit is Chronolog's own: the tables a module defines start with at most 524,288 entries
+together (`WASM_TABLE_ENTRIES`). An engine allocates them when it instantiates the module, before
+any fuel is spent. LLVM, the largest program measured, has 41,417.
+
+A crash is an outcome too. A program that executes `unreachable`, divides by zero or leaves its
+memory ends a one-shot run as `wasi:trapped`, with or without `exceptions`. Memory the host could
+not give, or an engine's own stack running out, is the device's failure and is never recorded.
+
+Not everything mounted under `/pkg` is a program: a package may have no command, or name a file it
+does not have, and a file tree or a text file can be mounted too. As the command itself such a
+reference ends a one-shot run as `wasi:module_rejected`. A process that starts it goes on: its
+`posix_spawn` returns `ENOEXEC`, and `chronolog_proc.spawn` answers
+`{"ok":false,"code":"proc:not_executable"}`. A resident process that starts one ends its step as
+`wasi:run_failed`. The bytes decide this, so it is recorded only once they are held: while the
+package's node, or a chunk of the module it names, is missing, the run waits for it. A package's
+command whose file is held and is not Wasm ends the run as `wasi:module_rejected`, also as a child.
+A later package format therefore needs a new execution profile, since this one records it as no
+program.
+
+Content can be held and still contradict itself: a chunk that is not as long as its file says, a page
+tree with a node that is none, a drive entry that gives its file another size or names no blob. As a
+program it is none, as above. A one-shot program that opens, reads, writes or starts such a file gets
+`EIO` from that call, pays for the bytes as if it had read them, and goes on; `dlopen` fails. A
+resident process ends its step as `wasi:run_failed`. Every device reads the same parts in the same
+order, so a part that is missing before the contradiction is met is waited for.
+
 ## Results, failures and retention
 
 `readWasiProcessResultNode(cas, refOrHash, partition)` checks the canonical metadata and its exact CAS graph links. It does not verify computation. The node has these fields:
@@ -472,10 +509,31 @@ drive's policy, and under a size bound each blob is checked against it. A list t
 `vfs:invalid_tree`; nothing is written unless every file is.
 
 Each file, on the drive or in `/tmp`, is held whole and may not grow past the descriptor's
-`maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A run's output must fit
+`maxMemoryBytes`: a write beyond it fails with `FBIG` and writes nothing. A file's size is only what
+its author says, so no call makes room for more than 32 GiB of one file: past that the size alone
+decides, before anything is allocated. Writing, resizing and moving a file with its bytes fail with
+`FBIG`, starting it with `ENOEXEC`, and `dlopen` with `file too large`; the call costs what it costs
+without the bytes. A one-shot run still opens such a file and reads parts of it; a resident process,
+which holds a drive file whole from the time it opens it, gets `FBIG` from the open. A run's output must fit
 `WASI_PROC_V3_OUTPUT_LIMITS` (64 KiB of canonical JSON, the bound its answer is stored under). An
 output that fits is recorded as it is. One that does not records stdout, then stderr, as a blob
 (`stdoutRef`, `stderrRef`, the stream itself then empty) until it fits, so a 300 KB `cat` works.
+A stream that is not UTF-8 text is recorded the same way whatever its size: the blob holds its bytes.
+A resident process's `stdout` and `stderr` are always text: bytes that are none appear as U+FFFD, as
+on a terminal. A character split between two steps is in the `stdoutDelta` of the step that
+completes it; until then `stdout` ends in one U+FFFD. Its files and pipes carry the bytes.
+`stdout` and `stderr` hold all the process printed since it began, `stdoutDelta` what the step added.
+Where a step's output does not fit, the files it writes first go by reference, as one `writeTree`
+where they share a directory. If that is not enough, `stdout`, then `stderr`, then `stdoutDelta` keep
+their last 32,768 UTF-16 units, then half as many, and so on until it fits, cut at a character.
+Beside each one cut is its whole length in bytes (`stdoutBytes`, `stderrBytes`, `stdoutDeltaBytes`),
+and beside a cut `stdoutDelta` the blob of the bytes the step wrote (`stdoutDeltaRef`; of more than
+4 MiB, the last 4 MiB). None of these fields is there otherwise. A checkpoint keeps the last 64 KiB
+of each stream. A step that still does not fit is refused as below, and the process stays at the
+step before; the same step would be refused again. `chronolog/proc-tree` keeps the four fields in the
+process's record beside the texts (of several steps in one fact, the blob of the last one cut), and
+shows a child's in the processes above it. A parent reads in
+its next step what its children wrote; of a cut text, its end.
 A stream past `WASI_PROC_V3_MAX_STDIO_BYTES` (4 MiB), or an output that still does not fit, refuses
 the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read
 set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before

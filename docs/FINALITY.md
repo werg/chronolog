@@ -247,8 +247,14 @@ fast finality. A domain that needs fast finality, for example process timers, se
 
 With `q` of `n` signers, finality stays live while at least `max(q, v)` of them are online and
 honest. It stays safe while at most `e` of them equivocate; a fact whose votes split short of both
-quorums stays pending (see [Equivocating signers](#equivocating-signers)). A single notary
-(`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
+quorums stays pending (see [Equivocating signers](#equivocating-signers)).
+
+A replica that lacks a withdrawn fact takes its time from the signers' listings, but only where the
+signers naming that time weigh at least `q`. So one signer that lists a wrong time doesn't move the
+cut. If too few of the others name the right one, because one of them is away as well, the listing
+blocks the cut of such a replica until `v` signers have refused it or `q` name one time.
+
+A single notary (`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
 time. This is the trust the old notary had over inclusion, minus order and authority positions. A
 log that doesn't want that names its admins, or its admins and the notary.
 
@@ -339,6 +345,17 @@ wait). A sweep from `banTime - slackMs` run once the slack has passed after the 
 fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
 happened: it does not fold when delivered again, and the service never sequences it. A log with a domain
 whose batches name its state takes no withdrawal ([why](SOVEREIGN_DOMAINS.md#the-applications-state-in-a-batch)).
+
+Withdrawing takes away a fact's effect. It doesn't recall its content everywhere:
+
+- In a public domain the service drops the fact's body and hands out only its id and position.
+- In a private domain the sealed entry stays with the service for now, which still hands it out.
+  Whoever holds the group's key of that epoch can read it.
+- Devices that already hold the fact keep their copy.
+
+On the `settled-sequence` lane, a device that joins after a withdrawal may settle the batch before the
+withdrawn fact reaches it. The fact then stays `provisional` there for good. The state is the same as
+everywhere, but `whenFinal()` may not return on that device.
 
 ## Policies
 
@@ -634,6 +651,25 @@ its checkpoint and asks again. A history that does not end within 4,096 pages is
 (`AUTHORITY_HISTORY_INCOMPLETE`). Every device checks this in the
 background, also where no domain needs the history. A kept fold's digest names the authority facts it
 stands on in the same way.
+
+**A device's own writes before its base is replaced.** A rebase forgets the facts behind its cut. A
+device rebases when the service dropped the bodies of entries it had not read (`prunedBehind`). First
+it settles what it wrote itself behind the cut (`LogSession.settleOwnWrites`), and the installer
+refuses while something is open there (`CHECKPOINT_OWN_WRITES_UNDECIDED`):
+
+- It reads the signers' statements it lacks. They decide a fact without any other fact's body, and the
+  service keeps them when it drops bodies.
+- A write they took is in the checkpoint's state, also when the device never heard so.
+- A write refused as late is written again now, on the state the device still holds, and stored before
+  the old fact goes. One at a date the person chose is not moved; its refusal is kept.
+- After a minute without a decision (no key to send it, a signer with two chains), the device goes on: a device behind the kept history can go on only from
+  the checkpoint. The write stays in the store, outside the fold, and reads as refused with the code
+  `undetermined`. It is not written again by itself, since the checkpoint may hold it. On the
+  `settled-sequence` lane this is how every write behind dropped history ends: the batches decide
+  there, and a device cannot take one that names a fact it does not hold.
+
+An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
+would show as 0, which a device takes for one behind its base, and it would go on without the entry.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements

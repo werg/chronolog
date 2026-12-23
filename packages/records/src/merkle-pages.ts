@@ -1,6 +1,6 @@
 import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
 import { encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
-import { CasMissingNodeError } from './cas-errors.js'
+import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
 
 export const MERKLE_PAGE_SIZE = 4096
 export const MERKLE_FANOUT = 64
@@ -190,17 +190,17 @@ function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): Ro
   try {
     parsed = JSON.parse(decodeUtf8(bytes))
   } catch {
-    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+    throw new CasContentInvalidError('MERKLE_PAGE_MANIFEST_INVALID')
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+    throw new CasContentInvalidError('MERKLE_PAGE_MANIFEST_INVALID')
   }
   const m = parsed as Record<string, unknown>
   if (m['v'] !== 1 || !isAllowedPageSize(m['pageSize'])) {
-    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+    throw new CasContentInvalidError('MERKLE_PAGE_MANIFEST_INVALID')
   }
   if (expectedPageSize !== undefined && m['pageSize'] !== expectedPageSize) {
-    throw new Error('MERKLE_PAGE_SIZE_MISMATCH')
+    throw new CasContentInvalidError('MERKLE_PAGE_SIZE_MISMATCH')
   }
   const byteLength = m['byteLength']
   const depth = m['depth']
@@ -210,13 +210,13 @@ function parseManifest(bytes: Uint8Array, expectedPageSize?: MerklePageSize): Ro
     typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0 || depth > MAX_MERKLE_DEPTH ||
     (treeRoot !== null && (typeof treeRoot !== 'string' || !HEX32.test(treeRoot)))
   ) {
-    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+    throw new CasContentInvalidError('MERKLE_PAGE_MANIFEST_INVALID')
   }
   // The depth is a function of the length: a shallower tree would wrap page indices onto other
   // pages, a deeper one would give one content two roots. An empty file has no tree.
   const pageCount = Math.ceil(byteLength / m['pageSize'])
   if (pageCount > MERKLE_FANOUT ** MAX_MERKLE_DEPTH || depth !== requiredDepth(pageCount) || (pageCount === 0 && treeRoot !== null)) {
-    throw new Error('MERKLE_PAGE_MANIFEST_INVALID')
+    throw new CasContentInvalidError('MERKLE_PAGE_MANIFEST_INVALID')
   }
   return {
     v: 1,
@@ -450,7 +450,7 @@ export class MerklePageFile {
     const cached = this.#interiorCache.get(hash)
     if (cached !== undefined) return cached
     const bytes = this.#getNode(hash, parent).bytes
-    if (bytes.byteLength !== INTERIOR_NODE_BYTES) throw new Error('MERKLE_PAGE_INTERIOR_CORRUPT')
+    if (bytes.byteLength !== INTERIOR_NODE_BYTES) throw new CasContentInvalidError('MERKLE_PAGE_INTERIOR_CORRUPT')
     if (this.#interiorCache.size >= MAX_CACHED_INTERIOR_NODES) {
       const oldest = this.#interiorCache.keys().next().value
       if (oldest !== undefined) this.#interiorCache.delete(oldest)
@@ -498,7 +498,7 @@ export class MerklePageFile {
       const fallback = this.#readLeaf?.(currentHash) ?? null
       const leafBytes = fallback ?? this.#getNode(currentHash, parentHash).bytes
       if (leafBytes.byteLength !== this.#pageSize) {
-        throw new Error('MERKLE_PAGE_LEAF_CORRUPT')
+        throw new CasContentInvalidError('MERKLE_PAGE_LEAF_CORRUPT')
       }
       page = leafBytes
     }
