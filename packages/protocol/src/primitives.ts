@@ -1,5 +1,5 @@
 import { bytesToHex, equalBytes, perfCount, sha256Sync } from '@chronolog/canonical'
-import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Traps, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
@@ -190,7 +190,7 @@ function hedgedSign(seed: Uint8Array, message: Uint8Array): Uint8Array {
   }
 }
 function countExpansions(before: number): void {
-  const expanded = (mldsa65KeyExpansions() - before) >>> 0
+  const expanded = mldsa65KeyExpansions() - before
   if (expanded > 0) perfCount('mldsa65.keygen', expanded)
 }
 export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
@@ -297,7 +297,10 @@ export function acceptMLDSA65Receipts(list: readonly string[]): number {
   return count
 }
 
-/** The one deterministic signature acceptance rule used by every host, reducer and replica. */
+/**
+ * The one deterministic signature acceptance rule used by every host, reducer and replica. Throws `HostFaultError` if this device could not
+ * carry out the check. That is no answer: whoever records an outcome or refuses something for good lets it through (`throwHostFault`).
+ */
 export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) return false
   const at = head(signature, 48)
@@ -320,12 +323,9 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   }
   const start = perfNow()
   const before = mldsa65KeyExpansions()
-  const trapsBefore = mldsa65Traps()
   const ok = mldsa65Verify(publicKey, message, signature, signingContext)
   countExpansions(before)
   countMLDSA65('verify', message, start)
-  // A trap refuses (fail closed) but says nothing about the signature: not remembered
-  if (mldsa65Traps() !== trapsBefore) return false
   if (ok) receipts?.push(receiptOf(publicKey, message, signature))
   remember(at, publicKey, message, signature, ok)
   return ok

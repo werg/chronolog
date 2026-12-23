@@ -8,7 +8,7 @@
 import { domainLabel } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId } from '@chronolog/kernel'
-import { canonicalJson, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, hostFaultIn, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
 // The light subpath, not the package index: the index loads the reducer runtime (QuickJS), which a
 // passive page or worker entry must not load before it runs a program.
@@ -677,6 +677,8 @@ export class PageFollower {
         this.rejected.delete(d.certificate)
         taken++
       } catch (error) {
+        // This device could not check it: the next poll tries it again
+        if (hostFaultIn(error) !== null) this.#seen.delete(d.certificate)
         this.rejected.set(d.certificate, error instanceof Error ? error.message : String(error))
       }
     }

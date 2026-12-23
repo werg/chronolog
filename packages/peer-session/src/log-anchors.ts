@@ -13,7 +13,7 @@
  * same. Nothing here reads a clock.
  */
 import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { check as checkTree, Tree, TreeDeviceError, WitnessError } from '@chronolog/state-tree'
 
@@ -353,6 +353,7 @@ export function verifyAnchorStatement(s: AnchorStatement): boolean {
   } catch (error) {
     // This device could not tell: no verdict about the statement
     if (error instanceof TreeDeviceError) throw error
+    throwHostFault(error)
     return false
   }
 }

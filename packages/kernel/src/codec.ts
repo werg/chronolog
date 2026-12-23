@@ -5,7 +5,7 @@ import {
   sha256Sync,
   utf8,
 } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 import { MAX_FACT_BATCH, decodeFactBatchProof, encodeFactBatchProof, factBatchLeaf, factBatchMessage, factBatchPath, factBatchRoot, factBatchRootFromPath } from './fact-batch.js'
 
@@ -475,7 +475,8 @@ export function verifySignedFact(fact: SignedFact): boolean {
     const imported = importedFactOf(fact)
     if (imported !== null && !verifySignedFact(imported)) return false
     return true
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return false
   }
 }
@@ -587,7 +588,7 @@ export function encodeEnvelopeOuterPayload(env: EncryptedFactEnvelope): Uint8Arr
 /**
  * Check who sent an envelope, without decrypting it. A named author must have signed the outer
  * payload; a hidden author must carry a mailbox key that `acceptsMailboxKey` admits (a pseudonym
- * the log lists) and a mailbox tag that verifies under it.
+ * the log lists) and a mailbox tag that verifies under it. Throws only when this device could not check it (`HostFaultError`).
  */
 export function verifyEnvelopeOuter(
   env: EncryptedFactEnvelope,
@@ -609,7 +610,8 @@ export function verifyEnvelopeOuter(
       return { ok: false, reason: 'ENVELOPE_MAILBOX_TAG_INVALID' }
     }
     return { ok: true, author: null }
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return { ok: false, reason: 'ENVELOPE_MALFORMED' }
   }
 }

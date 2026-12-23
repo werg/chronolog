@@ -51,6 +51,17 @@ async function sourceDigest() {
   return { files, sha256: h.digest('hex') }
 }
 
+/** The first group of `pattern`: a source it no longer fits must stop the build, not end up as a hole in the record. */
+function read(/** @type {string} */ what, /** @type {RegExp} */ pattern, /** @type {string} */ text) {
+  const value = pattern.exec(text)?.[1]
+  if (value === undefined) throw new Error(`MLDSA_AIR_UNREADABLE: ${what}`)
+  return value
+}
+function whole(/** @type {string} */ what, /** @type {string | undefined} */ text) {
+  if (text === undefined || !/^\d+$/u.test(text)) throw new Error(`MLDSA_AIR_UNREADABLE: ${what} is ${text}`)
+  return Number(text)
+}
+
 /** The accepted parameter sets and pinned keys, read from the sources the verifier is built from. */
 async function pinned() {
   const prover = await readFile(join(crate, 'src/prover.rs'), 'utf8')
@@ -64,16 +75,20 @@ async function pinned() {
     const d = /** @type {{ fields: Record<string, string>, base?: string }} */ (defs.get(name))
     return d.fields[key] ?? (d.base === undefined ? undefined : field(d.base, key))
   }
-  const all = /** @type {RegExpExecArray} */ (/pub const ALL: &'static \[Params\] = &\[([^\]]*)\]/u.exec(prover))[1].split(',').map(s => s.trim().replace('Params::', '')).filter(Boolean)
-  const params = all.map(c => ({
-    id: Number(field(c, 'id')), name: JSON.parse(field(c, 'name')), zk: field(c, 'zk') === 'true',
-    logBlowup: Number(field(c, 'log_blowup')), queries: Number(field(c, 'num_queries')),
-  }))
-  const keys = [...vk.matchAll(/\((\d+), (\d+), "([0-9a-f]+)"\)/gu)].map(m => `${m[1]}:${m[2]}:${m[3]}`)
-  if (keys.length === 0) throw new Error('MLDSA_AIR_NO_KEYS: run cargo run --release --example vk')
+  const all = read('the accepted sets in prover.rs', /pub const ALL: &'static \[Params\] =\s*&\[([^\]]*)\]/u, prover).split(',').map(s => s.trim().replace('Params::', '')).filter(Boolean)
+  const params = all.map(c => {
+    if (!defs.has(c)) throw new Error(`MLDSA_AIR_UNREADABLE: the set ${c}`)
+    return {
+      id: whole(`${c}.id`, field(c, 'id')), name: JSON.parse(field(c, 'name')), zk: field(c, 'zk') === 'true',
+      logBlowup: whole(`${c}.log_blowup`, field(c, 'log_blowup')), queries: whole(`${c}.num_queries`, field(c, 'num_queries')),
+    }
+  })
+  // Set, shape kind, batch size, commitment
+  const keys = [...vk.matchAll(/^ *\((\d+), (\d+), (\d+), "([0-9a-f]+)"\),$/gmu)].map(m => m.slice(1).join(':'))
+  if (keys.length === 0 || keys.length !== vk.match(/^ *\(/gmu)?.length) throw new Error('MLDSA_AIR_UNREADABLE: the keys in vk.rs (written by cargo run --release --example vk)')
   return {
     params,
-    maxN: Number(/** @type {RegExpExecArray} */ (/pub const MAX_N: usize = (\d+);/u.exec(vk))[1]),
+    maxN: whole('MAX_N', read('MAX_N in vk.rs', /pub const MAX_N: usize = (\d+);/u, vk)),
     keys: `sha256:${sha256(keys.join('\n'))}`,
   }
 }

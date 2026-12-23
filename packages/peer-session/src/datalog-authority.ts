@@ -27,7 +27,7 @@ import {
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { bytesToHex, decodeUtf8, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ANYONE,
   authorityInputFacts,
@@ -653,7 +653,8 @@ export function signJoinAttestation(issuerSigningSeed: Uint8Array, body: JoinAtt
 function verifyJoinAttestation(issuerHex: string, body: JoinAttestationBody, signatureHex: string): boolean {
   try {
     return verifyMLDSA65Sync(hexToBytes(issuerHex), joinAttestationMessage(body), hexToBytes(signatureHex))
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return false
   }
 }
@@ -5160,7 +5161,8 @@ export function applyAuthorityFact(
             let valid: boolean
             try {
               valid = verifyMLDSA65Sync(hexToBytes(inv.publicKeyHex), inviteRedeemMessage({ logId: genesis.logId, inviteId: a.inviteId, deviceHex: author }), hexToBytes(a.signatureHex))
-            } catch {
+            } catch (error) {
+              throwHostFault(error)
               valid = false
             }
             if (!valid) return reject('AUTHORITY_INVITE_INVALID', 'the invite signature does not cover this device and log')
@@ -5734,7 +5736,8 @@ export function applyAuthorityFact(
  * Compile, asynchronously, the hook bodies `facts` bind (`authority_rules`) and `registers` hold, so
  * the fold (synchronous) finds each compiled instead of compiling it there (docs/KERNEL_WORKER.md,
  * "Compiling WebAssembly"). Only a body that stands for its ref is compiled (the cache is keyed by
- * ref); one the fold would refuse is left to it. Never fails: the fold decides every outcome.
+ * ref); one the fold would refuse is left to it, since the fold decides every outcome. Throws only when this device could not check a
+ * release's evidence (`HostFaultError`): the fold would take it for evidence that grants nothing.
  */
 // Bound to the exact signed bytes. A decoded fact must prepare its evidence again after transport.
 const preparedReleases = new WeakMap<SignedFact, { id: string; cuts: Map<string, number> }>()
@@ -5757,7 +5760,10 @@ async function prepareRelease(fact: SignedFact, a: AuthorityAssertion): Promise<
     const cuts = previous?.id === id ? previous.cuts : new Map<string, number>()
     cuts.set(bytesToHex(encodeKernelCbor([evidence.ref, cut ?? null])), time)
     preparedReleases.set(fact, { id, cuts })
-  } catch { /* An incomplete or malformed signed evidence bundle grants nothing. */ }
+  } catch (error) {
+    // An incomplete or malformed bundle of evidence grants nothing. One that this device could not check decides nothing
+    throwHostFault(error)
+  }
 }
 
 export async function prepareAuthorityHooks(source: {
@@ -5911,7 +5917,8 @@ export function signHostRequest<B>(params: {
 export function verifyHostRequestSignature(req: SignedHostRequest): boolean {
   try {
     return verifyMLDSA65Sync(req.signer, hostRequestMessage(req), req.signature)
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return false
   }
 }

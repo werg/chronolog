@@ -6,7 +6,6 @@ import {
   encodeCanonicalCbor,
   integerMap,
   protocolInvariant,
-  throwHostFault,
   utf8,
 } from '@chronolog/protocol'
 import { aesGcmOpen, source } from './aes-gcm.js'

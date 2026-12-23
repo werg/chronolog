@@ -118,6 +118,8 @@ export class LogAuthorityView {
   #fold: AuthorityFoldSession | undefined
   readonly #times = new Map<number, AuthorityAt>()
   #version = 0
+  /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
+  #torn = false
   /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
   readonly programs = new ProgramBodies()
 
@@ -146,6 +148,7 @@ export class LogAuthorityView {
 
   /** Start this authority view, which holds no fact up to `base.throughMs`, from a verified checkpoint base; later facts fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
+    const before = { base: this.#base, past: [...this.#past], pastSnapshots: this.#pastSnapshots }
     this.#base = base
     this.#past.clear()
     this.#pastSnapshots = null
@@ -159,7 +162,20 @@ export class LogAuthorityView {
         }
       }
     }
-    this.#refold()
+    this.#orUndo(() => { this.#refold() }, () => {
+      this.#base = before.base
+      this.#pastSnapshots = before.pastSnapshots
+      for (const [id, fact] of before.past) this.#past.set(id, fact)
+    })
+  }
+
+  /** Fold, or leave everything as the last fold had it: a fold throws when this device could not check a signature in it (`HostFaultError`). */
+  #orUndo(fold: () => void, undo: () => void): void {
+    try { fold() } catch (error) {
+      undo()
+      this.#torn = true
+      throw error
+    }
   }
 
   /** Keep facts at or before the base (their signatures checked by the caller) towards its history. */
@@ -214,7 +230,12 @@ export class LogAuthorityView {
       this.#keepInlineBodies(fact)
       fresh.push({ fact, id, t: fact.authorTime ?? 0 })
     }
-    if (fresh.length > 0 && !this.#extend(fresh)) this.#refold()
+    if (fresh.length > 0) {
+      this.#orUndo(() => { if (this.#torn || !this.#extend(fresh)) this.#refold() }, () => {
+        // Not folded, so not held: they are new when they come again
+        for (const { id } of fresh) this.#facts.delete(id)
+      })
+    }
     return fresh.length
   }
 
@@ -251,8 +272,9 @@ export class LogAuthorityView {
   /** Leave out facts refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
     if (refused.size === this.#excluded.size && [...refused].every(id => this.#excluded.has(id))) return false
+    const before = this.#excluded
     this.#excluded = new Set(refused)
-    this.#refold()
+    this.#orUndo(() => { this.#refold() }, () => { this.#excluded = before })
     return true
   }
 
@@ -318,6 +340,7 @@ export class LogAuthorityView {
     ))
     this.#timeline = folded
     this.#fold = folded.fold
+    this.#torn = false
     this.#times.clear()
     this.#version++
   }

@@ -23,6 +23,8 @@ const wasmOut = join(root, 'packages/protocol/wasm/mldsa65.wasm')
 const embeddedOut = join(root, 'packages/protocol/src/mldsa65-wasm.ts')
 const manifestPath = join(root, 'packages/protocol/wasm/mldsa65.manifest.json')
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
+// Its whole memory from the start (stack, buffers and the places for keys, see src/lib.rs), so that it never grows
+const MEMORY = 9 * 1024 * 1024
 const EXPORTS = ['memory', 'io_ptr', 'chunk_ptr', 'public_key', 'sign_begin', 'absorb', 'sign_end', 'verify_begin', 'verify_end', 'verify_mu', 'forget_signer', 'forget', 'key_expansions']
 
 async function sourceDigest() {
@@ -63,19 +65,23 @@ if (process.argv.includes('--check')) {
   }
   console.log('mldsa65.wasm is up to date', manifest.wasmSha256)
 } else {
-  const flags = `${process.env.RUSTFLAGS ?? ''} --remap-path-prefix=${root}=/chronolog`.trim()
+  const flags = `${process.env.RUSTFLAGS ?? ''} --remap-path-prefix=${root}=/chronolog -C link-arg=--initial-memory=${MEMORY} -C link-arg=--max-memory=${MEMORY}`.trim()
   const result = spawnSync(process.execPath, [
     'tools/protocol-cargo.mjs', 'build', '--locked', '--release',
     '--manifest-path', 'rust/mldsa-wasm/Cargo.toml', '--target', 'wasm32-unknown-unknown',
   ], { cwd: root, stdio: 'inherit', env: { ...process.env, RUSTFLAGS: flags } })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error('MLDSA_WASM_BUILD_FAILED')
-  const bytes = await readFile(join(crate, 'target/wasm32-unknown-unknown/release/chronolog_mldsa_wasm.wasm'))
+  const bytes = await readFile(join(process.env.CARGO_TARGET_DIR ?? join(crate, 'target'), 'wasm32-unknown-unknown/release/chronolog_mldsa_wasm.wasm'))
   const module = new globalThis.WebAssembly.Module(bytes)
   const imports = globalThis.WebAssembly.Module.imports(module)
   if (imports.length > 0) throw new Error(`MLDSA_WASM_IMPORTS: mldsa65.wasm must be zero-import, found ${imports.map(i => i.name).join(', ')}`)
   const exported = new Set(globalThis.WebAssembly.Module.exports(module).map(e => e.name))
   for (const name of EXPORTS) if (!exported.has(name)) throw new Error(`MLDSA_WASM_EXPORT_MISSING: ${name}`)
+  const memory = /** @type {WebAssembly.Memory} */ (new globalThis.WebAssembly.Instance(module).exports.memory)
+  let grows = true
+  try { memory.grow(1) } catch { grows = false }
+  if (grows || memory.buffer.byteLength !== MEMORY) throw new Error(`MLDSA_WASM_MEMORY: ${memory.buffer.byteLength} bytes${grows ? ', and it can grow' : ''}`)
   await writeFile(wasmOut, bytes)
   await writeFile(embeddedOut, embedded(bytes))
   const src = await sourceDigest()
