@@ -1,0 +1,11 @@
+{
+  "sources": [
+    "rust/batch-fixture/Cargo.lock",
+    "rust/batch-fixture/Cargo.toml",
+    "rust/batch-fixture/src/cbor.rs",
+    "rust/batch-fixture/src/lib.rs",
+    "rust/batch-fixture/src/tree.rs"
+  ],
+  "sourceSha256": "d0d0fa1e94cc9a64547d4e324b8be3d8f15e2ea32567058315c8b7b864e928d3",
+  "wasmSha256": "1c06c05e6e77550981a6f07bb3e372ebe0cd448489741953929d013ee19dccb4"
+}

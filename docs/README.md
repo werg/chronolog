@@ -19,6 +19,7 @@
 - [Order and finality without a trusted clock](FINALITY.md): authored order, anchor statements from the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
 - [Parallel folds](PARALLEL_FOLDS.md): how a domain fold runs independent facts at once with serial results, derived applies, and OS runs executed once.
+- [Batch programs](BATCH_PROGRAMS.md): a WebAssembly module that keeps its own state tree and decides a whole batch of facts at once, such as a ledger.
 - [Reducer worker](KERNEL_WORKER.md): running reducers off the session thread so a long call doesn't stall sync, storage or queries.
 
 ## Reference

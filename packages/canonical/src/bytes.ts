@@ -23,6 +23,17 @@ export function utf8(value: string): Uint8Array {
 }
 
 export function decodeUtf8(value: Uint8Array): string {
+  // The names in a message are short and ASCII, and a call of the decoder costs far more than reading them
+  if (value.length <= 32) {
+    let out = ''
+    let i = 0
+    for (; i < value.length; i++) {
+      const c = value[i]!
+      if (c >= 0x80) break
+      out += String.fromCharCode(c)
+    }
+    if (i === value.length) return out
+  }
   try {
     return fatalTextDecoder.decode(value)
   } catch (error) {
