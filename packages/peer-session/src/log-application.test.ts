@@ -46,7 +46,7 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
-  it.each(['public', 'private', 'legacy'])('uses complete boot pages once and still polls every domain on explicit sync (%s)', async variant => {
+  it.each(['public', 'private'])('uses complete boot pages once and still polls every domain on explicit sync (%s)', async variant => {
     const sealed = variant !== 'public'
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
@@ -60,12 +60,6 @@ describe('the application session over a log service', () => {
     // to return the authority page with the owner's wrap key submission.
     const pulls = vi.fn(host.pullAfter.bind(host))
     const link = new Proxy(host, { get(target, key) {
-      if (key === 'boot' && variant === 'legacy') return async (request: Parameters<typeof host.boot>[0]) => {
-        const response = await host.boot(request)
-        const { completePages, bootPages: _bootPages, ...legacy } = response
-        expect(completePages).toBeDefined()
-        return legacy
-      }
       if (key === 'pullAfter') return pulls
       const value = Reflect.get(target, key, target) as unknown
       return typeof value === 'function' ? value.bind(target) : value
@@ -74,7 +68,7 @@ describe('the application session over a log service', () => {
     if (sealed) app.session.setGroupKey(group, 1, secret)
     await app.caughtUp()
     const domains = [AUTHORITY_DOMAIN, 'os', 'tasks'].sort()
-    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(variant === 'legacy' ? domains : [])
+    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual([])
     pulls.mockClear()
     await app.sync()
     expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(domains)

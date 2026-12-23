@@ -267,10 +267,12 @@ export interface PublishedCheckpoint extends LogCheckpoint {
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
-  /** For complete first pages only, the paired entry and statement positions and row counts. */
-  readonly completePages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number }>>
-  /** For every first page (complete or partial), the paired entry/statement cursors, counts and continuation flag. */
-  readonly bootPages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number; readonly more: boolean }>>
+  /**
+   * The domains answered from their beginning: how many entries and anchor statements this answer
+   * carries of them (an answer cut short on its way is not taken for the page), and whether more
+   * follow `cursors` and `anchorCursors`.
+   */
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>

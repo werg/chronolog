@@ -1808,8 +1808,7 @@ export class LogService {
       const anchorCursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
-      const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
-      const bootPages: Record<string, NonNullable<BootResponse['bootPages']>[string]> = {}
+      const firstPages: Record<string, BootResponse['firstPages'][string]> = {}
       const visibleSpecs = logRecordsOf(log.genesis).filter(spec => domainLabel(spec) === 'public' || authenticated)
       const [domainResults, lockboxes] = await readTogether(
         Promise.all(visibleSpecs.map(async spec => {
@@ -1849,17 +1848,12 @@ export class LogService {
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined) {
-          const more = page.more || statements.more
-          bootPages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length, more }
-          if (!more) {
-            completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
-          }
+          firstPages[domain] = { entries: page.entries.length, anchors: statements.anchors.length, more: page.more || statements.more }
         }
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        completePages, bootPages,
-        bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        firstPages, bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes,
       }
     })()

@@ -233,9 +233,9 @@ describe('authority checkpointing & partial boot reuse', () => {
     await reopenSecond.caughtUp()
     expect(nameOf(reopenSecond, owner.publicKeyHex)).toBe('post-checkpoint-name')
 
-    // Partial boot metadata (`bootPages` + `anchorCursors`) is emitted on uncheckpointed boot
+    // Partial boot metadata (`firstPages` + `anchorCursors`) is emitted on uncheckpointed boot
     const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })
-    expect(uncpBoot.bootPages?.[AUTHORITY_DOMAIN]).toBeDefined()
+    expect(uncpBoot.firstPages[AUTHORITY_DOMAIN]).toBeDefined()
     expect(typeof uncpBoot.anchorCursors?.[AUTHORITY_DOMAIN]).toBe('string')
 
     await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), adminApp.close(), probe.close(), refusedProbe.close(), fooled.close(), reopenSecond.close()])
