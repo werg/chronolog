@@ -1660,7 +1660,7 @@ export class LogSession {
     for (const b of options.initialBindings ?? []) {
       const eng = this.#engines.get(b.domain)
       if (eng) {
-        eng.bindInitial(b.topic, b.programHash, b.initialState ?? {})
+        eng.bindInitial(b.topic, b.programHash, b.initialState ?? undefined)
         this.#initialBindings.push({
           domain: b.domain,
           topic: b.topic,

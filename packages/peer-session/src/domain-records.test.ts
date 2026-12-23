@@ -318,6 +318,20 @@ describe('domain relations', () => {
     ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'risc0-sequence', ref: other, profile: 'risc0/v1' }], sealed))
   })
 
+  it('no program is ever bound in the authority domain, whatever its topic is called, not even once an interpreter is listed there', () => {
+    const { apply } = authority()
+    const t = T0 + 840, module = programRef(utf8('export default {}'))
+    const program = { module, exportName: 'default', imports: {}, builtins: {}, initialState: null }
+    const bind = (topic: string, domain = 'authority') => ({ relation: 'bind' as const, topics: [topic], domain, ...program })
+    for (const topic of ['list', 'steps']) expect(refused(apply(owner, t, [bind(topic)]))).toBe('AUTHORITY_MALFORMED')
+    const uses = apply(owner, t, [{ relation: 'domain_uses', domain: 'authority', uses: [...STANDARD_USES].sort() }])
+    if (uses.ok) expect(refused(apply(owner, t + 1, [bind('steps')], uses.registers))).toBe('AUTHORITY_MALFORMED')
+    // A rebind can't bring a topic there either: it names no domain, and one that isn't bound is refused
+    const from = { programHash: 'ab'.repeat(32), revision: 0 }
+    expect(refused(apply(owner, t, [{ relation: 'rebind', topics: ['steps'], module, exportName: 'default', imports: {}, builtins: {}, from }]))).toBe('AUTHORITY_REBIND_UNBOUND')
+    expect(refused(apply(owner, t, [bind('steps', 'notes')]))).toBe('ok')
+  })
+
   it('interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash', () => {
     const { apply, applyParts } = authority()
     const t = T0 + 850
@@ -356,8 +370,8 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 4, [rebind('no-such', { programHash: hashUnder(other), revision: 1 })], moved))).toBe('REGISTRY_NAME_UNKNOWN')
     // A decoded bind always names its interpreter: a fact without one is malformed
     const rest = (r: object) => bytesToHex(encodeKernelCbor({ imports: {}, builtins: {}, initialState: null, ...r }))
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({})] }]))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({ interpreter: DEFAULT_INTERPRETER })] }]))).toBe('ok')
+    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: [['list'], 'notes', module, 'default', rest({})] }]))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: [['list'], 'notes', module, 'default', rest({ interpreter: DEFAULT_INTERPRETER })] }]))).toBe('ok')
   })
 
   it('seals only accumulate: the fold adds them and nothing removes one', () => {

@@ -5153,6 +5153,8 @@ export function applyAuthorityFact(
         case 'bind': {
           const refused = mayBind(a.topics)
           if (refused !== null) return refused
+          // A rebind keeps the domain, so refusing it here is enough: this one's state is the authority itself
+          if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain has no topics')
           const held = next.bindingsOf(a.topics)
           const elsewhere = held.find(b => b.domain !== a.domain)
           if (elsewhere !== undefined) return reject('AUTHORITY_MALFORMED', `${elsewhere.topics.join(', ')} is bound in domain ${elsewhere.domain}`)

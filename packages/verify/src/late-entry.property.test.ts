@@ -143,14 +143,15 @@ describe('an older entry', () => {
         return { state: { n: (state as { n: number }).n + 1 } }
       },
     }
-    const by = people[0]!
+    // As a binding gives it: one object for every fold
+    const by = people[0]!, first = { n: 0, tens: 0 }
     const fact = (at: number, topic: string, command: string) => signFact({ v: 1, author: by.publicKey, authorTime: at, target: { kind: 'log', logId: LOG_ID }, label: 'public', parts: [{ kind: 'command', topic, command, input: null }] }, by.signingSeed)
     const add = fact(1, 'n', 'add'), late = fact(2, 'n', 'add'), round = fact(3, 'tens', 'round'), look = fact(4, 'eye', 'look')
     const kept = new Map<SignedFact, FoldedFact>()
     const fold = async (...facts: SignedFact[]) => {
       const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: ['n', 'tens', 'eye'], logId: LOG_ID }), ran: SignedFact[] = []
       e.registerProgram(sum)
-      for (const t of ['n', 'tens', 'eye']) e.bindInitial(t, sum.hash, { n: 0, tens: 0 })
+      for (const t of ['n', 'tens', 'eye']) e.bindInitial(t, sum.hash, first)
       await e.fold(facts.map((f): FoldRow => ({ fact: f, authority: oracle, authorityPosition: f.authorTime!, timeMs: f.authorTime!, ...(kept.has(f) ? { folded: kept.get(f)! } : {}), begin: () => { ran.push(f) }, committed: x => { kept.set(f, x) } })))
       // One that ran ahead of its turn may have run twice
       return [...new Set(ran)]

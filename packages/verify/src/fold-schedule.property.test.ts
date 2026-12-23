@@ -10,6 +10,8 @@ import { describe, expect, it } from 'vitest'
 const LOG_ID = 'a1'.repeat(32)
 const PLAIN = 'b1'.repeat(32), ANSWERS = 'b2'.repeat(32), ALONE = 'b3'.repeat(32)
 const TOPICS = ['a', 'b', 'c', 's', 'z'] as const
+/** What a topic starts with: one object for every engine, as a binding gives it. */
+const FIRST = { n: 0, log: [] }
 const programOf = (topic: string) => topic === 's' ? ANSWERS : topic === 'z' ? ALONE : PLAIN
 const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) }
 const authors = [createLogIdentity(), createLogIdentity()]
@@ -97,7 +99,7 @@ function engine(random: () => number, faults: Map<string, number>) {
     },
   })
   for (const hash of [PLAIN, ANSWERS, ALONE]) e.registerProgram(program(hash))
-  for (const t of TOPICS) e.bindInitial(t, programOf(t), { n: 0, log: [] })
+  for (const t of TOPICS) e.bindInitial(t, programOf(t), FIRST)
   return { e, most: () => most }
 }
 

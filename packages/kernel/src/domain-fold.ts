@@ -730,7 +730,9 @@ function keepSame(run: FactRun, earlier: FactChange): void {
   run.change = { ...run.change, ...(adds !== undefined ? { adds } : {}), head: earlier.head }
 }
 
-const FIRST_STATES = new WeakMap<object, unknown>(), NO_STATE = {}
+/** What a topic starts with when its binding says nothing: one object, for `firstState`. */
+const NO_STATE: Readonly<Record<string, never>> = Object.freeze({})
+const FIRST_STATES = new WeakMap<object, unknown>()
 /** A copy of what a topic starts with: the same for every engine it is given to, so the first fact finds the same there. One that cannot be kept (`storable`) counts as none given. */
 function firstState(initial: unknown): unknown {
   if (initial === null || typeof initial !== 'object') return storable(initial) ? initial : NO_STATE
@@ -904,7 +906,7 @@ export class DomainFoldEngine {
     return template === undefined ? own : this.#at.programs.get(template)
   }
 
-  bindInitial(topic: string, programHash: string, initialState: unknown = {}): void {
+  bindInitial(topic: string, programHash: string, initialState: unknown = NO_STATE): void {
     this.#at.results.delete(topic)
     this.#left.clear()
     if (!this.topics.has(topic)) this.#at.topics.add(topic)

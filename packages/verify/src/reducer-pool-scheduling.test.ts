@@ -83,7 +83,7 @@ class ScriptedWorker {
     const message = this.heldInvokes.shift()
     expect(message, 'a held invocation to answer').toBeDefined()
     if (message === undefined) return
-    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
+    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], topics: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
   }
 
   readonly endpoint: ReducerWorkerEndpoint = {
@@ -103,7 +103,7 @@ class ScriptedWorker {
         this.started.push(`job:${message.job.kind}`)
         // A job whose inputs are `hold` runs until the test ends: long work holding its worker
         if ((message.job as { inputs?: unknown }).inputs === 'hold') return
-        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], perf: {} }) })
+        queueMicrotask(() => { this.#toHost!({ t: 'done', id: message.id, value: { output: 'scripted job' }, puts: [], reads: [], topics: [], perf: {} }) })
       } else if (message.t === 'read') {
         const resolve = this.#asks.get(message.rid)
         this.#asks.delete(message.rid)
@@ -117,7 +117,7 @@ class ScriptedWorker {
 
   #answer(message: Extract<ToWorker, { t: 'compute' }>): void {
     const value = message.kind === 'echo' ? message.input : runComputeTask(TASKS, message.kind, message.input)
-    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], perf: { 'scripted.task': 1 } })
+    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], topics: [], perf: { 'scripted.task': 1 } })
   }
 
   /** Answer the oldest held task. */
@@ -132,10 +132,10 @@ class ScriptedWorker {
     if (message.input.hostReads.includes('derive')) {
       const rid = ++this.#rid
       const reply = new Promise<unknown>(resolve => { this.#asks.set(rid, resolve) })
-      this.#toHost!({ t: 'read', rid, id: message.id, read: { kind: 'derive', payload: { request: { level: message.input.rest.perfLabel } } } })
+      this.#toHost!({ t: 'read', rid, id: message.id, read: { kind: 'derive', payload: { request: { level: message.input.rest.perfLabel } } }, topics: [] })
       value = { ok: true, value: await reply as never }
     }
-    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], perf: {} })
+    this.#toHost!({ t: 'done', id: message.id, value, puts: [], reads: [], topics: [], perf: {} })
   }
 }
 

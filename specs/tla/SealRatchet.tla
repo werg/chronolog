@@ -24,7 +24,7 @@ EXTENDS Naturals
 
 Topics == {"t1", "t2"}
 Programs == {"p1", "p2"}
-Inits == {0}
+Inits == {0, 1}
 Keep == 9
 MaxRev == 2
 Revs == 0..MaxRev

@@ -19,7 +19,7 @@ function fakeWorker(log: Message[], asks: boolean): () => ReducerWorkerEndpoint 
   return () => {
     let toHost: ((message: unknown) => void) | undefined
     const post = (message: unknown) => { queueMicrotask(() => toHost?.(message)) }
-    const done = (id: number) => post({ t: 'done', id, value: { ok: true, value: null }, puts: [], reads: [], perf: {} })
+    const done = (id: number) => post({ t: 'done', id, value: { ok: true, value: null }, puts: [], reads: [], topics: [], perf: {} })
     const reads = new Map<number, number>()
     setTimeout(() => toHost?.({ t: 'ready' }), 0)
     return {
@@ -29,7 +29,7 @@ function fakeWorker(log: Message[], asks: boolean): () => ReducerWorkerEndpoint 
         if (message.t === 'invoke') {
           if (!asks) { done(message.id!); return }
           reads.set(reads.size + 1, message.id!)
-          post({ t: 'read', rid: reads.size, id: message.id, read: { kind: 'builtin', payload: { builtin: 'chronolog:sqlite' } } })
+          post({ t: 'read', rid: reads.size, id: message.id, read: { kind: 'builtin', payload: { builtin: 'chronolog:sqlite' } }, topics: [] })
         }
         if (message.t === 'read' && reads.has(message.rid!)) done(reads.get(message.rid!)!)
       },

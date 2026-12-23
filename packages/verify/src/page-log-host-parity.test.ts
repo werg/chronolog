@@ -211,7 +211,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const topics = readable(c)
   const ctx = {
     label: 'public', domain: 'app', topic: c.binding(s).topics[0]!, settled: true, meter,
-    beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
+    expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
