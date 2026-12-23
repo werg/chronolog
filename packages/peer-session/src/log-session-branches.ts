@@ -30,7 +30,7 @@ import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import type { LogBranchExportCasOptions, LogBranchExportedCasNode, SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
@@ -58,7 +58,7 @@ export interface LogSessionBranchesAccess {
   readonly engines: Map<string, DomainFoldEngine>
   readonly domainOfTopic: LogSession['domainOfTopic']
   readonly modulePrograms: ModulePrograms | null
-  programFor(b: BindRegister): Promise<ModuleProgram>
+  programFor(b: BindRegister): Promise<LogProgram>
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -354,7 +354,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     const bindingsAtCut: ReadonlyMap<string, BindRegister> = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER) ?? new Map()
     for (const binding of bindingsAtCut.values()) {
       if (binding.domain !== domain) continue
-      clone.registerProgram(overlayPrograms.forBinding(binding))
+      clone.registerProgram(await overlayPrograms.prepare(binding))
       if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
     }
     for (const hash of clone.topicPrograms().values()) {
@@ -364,7 +364,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
         continue
       }
-      clone.registerProgram(overlayPrograms.forBinding(binding))
+      clone.registerProgram(await overlayPrograms.prepare(binding))
     }
     return clone
   }

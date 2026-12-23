@@ -362,9 +362,10 @@ mod parts {
         }
     }
 
-    /// Nothing for a public state; for a private one the number of the key to write with (4), then for each key its number (4) and the key.
+    /// Nothing for a public state; for a private one the number of the key to write with (4), then for each key its number (4) and the key. With `states`, states
+    /// that stand in this one with nodes of their own can be read here too.
     #[no_mangle]
-    pub extern "C" fn nodes_new(size: usize) -> i32 {
+    pub extern "C" fn nodes_new(states: u32, size: usize) -> i32 {
         call(
             size,
             |args| {
@@ -379,6 +380,7 @@ mod parts {
                 Nodes::private(&keys, write)
             },
             |_, new, _| {
+                let new = if states != 0 { new.with_states() } else { new };
                 let all = &mut state().nodes;
                 let at = all.iter().position(Option::is_none).unwrap_or(all.len());
                 if at == all.len() { all.push(Some(new)) } else { all[at] = Some(new) }
@@ -457,6 +459,15 @@ mod parts {
             let digest = store.digest_at(tree, &path)?;
             out.extend(digest.iter().flatten());
             Ok(digest.is_some() as i32)
+        })
+    }
+    /// `steps (4) ‖ path`: 1 and the witness for what stands at `path`, made as if the place that many steps down were a state of its own, or 0 if nothing
+    /// stands at that place. With `neighbours` also a witness that shows some in a private state.
+    #[no_mangle]
+    pub extern "C" fn nodes_proof(tree: u32, neighbours: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.size()?, args.path()?)), |store, (start, path), out| {
+            let witness = store.proof_at(tree, start, &path, neighbours != 0)?;
+            Ok(witness.map_or(0, |witness| { *out = witness; 1 }))
         })
     }
     /// The new nodes: for each `digest (32) ‖ level (1) ‖ near (2) ‖ links (4) ‖ size (4)`, then the links, then its bytes. A link is the digest (32)

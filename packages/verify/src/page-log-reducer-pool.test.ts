@@ -278,7 +278,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
-      const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding)
+      const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding) as ModuleProgram
       let state: unknown = { n: 0 }
       let fuel = 0
       for (let i = 0; i < n; i++) {

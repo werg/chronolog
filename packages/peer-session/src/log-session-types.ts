@@ -21,7 +21,7 @@ import type { GenesisSigners } from './authority-signers.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
 import type { ResultNode } from './log-result-nodes.js'
-import type { ModuleProgram } from './log-programs.js'
+import type { LogProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
@@ -500,9 +500,16 @@ export type AuthorityFactResult =
  */
 export type BindTopicResult = AuthorityFactResult | RebindTopicResult
 
+/**
+ * What the device that binds a batch program finds before it writes anything: the program can't take over what the topics hold now, or it doesn't take what it is
+ * to begin with (or can't run at all). In the log the first would leave the program before in place, and the second a program that begins with nothing.
+ */
+export interface BatchBindRefused { readonly ok: false; readonly code: 'BATCH_PROGRAM_NOT_FOLLOWED' | 'BATCH_GENESIS_REFUSED'; readonly reason: string }
+
 export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
+  | BatchBindRefused
   | Extract<AuthorityFactResult, { readonly ok: false }>
 
 export interface LogSessionSnapshot {
@@ -520,7 +527,7 @@ export interface LogSessionSnapshot {
     /** The program hash each bound topic runs. */
     readonly topicPrograms: ReadonlyMap<string, string>
     /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): ModuleProgram | undefined
+    programOf(topic: string): LogProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
     /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `UnsignedFact.assumes` names it. */

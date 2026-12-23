@@ -111,6 +111,8 @@ export interface BatchCommand {
   readonly input: Uint8Array
   /** The time that counts. */
   readonly atMs: number
+  /** Its place in the log, by which it is known what was bound then and which key a private state is written with. From fact to fact it never goes back. */
+  readonly placeMs: number
 }
 /** What came of one command: a refused one may have changed topics too (a fee). */
 export interface BatchCommandDone {

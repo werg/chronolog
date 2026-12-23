@@ -29,7 +29,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { AnchorStatement, SettlementPolicy } from '../../peer-session/src/log-anchors.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
 import type { DomainLogGenesis, DomainOptions } from '../../peer-session/src/log-session-types.js'
-import { ModulePrograms } from '../../peer-session/src/log-programs.js'
+import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { bindingProgramHash } from '../../peer-session/src/datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
@@ -476,7 +476,7 @@ describe('one pool: scheduling', () => {
     const peer = 'e'.repeat(64)
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
     const spec = { domain: 'app', topics: ['list'], module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0 })
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: [0], sinceMs: 0 }) as ModuleProgram
     // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,

@@ -54,12 +54,17 @@ export const DEFAULT_INTERPRETER = 'quickjs'
  */
 export const QUICKJS_INTERPRETER_REF = programRef(utf8(DEFAULT_RUNTIME_MANIFEST.js))
 
+/** The interpreter of batch programs (docs/BATCH_PROGRAMS.md), which every client embeds: its name in a binding, and its exact build. */
+export const BATCH_INTERPRETER = 'batch'
+export const BATCH_INTERPRETER_REF = programRef(utf8('chronolog/batch-program/v1'))
+
 /** The entries the genesis seeds into every log's registry (until a `registry_entry` fact rotates one). */
 export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map([
   ['anchor-quorum', { registry: 'finality', ref: ANCHOR_QUORUM_PROGRAM_REF, profile: ANCHOR_QUORUM_PROFILE }],
   ['risc0', { registry: 'proof', ref: RECEIPT_VERIFIER_CAS_REF, profile: 'risc0/v1' }],
   ['lean-kernel', { registry: 'proof', ref: LEAN_KERNEL_VERIFIER_REF, profile: 'lean4-kernel/v1' }],
   [DEFAULT_INTERPRETER, { registry: 'interpreter', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }],
+  [BATCH_INTERPRETER, { registry: 'interpreter', ref: BATCH_INTERPRETER_REF, profile: 'batch-program/v1' }],
 ] as const)
 
 /** The byte ABI of a `settled-sequence` verifier program for certificates of `kind`. */

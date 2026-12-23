@@ -144,6 +144,19 @@ fn op(payload: &[u8]) -> Option<(String, Vec<V>)> {
     let l = v.l()?;
     Some((l.first()?.t()?.into(), l[1..].to_vec()))
 }
+/// The modules that this one follows. A test writes the hash of a real one over it, and so makes the next version of that.
+static FOLLOWS: [[u8; 32]; 2] = [[0x11; 32], [0x22; 32]];
+const SAME: fn() -> [u8; 32] = || follows(0);
+const CONVERTS: fn() -> [u8; 32] = || follows(1);
+/// Read as it stands in the module: the compiler may not put the value in its place.
+fn follows(at: usize) -> [u8; 32] {
+    core::hint::black_box(&FOLLOWS)[at]
+}
+
+/// A verdict is for one fact: another with the same payload may not have declared the module.
+fn asked(number: usize, fact: &Fact) -> Vec<u8> {
+    [&(number as u64).to_le_bytes()[..], &fact.payload].concat()
+}
 fn bytes(args: &[V], at: usize) -> Vec<u8> {
     args.get(at).and_then(|v| v.b()).unwrap_or(&[]).into()
 }
@@ -161,7 +174,9 @@ const ROW_ROOM: u64 = 16 << 10;
 /// The topic of a row.
 fn topic(key: &[u8], split: u64) -> String {
     let hash = blake3::hash(key);
-    format!("t{}", u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()) % split)
+    // With the highest bit they are called as a log's template `row/*` makes them
+    let (kind, split) = if split >> 63 == 1 { ("row/", split & !(1 << 63)) } else { ("t", split) };
+    format!("{kind}{}", u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()) % split)
 }
 fn split(config: &V) -> u64 {
     config.get("split").and_then(|s| s.u()).unwrap_or(1).max(1)
@@ -182,6 +197,7 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         "get" | "chase" => one(How::Read),
         "put" | "empty" => vec![row(ROUND.to_vec(), How::Write)],
         // Its fourth word is a row, so that it is handed nodes
+        "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
         "bad" if args.len() > 3 => vec![row(bytes(&args, 3), How::Read)],
         "many" => many(&args).map(|key| row(key, How::Write)).collect(),
         _ => Vec::new(),
@@ -390,7 +406,7 @@ impl Program {
             "next" => self.go_on(true),
             "about" => Ok(message("about", [
                 ("interfaces", V::L(vec![V::T("fixture/read/1".into()), V::T("fixture/rows/1".into())])),
-                ("adopts", V::L([(0x11, "same"), (0x22, "converts")].map(|(b, how)| map([("module", V::B(vec![b; 32])), ("how", V::T(how.into()))])).into())),
+                ("adopts", V::L([(SAME, "same"), (CONVERTS, "converts")].map(|(of, how)| map([("module", V::B(of().to_vec())), ("how", V::T(how.into()))])).into())),
                 ("guard", V::U(2_000)),
             ])),
             "bound" => {
@@ -544,7 +560,7 @@ impl Program {
         let (at, more, judging, split) = (open.judged.len(), open.more, open.kind == "judge", open.split);
         let (facts, mut rows) = (open.facts[at.min(open.facts.len())..].to_vec(), open.wanted.clone());
         let (mut nodes, mut known) = (Vec::new(), Vec::new());
-        for f in &facts {
+        for (number, f) in facts.iter().enumerate().map(|(i, f)| (at + i, f)) {
             if more > 0 {
                 self.misbehave(f, "more")?;
             }
@@ -561,8 +577,8 @@ impl Program {
                     let ask = map([("key", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1))), ("signature", V::B(bytes(&args, 2)))]);
                     known.push((false, f.payload.clone(), ask));
                 }
-                Some((word, args)) if word == "judge" && !self.known.contains_key(&f.payload) => {
-                    known.push((true, f.payload.clone(), map([("module", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1)))])));
+                Some((word, args)) if word == "judge" && !self.known.contains_key(&asked(number, f)) => {
+                    known.push((true, asked(number, f), map([("fact", V::U(number as u64)), ("module", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1)))])));
                 }
                 _ => {}
             }
@@ -696,7 +712,7 @@ impl Program {
                     }
                 }
                 "signed" => code = if self.known.get(&f.payload) == Some(&V::Is(true)) { "accepted" } else { "signature" },
-                "judge" => match self.known.get(&f.payload) {
+                "judge" => match self.known.get(&asked(at, &f)) {
                     Some(V::B(verdict)) => answer = verdict.clone(),
                     _ => code = "no_verdict",
                 },
@@ -933,8 +949,9 @@ impl Program {
         let was = args.get("was").and_then(|w| w.b()).ok_or(MESSAGE)?;
         let so = args.get("so");
         let root = so.map_or(open.topics[0].root, |so| so.get("root").and_then(|r| r.digest()));
-        let what = match args.get("from").and_then(|f| f.b()).and_then(|f| f.first()) {
-            Some(0x22) => "",
+        let from = args.get("from").and_then(|f| f.b()).ok_or(MESSAGE)?;
+        let what = match from.first() {
+            _ if from == CONVERTS() => "",
             Some(0x44) => "trap",
             Some(0x45) => "spin",
             Some(0x46) => "garbage",
@@ -956,6 +973,9 @@ impl Program {
         self.tree(0).after(Need { digest: root, link: None }, 0, at.as_ref(), STEP, &mut rows, &mut missing);
         if !missing.is_empty() {
             return Err(if judging { self.missing((0, missing[0])) } else { self.needs(missing.into_iter().map(|need| (0, need)).collect(), Vec::new()) });
+        }
+        if rows.iter().any(|(_, (key, _))| &key[..] == b"no") {
+            return Ok(if judging { message("verdict", [("says", V::T("none".into()))]) } else { message("refused", [("code", V::T("row".into()))]) });
         }
         let left = match so.and_then(|so| so.get("left")).and_then(|l| l.u()) {
             Some(left) => left - (what != "stay") as u64,

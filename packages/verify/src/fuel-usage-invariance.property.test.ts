@@ -226,7 +226,7 @@ describe('fuel usage is a function of the call alone', () => {
       const programFor = (sandbox: ReducerSandbox): ModuleProgram => {
         const programs = new ModulePrograms({ logId, cas, sandbox })
         programs.forBinding(other)
-        return programs.forBinding(w)
+        return programs.forBinding(w) as ModuleProgram
       }
       type FoldContext = Parameters<ModuleProgram['reduce']>[3]
       const fold = async (sandbox: ReducerSandbox, state: unknown, o: Op, i: number) => {
