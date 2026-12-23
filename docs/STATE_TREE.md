@@ -527,7 +527,7 @@ Taking away a key that a map does not have changes nothing. A set that would lie
 - the secret of each place it goes through, and of each it sets;
 - the inside of each place that it sets to a map or a list with something in it.
 
-Places only taken away need none. A key belongs to a *path*, written as in the edit; whether the last step counts in a map or in a list decides nothing here. Where one of the two keys of a place is not given, it comes from the inside of the place around it, if that is known.
+Places only taken away need none, but the root always does. A key belongs to a *path*, written as in the edit; whether the last step counts in a map or in a list decides nothing here. Where one of the two keys of a place is not given, it comes from the inside of the place around it, if that is known.
 More keys than needed do no harm, and an inside that is missing matters only where a key has to be made from it.
 At the root's place and at every place the edit goes through, `salt(secret ‖ digest)` must be the salt that stands there. A key that is wrong there, one that is missing anywhere, and any key for a public state are refused (`Edit`).
 An edit at the empty path looks at the root before anything else, by the same rule. If the root is closed, that is `Missing`, for a public state too. So a private state stays private and a public one public.
@@ -538,7 +538,7 @@ An edit at the empty path looks at the root before anything else, by the same ru
 
 **Whether keys cover an edit** (`covered`) is a question of its own, about a state or a witness. The answer is yes, no or `Missing`; "yes" says that if the edit is refused, it is not because of its keys.
 It goes along the path of every edit, from the root on. At each place on the way, and at each that is set, also inside a value that is set, a secret has to be known: a given one, or one made from the inside around it.
-At a place the edit goes *through*, it must also make the salt that stands there. A place only taken away needs none.
+At a place the edit goes *through*, it must also make the salt that stands there. A place only taken away needs none. The root always counts as one on the way.
 
 - A way ends where nothing can be: under a place that is not there or that is neither a map nor a list, and at a step in a list that is no whole number from 0 up. What the path says beyond that needs no secret; the edit is refused anyway.
 - All of these places are looked at, whatever was found before. So one that is closed on any way is `Missing`, also if a secret is unknown or wrong elsewhere.
@@ -556,7 +556,7 @@ number of steps (4) ‖ for each step: its length (4) ‖ its bytes (§8.2) ‖ 
 ```
 
 It has exactly the keys listed above, each path once: 2 where the inside is needed and 1 elsewhere, also if whoever makes it knows more. They rise by path: the first step that differs decides, by its bytes, and what is the beginning
-of another comes first, for a step and for a path. `Keys::of_edit` in the crate makes the keys, and `Keys::hash` this hash.
+of another comes first, for a step and for a path. In the crate `Store::keys_of_edit` makes the keys and `Keys::hash` this hash. For an edit that is refused these are the keys of the places that `covered` asks about, so what the function makes always covers the edit.
 
 **Neighbours.** In a private state, a witness that shows neighbours is made only if the caller says that it may be (`Neighbour` otherwise). That is one for which, in some map, a key was found missing, put in or taken away
 while the map had, before, more entries than those that this read or edit asked for. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck. For an edit that is refused it may be stricter.
