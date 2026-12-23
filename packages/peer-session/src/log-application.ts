@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
 import { grantsHeld } from './grants-held.js'
@@ -39,7 +39,7 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -87,7 +87,7 @@ import {
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
+import type { AuthorityFactResult, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -101,6 +101,12 @@ export interface LogMember {
   readonly accountId?: string
   /** A keyring's scope (`enrollKeyring`): what it is kept for. A keyring has no `accountId`. */
   readonly keyringScope?: string
+  /** Whose a keyring is, from which device and when; without `accountId` it is nobody's (`KeyringOwner`). */
+  readonly keyringOwner?: KeyringOwner
+  /** Its account rests on the sign-in service's word alone: nobody approved it. */
+  readonly attested?: true
+  /** The keyring it came in through, and when its person came back with it (`ReturnRegister`). */
+  readonly returned?: ReturnRegister
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
   readonly wrapKey: boolean
@@ -116,6 +122,11 @@ export interface LogMember {
 export interface KeyringEnrollment {
   readonly created: boolean
   readonly repaired: boolean
+  /**
+   * The account whose recovery it is (`KeyringOwner`), or null: nobody's, since the page never approved
+   * this device for an account. Then it holds keys, and gives nobody back their vote in a quorum.
+   */
+  readonly accountId: string | null
 }
 
 /** A pending governance proposal, with how many approver accounts endorse it now. */
@@ -2792,6 +2803,9 @@ export class LogApplicationSession {
         role: pageRoleOf(this.#authorityGenesis, at.registers, principalHex),
         ...(accountId !== undefined ? { accountId } : {}),
         ...(keyringScope !== undefined ? { keyringScope } : {}),
+        ...(at.registers.keyringOwners.has(principalHex) ? { keyringOwner: at.registers.keyringOwners.get(principalHex)! } : {}),
+        ...(at.registers.settledJoins.get(principalHex) === false ? { attested: true as const } : {}),
+        ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
         capabilities,
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
@@ -2800,9 +2814,16 @@ export class LogApplicationSession {
     return out
   }
 
-  /** The keyrings among the members (`enrollKeyring`), only those kept for `scope` when given. */
-  keyrings(options: { readonly scope?: string } = {}): readonly LogMember[] {
-    return this.members().filter(m => m.keyringScope !== undefined && (options.scope === undefined || m.keyringScope === options.scope))
+  /** The keyrings among the members (`enrollKeyring`), only those kept for `scope`, or of the account `accountId`, when given. */
+  keyrings(options: { readonly scope?: string; readonly accountId?: string } = {}): readonly LogMember[] {
+    return this.members().filter(m => m.keyringScope !== undefined && (options.scope === undefined || m.keyringScope === options.scope) &&
+      (options.accountId === undefined || m.keyringOwner?.accountId === options.accountId))
+  }
+
+  /** The keyrings of the account `accountId` that were removed: whose fact did it, and when. Enrolled again, one is a member once more. */
+  removedKeyrings(accountId: string): readonly (RemovedKeyring & { readonly keyringHex: string })[] {
+    return [...this.session.authority?.latest().registers.removedKeyrings ?? []].filter(([, k]) => k.accountId === accountId)
+      .map(([keyringHex, k]) => ({ keyringHex, ...k })).sort((x, y) => y.removedAtMs - x.removedAtMs || (x.keyringHex < y.keyringHex ? -1 : 1))
   }
 
   /**
@@ -3286,6 +3307,37 @@ export class LogApplicationSession {
     await this.#deliverKeys()
   }
 
+  /**
+   * Let this waiting device in with a keyring its person enrolled (a recovery code, `enrollKeyring`), which
+   * signs the approval. Under a quorum it signs a proposal, or endorses the one there is, as its
+   * person's vote: not `applied` while other approvers have to confirm (`approvalByProposal`).
+   */
+  async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
+    const as = async (assertion: AuthorityAssertion): Promise<AuthorityFactResult> => this.session.submitAuthorityAs(keyring, [assertion])
+    const approve = { relation: 'approve_join', principalHex: this.publicKeyHex } as const
+    let res = await as(approve)
+    if (!res.ok && res.code === 'AUTHORITY_QUORUM_REQUIRED') {
+      const pending = this.approvalByProposal()?.proposalId ?? null
+      res = await as(pending !== null
+        ? { relation: 'endorse', proposalId: pending }
+        : { relation: 'propose', nonce: bytesToHex(crypto.getRandomValues(new Uint8Array(16))), expiresAtMs: this.session.nowMs() + PROPOSAL_TTL_MS, assertions: [approve] })
+    }
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    await this.sync()
+    return { applied: this.session.authority?.latest().registers.joinRequests.has(this.publicKeyHex) !== true }
+  }
+
+  /**
+   * Why a waiting device is not in yet, where only the page's quorum lets it in: the account it signed
+   * in as, and how many approvers have to confirm still. It tells this device about itself, and an
+   * approver about any device; null otherwise, and where an admitter alone may approve.
+   */
+  approvalByProposal(principalHex: string = this.publicKeyHex): ApprovalByProposal | null {
+    const at = this.session.authority?.latest()
+    if (at === undefined || (principalHex !== this.publicKeyHex && !quorumApproves(this.#authorityGenesis, at.registers, this.publicKeyHex))) return null
+    return approvalByProposal(this.#authorityGenesis, at.registers, principalHex)
+  }
+
   /** Decline a waiting device's request (needs `admit`). */
   async declineJoin(principalHex: string): Promise<void> {
     await this.#authority([{ relation: 'decline_join', principalHex }])
@@ -3405,6 +3457,17 @@ export class LogApplicationSession {
    */
   publishDelegationView(grants: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>, options: { readonly viewName?: string; readonly domain?: string } = {}): Promise<PublishedExportView> {
     return this.session.publishDelegationView(grants, options)
+  }
+
+  /**
+   * Bring the signers of view `viewName` (a Home's list) up to date with this log: the owners' devices and
+   * recovery codes that hold `bind`. Every publication does it too. Returns whether the set changed, and the set.
+   * Call it after an owner's device joined (only a present signer takes it in). `removeMember` with `views`
+   * calls it before the removal, with the device as `without`, and after. `signer` is the recovery code this device came back with, where no signing device
+   * is left. A device that is no signer gets `VIEW_SIGNER_REQUIRED`.
+   */
+  updateViewSigners(viewName: string, options: { readonly without?: string; readonly signer?: LogPrincipalIdentity; readonly domain?: string } = {}): Promise<{ readonly changed: boolean; readonly signers: readonly string[] }> {
+    return this.session.updateViewSigners(viewName, options)
   }
 
   // --- quorum governance ---
@@ -3863,14 +3926,43 @@ export class LogApplicationSession {
   /**
    * Remove a device and start the next epoch of every key group in the same fact, sealed to every
    * remaining member whose wrap key is on-log: the removed device reads nothing written after.
+   * A person removes their own devices with no further right. One that came in through a keyring after this
+   * device (`LogMember.returned`) goes only by that keyring, or by a device that came in through it as late
+   * (`AUTHORITY_DEVICE_RETURNED`). A keyring is taken back (`revokeKeyring`).
+   *
+   * `views` names the views this log publishes (a Home's list): their signing is taken from the device first
+   * (`updateViewSigners`), so that nothing it signs later counts, and again after, since another device may
+   * have published in between and taken it in once more. Where this device is no signer, nothing is removed.
    */
-  async removeMember(principalHex: string): Promise<void> {
+  async removeMember(principalHex: string, options: { readonly views?: readonly string[] } = {}): Promise<void> {
+    for (const view of options.views ?? []) await this.updateViewSigners(view, { without: principalHex })
+    await this.#removeMember(principalHex)
+    for (const view of options.views ?? []) await this.updateViewSigners(view)
+  }
+
+  async #removeMember(principalHex: string): Promise<void> {
+    if (this.session.authority?.latest().registers.keyringScopes.has(principalHex) === true) return this.revokeKeyring(principalHex)
+    await this.#remove(principalHex, { relation: 'revoke_device', principalHex })
+  }
+
+  /**
+   * Take a keyring back (`keyrings` lists them, with their person, device and time): its person does, from a
+   * device the page approved, or an owner. It lets nobody in after this, and whom it let in without this
+   * device knowing of them is out too: an approval signed before and shown only later does not count.
+   */
+  async revokeKeyring(principalHex: string): Promise<void> {
+    const known = cameInThrough(this.session.authority?.latest().registers.returned ?? new Map(), principalHex)
+    const keeps = [...known].map(p => principalIdHexSync(hexToBytes(p))).sort()
+    await this.#remove(principalHex, { relation: 'revoke_keyring', principalHex, keeps })
+  }
+
+  async #remove(principalHex: string, removal: AuthorityAssertion): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
     // Rotate, in the same fact, every group whose key this device holds and may start; a group it
     // cannot key stays marked stale until an entitled admitter rotates it
-    const groups = [...at.registers.groups].filter(([group, g]) => this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
-    await this.#startEpochs(groups, principalHex, [{ relation: 'revoke_device', principalHex }])
+    const groups = [...at.registers.groups].filter(([group, g]) => capable(this.#authorityGenesis, at.registers, this.publicKeyHex, 'courier', `keys:${group}`, this.#keyTime(at)) && this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
+    await this.#startEpochs(groups, principalHex, [removal])
   }
 
   /**
@@ -3932,7 +4024,7 @@ export class LogApplicationSession {
       }
       repaired ||= !created
     }
-    return { created, repaired }
+    return { created, repaired, accountId: this.session.authority?.latest().registers.keyringOwners.get(principalHex)?.accountId ?? null }
   }
 
   /**

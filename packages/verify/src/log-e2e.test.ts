@@ -873,6 +873,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       sourceLogId: teamHomeGenesis.logId,
       viewName: 'members',
       sourceGenesis: teamHomeGenesis,
+      held: null,
       cut: exportCut1.cut,
     })
     const act1 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))

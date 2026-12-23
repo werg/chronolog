@@ -1535,7 +1535,7 @@ describe('enrolling a keyring again', () => {
     expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)).toMatchObject({ role: 'reader', wrapKey: true })
     expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
     faults.failLockboxes = false
-    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), { scope: 'recovery' })).toEqual({ created: false, repaired: true })
+    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
     const { openGroupLockbox } = await import('./log-session.js')
     const lb = await lockboxOf(keyring.publicKeyHex)
     expect(lb).not.toBeNull()
@@ -1549,7 +1549,7 @@ describe('enrolling a keyring again', () => {
     // Admitted, then the tab closed before the wrap key was published
     await a.admitMember({ principalHex: keyring.publicKeyHex, role: 'reader', keyringScope: 'recovery' })
     expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)?.wrapKey).toBe(false)
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
     expect(a.session.authority!.latest().registers.wrapKeys.get(keyring.publicKeyHex)).toBe(bytesToHex(keyring.wrapPublicKey))
     expect(await lockboxOf(keyring.publicKeyHex)).not.toBeNull()
     await a.close()
@@ -1558,11 +1558,11 @@ describe('enrolling a keyring again', () => {
   it('stores again a lockbox the host lost after this device delivered it', async () => {
     const { a, lockboxOf, loseLockboxes } = await keyringLog()
     const keyring = createLogIdentity(seeds(7))
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false, accountId: null })
     await loseLockboxes(keyring.publicKeyHex)
     expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
     // This device delivered it before, in this session: it asks the host again rather than trusting that
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
     expect(await lockboxOf(keyring.publicKeyHex)).not.toBeNull()
     await a.close()
   }, 60_000)
@@ -1570,10 +1570,10 @@ describe('enrolling a keyring again', () => {
   it('changes nothing when the enrollment is complete', async () => {
     const { a, faults, lockboxOf } = await keyringLog()
     const keyring = createLogIdentity(seeds(9))
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false, accountId: null })
     const box = await lockboxOf(keyring.publicKeyHex)
     const before = { ...faults }
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false, accountId: null })
     expect(faults).toEqual(before) // no fact, no upload
     expect(await lockboxOf(keyring.publicKeyHex)).toEqual(box)
     await a.close()
@@ -2296,9 +2296,9 @@ describe('delegation from a Home log', () => {
     expect(page.delegations()[0]!.grants).toHaveLength(5_300)
 
     // A roster change publishes and imports only what changed
-    reads.mockClear()
     submit.mockClear()
     await home.publishDelegationView({ set: [{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }], removed: ['account:acct:member-2'] })
+    reads.mockClear()
     expect(await page.followDelegation('home', host)).toMatchObject({ grants: 5_300 })
     expect(imports()).toBe(1)
     const entries = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<LogService['readExportedView']>))

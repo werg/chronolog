@@ -1,19 +1,20 @@
 import { domainLabel } from './domain-records.js'
-import { checkPullProgress, compareAuthored, isWellFormedObservationCut, signExportedViewCut, verifyExportedViewCutQuorum, validLogEntry } from './log-entries.js'
+import { checkPullProgress, compareAuthored, isWellFormedObservationCut, verifyExportedViewCutQuorum, validLogEntry } from './log-entries.js'
+import { briefCut, signExportedViewCutQuorum, signQuorumRotationCert, type QuorumState } from './log-signatures.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, importedFactOf, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { verifyProllyProof } from '@chronolog/prolly'
-import { AUTHORITY_DOMAIN, admitAs, delegationViewEntries, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
-import { familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
+import { authorityGenesisOf, familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
 import type { DomainRecord, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
-import type { LogServiceApi } from './log-service-runtime.js'
+import type { ExportedViewBody, LogServiceApi } from './log-service-runtime.js'
 import { activateForeignImport } from './log-session-authority-commands.js'
 import type { LogSession } from './log-session.js'
 
@@ -158,6 +159,7 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
       sourceLogId: sub.sourceLogId,
       viewName: sub.viewName,
       sourceGenesis: sub.sourceGenesis,
+      held: held ?? null,
       cut: bundle.cut,
       ...(grants !== undefined ? { grants } : {}),
       // This device's author clock: after every authority fact it holds (the declaration included)
@@ -176,6 +178,15 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
   }
 }
 
+function defaultDomainOf(session: LogSessionForeignAccess): string {
+  const domain = [...session.domainSpecs.values()].find(d => d.isDefaultDomain)?.domain ?? [...session.domainSpecs.keys()][0]
+  if (domain === undefined) throw new Error('DELEGATION_VIEW_NO_DOMAIN')
+  return domain
+}
+
+/** Steps one import fact carries at most: each holds a signature, and a new signer's key. */
+const IMPORT_STEPS = 8
+
 /**
  * Publish this log's delegation view (`chronolog-delegation-view/v1`, needs `bind`): the accounts
  * and device keys that hold roles on logs delegating to it (`delegate`). Each publication is a new
@@ -187,17 +198,85 @@ export async function publishDelegationView(session: LogSessionForeignAccess,
   options: { readonly viewName?: string; readonly domain?: string } = {},
 ): Promise<PublishedExportView> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
-  const domain = options.domain ?? [...session.domainSpecs.values()].find(d => d.isDefaultDomain)?.domain ?? [...session.domainSpecs.keys()][0]
-  if (domain === undefined) throw new Error('DELEGATION_VIEW_NO_DOMAIN')
+  const domain = options.domain ?? defaultDomainOf(session)
   const viewName = options.viewName ?? DEFAULT_DELEGATION_VIEW
   const body = isGrantList(grants)
     ? { domain, viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }
     : { domain, viewName, changes: { set: delegationViewEntries(grants.set), removed: [...grants.removed] }, keyMode: 'order-keyed' as const }
-  // The service computes the root; this device (the log's creator) signs the cut over it
+  return racing(async () => {
+    const { held } = await signersHeld(session, viewName)
+    const next = await signersDue(session)
+    return publishSigned(session, body, held, next.includes(session.identity.publicKeyHex) ? next : held.signers, session.identity)
+  })
+}
+
+/** How often a publication another device got ahead of is tried again. */
+const VIEW_RACES = 5
+
+/** Run `publish`, again while another device published in between. */
+async function racing<T>(publish: () => Promise<T>): Promise<T> {
+  for (let i = 1; ; i++) {
+    try { return await publish() }
+    catch (err) { if (i === VIEW_RACES || !/EXPORT_CUT_(CONFLICT|STALE|INVALID)|EXPORT_SIGNERS_INVALID/u.test(String(err))) throw err }
+  }
+}
+
+/** The signers of `viewName` its latest cut names (before the first cut: the log's creator), and that cut's domain. */
+async function signersHeld(session: LogSessionForeignAccess, viewName: string): Promise<{ readonly held: QuorumState; readonly domain: string | null }> {
+  const genesis = await session.logGenesis()
+  const latest = await session.host!.readExportedView(session.logId, viewName, { limit: 1 }).catch((err: unknown) => {
+    if (/EXPORT_VIEW_NOT_FOUND/u.test(String(err))) return null
+    throw err
+  })
+  return { held: latest?.quorumState ?? deriveInitialQuorumFromGenesis(genesis, viewName), domain: latest?.domain ?? null }
+}
+
+/** The signers the log gives now (`viewSigners`). */
+async function signersDue(session: LogSessionForeignAccess): Promise<string[]> {
+  await session.syncWithHost()
+  if (session.authority === null) throw new Error('SESSION_NOT_SYNCED')
+  return viewSigners(authorityGenesisOf(await session.logGenesis()), session.authority.latest().registers)
+}
+
+/** Publish `body` as `signer`, one of the signers `held` names, and hand the signing on to `next` where that is another set. */
+function publishSigned(session: LogSessionForeignAccess, body: ExportedViewBody, held: QuorumState, next: readonly string[], signer: LogSession['identity']): Promise<PublishedExportView> {
+  const { domain, viewName } = body, { logId } = session
+  if (!held.signers.includes(signer.publicKeyHex)) {
+    return Promise.reject(Object.assign(new Error(`VIEW_SIGNER_REQUIRED: ${viewName} is signed by other devices of this log; one of them takes this one in (updateViewSigners)`), { code: 'VIEW_SIGNER_REQUIRED' }))
+  }
+  // The service computes the root; the signer signs the cut over it
   return session.withHostClock(async () => {
-    const draft = await session.host!.draftExportedView(session.logId, session.request('publish_export', session.logId, body))
-    const cut = signExportedViewCut(session.identity, { logId: session.logId, domain, viewName, cutTimeMs: session.hostNow(), viewRoot: draft.viewRoot })
-    return session.host!.publishExportedView(session.logId, session.request('publish_export', session.logId, { ...body, cut }))
+    const draft = await session.host!.draftExportedView(logId, session.request('publish_export', logId, body))
+    const cutTimeMs = session.hostNow(), step = next.join() !== held.signers.join()
+    const authoritySeq = held.authoritySeq + (step ? 1 : 0)
+    const rotationChain = step ? [signQuorumRotationCert([signer], { logId, authoritySeq, nextSigners: next, nextThreshold: 1, effectiveAtMs: cutTimeMs })] : []
+    const cut = signExportedViewCutQuorum([signer], { logId, domain, viewName, cutTimeMs, viewRoot: draft.viewRoot, authoritySeq, rotationChain })
+    return session.host!.publishExportedView(logId, session.request('publish_export', logId, { ...body, cut }))
+  })
+}
+
+/**
+ * Bring the signers of view `viewName` up to date with the log (`viewSigners`): publishes the same view once
+ * more, with the new set, and does nothing where the set is right. Any signer may call it at any time.
+ * `without` leaves out a device or keyring that is removed next, so that it signs nothing after: call it before
+ * the removal. `signer` is the keyring this device came back with, where no device that signs is left.
+ */
+export async function updateViewSigners(session: LogSessionForeignAccess, viewName: string,
+  options: { readonly without?: string; readonly signer?: LogSession['identity']; readonly domain?: string } = {},
+): Promise<{ readonly changed: boolean; readonly signers: readonly string[] }> {
+  if (!session.host) throw new Error('SESSION_NO_HOST')
+  const signer = options.signer ?? session.identity
+  return racing(async () => {
+    const next = (await signersDue(session)).filter(p => p !== options.without)
+    const { held, domain: published } = await signersHeld(session, viewName)
+    if (next.join() === held.signers.join()) return { changed: false, signers: next }
+    if (!next.includes(signer.publicKeyHex)) throw Object.assign(new Error('VIEW_SIGNER_REQUIRED: a device that stays an owner\'s signs the next set'), { code: 'VIEW_SIGNER_REQUIRED' })
+    const domain = published ?? options.domain ?? defaultDomainOf(session)
+    const body: ExportedViewBody = published === null
+      ? { domain, viewName, entries: [], keyMode: 'order-keyed' }
+      : { domain, viewName, changes: { set: [], removed: [] }, keyMode: 'order-keyed' }
+    await publishSigned(session, body, held, next, signer)
+    return { changed: true, signers: next }
   })
 }
 
@@ -239,6 +318,13 @@ export async function importExportedView(session: LogSessionForeignAccess, param
     sourceGenesis = await params.sourceHost.genesisOf(sourceLogId)
     if (sourceGenesis.logId !== sourceLogId || computeGenesisLogId(sourceGenesis) !== sourceLogId) throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
   }
+  const signed = briefCut(cut.cut, importSigners(registers ?? { imports: new Map() }, { alias: params.alias, sourceLogId, viewName }, sourceGenesis)!)
+  // Far behind the source's signers: first to the cut that brought the last step one fact takes
+  const between = signed.auth.kind === 'quorum' && signed.auth.rotationChain.length > IMPORT_STEPS ? signed.auth.rotationChain[IMPORT_STEPS - 1]!.effectiveAtMs : undefined
+  if (between !== undefined && between < cut.cutTimeMs) {
+    await importExportedView(session, { ...params, sourceLogId, viewName, cutTimeMs: between })
+    return importExportedView(session, { ...params, sourceLogId, viewName })
+  }
   // A large change spans several facts: the first declares the import, the last completes the cut
   for (const [i, grants] of (delegation?.facts ?? [undefined]).entries()) {
     const res = await session.submitAuthority([{
@@ -247,7 +333,7 @@ export async function importExportedView(session: LogSessionForeignAccess, param
       sourceLogId,
       viewName,
       ...(sourceGenesis !== undefined && i === 0 ? { sourceGenesis: sourceGenesis as unknown as SourceGenesis } : {}),
-      cut: cut.cut,
+      cut: signed,
       ...(grants !== undefined ? { grants } : {}),
     }])
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${res.reason}`), { code: res.code })
