@@ -1,10 +1,10 @@
-import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
+import { putWasiProcV3Descriptor, QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag, readBlobDag } from '@chronolog/records'
 import { expect, it, vi } from 'vitest'
 import type * as WasiProcV3 from '../../materializer/src/wasi-proc-v3.js'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 
 /** Called after each run of a program, before its answer is stored. */
 const after = vi.hoisted(() => ({ run: async (): Promise<void> => {} }))
