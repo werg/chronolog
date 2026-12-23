@@ -5612,13 +5612,13 @@ export class LogSession {
   async #askServiceForKeys(ids: readonly PrincipalId[]): Promise<void> {
     if (!this.host || !this.#online) return
     this.#expectKeys(this.#keysWanted, ids)
-    this.#expectKeys(this.#keysAskedThere, ids)
     try {
       for (let from = 0; from < ids.length; from += MAX_KEYS_ASKED) {
         const answer = await this.#withHostClock(() => this.host!.keys(this.logId, ids.slice(from, from + MAX_KEYS_ASKED), this.#reader(AUTHORITY_DOMAIN)))
         for (const key of answer) { const id = idOfKey(key); if (id !== null) this.#keysThere.add(id) }
         await this.#takeKeys(answer)
       }
+      for (const id of ids) this.#keysAskedThere.add(id)
     } catch { /* A link may still bring them, and the next that needs one asks again */ }
   }
 
@@ -6536,7 +6536,8 @@ export class LogSession {
   #askForMissingKeys(): void {
     const missing = this.#entries.keysMissing(), asks = missing.length === 0 ? [] : [this.wantKeys(missing)]
     if (this.#hidesAuthors()) {
-      const members = this.keys.lacks(this.#authorityView!.latest().registers.devices.keys()).filter(id => !this.#keysAskedThere.has(id))
+      // Of a member that never signed anything the service has none: it is asked again once something here waits for a key
+      const members = this.keys.lacks(this.#authorityView!.latest().registers.devices.keys()).filter(id => !this.#keysWanted.has(id) && (missing.length > 0 || !this.#keysAskedThere.has(id)))
       if (members.length > 0) asks.push(this.#askServiceForKeys(members))
     }
     if (asks.length > 0) this.#keysComing = Promise.all([this.#keysComing, ...asks]).then(() => undefined, () => undefined)
