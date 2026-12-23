@@ -82,6 +82,8 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one that closes more than its own date: it says nothing, and keeps its place', says: false, parts: voteParts({ closed: at + 9 }) },
   { name: 'one with nothing to say', says: true, parts: [] },
   { name: 'one that only says which votes it had', says: true, parts: voteParts({ seen: [fill(0x96)] }) },
+  { name: 'one with an early root', says: true, parts: voteParts({ list: [{ copy: fill(0x89), at: at + 6 }], root: { through: null, authority: at - 7, root: fill(0x97) } }) },
+  { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
 ]
 const chain = []
 let before: Uint8Array | null = null
@@ -121,6 +123,8 @@ const refused = ([
   ['also, one twice', [['also', [e1, e1]]]],
   ['also, with nothing', [['also', []]]],
   ['a root without the authority', [['root', 5, null, e1]]],
+  ['an early root of nothing', [['root', null, null, null]]],
+  ['a root at half a ms', [['root', 0.5, 5, e1]]],
   ['closed without a time', [['closed', null]]],
   ['seen, with nothing', [['seen', []]]],
   ['seen, not ascending', [['seen', [e2, e1]]]],

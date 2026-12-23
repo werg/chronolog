@@ -46,6 +46,12 @@ export interface VoteListing {
   readonly at: number | null
 }
 
+/**
+ * With `through` null it is an early one: over what this voter has listed up to this vote, after its last
+ * root with a cut. `authority` is null too where the domain is the authority's own, which that list then says.
+ */
+export type VoteRoot = { readonly root: Uint8Array } & ({ readonly through: number; readonly authority: number } | { readonly through: null; readonly authority: number | null })
+
 export interface Vote {
   readonly list: readonly VoteListing[]
   /** Votes whose own listings this one lists too. */
@@ -53,7 +59,7 @@ export interface Vote {
   /** Everything dated up to then that the voter will ever list is listed. */
   readonly closed: number | null
   /** The domain's root at the cut `through`, under the authority as of `authority`. */
-  readonly root: { readonly through: number; readonly authority: number; readonly root: Uint8Array } | null
+  readonly root: VoteRoot | null
   /** The last votes of others that the voter had, of those who voted since its vote before. It lists nothing. */
   readonly seen: readonly Uint8Array[]
   readonly places: readonly TopicPlace[]
@@ -151,8 +157,10 @@ export function readVote(head: Pick<EntryHead, 'at'>, parts: readonly EntryPart[
       if (!has(1) || !isCount(a) || head.at === null || a > head.at) return null
       closed = a
     } else if (name === 'root') {
-      if (!has(3) || !isCount(a) || !isCount(b) || !isDigest(c)) return null
-      root = { through: a, authority: b, root: c }
+      if (!has(3) || !isDigest(c) || !(b === null || isCount(b))) return null
+      if (a === null) root = { through: a, authority: b, root: c }
+      else if (isCount(a) && b !== null) root = { through: a, authority: b, root: c }
+      else return null
     } else if (name === 'seen') {
       if (!has(1) || !isDigests(a) || a.length === 0 || a.length > MAX_SEEN) return null
       seen = a
