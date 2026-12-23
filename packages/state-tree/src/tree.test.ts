@@ -2,15 +2,18 @@ import { readFileSync } from 'node:fs'
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { changes, check, checkWhole, type Edit, saltsOf, Tree, treeNodes } from './index.js'
+import { changes, check, checkWhole, type Edit, editKeysHash, keyOf, Tree, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
 import * as oracle from './oracle/index.js'
 import { anyValue } from './oracle/model.test-support.js'
 import { decodePlain, encodeValue, type Path, type Step } from './value.js'
 
 const stateKey = Uint8Array.from({ length: 32 }, (_, i) => 3 * i)
-const salts = saltsOf(stateKey)
-const salted = oracle.rootSalted(stateKey)
+const key = keyOf(stateKey)
+const theirKeys = oracle.wholeKeys(stateKey)
+const theirKey = oracle.rootKey(stateKey)
+/** What a witness shows of neighbours is asked on its own. */
+const ANY = { neighbours: true }
 const LIMITS = { maxBytes: 1 << 22, maxNodes: 1 << 16 }
 const hex = (d: Uint8Array | oracle.Digest): string => Buffer.from(d instanceof Int32Array ? oracle.digestBytes(d) : d).toString('hex')
 
@@ -30,12 +33,13 @@ const edit: fc.Arbitrary<Edit> = fc.oneof(
 describe('the module and the oracle', () => {
   it('build one tree, prove with the same bytes and read the same answers', () => {
     fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), (value, paths, isPrivate) => {
-      const mine = Tree.of(value, isPrivate ? salts : undefined)
-      const theirs = oracle.treeOf(value, isPrivate ? salted : undefined)
+      const mine = Tree.of(value, isPrivate ? key : undefined)
+      const theirs = oracle.treeOf(value, isPrivate ? theirKey : undefined)
       expect(hex(mine.root)).toBe(hex(theirs.digest))
       for (const p of paths) {
-        const proof = mine.prove(p)
-        expect(hex(proof)).toBe(hex(oracle.prove(theirs, p, isPrivate ? salted : undefined)))
+        const proof = mine.prove(p, ANY)
+        expect(hex(proof)).toBe(hex(oracle.prove(theirs, p, true)))
+        expect(outcome(() => hex(mine.prove(p)))).toBe(outcome(() => hex(oracle.prove(theirs, p))))
         const answer = oracle.check(theirs.digest, p, proof)
         expect(plainAnswer(check(mine.root, p, proof))).toEqual(plainAnswer(answer))
         expect(plainAnswer(checkAlone(mine.root, p, proof))).toEqual(plainAnswer(answer))
@@ -49,17 +53,20 @@ describe('the module and the oracle', () => {
   it('change the same way, refuse the same edits, and leave the same witness', () => {
     let changed = 0
     fc.assert(fc.property(anyValue, fc.array(edit, { maxLength: 5 }), fc.boolean(), (value, edits, isPrivate) => {
-      const mine = Tree.of(value, isPrivate ? salts : undefined)
-      const theirs = oracle.treeOf(value, isPrivate ? salted : undefined)
+      const mine = Tree.of(value, isPrivate ? key : undefined)
+      const theirs = oracle.treeOf(value, isPrivate ? theirKey : undefined)
       let root: unknown, expected: unknown, after: Tree | undefined
-      const witness = outcome(() => mine.record(t => { after = t.with(edits) as Tree; root = hex(after.root) }))
-      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex((t.with(edits) as oracle.StateView).root) }, isPrivate ? salted : undefined))
+      const witness = outcome(() => mine.record(t => { after = t.with(edits) as Tree; root = hex(after.root) }, ANY))
+      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex((t.with(edits) as oracle.StateView).root) }, isPrivate ? theirKeys : undefined, true))
       expect(root).toBe(expected)
       expect(witness instanceof Uint8Array ? hex(witness) : witness).toBe(theirWitness instanceof Uint8Array ? hex(theirWitness) : theirWitness)
       if (after !== undefined) {
         changed += 1
-        // From the witness alone
-        const part = Tree.open(mine.root, witness as Uint8Array, LIMITS, isPrivate ? salts : undefined)
+        // From the witness alone, and in a private state with the keys of this one edit
+        const keys = isPrivate ? mine.keysFor(edits) : undefined
+        if (keys) expect(hex(keys)).toBe(hex(oracle.editKeysHash(oracle.keysOfEdit(theirs, edits, theirKey)).bytes))
+        const part = Tree.open(mine.root, witness as Uint8Array, LIMITS, keys)
+        expect(part.covered(edits)).toBe(true)
         const again = part.with(edits) as Tree
         expect(hex(again.root)).toBe(root)
         for (const t of [again, part, after]) t.release()
@@ -72,12 +79,12 @@ describe('the module and the oracle', () => {
 
   it('agree on a tree that went through many states', () => {
     fc.assert(fc.property(fc.array(anyValue, { minLength: 2, maxLength: 6 }), fc.boolean(), (values, isPrivate) => {
-      let tree = Tree.of(values[0], isPrivate ? salts : undefined)
+      let tree = Tree.of(values[0], isPrivate ? key : undefined)
       for (let i = 1; i < values.length; i++) {
         const next = tree.next(values[i - 1], values[i])
         tree.release()
         tree = next
-        expect(hex(tree.root)).toBe(hex(oracle.treeOf(values[i], isPrivate ? salted : undefined).digest))
+        expect(hex(tree.root)).toBe(hex(oracle.treeOf(values[i], isPrivate ? theirKey : undefined).digest))
       }
       tree.release()
     }), { numRuns: 400 })
@@ -127,15 +134,47 @@ describe('the wrapper', () => {
     expect(changes(key(1), key(2)).map(e => e.path[0])).toEqual([Uint8Array.of(1), 1])
   })
 
-  it('opens a whole private container with its salts, and nothing beside it', () => {
+  it('opens a whole private container with its key, and nothing beside it', () => {
     const value = { a: { b: [1, 'two'] }, c: 'secret' }
-    const tree = Tree.of(value, salts)
-    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), value.a, tree.saltsAt(['a']))).toBe(true)
-    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), { b: [1, 'three'] }, tree.saltsAt(['a']))).toBe(false)
-    expect(checkWhole(tree.root, ['c'], tree.prove(['c']), 'secret', tree.saltsAt(['a']))).toBe(false)
+    const tree = Tree.of(value, key)
+    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), value.a, tree.keyAt(['a']))).toBe(true)
+    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), { b: [1, 'three'] }, tree.keyAt(['a']))).toBe(false)
+    expect(checkWhole(tree.root, ['c'], tree.prove(['c']), 'secret', tree.keyAt(['a']))).toBe(false)
     expect(checkWhole(tree.root, ['a'], tree.prove(['a']), value.a)).toBe(false)
     tree.release()
     expect(() => tree.root).toThrow('STATE_TREE_RELEASED')
+  })
+
+  it('lets a judge make one private step again, with keys for this step alone', () => {
+    const tree = Tree.of({ a: { x: 1 }, b: { y: 2 } }, key)
+    const edits: Edit[] = [{ path: ['a', 'x'], value: 3 }]
+    const keys = tree.keysFor(edits)
+    const signed = editKeysHash(keys)
+    let after: Tree | undefined
+    const witness = tree.record(t => { after = t.with(edits) as Tree })
+    const judge = Tree.open(tree.root, witness, LIMITS, keys)
+    expect(hex(editKeysHash(keys))).toBe(hex(signed))
+    expect(judge.covered(edits)).toBe(true)
+    const made = judge.with(edits) as Tree
+    expect(made.root).toEqual(after!.root)
+    // A step that is refused, with keys that cover it: its witness is enough to tell
+    const bad: Edit[] = [{ path: ['a', 'x', 'z'], value: 3 }]
+    const refused = tree.record(t => { expect(() => t.with(bad)).toThrow('STATE_TREE_EDIT') })
+    const other = Tree.open(tree.root, refused, LIMITS, tree.keysFor(bad))
+    expect(other.covered(bad)).toBe(true)
+    expect(() => other.with(bad)).toThrow('STATE_TREE_EDIT')
+    // Not for any other step, and not to hand on
+    expect(tree.covered([{ path: ['b', 'y'], value: 3 }])).toBe(true)
+    expect(judge.covered([{ path: ['b', 'y'], value: 3 }])).toMatchObject({ found: 'missing' })
+    const whole = Tree.open(tree.root, tree.record(t => { t.get(['a', 'x']); t.get(['b', 'y']) }), LIMITS, keys)
+    expect(whole.covered([{ path: ['b', 'y'], value: 3 }])).toBe(false)
+    expect(() => whole.with([{ path: ['b', 'y'], value: 3 }])).toThrow('STATE_TREE_EDIT')
+    expect(() => judge.keyAt(['a'])).toThrow('STATE_TREE_SECRET')
+    // Without keys, or with some for a public state
+    const [bare, open] = [Tree.open(tree.root, witness, LIMITS), Tree.of({ a: { x: 1 } })]
+    expect([bare.covered(edits), open.covered(edits)]).toEqual([false, true])
+    expect(() => bare.with(edits)).toThrow('STATE_TREE_EDIT')
+    for (const t of [tree, judge, made, other, whole, bare, open, after!]) t.release()
   })
 
   it('tells what is missing instead of guessing, and stays usable', () => {

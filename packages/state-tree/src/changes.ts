@@ -1,5 +1,5 @@
 /** What changed from one state to the next, as edits of the tree. */
-import type { Path, Step } from './value.js'
+import { hasMembers, type Path, type Step } from './value.js'
 
 /**
  * One edit: a value or a record of 64 bytes at `path`, or nothing there any more. A list grows by an edit right after its end, and only its end
@@ -14,7 +14,8 @@ export function changes(before: unknown, after: unknown): Edit[] {
   return edits
 }
 
-const isObject = (value: unknown): value is object => typeof value === 'object' && value !== null && !(value instanceof Uint8Array) && !Array.isArray(value)
+/** What is no map is one edit as it is, and refused there if it is no value. */
+const isMap = (value: unknown): value is object => typeof value === 'object' && value !== null && !Array.isArray(value) && hasMembers(value)
 
 function compare(before: unknown, after: unknown, path: Path, edits: Edit[]): void {
   if (Object.is(before, after)) return
@@ -24,7 +25,7 @@ function compare(before: unknown, after: unknown, path: Path, edits: Edit[]): vo
       else edits.push({ path: [...path, i], value: after[i] })
     }
     for (let i = after.length; i < before.length; i++) edits.push({ path: [...path, i], gone: true })
-  } else if (isObject(before) && isObject(after)) {
+  } else if (isMap(before) && isMap(after)) {
     if (before instanceof Map || after instanceof Map) compareMaps(before, after, path, edits)
     else compareObjects(before as Fields, after as Fields, path, edits)
   } else if (!(before instanceof Uint8Array && after instanceof Uint8Array && before.length === after.length && before.every((b, i) => b === after[i]))) {

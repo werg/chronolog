@@ -3,10 +3,10 @@
  * makes it run longer, `TREE_SEED` elsewhere. The harder attacks on the core are in rust/core/tree/tests/attack.rs.
  */
 import { expect, it } from 'vitest'
-import { type Edit, saltsOf, Tree, treeNodes } from './index.js'
+import { type Edit, keyOf, Tree, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
 import * as oracle from './oracle/index.js'
-import { modelDigest, modelSalts } from './oracle/model.test-support.js'
+import { modelDigest, modelKey } from './oracle/model.test-support.js'
 import type { Path, Step } from './value.js'
 
 const ROUNDS = 300 * Number(process.env.TREE_ROUNDS ?? 1)
@@ -48,9 +48,9 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       return kind === 2 ? new Map(Array.from({ length: roll(most + 1) }, () => [pick(near), value(room - 1, 4)])) : Array.from({ length: roll(most + 1) }, () => value(room - 1, 4))
     }
     const secret = roll(3) === 0
-    const [salts, salted, model] = secret ? [saltsOf(stateKey), oracle.rootSalted(stateKey), modelSalts(stateKey)] : [undefined, undefined, undefined]
+    const [key, theirKeys, model] = secret ? [keyOf(stateKey), oracle.wholeKeys(stateKey), modelKey(stateKey)] : [undefined, undefined, undefined]
     let state: State = roll(2) ? new Map(Array.from({ length: roll(41) }, () => [pick(near), value(2, 6)])) : Array.from({ length: roll(41) }, () => value(2, 6))
-    let tree = Tree.of(state, salts)
+    let tree = Tree.of(state, key)
     for (let i = 0; i < 3; i++) {
       const root = tree.root
       expect(hex(root)).toBe(hex(modelDigest(state, model)))
@@ -58,8 +58,8 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       const next: State = state instanceof Map ? new Map(state) : [...state]
       const edits: Edit[] = []
       if (next instanceof Map) {
-        for (const key of new Set(Array.from({ length: 1 + roll(5) }, () => (next.size > 0 && roll(3) ? pick([...next.keys()]) : pick(near))))) {
-          if (roll(2)) { next.delete(key); edits.push({ path: [key], gone: true }) } else { const v = value(1, 4); next.set(key, v); edits.push({ path: [key], value: v }) }
+        for (const step of new Set(Array.from({ length: 1 + roll(5) }, () => (next.size > 0 && roll(3) ? pick([...next.keys()]) : pick(near))))) {
+          if (roll(2)) { next.delete(step); edits.push({ path: [step], gone: true }) } else { const v = value(1, 4); next.set(step, v); edits.push({ path: [step], value: v }) }
         }
       } else if (roll(2)) for (let n = Math.min(next.length, 1 + roll(4)); n > 0; n--) { next.pop(); edits.push({ path: [next.length], gone: true }) }
       else {
@@ -69,13 +69,13 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       }
       edits.reverse()
       let after: Tree | undefined
-      const witness = tree.record(t => { after = t.with(edits) as Tree })
+      const witness = tree.record(t => { after = t.with(edits) as Tree }, { neighbours: true })
       const want = hex(modelDigest(next, model))
       expect(hex(after!.root), `round ${round}`).toBe(want)
-      const part = Tree.open(root, witness, LIMITS, salts)
+      const part = Tree.open(root, witness, LIMITS, key)
       const again = part.with(edits) as Tree
       expect(hex(again.root)).toBe(want)
-      const theirs = oracle.openWitness(oracle.digestOf(root), witness, LIMITS, salted).with(edits) as oracle.StateView
+      const theirs = oracle.openWitness(oracle.digestOf(root), witness, LIMITS, theirKeys).with(edits) as oracle.StateView
       expect(hex(oracle.digestBytes(theirs.root))).toBe(want)
       count.edits += 1
       // An edit that makes no sense in between leaves everything as it was
@@ -85,8 +85,8 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       count.refused += 1
       // Fewer nodes than the edits need
       const path: Path = [state instanceof Map ? pick(near) : roll(state.length + 2)]
-      const proof = tree.prove(path)
-      const little = Tree.open(root, proof, LIMITS, salts)
+      const proof = tree.prove(path, { neighbours: true })
+      const little = Tree.open(root, proof, LIMITS, key)
       const maybe = little.with(edits)
       if (maybe instanceof Tree) { count.partial += 1; expect(hex(maybe.root)).toBe(want); maybe.release() } else count.missing += 1
       // Bent bytes: refused, or the same answer, and the same from all three readers

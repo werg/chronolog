@@ -1,6 +1,6 @@
 /**
  * Values as the tree reads them: canonical CBOR, and a number that is no safe whole one as a double (rust/core/tree/src/cbor.rs).
- * An object and a `Map` with the same members are the same value; a member that is `undefined` is none.
+ * An object and a `Map` with the same members are the same value. `undefined` as an object's member is none; in a list or a `Map` it is null.
  */
 import { encodeCanonicalCbor } from '@chronolog/canonical'
 
@@ -9,6 +9,9 @@ export type Step = string | number | bigint | Uint8Array
 /** A path is a list of steps. Nothing here splits a string, so a step may hold any character. */
 export type Path = readonly Step[]
 export type Plain = null | boolean | number | bigint | string | Uint8Array
+
+/** The most steps to a value, as in the kernel's encoder. */
+const MAX_DEPTH = 256
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
@@ -81,7 +84,7 @@ export class Bytes {
     this.#view.setFloat64(at, n)
   }
 
-  value(value: unknown): void {
+  value(value: unknown, depth = 0): void {
     switch (typeof value) {
       case 'string': return this.text(value)
       case 'number':
@@ -94,47 +97,58 @@ export class Bytes {
       case 'object': break
       default: throw new Error(`STATE_TREE_VALUE: ${typeof value} is no value`)
     }
-    if (value === null) this.byte(0xf6)
-    else if (value instanceof Uint8Array) { this.#head(2, value.length); this.put(value) }
+    if (value === null) return void this.byte(0xf6)
+    if (depth > MAX_DEPTH) throw new Error('STATE_TREE_VALUE: nested too deep')
+    if (value instanceof Uint8Array) { this.#head(2, value.length); this.put(value) }
     else if (Array.isArray(value)) {
       this.#head(4, value.length)
-      for (let i = 0; i < value.length; i++) this.value(value[i])
-    } else if (value instanceof Map) this.#map(value as Map<Step, unknown>)
-    else this.#object(value as Readonly<Record<string, unknown>>)
+      for (let i = 0; i < value.length; i++) this.value(value[i], depth + 1)
+    } else if (!hasMembers(value)) throw new Error('STATE_TREE_VALUE: an object that is neither a map nor a list nor a plain value')
+    else if (value instanceof Map) this.#map(value as Map<Step, unknown>, depth)
+    else this.#object(value as Readonly<Record<string, unknown>>, depth)
   }
 
-  #object(value: Readonly<Record<string, unknown>>): void {
+  #object(value: Readonly<Record<string, unknown>>, depth: number): void {
     const keys = Object.keys(value).filter(k => value[k] !== undefined)
     // Shorter first, then by bytes. Beyond ASCII the length in bytes is another one, and so may be the order
-    if (!keys.every(k => ASCII.test(k))) return this.#map(new Map(keys.map(k => [k, value[k]])))
+    if (!keys.every(k => ASCII.test(k))) return this.#map(new Map(keys.map(k => [k, value[k]])), depth)
     keys.sort((a, b) => a.length - b.length || (a < b ? -1 : 1))
     this.#head(5, keys.length)
     for (const key of keys) {
       this.text(key)
-      this.value(value[key])
+      this.value(value[key], depth + 1)
     }
   }
 
-  #map(value: ReadonlyMap<Step, unknown>): void {
+  #map(value: ReadonlyMap<Step, unknown>, depth: number): void {
+    const scratch = new Bytes()
     const members = [...value].map(([key, v]) => {
       stepBytes(key)
-      return [encodeCanonicalCbor(typeof key === 'number' ? BigInt(key) : key), v] as const
+      const from = scratch.size
+      scratch.value(key)
+      return [scratch.done().slice(from), v] as const
     }).sort(([a], [b]) => a.length - b.length || compare(a, b))
     this.#head(5, members.length)
     for (const [key, v] of members) {
       this.put(key)
-      this.value(v)
+      this.value(v, depth + 1)
     }
   }
 
   path(path: Path): this {
-    this.u16(path.length)
+    this.u32(path.length)
     for (const step of path) {
       const bytes = stepBytes(step)
       this.u32(bytes.length).put(bytes)
     }
     return this
   }
+}
+
+/** Whether an object is a map: a `Map`, or an object that is no instance of anything. A `Date`, a `Set` or a class of someone's own is no value. */
+export function hasMembers(value: object): boolean {
+  const kind: unknown = Object.getPrototypeOf(value)
+  return kind === Object.prototype || kind === null || value instanceof Map
 }
 
 // eslint-disable-next-line no-control-regex

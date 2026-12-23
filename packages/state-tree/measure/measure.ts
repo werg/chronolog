@@ -21,7 +21,7 @@ export async function measure(entries = 100_000): Promise<Record<string, number>
     for (let i = 0; i < 10; i++) {
       // eslint-disable-next-line no-restricted-syntax -- compiles anew each time, to be timed
       const module = await WebAssembly.compile(Uint8Array.from(atob(text), c => c.charCodeAt(0)))
-      new TreeModule(module).exports.nodes()
+      new TreeModule(module).run(e => e.nodes())
     }
     out[`start ${name}`] = (performance.now() - start) / 10
   }

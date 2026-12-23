@@ -2,14 +2,15 @@
 //! there, and reads what comes back at `output`. Trees are numbers; the host gives each back with `release`.
 //!
 //! A call gives a tree or a kind (0 and up), or why not: -1 a part was not handed over (its digest is the output), -2 a witness is refused, -3 an
-//! edit makes no sense, -4 the bytes are no value (the output is the reason).
+//! edit makes no sense, -4 the bytes are no value, -5 a witness would show neighbours, -6 there is no room (the output is the reason).
 //!
-//! In calls: `salts` is a byte 0, or 1 and 32 bytes (`Salted`); a path is a count (2) and for each step its length (4) and bytes.
+//! In calls: a path is a count (4) and for each step its length (4) and bytes; a key is a secret and an inside (32 each). A call whose bytes are not all
+//! read is an error, and nothing of it is done.
 #![allow(static_mut_refs)]
 
 use chronolog_tree::{Answer, Error, Limits, Result, Store};
 #[cfg(feature = "change")]
-use chronolog_tree::{Edit, Salted, What};
+use chronolog_tree::{Edit, Key, Keys, What};
 
 struct State {
     store: Store,
@@ -31,26 +32,34 @@ impl<'a> Args<'a> {
         self.0 = &self.0[size..];
         Ok(some)
     }
+    fn rest(&mut self) -> &'a [u8] {
+        core::mem::take(&mut self.0)
+    }
     fn size(&mut self) -> Result<usize> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
     }
     fn path(&mut self) -> Result<Vec<Vec<u8>>> {
-        let steps = u16::from_le_bytes(self.take(2)?.try_into().unwrap());
-        (0..steps).map(|_| { let size = self.size()?; Ok(self.take(size)?.to_vec()) }).collect()
-    }
-    #[cfg(feature = "change")]
-    fn salts(&mut self) -> Result<Option<Salted>> {
-        if self.take(1)?[0] == 0 {
-            return Ok(None);
-        }
-        Ok(Some(Salted { salt: self.take(16)?.try_into().unwrap(), secret: self.take(16)?.try_into().unwrap() }))
+        let steps = self.size()?;
+        (0..steps)
+            .map(|_| {
+                let size = self.size()?;
+                let step = self.take(size)?;
+                let mut own = Vec::new();
+                own.try_reserve_exact(size).map_err(|_| Error::Memory)?;
+                own.extend_from_slice(step);
+                Ok(own)
+            })
+            .collect()
     }
 }
 
-fn call(size: usize, run: impl FnOnce(&mut Store, Args, &mut Vec<u8>) -> Result<i32>) -> i32 {
+/// Reads all of a call's bytes, and only then runs it.
+fn call<'a, T>(size: usize, read: impl FnOnce(&mut Args<'a>) -> Result<T>, run: impl FnOnce(&mut Store, T, &mut Vec<u8>) -> Result<i32>) -> i32 {
     let State { store, input, output } = state();
     output.clear();
-    match run(store, Args(&input[..size]), output) {
+    let mut args = Args(&input[..size]);
+    let read = read(&mut args).and_then(|read| if args.0.is_empty() { Ok(read) } else { Err(Error::Edit("a call with bytes that nobody reads")) });
+    match read.and_then(|read| run(store, read, output)) {
         Ok(n) => n,
         Err(e) => {
             let (code, why): (i32, &[u8]) = match &e {
@@ -58,6 +67,8 @@ fn call(size: usize, run: impl FnOnce(&mut Store, Args, &mut Vec<u8>) -> Result<
                 Error::Witness(why) => (-2, why.as_bytes()),
                 Error::Edit(why) => (-3, why.as_bytes()),
                 Error::Value(why) => (-4, why.as_bytes()),
+                Error::Neighbour => (-5, b"it would show entries that nobody asked for"),
+                Error::Memory => (-6, b"there is no room for it"),
             };
             output.clear();
             output.extend_from_slice(why);
@@ -66,12 +77,17 @@ fn call(size: usize, run: impl FnOnce(&mut Store, Args, &mut Vec<u8>) -> Result<
     }
 }
 
+/// Room for a call of `size` bytes, or 0 if there is none.
 #[no_mangle]
 pub extern "C" fn input(size: usize) -> *mut u8 {
     let input = &mut state().input;
     // What a large call needed is given back with the next small one
     if input.len() < size || input.len() > (1 << 20).max(4 * size) {
-        *input = vec![0; size];
+        *input = Vec::new();
+        if input.try_reserve_exact(size).is_err() {
+            return core::ptr::null_mut();
+        }
+        input.resize(size, 0);
     }
     input.as_mut_ptr()
 }
@@ -87,17 +103,17 @@ pub extern "C" fn output_size() -> usize {
 /// `root (32) ‖ witness`, of at most `nodes` nodes.
 #[no_mangle]
 pub extern "C" fn open(size: usize, nodes: usize) -> i32 {
-    call(size, |store, mut args, _| {
-        let root = args.take(32)?.try_into().unwrap();
-        Ok(store.open_witness(&root, args.0, Limits { bytes: usize::MAX, nodes })? as i32)
-    })
+    call(
+        size,
+        |args| Ok((args.take(32)?.try_into().unwrap(), args.rest())),
+        |store, (root, witness), _| Ok(store.open_witness(&root, witness, Limits { bytes: usize::MAX, nodes })? as i32),
+    )
 }
 
 /// `path`. Gives 0 nothing, 1 a value, 2 a record, 3 a map, 4 a list, 5 a long text, 6 long bytes. The output is the digest, then the bytes or the count (8).
 #[no_mangle]
 pub extern "C" fn get(tree: u32, size: usize) -> i32 {
-    call(size, |store, mut args, out| {
-        let path = args.path()?;
+    call(size, |args| args.path(), |store, path, out| {
         let mut put = |digest: &[u8; 32], bytes: &[u8]| {
             out.extend_from_slice(digest);
             out.extend_from_slice(bytes);
@@ -131,34 +147,64 @@ pub extern "C" fn nodes() -> usize {
 mod change {
     use super::*;
 
-    /// `salts ‖ value`
-    #[no_mangle]
-    pub extern "C" fn build(size: usize) -> i32 {
-        call(size, |store, mut args, _| {
-            let salts = args.salts()?;
-            Ok(store.build(args.0, salts.as_ref())? as i32)
-        })
-    }
+    type Change<'a> = (Vec<Vec<u8>>, What<'a>);
 
-    /// `salts ‖`, then for each edit `path ‖ 0` (gone), `path ‖ 1 ‖ size (4) ‖ value` or `path ‖ 2 ‖ record (64)`
-    #[no_mangle]
-    pub extern "C" fn edit(tree: u32, size: usize) -> i32 {
-        call(size, |store, mut args, _| {
-            let salts = args.salts()?;
-            let mut all: Vec<(Vec<Vec<u8>>, What)> = Vec::new();
-            while !args.0.is_empty() {
-                let path = args.path()?;
-                let what = match args.take(1)?[0] {
+    impl<'a> Args<'a> {
+        fn key(&mut self) -> Result<Key> {
+            Ok(Key { secret: self.take(32)?.try_into().unwrap(), inside: Some(self.take(32)?.try_into().unwrap()) })
+        }
+        /// `0`, `1 ‖ the root's key` or `2 ‖ size (4) ‖ the keys of the edit (Keys::bytes)`; then the edits.
+        fn keys_and_edits(&mut self) -> Result<(Option<Keys>, Vec<Change<'a>>)> {
+            let keys = match self.take(1)?[0] {
+                0 => None,
+                1 => Some(Keys::root(self.key()?)),
+                2 => { let size = self.size()?; Some(Keys::read(self.take(size)?)?) }
+                _ => return Err(Error::Edit("unknown keys")),
+            };
+            Ok((keys, self.edits()?))
+        }
+        /// For each edit `path ‖ 0` (gone), `path ‖ 1 ‖ size (4) ‖ value` or `path ‖ 2 ‖ record (64)`, to the end.
+        fn edits(&mut self) -> Result<Vec<Change<'a>>> {
+            let mut all = Vec::new();
+            while !self.0.is_empty() {
+                let path = self.path()?;
+                let what = match self.take(1)?[0] {
                     0 => What::Gone,
-                    1 => { let size = args.size()?; What::Value(args.take(size)?) }
-                    2 => What::Record(args.take(64)?.try_into().unwrap()),
+                    1 => { let size = self.size()?; What::Value(self.take(size)?) }
+                    2 => What::Record(self.take(64)?.try_into().unwrap()),
                     _ => return Err(Error::Edit("unknown edit")),
                 };
                 all.push((path, what));
             }
-            let edits: Vec<Edit> = all.iter().map(|(path, what)| Edit { path, what: *what }).collect();
-            Ok(store.edit(tree, &edits, salts.as_ref())? as i32)
-        })
+            Ok(all)
+        }
+    }
+    fn edits<'a>(all: &'a [Change<'a>]) -> Vec<Edit<'a>> {
+        all.iter().map(|(path, what)| Edit { path, what: *what }).collect()
+    }
+    fn put(out: &mut Vec<u8>, key: &Key) {
+        out.extend(key.secret.iter().chain(key.inside.iter().flatten()));
+    }
+
+    /// `0 ‖ value`, or `1 ‖ key ‖ value` for a private state.
+    #[no_mangle]
+    pub extern "C" fn build(size: usize) -> i32 {
+        call(
+            size,
+            |args| Ok((match args.take(1)?[0] { 0 => None, 1 => Some(args.key()?), _ => return Err(Error::Edit("unknown keys")) }, args.rest())),
+            |store, (key, value), _| Ok(store.build(value, key.as_ref())? as i32),
+        )
+    }
+
+    /// Keys and edits. Gives the tree after them.
+    #[no_mangle]
+    pub extern "C" fn edit(tree: u32, size: usize) -> i32 {
+        call(size, |args| args.keys_and_edits(), |store, (keys, all), _| Ok(store.edit(tree, &edits(&all), keys.as_ref())? as i32))
+    }
+    /// Keys and edits. Gives 1 if the keys cover the edits and 0 if not.
+    #[no_mangle]
+    pub extern "C" fn covered(tree: u32, size: usize) -> i32 {
+        call(size, |args| args.keys_and_edits(), |store, (keys, all), _| Ok(store.covered(tree, &edits(&all), keys.as_ref())? as i32))
     }
 
     /// Notes from here on what is looked into, for `recorded`.
@@ -166,32 +212,44 @@ mod change {
     pub extern "C" fn record() {
         state().store.start_recording();
     }
-    /// `salts`. The output is the witness.
+    /// The output is the witness for all since the last `record`; with `neighbours` also if it shows some in a private state.
     #[no_mangle]
-    pub extern "C" fn recorded(tree: u32, size: usize) -> i32 {
-        call(size, |store, mut args, out| {
-            let salts = args.salts()?;
-            *out = store.recorded(tree, salts.as_ref());
+    pub extern "C" fn recorded(tree: u32, neighbours: u32) -> i32 {
+        call(0, |_| Ok(()), |store, (), out| {
+            *out = store.recorded(tree, neighbours != 0)?;
             Ok(0)
         })
     }
 
-    /// The salts of a whole state from its 32-byte key.
+    /// A state key of 32 bytes: the root's key.
     #[no_mangle]
-    pub extern "C" fn salts_of(size: usize) -> i32 {
-        call(size, |_, mut args, out| {
-            let root = Salted::root(args.take(32)?.try_into().unwrap());
-            out.extend(root.salt.iter().chain(&root.secret));
+    pub extern "C" fn key_of(size: usize) -> i32 {
+        call(size, |args| Ok(args.take(32)?.try_into().unwrap()), |_, state_key, out| {
+            put(out, &Key::root(&state_key));
             Ok(0)
         })
     }
-    /// `salts ‖ path`: the salts of the place there.
+    /// `the root's key ‖ path`: the key of the place there.
     #[no_mangle]
-    pub extern "C" fn salts_at(tree: u32, size: usize) -> i32 {
-        call(size, |store, mut args, out| {
-            let salts = args.salts()?.ok_or(Error::Edit("no salts"))?;
-            let at = store.salted_at(tree, &args.path()?, &salts)?;
-            out.extend(at.salt.iter().chain(&at.secret));
+    pub extern "C" fn key_at(tree: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.key()?, args.path()?)), |store, (key, path), out| {
+            put(out, &store.key_at(tree, &path, &key)?);
+            Ok(0)
+        })
+    }
+    /// `the root's key ‖ edits`: the keys that these need (Keys::bytes).
+    #[no_mangle]
+    pub extern "C" fn keys_of_edit(tree: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.key()?, args.edits()?)), |store, (key, all), out| {
+            *out = store.keys_of_edit(tree, &edits(&all), &key)?.bytes();
+            Ok(0)
+        })
+    }
+    /// Keys::bytes: their hash.
+    #[no_mangle]
+    pub extern "C" fn keys_hash(size: usize) -> i32 {
+        call(size, |args| Keys::read(args.rest()), |_, keys, out| {
+            out.extend(keys.hash());
             Ok(0)
         })
     }

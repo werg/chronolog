@@ -50,7 +50,7 @@ fn main() {
             if count == 5000 {
                 store.start_recording();
                 let next = store.edit(tree, &edits, None).unwrap();
-                witness = store.recorded(tree, None);
+                witness = store.recorded(tree, true).unwrap();
                 let (root, after) = (store.digest(tree), store.digest(next));
                 let limits = Limits { bytes: 1 << 24, nodes: 1 << 20 };
                 if round == 0 {
@@ -68,7 +68,7 @@ fn main() {
         }
         std::hint::black_box(witness);
         let root = store.digest(tree);
-        let proof = store.prove(tree, &path(77), None).unwrap();
+        let proof = store.prove(tree, &path(77), true).unwrap();
         if round == 0 {
             println!("proof bytes\t{}", proof.len());
         }

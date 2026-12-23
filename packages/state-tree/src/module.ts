@@ -16,13 +16,24 @@ export interface NotShown { readonly found: 'missing'; readonly digest: Uint8Arr
 
 export interface WitnessLimits { readonly maxBytes: number; readonly maxNodes: number }
 
-/** What a proof of one path may take. */
-export const PATH_LIMITS: WitnessLimits = { maxBytes: 1 << 20, maxNodes: 1 << 16 }
+/**
+ * The most that an honest proof of `path` takes, whatever others keep beside it: every step counted as a key of a map, and a plain value of the greatest size
+ * (docs/STATE_TREE.md §8.7, `Limits::of` in the crate).
+ */
+export function pathLimits(path: Path): WitnessLimits {
+  const steps = Math.min(path.length, 256)
+  return { maxBytes: 1 + steps * (41 + 256 * 34 + 66) + 97 + 4099, maxNodes: 516 * steps + 2 }
+}
 
 /** Why a witness is refused. */
 export class WitnessError extends Error {
   constructor(reason: string) { super(`STATE_TREE_WITNESS: ${reason}`) }
 }
+
+/**
+ * This device could not do it: too little memory, or the module broke off. It says nothing about the state or the witness, so nobody makes a verdict of it.
+ */
+export class TreeDeviceError extends Error {}
 
 export interface CheckExports {
   readonly memory: WebAssembly.Memory
@@ -40,26 +51,53 @@ export interface CheckExports {
 const KINDS = ['map', 'list', 'text', 'bytes'] as const
 
 export class TreeModule<E extends CheckExports = CheckExports> {
-  readonly exports: E
-  constructor(module: WebAssembly.Module) { this.exports = instantiateWasm(module).exports as unknown as E }
+  readonly #exports: E
+  #lost = false
+  constructor(module: WebAssembly.Module) { this.#exports = instantiateWasm(module).exports as unknown as E }
+
+  /** Whether the module broke off in the middle of a call. Then nobody knows what its memory holds, and all its trees are gone. */
+  get lost(): boolean { return this.#lost }
+
+  /** Every way into the module. It never throws by itself, so what is thrown is a trap. */
+  run<T>(run: (exports: E) => T): T {
+    if (this.#lost) throw new TreeDeviceError('STATE_TREE_LOST: the module that held this tree broke off in an earlier call. Make the tree anew')
+    try {
+      return run(this.#exports)
+    } catch (cause) {
+      this.#lost = true
+      throw new TreeDeviceError('STATE_TREE_LOST: the module broke off, most likely for want of memory, and its trees are gone', { cause })
+    }
+  }
 
   /** Runs a call on the bytes of `args`. The result is a tree or a kind, or `NotShown`. */
   call(args: Bytes, run: (exports: E, size: number) => number): number | NotShown {
     const { size } = args
-    const at = this.exports.input(size)
-    new Uint8Array(this.exports.memory.buffer, at, size).set(args.done())
-    const result = run(this.exports, size)
+    // An address over 2 GB comes back as a negative number
+    const at = this.run(e => e.input(size)) >>> 0
+    if (at === 0) throw new TreeDeviceError('STATE_TREE_MEMORY: there is no room for it')
+    new Uint8Array(this.#exports.memory.buffer, at, size).set(args.done())
+    return this.result(e => run(e, size))
+  }
+
+  /** What a call gave: `call` for one without bytes. */
+  result(run: (exports: E) => number): number | NotShown {
+    const result = this.run(run)
     if (result >= 0) return result
     if (result === -1) return { found: 'missing', digest: this.output() }
     const reason = new TextDecoder().decode(this.output())
     if (result === -2) throw new WitnessError(reason)
-    throw new Error(`${result === -4 ? 'STATE_TREE_VALUE' : 'STATE_TREE_EDIT'}: ${reason}`)
+    if (result === -6) throw new TreeDeviceError(`STATE_TREE_MEMORY: ${reason}`)
+    throw new Error(`${result === -5 ? 'STATE_TREE_NEIGHBOUR' : result === -4 ? 'STATE_TREE_VALUE' : 'STATE_TREE_EDIT'}: ${reason}`)
   }
 
   /** What the last call gave besides its number. */
   output(): Uint8Array {
-    return new Uint8Array(this.exports.memory.buffer, this.exports.output(), this.exports.output_size()).slice()
+    const [at, size] = this.run(e => [e.output() >>> 0, e.output_size() >>> 0] as const)
+    return new Uint8Array(this.#exports.memory.buffer, at, size).slice()
   }
+
+  /** Gives a tree back. A module that broke off has none any more. */
+  release(tree: number): void { if (!this.#lost) this.run(e => { e.release(tree) }) }
 
   open(root: Uint8Array, witness: Uint8Array, limits: WitnessLimits): number {
     if (root.length !== 32) throw new Error('STATE_TREE_DIGEST: a digest has 32 bytes')
@@ -81,13 +119,13 @@ export class TreeModule<E extends CheckExports = CheckExports> {
 
   /** What the state with this root has at `path`, which must come from whoever asks, not from whoever answers. */
   check(root: Uint8Array, path: Path, proof: Uint8Array): Answer {
-    const tree = this.open(root, proof, PATH_LIMITS)
+    const tree = this.open(root, proof, pathLimits(path))
     try {
       const answer = this.get(tree, path)
       if (answer.found === 'missing') throw new WitnessError('it does not show this path')
       return answer
     } finally {
-      this.exports.release(tree)
+      this.release(tree)
     }
   }
 }
@@ -101,16 +139,23 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
   return out
 }
 
-/** One instance for the whole program, compiled from the embedded copy on first use, or before that by `preload` without blocking. */
-export function lazily<T>(name: string, base64: string, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: (module?: WebAssembly.Module) => Promise<void> } {
+/**
+ * One instance for the whole program, compiled from the embedded copy on first use, or before that by `preload` without blocking. When it breaks off, the next
+ * use starts another one.
+ */
+export function lazily<T extends { readonly lost: boolean }>(name: string, base64: string, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: (module?: WebAssembly.Module) => Promise<void> } {
+  let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
   return {
-    load: () => loaded ??= make(compileWasmSync(decodeBase64(base64), name)),
+    load: () => {
+      if (loaded === undefined || loaded.lost) loaded = make(compiled ??= compileWasmSync(decodeBase64(base64), name))
+      return loaded
+    },
     // A runtime that refuses to compile WebAssembly hands over the module it was built with
     preload: async module => {
-      if (loaded !== undefined) return
-      const compiled = module ?? await compileWasm(decodeBase64(base64), name)
-      loaded ??= make(compiled)
+      if (compiled !== undefined) return
+      const ready = module ?? await compileWasm(decodeBase64(base64), name)
+      loaded ??= make(compiled ??= ready)
     },
   }
 }

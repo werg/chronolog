@@ -9,5 +9,5 @@ export const preloadTreeCheck = host.preload
 /** What the state with this root has at `path`, which must come from whoever asks, not from whoever answers. */
 export const check = (root: Uint8Array, path: Path, proof: Uint8Array): Answer => host.load().check(root, path, proof)
 
-export { type Answer, WitnessError } from './module.js'
+export { type Answer, TreeDeviceError, WitnessError } from './module.js'
 export type { Path, Plain, Step } from './value.js'

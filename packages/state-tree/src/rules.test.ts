@@ -1,117 +1,154 @@
-/** What the review found on this side of the module: each test says how it should be, and fails today. */
+/** Rules at the border of the module, each with the smallest case that would break it. */
 import { readFileSync } from 'node:fs'
-import { ANYONE, NEVER } from '@chronolog/authority/model'
-import { type AuthorityState, can } from '@chronolog/authority/evaluator'
 import { describe, expect, it } from 'vitest'
-import { check, checkWhole, Tree } from './index.js'
-import { TreeModule } from './module.js'
-import { canByPaths, heldRow, targetRow } from './rights.js'
-import { Bytes } from './value.js'
+import { check as checkAlone } from './check.js'
+import { changes, check, checkWhole, type Edit, keyOf, Tree, treeNodes } from './index.js'
+import { type CheckExports, lazily, TreeModule } from './module.js'
+import { TREE_CHECK_WASM_BASE64 } from './tree-check-wasm.js'
+import { Bytes, type Path } from './value.js'
 
-describe('holes', () => {
-  it('a path of 65,536 steps leads nowhere', () => {
-    // The number of steps is written in two bytes, so this one arrives as the empty path, and what is left of the call is not looked at
+type Building = CheckExports & { build(size: number): number }
+
+describe('rules', () => {
+  it('a path of any length arrives whole, and one deeper than a state leads nowhere', () => {
     const tree = Tree.of({ a: 1 })
-    const path = Array.from({ length: 65536 }, () => 'a')
-    let found: unknown
-    try { found = check(tree.root, path, tree.prove([])).found } catch { found = 'refused' }
-    expect(found === false || found === 'refused', `found ${String(found)}`).toBe(true)
+    // 65,536 would be 0 in two bytes
+    for (const steps of [257, 65_535, 65_536, 65_537]) {
+      const path = Array.from({ length: steps }, () => 'a')
+      for (const read of [check, checkAlone]) expect(read(tree.root, path, tree.prove(['a']))).toEqual({ found: false })
+      expect(tree.get(path)).toEqual({ found: false })
+      expect(() => tree.with([{ path, value: null }])).toThrow('STATE_TREE_EDIT')
+    }
+    tree.release()
   })
 
-  it('an edit at such a path does not replace the whole state', () => {
-    // What is left of the call is read as the edit: the low byte of the first step's length says "a value", the rest of it and the step's kind its size,
-    // and the step has the value. 33 MB, chosen by whoever chooses the path
-    const tree = Tree.of({ a: 1 })
-    const others = 65535
-    const rest = others * (4 + 1) + 1 + 4 + 1
-    let length = 0x0200_0000 - rest
-    // size = 2 << 24 | (1 + length) >> 8, and 1 + length ends in the byte 1
-    while ((1 + length) % 256 !== 1 || length < 0) length += 1
-    const first = new Uint8Array(length)
-    const size = 2 * 2 ** 24 + Math.floor((1 + length) / 256)
-    const tail = size - length - (others - 1) * 5
-    // The last step takes up what is missing: its own length (4), its kind, and before the edit's value 1 byte `1`, 4 of size and 1 of null
-    const last = new Uint8Array(tail - 4 - 1 - 6)
-    first.set([0x5a, ...[24, 16, 8, 0].map(s => (size - 5) >>> s & 255)])
-    const path = [first, ...Array.from({ length: others - 1 }, () => new Uint8Array(0)), last]
-    let after: unknown
-    try { after = (tree.with([{ path, value: null }]) as Tree).get([]) } catch (error) { after = (error as Error).message }
-    expect(after).not.toMatchObject({ found: 'bytes' })
+  it('a call with bytes that nobody reads does nothing', () => {
+    const module = whole()
+    const list = build(module, [1])
+    const nodes = module.run(e => e.nodes())
+    const call = (args: Bytes, run: (e: Building, size: number) => number) => () => module.call(args, run)
+    expect(call(new Bytes().path([0]).byte(0), (e, size) => e.get(list, size))).toThrow('nobody reads')
+    expect(call(new Bytes().path([0]).byte(0).byte(0), (e, size) => e.get(list, size))).toThrow('nobody reads')
+    expect(call(new Bytes().byte(1), (e, size) => e.get(list, size))).toThrow('ends too early')
+    expect(call(new Bytes().byte(0).byte(1).byte(1), (e, size) => e.build(size))).toThrow('STATE_TREE_VALUE')
+    expect(module.run(e => e.nodes())).toBe(nodes)
   })
 
-  it('a record and a byte string are not the same whole', () => {
+  it('a state 256 steps deep is built, changed, proven and checked', () => {
+    let deep: unknown = 1
+    for (let i = 0; i < 256; i++) deep = i % 2 ? { a: deep } : [deep]
+    const path: Path = Array.from({ length: 256 }, (_, i) => (i % 2 ? 0 : 'a'))
+    const edits: Edit[] = [{ path, value: 'x'.repeat(5000) }]
+    for (const key of [undefined, keyOf(new Uint8Array(32))]) {
+      const tree = Tree.of(deep, key)
+      const proof = tree.prove(path)
+      for (const read of [check, checkAlone]) expect(read(tree.root, path, proof)).toMatchObject({ found: 'value', value: 1 })
+      const keys = key && tree.keysFor(edits)
+      const witness = tree.record(t => { (t.with(edits) as Tree).release() })
+      const judge = Tree.open(tree.root, witness, { maxBytes: witness.length, maxNodes: 2000 }, keys)
+      expect(judge.covered(edits)).toBe(true)
+      const [after, again] = [judge.with(edits) as Tree, tree.with(edits) as Tree]
+      expect(after.root).toEqual(again.root)
+      expect(checkWhole(tree.root, [], tree.prove([]), deep, key)).toBe(true)
+      for (const t of [tree, judge, after, again]) t.release()
+    }
+    expect(() => Tree.of([deep])).toThrow('STATE_TREE_VALUE')
+    expect(treeNodes()).toBe(0)
+  })
+
+  it('a record is not the byte string with the same bytes', () => {
     const bytes = new Uint8Array(64).fill(7)
     const empty = Tree.of({})
     const [record, value] = [empty.with([{ path: ['a'], record: bytes }]) as Tree, empty.with([{ path: ['a'], value: bytes }]) as Tree]
     expect(Buffer.compare(record.root, value.root)).not.toBe(0)
-    // Two states that differ, and one answer for both
-    expect([record, value].map(t => checkWhole(t.root, ['a'], t.prove(['a']), bytes))).not.toEqual([true, true])
+    expect([record, value].map(t => checkWhole(t.root, ['a'], t.prove(['a']), bytes))).toEqual([false, true])
+    for (const t of [empty, record, value]) t.release()
   })
 
   it('a proof made while a witness is recorded does not empty that witness', () => {
     const tree = Tree.of({ a: 1, b: 2 })
     const witness = tree.record(t => { t.get(['a']); t.prove(['b']) })
     expect(check(tree.root, ['a'], witness)).toMatchObject({ found: 'value', value: 1 })
+    // Nor does a run that breaks off: its own error comes out, and the next witness has nothing of it
+    expect(() => tree.record(t => { t.get(['b']); throw new Error('mine') })).toThrow('mine')
+    expect(tree.record(t => { t.get(['a']) })).toEqual(tree.prove(['a']))
+    tree.release()
   })
 
-  it('a value too large for the memory leaves the other trees as they were', () => {
+  it('a private witness shows neighbours only with leave', () => {
+    const tree = Tree.of({ alice: 1 }, keyOf(new Uint8Array(32)))
+    expect(() => tree.prove(['bob'])).toThrow('STATE_TREE_NEIGHBOUR')
+    expect(check(tree.root, ['bob'], tree.prove(['bob'], { neighbours: true }))).toEqual({ found: false })
+    expect(check(tree.root, ['alice'], tree.prove(['alice']))).toMatchObject({ value: 1 })
+    tree.release()
+  })
+
+  it('a value too large for the memory is this device\'s fault, and leaves the other trees as they were', () => {
     // The same module, with room for 4 MB instead of 4 GB
-    const bytes = new Uint8Array(readFileSync(new URL('../wasm/tree.wasm', import.meta.url)))
-    const module = new TreeModule<never>(new WebAssembly.Module(withMost(bytes, 64))) as unknown as TreeModule<{ build(n: number): number } & TreeModule['exports']>
-    const build = (value: unknown): number => {
-      const args = new Bytes().byte(0)
-      args.value(value)
-      return module.call(args, (e, size) => e.build(size)) as number
-    }
-    const small = build([1, 2, 3])
-    // One value that is too large, which a fold would refuse; the trap leaves its nodes and the call's bytes where they are
+    const module = whole(64)
+    const small = build(module, [1, 2, 3])
+    const nodes = module.run(e => e.nodes())
     let size = 1000
-    const outgrown = (): boolean => { try { module.exports.release(build(Array.from({ length: size }, (_, i) => `t${i}`))); return false } catch { return true } }
-    while (!outgrown()) size += 1000
-    expect(() => module.get(small, [1]), 'reading a tree from before').not.toThrow()
-    expect(() => build([4]), 'making a small one').not.toThrow()
+    for (;; size += 1000) {
+      try { module.release(build(module, Array.from({ length: size }, (_, i) => `t${i}`))) } catch (error) { expect((error as Error).message).toMatch(/^STATE_TREE_MEMORY/u); break }
+    }
+    expect(size).toBeGreaterThan(5000)
+    expect([module.lost, module.run(e => e.nodes())]).toEqual([false, nodes])
+    expect(module.get(small, [1])).toMatchObject({ value: 2 })
+    expect(module.get(build(module, [4]), [0])).toMatchObject({ value: 4 })
+  })
+
+  it('a module that broke off is given up, its trees say so by name, and the next use has a new one', () => {
+    const host = lazily('tree', TREE_CHECK_WASM_BASE64, m => new TreeModule(m))
+    const old = host.load()
+    const root = Tree.of([]).root
+    const list = Uint8Array.of(0, 4, ...new Uint8Array(8))
+    const tree = old.open(root, list, { maxBytes: 100, maxNodes: 10 })
+    // There is no such tree
+    expect(() => { old.run(e => { e.digest(1_000_000) }) }).toThrow('STATE_TREE_LOST')
+    expect(() => old.get(tree, [])).toThrow('STATE_TREE_LOST')
+    expect(() => { old.release(tree) }).not.toThrow()
+    expect(host.load()).not.toBe(old)
+    expect(host.load().check(root, [], list)).toMatchObject({ found: 'list', count: 0 })
   })
 
   it('what is no value is refused, and does not become an empty map', () => {
-    // Two states that differ under one root. The sandbox refuses such values in a state today (materializer/src/vm-json-bridge.ts)
-    for (const [a, b] of [[new Date(1), new Date(2)], [new Set([1]), new Set([2])]] as const) {
-      let same: boolean
-      try { same = Buffer.compare(Tree.of({ v: a }).root, Tree.of({ v: b }).root) === 0 } catch { same = false }
-      expect(same, a.constructor.name).toBe(false)
+    class Mine { a = 1 }
+    for (const [a, b] of [[new Date(1), new Date(2)], [new Set([1]), new Set([2])], [new Mine(), new Mine()], [new Uint16Array(1), new Uint16Array(2)]] as const) {
+      expect(() => Tree.of({ v: a }), a.constructor.name).toThrow('STATE_TREE_VALUE')
+      // Nor may a change from one to the other look like none
+      const tree = Tree.of({ v: 1 })
+      expect(() => tree.with(changes({ v: a }, { v: b })), a.constructor.name).toThrow('STATE_TREE_VALUE')
+      expect(() => tree.next({ v: {} }, { v: b }), a.constructor.name).toThrow('STATE_TREE_VALUE')
+      tree.release()
     }
+    const bare = Tree.of({ v: Object.assign(Object.create(null) as object, { a: 1 }) })
+    expect(checkWhole(bare.root, ['v'], bare.prove(['v']), { a: 1 })).toBe(true)
+    bare.release()
   })
 
   it('a key may begin with U+FEFF, as a value may', () => {
-    // A key that is not ASCII is written by the kernel's encoder, whose check for well-formed text drops the mark and then finds another text
-    expect(() => Tree.of('\ufeffa')).not.toThrow()
-    expect(() => Tree.of({ '\ufeffa': 1 })).not.toThrow()
+    const tree = Tree.of({ '\ufeffa': '\ufeffb', a: 1 })
+    expect(tree.get(['\ufeffa'])).toMatchObject({ value: '\ufeffb' })
+    expect(tree.get(['a'])).toMatchObject({ value: 1 })
+    tree.release()
   })
 
   it('works on when the memory passes 2 GB', () => {
     // The module starts with 2 GB that nobody touched, so what it asks for lies above. Its addresses come back as negative numbers there
-    const bytes = new Uint8Array(readFileSync(new URL('../wasm/tree.wasm', import.meta.url)))
-    const module = new TreeModule(new WebAssembly.Module(withMost(bytes, 65536, 32768)))
-    const list = Uint8Array.of(4, ...new Uint8Array(8))
-    const root = Tree.of([]).root
-    expect(() => module.check(root, [], Uint8Array.of(0, ...list))).not.toThrow()
-  })
-
-  it('a banned account may do no more by paths than by the kernel', () => {
-    const none = (): readonly never[] => []
-    const state: AuthorityState = {
-      subjectCap: (s, c, t) => (s === ANYONE && c === 'read' && t === 'topic:chat' ? [NEVER] : []),
-      subjectCapsOf: s => (s === ANYONE ? [['read', 'topic:chat', NEVER]] : []),
-      isBanned: s => s === 'acct:eve',
-      isRevoked: () => false, isCut: () => false, isPrivateDomain: () => false,
-      accountOf: () => undefined, keyringScopeOf: () => undefined, domainOfTopic: () => undefined, roleCaps: () => undefined,
-      devicesOf: none, keyringsOf: none, attestedGroupsOf: none, membersOf: none, groupsOf: none, subjectCapsOn: none, holdersOf: none,
-    }
-    const tree = Tree.of({ held: { 'acct:eve': heldRow(state, 'acct:eve'), [ANYONE]: heldRow(state, ANYONE) }, target: { 'topic:chat': targetRow(state, 'topic:chat') } })
-    const shown = (path: readonly string[]): unknown => { const a = check(tree.root, path, tree.prove(path)); return a.found === 'value' ? a.value : undefined }
-    expect(can(state, 'acct:eve', 'read', 'topic:chat', 1)).toBe(false)
-    expect(canByPaths(shown, 'acct:eve', 'read', 'topic:chat', 1)).toBe(false)
+    const module = whole(65536, 32768)
+    const tree = build(module, ['a', { b: 2 }])
+    expect(module.run(e => { e.digest(tree); return e.output() })).toBeLessThan(0)
+    expect(module.get(tree, [1, 'b'])).toMatchObject({ value: 2 })
   })
 })
+
+const whole = (pages = 65536, least = 0): TreeModule<Building> => new TreeModule<Building>(new WebAssembly.Module(withMost(new Uint8Array(readFileSync(new URL('../wasm/tree.wasm', import.meta.url))), pages, least)))
+function build(module: TreeModule<Building>, value: unknown): number {
+  const args = new Bytes().byte(0)
+  args.value(value)
+  return module.call(args, (e, size) => e.build(size)) as number
+}
 
 /** The module with a greatest size of its memory, and a first one, in pages of 64 KB. */
 function withMost(bytes: Uint8Array, pages: number, least = 0): Uint8Array<ArrayBuffer> {

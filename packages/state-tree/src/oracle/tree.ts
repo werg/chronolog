@@ -45,7 +45,7 @@ const placed = (content: Content, secret: Digest | undefined): TreeNode => (secr
 /** What stands at a place that is about to be looked into. */
 export function enter(place: TreeNode, seen: Seen): Content {
   const node = open(place, seen)
-  return node.type === 'blind' ? open(node.content, seen) as Content : node
+  return node.type === 'blind' ? open(node.content, seen) : node
 }
 
 /** Exactly 64 bytes laid out by someone's own rules. */
@@ -268,7 +268,7 @@ function edited(tree: TreeNode, edits: readonly Edit[], keys: Keys | undefined, 
       break
     }
     root ??= { kind: 'steps', steps: new Map() }
-    let at = root as Change & { kind: 'steps' }
+    let at = root
     e.path.forEach((step, i) => {
       const known = at.steps.get(stepName(step))
       const last = i === e.path.length - 1
