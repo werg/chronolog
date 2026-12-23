@@ -364,9 +364,20 @@ export async function wasiProcV3Packages(
 
 // --- Pure derivation global memoization (Fix 2) --------------------------------------------------
 
-const pureMemoCache = new Map<string, { readonly output: JsonValue; readonly reads: WasiProcV3Reads }>()
+interface PureMemo {
+  readonly result: WasiProcV3RunResult
+  /** The content the output names (a checkpoint, the blob of a stream), and the store the run left it in. */
+  readonly roots: readonly string[]
+  readonly from: WeakRef<ContentAddressedStore>
+}
 
-export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: JsonValue; readonly reads: WasiProcV3Reads } | undefined {
+const pureMemoCache = new Map<string, PureMemo>()
+
+export function lookupPureWasiProcV3Memo(drvHash: string): WasiProcV3RunResult | undefined {
+  return pureMemo(drvHash)?.result
+}
+
+function pureMemo(drvHash: string): PureMemo | undefined {
   const hit = pureMemoCache.get(drvHash)
   if (hit !== undefined) {
     pureMemoCache.delete(drvHash)
@@ -375,8 +386,14 @@ export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: Js
   return hit
 }
 
-export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly output: JsonValue; readonly reads: WasiProcV3Reads }): void {
-  if (!entry.reads.pure) return
+/** Remember a pure run's answer. On a public domain another log of this process may take it (`holdMemoContent`). */
+async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunResult, cas: ContentAddressedStore, partition: CasPartition): Promise<void> {
+  if (!result.reads.pure) return
+  // Of a private run only an answer without content of its own is remembered. A text may look like a
+  // reference: only what the store has counts.
+  const named = partition === 'public' ? contentResourceHashes([result.output]) : []
+  const held = await cas.getMany(named, 'public', { view: true })
+  const entry: PureMemo = { result, roots: named.filter((_, i) => held[i] !== null), from: new WeakRef(cas) }
   if (pureMemoCache.size >= MAX_PURE_MEMO && !pureMemoCache.has(drvHash)) {
     const oldest = pureMemoCache.keys().next().value
     if (oldest !== undefined) pureMemoCache.delete(oldest)
@@ -390,6 +407,46 @@ export function clearCompiledWasiProcV3Modules(): void {
   compiledSideCache.clear()
   takenV3Cache.clear()
   takenSideCache.clear()
+}
+
+/**
+ * Whether `cas` has the content a remembered answer names, once what it lacks is copied from the store
+ * of the run: a log's store is its own, and may also have dropped the content since. Without the copy
+ * the next step would look for a checkpoint nobody can send it. A node `cas` has is taken to have all
+ * below it. One the run's store lacks too is a page the run never touched, which the log has from
+ * the step before.
+ */
+async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Promise<boolean> {
+  const lacking = async (hashes: readonly string[]): Promise<string[]> => {
+    const nodes = await cas.getMany(hashes, 'public', { view: true })
+    return hashes.filter((_, i) => nodes[i] === null)
+  }
+  let next = await lacking(memo.roots)
+  if (next.length === 0) return true
+  const from = memo.from.deref()
+  if (from === undefined || from === cas) return false
+  const seen = new Set(next), copy: string[] = []
+  for (let first = true; next.length > 0; first = false) {
+    const nodes = await from.getMany(next, 'public', { view: true })
+    if (first && nodes.includes(null)) return false
+    const links: string[] = []
+    for (const [i, node] of nodes.entries()) {
+      if (node === null) continue
+      copy.push(next[i]!)
+      for (const link of node.links) if (!seen.has(link)) { seen.add(link); links.push(link) }
+    }
+    next = await lacking(links)
+  }
+  // What a node links goes in before it, so a copy cut short is taken up again
+  copy.reverse()
+  for (let at = 0; at < copy.length; at += 128) {
+    const hashes = copy.slice(at, at + 128)
+    const raw = await from.getRawMany(hashes.map(hash => ({ hash, partition: 'public' as const })))
+    if (raw.includes(null)) return false
+    await cas.putManyVerified(hashes.map((hash, i) => ({ hash, bytes: raw[i]!, partition: 'public' as const })))
+  }
+  perfCount('wasi-proc-v3.memo-copied', copy.length)
+  return true
 }
 
 export function clearPureWasiProcV3Memo(): void {
@@ -2615,8 +2672,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     ? (memoScope === 'public' ? drvHash : `${memoScope}:${drvHash}`)
     : undefined
   if (memoKey !== undefined && auditMode !== true) {
-    const memo = lookupPureWasiProcV3Memo(memoKey)
-    if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
+    const memo = pureMemo(memoKey)
+    if (memo !== undefined && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
   }
 
   if (!isRecord(inputs)) {
@@ -2670,7 +2727,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       partition,
       ...(options.builds !== undefined ? { builds: options.builds } : {}),
     })
-    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') storePureWasiProcV3Memo(memoKey, qRes)
+    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, qRes, cas, partition)
     return qRes
   }
   const args = Array.isArray(inputs.args) ? inputs.args.map(String) : []
@@ -2835,7 +2892,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           // A candidate must never enter the shared cache before audit. For private groups, memoize only
           // blob-free pure runs so a cache hit never references uncopied private CAS nodes.
           if (memoKey !== undefined && instantiate === undefined && reads.pure && (partition === 'public' || blobs.length === 0)) {
-            storePureWasiProcV3Memo(memoKey, result)
+            await storePureWasiProcV3Memo(memoKey, result, cas, partition)
           }
           return result
         } catch (err) {
@@ -2896,7 +2953,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         return oracle
       }
     }
-    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) storePureWasiProcV3Memo(memoKey, candidate)
+    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) await storePureWasiProcV3Memo(memoKey, candidate, cas, partition)
     return candidate
   }
 
