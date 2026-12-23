@@ -35,6 +35,7 @@ import {
   WASM_MAX_CALL_DEPTH,
   WasmStackExhaustedError,
 } from './wasm-sandbox.js'
+import { outOfFrames } from './wasm-instrumentation.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_BADF = 8
@@ -85,7 +86,7 @@ export async function compileInstrumentedWasiModule(
   wasmBytes: Uint8Array,
   options: { readonly maxMemoryBytes: number },
 ): Promise<WebAssembly.Module> {
-  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes })
+  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes, fixedMemories: true })
   assertWasmCompilable(instrumented.bytes)
   const mod = await compileWasm(instrumented.bytes, 'wasi-cas')
   for (const imp of WebAssembly.Module.imports(mod)) {
@@ -633,7 +634,7 @@ export async function compileWasiProcessModule(
 ): Promise<WebAssembly.Module> {
   const metering = validateMeteringPolicy(options.metering ?? 'bytecode', options.sovereign ?? true)
   const compileBytes = metering === 'bytecode'
-    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES }).bytes
+    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES, fixedMemories: true }).bytes
     : new Uint8Array(wasmBytes)
   if (metering !== 'bytecode' && !WebAssembly.validate(compileBytes)) {
     throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_INVALID_MODULE')
@@ -1266,7 +1267,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       throw new Error(`WASI_WATCHDOG_TIMEOUT:${String(options.maxWallMs)}ms`, { cause: err })
     } else if (err instanceof FuelExhaustedError || (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value < 0n)) {
       throw fuelExhausted(err)
-    } else if (depthGlobal !== null && typeof depthGlobal.value === 'number' && depthGlobal.value > WASM_MAX_CALL_DEPTH) {
+    } else if ((depthGlobal !== null && typeof depthGlobal.value === 'number' && depthGlobal.value > WASM_MAX_CALL_DEPTH) || outOfFrames(exp)) {
       throw new WasmStackExhaustedError()
     } else if (err instanceof WebAssembly.RuntimeError) {
       throw new WasiProcessRejectedError('wasi:trap', err.message, { cause: err })

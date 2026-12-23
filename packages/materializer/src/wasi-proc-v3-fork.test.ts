@@ -341,7 +341,7 @@ describe('a program that cannot be loaded', () => {
    */
   const goesOn = async (bad: Uint8Array, over: { maxFuel?: number; libraries?: Record<string, Uint8Array>; inputs?: Record<string, JsonValue> } = {}): Promise<string | undefined> => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const child = await putPackageDag(cas, { name: 'bad', runtime: 'wasi-proc-v3', 
+    const child = await putPackageDag(cas, { name: 'bad', runtime: 'wasi-proc-v3',
       tool: { bin: { bad: 'bin/bad.wasm' }, ...(over.maxFuel === undefined ? {} : { limits: { maxFuel: over.maxFuel } }) }, files: { 'bin/bad.wasm': bad } }, 'public')
     const parent = waits(`
       (drop (call $close (i32.load (i32.const 20))))

@@ -13,7 +13,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 ### On-log modules
 
 - **`vfs` keeps modification times.** It takes `utimes`, and an entry may have `mtimeNs`, which its digest covers. Entries without one keep their digests.
-
 - **Runs can fork and hold as many processes as their fuel pays for.** A one-shot WASI descriptor may set `processes: 'posix-processes-v1'`. Shells, `make` and `configure` scripts then run as they expect to: `wasi_ext.fork` (for a program built with the new `compileWasmFork`), children that wait on a pipe, file modes and modification times, symbolic links, the lowest free number for a new descriptor, and commands under `/bin`. What a run holds at one time is bounded, and past the bound a call gets `EAGAIN`, `ENOMEM` or `ENOSPC`, the same on every replica. A descriptor without the field keeps the smaller limits. Such a run cannot be proved yet, and resident programs do not have the profile. See `docs/WASI_PROCESSES.md`.
 - **A cold device reads many small files quickly.** A one-shot run that lacks a file reads ahead, twice as much at each stop, and stops some ten times for thousands of files.
 
@@ -79,6 +78,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Known limit.** If this device discards content (another tab, or the content cache making room) that a program's run has just produced on it, and no one else has it yet, the state can name content that is missing. Running the program again brings it back.
 - **A session its service refuses asks less and less.** Without a signal stream, a session with a failed sync, a stopped fold, a missing key or dropped history behind it asked every 2 s for as long as the tab was open, hidden or not: 1,800 times an hour. It now tries five times 2 s apart, then backs off to once a minute, or once in five minutes in a hidden tab with nothing to send: 68 and 23 times in the first hour. A signal stream that does not open is tried every five minutes in a hidden tab, not every minute. A write, a notice, a key, new facts, the network or the tab coming back start it over.
 - **A service can say that a log is gone (`LOG_GONE`).** The session then asks no more until the page or its user does, and shows `status.hostGone`. A wait for finality (`finalized()`, `whenFinal()`) rejects with that error. `LOG_NOT_FOUND` still means a log the service lost, which a device can restore.
+- **Programs whose calls nest deeply can run (`compileDeepCalls`).** A build step for a finished WebAssembly module: past a counted depth its call frames lie in a second memory instead of on the engine's stack, so depth is bounded by memory and is the same on every device. Shallow calls run an unchanged copy. A program that fills that memory ends as `stack_exhausted`. See `docs/WASM_DEEP_CALLS.md`.
+- **A program may have more than one memory** (`wasi-cas-v1`, `wasi-proc-v2`, pinned programs) if each further one has a fixed size. All of them count towards its memory limit. An engine that runs one memory only reports a host fault, never an outcome.
 
 ### On-log modules
 
