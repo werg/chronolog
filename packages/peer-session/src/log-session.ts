@@ -1,4 +1,5 @@
 import type { JsonValue } from '@chronolog/protocol'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicPage, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
@@ -10,7 +11,7 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_PO
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { checkpointPosition, registerCheckpointTopicPage, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 import type { BatchVerdict } from './sequence-committee.js'
 import { authorityRoot, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
@@ -50,7 +51,7 @@ import type { LogCheckpointBase } from './log-session-store.js'
 import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
-import { epochKeyCommitment } from '@chronolog/crypto'
+import { epochKeyCommitment, verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -520,7 +521,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -1422,6 +1423,8 @@ export class LogSession {
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
+    this.#signing = options.signing ?? null
+    if (this.#signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
       this.#ensureAuthorityView(this.#genesis)
@@ -8416,20 +8419,69 @@ export class LogSession {
       if (this.#signingBatch.has(domain)) continue
       this.#signingBatch.add(domain)
       try {
+        const before = this.#signing === null ? null : await this.#signedBefore(this.#signing, domain)
+        if (before !== null) {
+          // Stopped before anyone had it: the same bytes once more
+          if (before !== 'missing' && (await this.ingestCertificates([before])).accepted.length > 0) signed.push(before)
+          continue
+        }
         const batch = this.#ownBatch(domain)
         if (batch === null || batch === 'app-state') continue
         // Never a second batch at a height this device signed, whatever its chain says
         if (this.#signedBatches.has(`${domain}\0${batch.height}`) || this.sequenceCertificates(domain).some(c => c.batch.height === batch.height)) continue
-        const certificate = signSequencerCertificate(this.orderingKey!, this.logId, domain, batch)
-        this.#signedBatches.add(`${domain}\0${batch.height}`)
-        this.#store?.putCertificate({ certificate, digest: sequenceBatchDigest(this.logId, domain, batch), by: [] })
-        await this.#store?.flush()
+        const digest = sequenceBatchDigest(this.logId, domain, batch)
+        let certificate: SequenceCertificate
+        if (this.#signing !== null) {
+          const { bytes } = await this.#signing.sign({ domain, kind: 'batch', n: batch.height }, () =>
+            ({ id: digest, bytes: encodeKernelCbor(packCertificate(signSequencerCertificate(this.orderingKey!, this.logId, domain, batch))) }))
+          certificate = unpackCertificate(this.logId, domain, decodeKernelCbor(bytes))
+        } else {
+          certificate = signSequencerCertificate(this.orderingKey!, this.logId, domain, batch)
+          this.#signedBatches.add(`${domain}\0${batch.height}`)
+          this.#store?.putCertificate({ certificate, digest, by: [] })
+          await this.#store?.flush()
+        }
         const { accepted } = await this.ingestCertificates([certificate])
         if (accepted.length > 0) signed.push(certificate)
       } finally { this.#signingBatch.delete(domain) }
     }
     return signed
   }
+
+  /**
+   * Compare `domain`'s chain with the journal before anything is signed there. What the chain holds is
+   * settled in the journal, which throws where this key signed something else or more than it knows.
+   * A batch signed here that the chain lacks comes back to be given again; `'missing'` while the
+   * chain ends before that one can follow, or the journal has only its name.
+   */
+  async #signedBefore(journal: ProtocolStepJournal, domain: string): Promise<SequenceCertificate | 'missing' | null> {
+    const last = await journal.last(domain, 'batch'), { height } = this.#laneRecord(domain)!.chain
+    const from = Math.max(last?.n ?? 0, this.#comparedHeights.get(domain) ?? 0)
+    const held = this.sequenceCertificates(domain).filter(c => c.batch.height >= from).sort((a, b) => a.batch.height - b.batch.height)
+    let known = last
+    for (const c of held) {
+      const digest = sequenceBatchDigest(this.logId, domain, c.batch)
+      if (known !== null && known.n === c.batch.height && known.id === digest && known.settled) continue
+      // Another key's batch, from before or after this one sequenced the domain, says nothing about this journal
+      if (!verifyMLDSA65Sync(this.orderingKey!.publicKey, sequencerMessage(digest), c.proof)) continue
+      // The journal lets go of its bytes at the next height: by then the store has to have them
+      await this.#store?.flush()
+      await journal.settled({ domain, kind: 'batch', n: c.batch.height }, digest)
+      known = { n: c.batch.height, id: digest, bytes: null, settled: true }
+    }
+    this.#comparedHeights.set(domain, height)
+    if (known === null || known.settled && known.n <= height) return null
+    if (known.n <= height) {
+      // The chain went past it without it: that place is gone
+      await journal.settled({ domain, kind: 'batch', n: known.n }, known.id)
+      return null
+    }
+    return known.n === height + 1 && known.bytes !== null ? unpackCertificate(this.logId, domain, decodeKernelCbor(known.bytes)) : 'missing'
+  }
+  /** What `orderingKey` signed, where the host keeps a journal (`LogSessionOptions.signing`). */
+  readonly #signing: ProtocolStepJournal | null
+  /** The height up to which a domain's chain was compared with the journal. */
+  readonly #comparedHeights = new Map<string, number>()
 
   readonly #signingBatch = new Set<string>()
   /** Heights this device signed a batch at, before the batch is judged and held like any other. */
