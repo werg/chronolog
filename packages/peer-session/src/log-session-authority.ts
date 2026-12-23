@@ -15,7 +15,7 @@ import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
 
 export interface LogSessionAuthorityAccess {
-  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Prewarm ML-DSA-65 verification of anchor statements in parallel before taking them. */
@@ -126,7 +126,7 @@ export function bootFirstPage(response: BootResponse, domain: string): PullAfter
   const page = response.firstPages[domain], next = response.cursors[domain], nextAnchors = response.anchorCursors?.[domain], nextVotes = response.voteCursors?.[domain]
   const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain], votes = response.votes?.[domain]
   if (page === undefined || next === undefined || nextAnchors === undefined || nextVotes === undefined || entries?.length !== page.entries || anchors?.length !== page.anchors || votes?.length !== page.votes) return undefined
-  return { entries, anchors, votes, next, nextAnchors, nextVotes, more: page.more }
+  return { entries, anchors, votes, keys: response.keys, next, nextAnchors, nextVotes, more: page.more }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
@@ -203,7 +203,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
-        domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
+        domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.entries.known.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     let statements: Promise<number> | undefined

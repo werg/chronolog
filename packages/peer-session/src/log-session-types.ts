@@ -286,6 +286,8 @@ export interface PublishedCheckpoint extends LogCheckpoint {
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
+  /** The whole keys of who signed the entries and votes here, each once. */
+  readonly keys: readonly WholeKey[]
   /**
    * The domains answered from their beginning: how many entries, anchor statements and votes this answer
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
@@ -388,6 +390,8 @@ export type RestoreProgress = Readonly<Record<string, number>>
 export interface RestorePage {
   readonly domain: string
   readonly entries: readonly StoredLogEntry[]
+  /** The whole keys of who signed them, each once. */
+  readonly keys: readonly WholeKey[]
 }
 
 /** A CAS node in transit between services. */

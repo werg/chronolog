@@ -506,8 +506,8 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
 }
 
 /** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */
-export async function signAgain(session: LogSessionAuthoringAccess, domain: string, writes: readonly OwnDraft[]): Promise<PendingOutboxItem[]> {
-  const made = writes.map(write => openOwn(session, domain, write)), rows = await signOwn(session, made.map(({ open }) => ({ domain, open })))
+export async function signAgain(session: LogSessionAuthoringAccess, domain: string, made: readonly ReturnType<typeof openOwn>[]): Promise<PendingOutboxItem[]> {
+  const rows = await signOwn(session, made.map(({ open }) => ({ domain, open })))
   return made.map(({ entry }, i) => ({ domain, factId: entry.id, entry: { ...entry, copy: rows[i]!.copy }, row: rows[i]! }))
 }
 

@@ -326,8 +326,8 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: 
   }
   const authorId = byKeyId ? bytesToHex(author) as PrincipalId : principalIdHexSync(authorKey), sessionHex = bytesToHex(session)
   const frame: LogSignalFrame = {
-    logId, author: session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
-    body: decoded, bytes: bytes.slice(), id: frameId(sessionHex, seq), signed: true, ...(chain !== undefined ? { chain } : {}),
+    logId, author: authorId, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
+    body: decoded, bytes: bytes.slice(), id: frameId(authorId, sessionHex, seq), signed: true, ...(chain !== undefined ? { chain } : {}),
   }
   return { frame, signed: encodeCanonicalCbor(f.slice(0, last)), signature, authorKey, byKeyId }
 }

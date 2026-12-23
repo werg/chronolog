@@ -2,7 +2,8 @@ import { domainLabel } from './domain-records.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogEntry } from '@chronolog/kernel'
-import { signerKeys, type EntryLogs } from './entry-log.js'
+import { signerKeys, type EntryLogs, type KeyOf, type TakenEntries } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { BootResponse, DomainRecord, GivenEntry, SubmitEntryResult, SessionSyncResult, PendingOutboxItem, PutContentRequest } from './log-session-types.js'
@@ -23,7 +24,7 @@ function submitErrorCode(err: unknown): string {
 }
 
 export interface LogSessionSyncAccess {
-  ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
+  ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   pullDomain(domain: string): Promise<number>
   publishAnchors(): Promise<readonly AnchorStatement[]>
   /** Read the service's certificates not read yet since the session opened. */
@@ -57,7 +58,7 @@ export interface LogSessionSyncAccess {
   /** Seals private writes for the newest epoch this device has a key of, where they aren't yet (`sealForNow`). */
   sealForNow(items: readonly PendingOutboxItem[]): Promise<void>
   /** An author's whole key, as the service is given it beside the entry. */
-  keyOf(domain: string, by: Uint8Array): Uint8Array | null
+  readonly keyOf: KeyOf
   publishDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<void>
   prepareInlineDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<
     | { readonly kind: 'none' }
@@ -113,9 +114,9 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   }
   const refusedDomains = new Set<string>()
   let authorityRefreshed = false
-  const settle = async (domain: string, item: PendingOutboxItem, res: SubmitEntryResult & { ok: true }) => {
-    if (res.entry.copy !== item.row.copy || res.entry.entry === undefined) throw new Error('SUBMIT_ACK_MISMATCH')
-    if ((await session.ingestEntries(domain, [res.entry])).locked) throw new Error('SUBMIT_ACK_LOCKED')
+  const settle = async (domain: string, item: PendingOutboxItem, sent: GivenEntry, res: SubmitEntryResult & { ok: true }) => {
+    if (!equalBytes(res.entry.entry ?? new Uint8Array(), sent.entry) || res.entry.entry === undefined) throw new Error('SUBMIT_ACK_MISMATCH')
+    await session.ingestEntries(domain, [res.entry])
     pushedCount += 1
     done.add(item)
   }
@@ -144,7 +145,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           const moved = await session.handOut(domain, sendable.map(item => item.factId)), chunk = sendable.filter(item => !moved.has(item.factId))
           for (const item of batch) if (item.row.entry === undefined) rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}` })
           if (chunk.length === 0) { if (agedMeanwhile) break; continue }
-          const said = chunk.map(item => item.entry), submitItems = given(session, domain, chunk)
+          const said = chunk.map(item => item.entry), submitItems = given(session, chunk)
           const prepared = await session.prepareInlineDeclaredContent(domain, said)
           let results: readonly SubmitEntryResult[]
           if (prepared.kind === 'inline') {
@@ -188,7 +189,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           for (const [i, res] of results.entries()) {
             const item = chunk[i]!
             if (res.ok) {
-              await settle(domain, item, res)
+              await settle(domain, item, submitItems[i]!, res)
             } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
               const list = rewrap.get(res.minWriteEpoch) ?? []
               list.push(item)
@@ -215,11 +216,11 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               continue
             }
             await session.sealForNow(list)
-            const retried = await session.host.submitEntries(session.logId, { domain, items: given(session, domain, list) })
+            const again = given(session, list), retried = await session.host.submitEntries(session.logId, { domain, items: again })
             for (const [i, res] of retried.entries()) {
               const item = list[i]!
               if (res.ok) {
-                await settle(domain, item, res)
+                await settle(domain, item, again[i]!, res)
                 rewrappedCount += 1
                 session.rewrappedTotal += 1
               } else {
@@ -255,8 +256,8 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
 }
 
 /** What the service is given of `items`, which are sealed by now. */
-const given = (session: LogSessionSyncAccess, domain: string, items: readonly PendingOutboxItem[]): GivenEntry[] =>
-  items.map(({ row }) => ({ entry: row.entry!, keys: signerKeys([row.entry!], by => session.keyOf(domain, by)) }))
+const given = (session: LogSessionSyncAccess, items: readonly PendingOutboxItem[]): GivenEntry[] =>
+  items.map(({ row }) => ({ entry: row.entry!, keys: signerKeys([row.entry!], session.keyOf) }))
 
 export async function syncWithHostOnce(session: LogSessionSyncAccess, published: SessionSyncResult, afterBoot?: BootResponse): Promise<SessionSyncResult> {
     if (!session.host || !session.online) return published

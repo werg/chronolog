@@ -184,7 +184,7 @@ export function createTopicGroup(session: TopicGroupSession, options: CreateTopi
               const body = frame?.payload as { readonly lane?: unknown; readonly payload?: unknown } | null
               if (!body || typeof body !== 'object' || typeof body.lane !== 'string' || !lanes.has(body.lane)) continue
               if (queue.length >= MAX_QUEUE) queue.shift()
-              queue.push(Object.freeze({ topic: body.lane, payload: body.payload, authorId: frame....(frame.via !== undefined ? { via: frame.via } : {}) }))
+              queue.push(Object.freeze({ topic: body.lane, payload: body.payload, authorId: frame.authorId, ...(frame.via !== undefined ? { via: frame.via } : {}) }))
               wakeQueue()
             }
           } catch { /* The group ended with the session or the membership */ }
@@ -333,7 +333,7 @@ export function createOrderedSignalLane(
     if (!body || typeof body !== 'object' || typeof body.s !== 'string' || body.s === stream || typeof authorId !== 'string') return
     const key = `${authorId}/${body.s}`
     const ack = body.a && typeof body.a === 'object' ? body.a[stream] : undefined
-    ackedBy.set(key, { author: n: Math.max(Number.isSafeInteger(ack) ? (ack as number) : 0, ackedBy.get(key)?.n ?? 0) })
+    ackedBy.set(key, { author: authorId, n: Math.max(Number.isSafeInteger(ack) ? (ack as number) : 0, ackedBy.get(key)?.n ?? 0) })
     const packets = Array.isArray(body.p)
       ? body.p.filter((item): item is [number, unknown] => Array.isArray(item) && Number.isSafeInteger(item[0]) && (item[0] as number) >= 1)
       : []
@@ -342,7 +342,7 @@ export function createOrderedSignalLane(
     if (state === undefined) {
       const lowest = Math.min(...packets.map(item => item[0]))
       const first = Number.isSafeInteger(body.f) && (body.f as number) >= 1 && (body.f as number) <= lowest ? (body.f as number) : lowest
-      received.set(key, state = { author: stream: body.s, next: first, buffer: new Map() })
+      received.set(key, state = { author: authorId, stream: body.s, next: first, buffer: new Map() })
     }
     for (const [n, payload] of packets) deliver(state, n, payload)
     ackDue = true
