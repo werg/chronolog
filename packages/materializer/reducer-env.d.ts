@@ -280,7 +280,7 @@ declare module 'chronolog/reducer' {
    */
   export type ReducerOutcome<TState = unknown> =
     | { readonly ok: true; readonly keep: true; readonly state?: undefined; readonly result?: unknown }
-    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[] }
+    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly string[] }
     | { readonly ok: false; readonly code: string; readonly detail?: string }
   export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>> {
     readonly description?: string
@@ -289,7 +289,7 @@ declare module 'chronolog/reducer' {
     readonly requiredScope?: string
     readonly pre?: unknown
     readonly post?: unknown
-    run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[] }
+    run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly string[] }
   }
   export interface QuerySpec<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown> {
     readonly description?: string
@@ -486,5 +486,10 @@ declare module 'chronolog/proc-tree' {
   /** The lower-cased `https://host[:port]` prefix of a request URL, or null. */
   export function httpRequestOrigin(url: unknown): string | null
   export const procTreeComponent: BuiltReducer
+  /**
+   * The topics that take what processes wrote in this part, the drive among them: the `applies` of a
+   * program that runs processes with `procTreeComponent`.
+   */
+  export function appliesOf(state: unknown, tx: unknown): string[]
   export default procTreeComponent
 }

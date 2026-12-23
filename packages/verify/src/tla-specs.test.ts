@@ -329,13 +329,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['approvers holding a day-to-day capability', 'Eligible(M, d) == (d \\in M /\\ Acct(d) \\in ApproverAccounts) = TRUE', 'Eligible(M, d) == (d \\in M /\\ (Acct(d) \\in ApproverAccounts \\/ "write" \\in Caps(d))) = TRUE', 'NoUnilateralGovernance'],
   ],
   ChildProcesses: [
-    ['a child budget past what the job has left', "/\\ cBudget' = IF pkg < Left THEN pkg ELSE Left\n  /\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ cBudget' = pkg\n  /\\ reserved' = pkg", 'WithinBudget'],
-    ['a child run without a reservation', "/\\ reserved' = IF pkg < Left THEN pkg ELSE Left", "/\\ reserved' = 0", 'ReservedCoversChild'],
+    ['a child budget past what the job has left', "/\\ cBudget' = IF own' THEN pkg ELSE Left", "/\\ cBudget' = pkg", 'WithinBudget'],
+    ['a child run without a reservation', "/\\ reserved' = IF renews THEN 0 ELSE cBudget'", "/\\ reserved' = 0", 'ReservedCoversChild'],
     ['a job that never pays what its child used', "/\\ pUsed' = pUsed + cUsed'", "/\\ pUsed' = pUsed", 'WithinBudget'],
     ['a reservation kept after the child ended', "  /\\ reserved' = 0\n  /\\ pUsed' = pUsed + cUsed'", "  /\\ UNCHANGED reserved\n  /\\ pUsed' = pUsed + cUsed'", 'Released'],
     ['a job left waiting for a child that ended', 'ELSE IF pStatus = "waiting" THEN IF pQueued > 0', 'ELSE IF FALSE THEN IF pQueued > 0', 'NoWaitOnEnded'],
     ['Ctrl-C that reaches only the job', "/\\ cQueued' = IF pStatus = \"waiting\" /\\ cStatus = \"running\" THEN cQueued + 1 ELSE cQueued", "/\\ cQueued' = cQueued", 'ChainGetsCtrlC'],
     ['a shared budget used up that spares the job', "/\\ pStatus' = IF how = \"xcpu\" /\\ ~own THEN \"ended\"", "/\\ pStatus' = IF FALSE THEN \"ended\"", 'SharedEndsBoth'],
+    ['a budget each step renews that is shared', "own' = (renews \\/ pkg < Left)", "own' = (pkg < Left)", 'RenewsSharesNone'],
   ],
   ProcessPipes: [
     ['a write that does not wake a waiting reader', "buf' = buf + 1 /\\ sent' = sent + 1 /\\ WakeR", "buf' = buf + 1 /\\ sent' = sent + 1 /\\ UNCHANGED r", 'NoLostWakeup'],

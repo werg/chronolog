@@ -1,5 +1,10 @@
 # WASI process proofs
 
+> **Process proofs are off.** No runtime takes one until a new guest is pinned: the pinned guest,
+> and each jet of it, follows the rules of an earlier runtime. A host that passes one in gets
+> `WASI_PROCESS_PROOFS_OFF`, `chronolog_proc.zk_verify` answers -4, and a derivation is run instead,
+> or waited for. Page proofs are not affected. What follows describes the proofs themselves.
+
 Status: implemented for the `posix/v1` profile of `wasi-proc-v3`: drive, pipes, child processes
 and recorded reads. See [What is not covered](#what-is-not-covered).
 
@@ -241,7 +246,8 @@ above the default 500 M budget. The runtime therefore provides `chronolog_proc.z
 about 70 M in all:
 - it runs the pinned verifier natively on a fixed verifier budget (`ZK_VERIFY_BUDGET`, 4 M
   sandbox units; one receipt uses 51,403), so the verdict is a function of the bytes;
-- it returns 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
+- it returns 1 (valid), 0 (invalid), -2 (bad arguments), -3 (over the fixed budget) or -4 (a
+  process proof: none is taken at present, whether the runtime holds the verifier or not);
 - a runtime started without the pinned verifier (`zkVerifier` option) faults rather than
   answering.
 

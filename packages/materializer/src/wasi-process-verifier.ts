@@ -1,3 +1,4 @@
+import { utf8 } from '@chronolog/canonical'
 import { createPinnedReceiptVerifier, type ReceiptProof } from './receipt-runtime.js'
 import { SEQUENCE_METERED_VERIFIER_SHA256, SEQUENCE_VERIFIER_SHA256 } from './sequence-proof-artifact.js'
 import type { FuelMeter } from './wasm-sandbox.js'
@@ -31,6 +32,17 @@ export function wasiProcessReceiptVerifier(source: WasiProcessVerifierSource = {
   }
   return pending
 }
+
+/** The error a host gets for a process proof, whoever made it. */
+export const WASI_PROCESS_PROOFS_OFF = 'WASI_PROCESS_PROOFS_OFF'
+
+const PROCESS_JOURNAL = utf8('{"format":"chronolog-wasi-process-run/')
+
+/**
+ * Whether a receipt is about a process run, by its journal, as the verifier picks the image. No such
+ * proof is taken: the pinned guest, and each jet of it, follows the rules of an earlier runtime.
+ */
+export const isWasiProcessJournal = (journal: Uint8Array): boolean => PROCESS_JOURNAL.every((byte, i) => journal[i] === byte)
 
 /** Verifier memory: the pinned build's maximum (16 MiB) with headroom. */
 export const WASI_PROCESS_VERIFIER_MEMORY = 32 * 1024 * 1024

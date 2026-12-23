@@ -1525,8 +1525,9 @@ export class DomainFoldEngine {
                   throw new ProgramRejectedError(`UNAUTHORIZED_WRITE:${target}`)
                 }
                 const targetSince = stagedBindings.has(target) ? undefined : this.#boundSince.get(target)
-                if (targetSince !== undefined && effectiveTimeMs < targetSince) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
                 const targetHash = getStagedBinding(target)
+                // The log binds it later or not at all: a part may name any topic, so that is a refusal
+                if (targetSince !== undefined ? effectiveTimeMs < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
                 const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
                 if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
                 // A refusal reads the target too
@@ -1566,7 +1567,10 @@ export class DomainFoldEngine {
                   beforeWork,
                 }
                 meter.charge('jsTicks', 5)
-                const { res: applied, next: appliedState, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx)
+                const { res: applied, next: appliedState, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx).catch((error: unknown) => {
+                  // The part's outcome is all its author sees of it: it says which topic refused
+                  throw error instanceof ProgramRejectedError ? new ProgramRejectedError(error.message, `topic ${target}`) : error
+                })
                 // An apply is final: it neither yields nor applies further
                 if (applied.continuation !== undefined || (applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
                 if (targetProg.verify && !(await targetProg.verify(cloneTopicState(before), appliedState, applyCtx))) {
