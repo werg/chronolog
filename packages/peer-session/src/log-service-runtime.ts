@@ -1,12 +1,12 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
-import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
+import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { authorId, computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
   ContentAddressedStore,
@@ -33,6 +33,9 @@ import { GENESIS_POSITION } from './domain-records.js'
 import { entryHolds, entryRow, votedOn, votesDomain } from './entry-log.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
+import { rootNamed, signersOf } from './signed-root.js'
+import { checkRoot } from '@chronolog/state-tree/path-check'
+import { MAX_SIGNERS } from '@chronolog/authority'
 import { isSeatGroup } from './authority-seats.js'
 import { seatBoxProblem, seatNames } from './seat-secrets.js'
 import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
@@ -178,6 +181,8 @@ const EntryKeys = {
   counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
+  /** What each signer offers as the domain's checkpoint, by its id, until enough of them signed the same. */
+  offeredCheckpoints: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpf/${encodeURIComponent(domain)}`,
   outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
   /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
@@ -1392,7 +1397,7 @@ export class LogService {
     const { hidden } = log.authority
     if (hidden.size === 0) return
     const byHeight = new Map<number, string[]>()
-    for (const id of factsNamedIn(hidden.keys(), domain)) {
+    for (const id of factsNamedIn(hidden, domain)) {
       const at = hidden.get(domainFactKey(domain, id))!
       if (typeof which === 'number' ? at === which : !which.hidden.has(domainFactKey(domain, id))) byHeight.set(at, [...byHeight.get(at) ?? [], id])
     }
@@ -1878,14 +1883,8 @@ export class LogService {
       const [domainResults, lockboxes] = await readTogether(
         Promise.all(visibleSpecs.map(async spec => {
           const domain = spec.domain
-          const cp = request.checkpoints === false || log.authority.approvalScope === 'every'
-            ? null : await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
-          const signerHex = cp ? bytesToHex(cp.claim.signer) : ''
-          // Every domain's checkpoint, the authority's included, was claimed by a signer anchoring it
-          // then and at publication (`publishCheckpoint`); a reader checks an authority checkpoint's
-          // registers against the history in the background (`LogSession.authorityCheckpointChecked`)
-          const cpTrusted = cp !== null && (!request.trustedClaimers || request.trustedClaimers.has(signerHex))
-          const best = cpTrusted ? cp : null
+          const best = request.checkpoints === false || log.authority.approvalScope === 'every'
+            ? null : this.#standing(log, await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain)))
           // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
           // dated past its cut, then everything stored since this answer; any other replays from the start
           const known = request.cursors?.[domain]
@@ -2511,21 +2510,27 @@ export class LogService {
     })
   }
 
+  /** `checkpoint` if whoever starts today takes it: they know the log's last step, and take no root under an earlier one. */
+  #standing({ authority }: HostLogState, checkpoint: LogCheckpoint | null): LogCheckpoint | null {
+    return checkpoint !== null && sameStep(rootNamed(checkpoint.votes)!.under, authority.signers.step) ? checkpoint : null
+  }
+
   /**
-   * Keep a checkpoint of a domain's final state through `throughMs`, signed by an owner or admin as
-   * of that time and now. The service cannot tell whether the cut is final: readers trust a
-   * checkpoint by its signer (`BootRequest.trustedClaimers`) and check it against their own anchors.
+   * Keep a checkpoint of a domain's final state, signed by those who sign for the log. The request comes from one of
+   * them, or from who may `anchor` the domain: what stands beside the root isn't signed, and somebody else could spoil it. Where
+   * it takes more signers than those in it, it waits for the others to offer the same root, and is null until then. The
+   * service can't tell whether the cut is final, and no reader asks it to: they check the signatures, and what is there against the root.
    */
-  publishCheckpoint(
-    logId: string,
-    params: PublishedCheckpoint,
-  ): Promise<BootCheckpoint> {
+  publishCheckpoint(logId: string, request: SignedHostRequest<PublishedCheckpoint>): Promise<BootCheckpoint | null> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId)
-      const bundle = params.bundle
+      const log = await this.#getLog(logId), { domain, throughMs, votes, state, bundle } = request.body
+      if (domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${String(domain)}`)
+      const asked = await this.#checkRequest(log, request, 'publish_checkpoint', null)
+      if (!asked.ok) throw new Error(`CHECKPOINT_UNAUTHORIZED:${asked.reason}`)
+      const signers = signersOf(logId, log.authority), list = signers.lists.get('roots')!, by = bytesToHex(authorId('ml-dsa-65', request.signer))
+      if (!Object.hasOwn(list.signers, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : `domain:${domain}`, this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
       if (bundle !== undefined) {
-        const roots: unknown = bundle.roots
-        const refs: unknown = bundle.refs
+        const roots: unknown = bundle.roots, refs: unknown = bundle.refs
         if (!Array.isArray(roots) || !Array.isArray(refs) || roots.length === 0 || roots.length > 256 || refs.length !== roots.length
           || roots.some(r => typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) || JSON.stringify(refs).length > 256 * 1024) {
           throw new Error('CHECKPOINT_BUNDLE_INVALID')
@@ -2534,36 +2539,45 @@ export class LogService {
           if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, r)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
         }
       }
-      const state: unknown = params.state
       if (state !== null && (typeof state !== 'string' || !/^[0-9a-f]{64}$/u.test(state))) throw new Error('CHECKPOINT_STATE_INVALID')
-      const claim = params.claim
-      const validDomain = params.domain === AUTHORITY_DOMAIN || log.genesis.domains.some(d => d.domain === params.domain)
-      if (!validDomain || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
-        || claim.logId !== logId || claim.stateRoot !== params.stateRoot || claim.throughMs !== params.throughMs
-        || claim.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, params.domain)) throw new Error('CHECKPOINT_CLAIM_INVALID')
-      const signer = bytesToHex(claim.signer)
-      const at = await this.#authorityAt(log, claim.throughMs)
-      // Its signer anchors the domain both where the checkpoint stands and now
-      const genesis = authorityGenesisOf(log.genesis)
-      const target = params.domain === AUTHORITY_DOMAIN ? PAGE : `domain:${params.domain}`
-      if (!capable(genesis, at.registers, signer, 'anchor', target, claim.throughMs) || !capable(genesis, log.authority, signer, 'anchor', target, this.#now())) {
-        throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
-      }
+      const named = Array.isArray(votes) && votes.length <= MAX_SIGNERS ? rootNamed(votes) : null
+      if (named === null || !Number.isSafeInteger(throughMs) || throughMs > named.cut.throughMs || named.cut.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, domain)) throw new Error('CHECKPOINT_VOTES_INVALID')
       if (state !== null && ((await this.#get<ContentMark>(LogStoreKeys.content(logId, state)))?.[0] ?? 0) < ContentState.WHOLE) throw new Error('CHECKPOINT_STATE_UNKNOWN: put the state first')
-      const cp: LogCheckpoint = { throughMs: claim.throughMs, stateRoot: claim.stateRoot, claim, ...(bundle ? { bundle } : {}) }
-      const key = EntryKeys.checkpoint(logId, params.domain)
-      const prev = await this.#get<LogCheckpoint>(key)
-      if (bundle !== undefined) await this.#nameContent(logId, contentNamer.checkpoint(params.domain, cp.throughMs), bundle.roots)
-      if (!prev || cp.throughMs >= prev.throughMs) {
+      // Each is right for itself; whether they are enough comes after
+      const { signedBy: { weight, keys } } = checkRoot({ ...signers, lists: new Map([['roots', { ...list, need: 1 }]]) }, domain, votes)
+      let cp: LogCheckpoint = { domain, throughMs, votes, ...(bundle ? { bundle } : {}) }
+      const offers = EntryKeys.offeredCheckpoints(logId, domain), offered = { ...await this.#get<Readonly<Record<string, LogCheckpoint>>>(offers) }
+      if (weight < list.need) {
+        const others = Object.values(offered).filter(o => { const root = rootNamed(o.votes)!; return sameStep(root.under, named.under) && root.stateRoot === named.stateRoot && root.cut.throughMs === named.cut.throughMs && root.cut.authorityMs === named.cut.authorityMs })
+        const all = new Map([...others.flatMap(o => o.votes), ...votes].map(vote => [bytesToHex(vote.head.by), vote]))
+        if ([...all.keys()].reduce((sum, key) => sum + (list.signers[key]?.weight ?? 0), 0) < list.need) {
+          // One of each signer: the next takes its place, with the content it names
+          const [first] = Object.keys(keys)
+          offered[first!] = cp
+          this.#put(offers, offered)
+          await this.#nameContent(logId, contentNamer.offered(domain, first!), [...bundle?.roots ?? [], ...(state === null ? [] : [state])])
+          return null
+        }
+        cp = { ...cp, votes: [...all.values()] }
+      }
+      const key = EntryKeys.checkpoint(logId, domain), prev = await this.#get<LogCheckpoint>(key)
+      if (bundle !== undefined) await this.#nameContent(logId, contentNamer.checkpoint(domain, throughMs), bundle.roots)
+      if (this.#standing(log, prev) === null || throughMs >= prev!.throughMs) {
         this.#put(key, cp)
-        await this.#nameContent(logId, contentNamer.state(params.domain), params.state === null ? [] : [params.state])
-        await this.#forgetHidden(log, params.domain, 0)
-        const outdated = EntryKeys.outdatedCheckpoint(logId, params.domain)
+        await this.#nameContent(logId, contentNamer.state(domain), state === null ? [] : [state])
+        await this.#forgetHidden(log, domain, 0)
+        const outdated = EntryKeys.outdatedCheckpoint(logId, domain)
         if ((await this.#get<number>(outdated)) !== null) {
           this.#del(outdated)
-          await this.#dropCheckpoints(logId, params.domain, cp.throughMs)
+          await this.#dropCheckpoints(logId, domain, throughMs)
         }
-        if (params.domain !== AUTHORITY_DOMAIN && prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
+        if (domain !== AUTHORITY_DOMAIN && prev && throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log, domain, prev)
+      }
+      const over = Object.keys(offered).filter(signer => offered[signer]!.throughMs <= throughMs)
+      if (over.length > 0) {
+        for (const signer of over) { delete offered[signer]; await this.#nameContent(logId, contentNamer.offered(domain, signer), []) }
+        if (Object.keys(offered).length === 0) this.#del(offers)
+        else this.#put(offers, offered)
       }
       return cp
     })

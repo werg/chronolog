@@ -412,6 +412,12 @@ export function encodeWaitingOn(voters: readonly string[]): Uint8Array {
   return w.done()
 }
 
+export function decodeWaitingOn(bytes: Uint8Array): string[] {
+  const r = new ByteReader(bytes), voters = Array.from({ length: r.count(32) }, () => r.id())
+  r.done()
+  return voters
+}
+
 /**
  * `decideVotes` as the deciding program's jet: takes the evidence into the state in place, decides the
  * proposal, and answers what the program answers. Held facts outside the proposal are decided already.

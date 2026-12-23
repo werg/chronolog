@@ -174,7 +174,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   const authorityFacts = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.publicFact ? [e.publicFact] : [])
   await prepareAuthorityHooks({ facts: authorityFacts })
   const { registers } = evaluateLogAuthority(history.genesis, authorityFacts)
-  await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn, ...registers.hidden.keys()]))
+  await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()]))
   // This device's own lockboxes, for every epoch key it holds that the log lists
   const lockboxes: GroupLockbox[] = []
   for (const [group, byEpoch] of session.groupKeys) {

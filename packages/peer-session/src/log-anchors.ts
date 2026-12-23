@@ -1031,10 +1031,10 @@ function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0], slack: 
   }
 }
 
-/** A fact a replica holds: its id, every id it is known by (inner id, envelope ids) and its author time. */
+/** A fact a replica holds: its id, the copies votes name it by (the envelopes it came in, or in a public domain the fact itself) and its author time. */
 export interface HeldFact {
   readonly id: string
-  readonly aliases: readonly string[]
+  readonly copies: readonly string[]
   readonly t: number
 }
 

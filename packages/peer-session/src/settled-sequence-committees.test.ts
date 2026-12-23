@@ -6,6 +6,7 @@ import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-arti
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
+import { journalIn } from './committee-network.fixture.js'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { domainLabel, finalityBinding } from './domain-records.js'
 import type { SettlementPolicy } from './log-anchors.js'
@@ -17,6 +18,7 @@ import { signCheckpointClaim } from './log-signatures.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
+import type { MemberEquivocation } from './sequence-committee.js'
 import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import {
   bftPolicy, crashQuorumPolicy, sequencerPolicy, signSequencerCertificate, type SequenceBatch,
@@ -63,9 +65,11 @@ class Clock {
   }
 }
 
-function open(genesis: DomainLogGenesis, identity: Identity, clock: Clock): LogSession {
+/** A device whose ordering key never signed, unless `signed` and `create` say something else. */
+async function open(genesis: DomainLogGenesis, identity: Identity, clock: Clock, signed = new MemoryBytesStore(), create: true | 'lost' | null = true): Promise<LogSession> {
+  const orderingKey = orderingKeyOf(identity)
   return new LogSession({
-    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), gatherMs: 0, domains: genesis.domains, programs: [LIST],
+    logId: genesis.logId, genesis, identity, orderingKey, signing: await journalIn(signed, orderingKey.publicKeyHex, create ?? undefined, genesis.logId), gatherMs: 0, domains: genesis.domains, programs: [LIST],
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })), now: clock.now,
   })
 }
@@ -82,6 +86,8 @@ const finalTexts = (s: LogSession, domain: string): unknown[] => s.finalCommands
 class Mesh {
   readonly links: { readonly a: LogSession; readonly b: LogSession; readonly ends: readonly PeerFactLink[]; readonly queued: () => number; readonly stop: AbortController }[] = []
   readonly members: CommitteeMember[] = []
+  /** Who gave two votes at one place, as any member saw it. */
+  readonly liars: MemberEquivocation[] = []
   constructor(readonly clock: Clock) {}
   link(a: LogSession, b: LogSession): void {
     const [left, right] = memoryFrameLanePair(), stop = new AbortController()
@@ -135,8 +141,8 @@ class Mesh {
       await this.run(20_000, () => this.members.every(m => m.status().committee?.phase !== 'deciding'))
     }
   }
-  async seat(s: LogSession, domain: string, options: { readonly create?: true; readonly store?: MemoryBytesStore } = { create: true }): Promise<CommitteeMember> {
-    const member = await joinCommittee(s, { domain, engine: async kind => kind === 'bft-qc' ? engine : raft, store: options.store ?? new MemoryBytesStore(), owner: 'test', clock: this.clock, ...(options.create === true ? { create: true as const } : {}) })
+  async seat(s: LogSession, domain: string): Promise<CommitteeMember> {
+    const member = await joinCommittee(s, { domain, engine: async kind => kind === 'bft-qc' ? engine : raft, clock: this.clock, onEquivocation: proof => { this.liars.push(proof) } })
     this.members.push(member)
     return member
   }
@@ -153,10 +159,10 @@ async function committeeLog(count: number, domains: (keys: readonly string[]) =>
     creator: ids[0]!, creatorAccountId: 'owner', signers: withPasskey(ids[0]!), createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })
-  const sessions = ids.map(i => open(genesis, i, clock))
+  const signed = ids.map(() => new MemoryBytesStore()), sessions = await Promise.all(ids.map((id, i) => open(genesis, id, clock, signed[i])))
   for (const s of sessions) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
   clock.t += 10
-  return { clock, ids, genesis, facts, sessions, mesh: new Mesh(clock) }
+  return { clock, ids, genesis, facts, sessions, signed, mesh: new Mesh(clock) }
 }
 
 describe('a crash-quorum domain in a log session', () => {
@@ -216,8 +222,7 @@ describe('a bft-qc domain in a log session', () => {
   it('settles by the committee over the links; a member that was away catches up from certificates and votes again', async () => {
     const { sessions, mesh, clock } = await committeeLog(4, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys, TIMING) }])
     mesh.all(...sessions)
-    const stores = sessions.map(() => new MemoryBytesStore())
-    for (const [i, s] of sessions.entries()) await mesh.seat(s, 'pay', { create: true, store: stores[i]! })
+    for (const s of sessions) await mesh.seat(s, 'pay')
     await write(sessions[1]!, 'pay', 'two', clock.t + 2)
     await write(sessions[2]!, 'pay', 'one', clock.t + 1)
     await mesh.exchange()
@@ -241,7 +246,7 @@ describe('a bft-qc domain in a log session', () => {
     expect(finalTexts(away, 'pay')).toEqual(['one', 'two', 'three', 'four', 'five'])
     expect(away.finality('pay').sequence!.head).toBe(others[0]!.finality('pay').sequence!.head)
     // With another member gone the quorum needs its vote
-    await mesh.seat(away, 'pay', { store: stores[3]! })
+    await mesh.seat(away, 'pay')
     mesh.cut(sessions[0]!)
     await mesh.members.shift()!.close()
     await write(away, 'pay', 'six')
@@ -257,10 +262,9 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.close()
   }, 240_000)
 
-  it('refuses a seat without the journal, runs no driver for a key that has none, and changes committees with a step', async () => {
+  it('runs no driver for a key that has none, and changes committees with a step', async () => {
     const { sessions, mesh, clock, ids } = await committeeLog(5, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: bftPolicy(keys.slice(0, 3), TIMING) }])
     mesh.all(...sessions)
-    await expect(joinCommittee(sessions[0]!, { domain: 'pay', engine, store: new MemoryBytesStore(), owner: 'test', clock })).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
     for (const s of sessions) await mesh.seat(s, 'pay')
     expect(mesh.members.map(m => m.status().committee?.phase ?? null)).toEqual(['idle', 'idle', 'idle', null, null])
     await write(sessions[4]!, 'pay', 'old members')
@@ -327,7 +331,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     const { sessions, mesh, clock, ids, genesis, facts } = await start(), members = sessions.slice(0, size), owner = sessions[0]!
     mesh.all(...sessions)
     const last = size - 1
-    // The last member's device has never run: no seat, no store
+    // The last member's device has never run
     for (const s of members.slice(0, last)) { await mesh.seat(s, 'pay'); namesState(s, 'pay') }
     await write(owner, 'pay', 'one')
     await mesh.exchange()
@@ -337,7 +341,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     const bundle = (await owner.exportCheckpoint('pay'))!, { throughMs } = bundle.header, { stateRoot } = bundle
     const claim = signCheckpointClaim(ids[0]!, { logId: genesis.logId, domain: 'pay', throughMs, stateRoot })
     mesh.cut(sessions[last]!)
-    const fresh = open(genesis, ids[last]!, clock)
+    const fresh = await open(genesis, ids[last]!, clock)
     await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     await fresh.ingestAnchors(owner.anchorStatements(AUTHORITY_DOMAIN))
     const checkpoint = { domain: 'pay', throughMs, stateRoot, claim }
@@ -448,6 +452,102 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
   }, 120_000)
 })
 
+describe('one journal for all that a key signs in a log', () => {
+  const log = () => committeeLog(4, keys => [
+    { domain: 'a', isDefaultDomain: true, topics: ['a'], finality: bftPolicy(keys, TIMING) },
+    { domain: 'b', topics: ['b'], finality: bftPolicy(keys, TIMING) },
+    { domain: 'c', topics: ['c'], finality: crashQuorumPolicy(keys.slice(1), TIMING) },
+  ])
+
+  it('two committees write to it; a write in doubt stops both and each says so; opened again, both go on where they were', async () => {
+    const { sessions, mesh, clock, ids, genesis, facts, signed } = await log(), last = sessions[3]!, disk = signed[3]!
+    mesh.all(...sessions)
+    for (const s of sessions) for (const d of ['a', 'b']) await mesh.seat(s, d)
+    for (const d of ['a', 'b']) await write(sessions[0]!, d, 'one')
+    await mesh.exchange()
+    await mesh.settle()
+    for (const s of sessions) for (const d of ['a', 'b']) expect(finalTexts(s, d)).toEqual(['one'])
+    // What it writes is there, and nobody tells it
+    const put = disk.conditionalBatch.bind(disk)
+    disk.conditionalBatch = async (...args) => { await put(...args); throw new Error('test:lost-ack') }
+    await write(sessions[0]!, 'a', 'two')
+    await mesh.exchange()
+    await mesh.settle()
+    const [ofA, ofB] = mesh.members.slice(6)
+    expect(ofA!.status().committee).toMatchObject({ phase: 'failed' })
+    expect(ofB!.status().committee).toMatchObject({ phase: 'failed', error: 'CONSENSUS_JOURNAL_RECOVERY_REQUIRED' })
+    expect(finalTexts(sessions[0]!, 'a')).toEqual(['one', 'two'])
+
+    disk.conditionalBatch = put
+    for (const m of mesh.members.splice(6)) await m.close()
+    mesh.cut(last)
+    const again = await open(genesis, ids[3]!, clock, disk, null)
+    await again.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    for (const s of sessions.slice(0, 3)) mesh.link(s, again)
+    await mesh.exchange()
+    for (const d of ['a', 'b']) await mesh.seat(again, d)
+    // Without the second member nothing settles but by its vote
+    for (const m of mesh.members.splice(2, 2)) await m.close()
+    for (const d of ['a', 'b']) await write(sessions[0]!, d, 'three')
+    for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
+    expect(finalTexts(again, 'a')).toEqual(['one', 'two', 'three'])
+    expect(finalTexts(again, 'b')).toEqual(['one', 'three'])
+    expect(mesh.liars).toEqual([])
+    await mesh.close()
+  }, 240_000)
+
+  it('if it was lost, the key signs in none of its committees, nor in one that it never sat in', async () => {
+    const { sessions, mesh, clock, ids, genesis, facts } = await log(), others = sessions.slice(0, 3)
+    mesh.all(...sessions)
+    for (const s of sessions) await mesh.seat(s, 'a')
+    await write(sessions[0]!, 'a', 'one')
+    await mesh.exchange()
+    await mesh.settle()
+    for (const s of sessions) expect(finalTexts(s, 'a')).toEqual(['one'])
+    // The last member's disk is gone. In `b` it never had a seat
+    await mesh.members.pop()!.close()
+    mesh.cut(sessions[3]!)
+    const lost = await open(genesis, ids[3]!, clock, new MemoryBytesStore(), 'lost')
+    await lost.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    for (const s of others) { mesh.link(s, lost); await mesh.seat(s, 'b') }
+    await mesh.exchange()
+    const mine = [await mesh.seat(lost, 'a'), await mesh.seat(lost, 'b')]
+    // The third is away as well, so only the vote of the one that lost its journal could settle anything
+    for (const m of [mesh.members[2]!, mesh.members[5]!]) { await m.close(); mesh.members.splice(mesh.members.indexOf(m), 1) }
+    for (const d of ['a', 'b']) await write(sessions[0]!, d, 'two')
+    for (let i = 0; i < 2; i++) { clock.t += SLACK + 10; await mesh.exchange() }
+    await mesh.run(30_000)
+    for (const m of mine) expect(m.status().committee).toMatchObject({ phase: 'silent', waiting: { state: 'journal-lost', until: 'new-key' } })
+    expect(finalTexts(sessions[0]!, 'a')).toEqual(['one'])
+    expect(finalTexts(sessions[0]!, 'b')).toEqual([])
+    // Raft can't come back behind an entry, so it doesn't begin
+    await expect(mesh.seat(lost, 'c')).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
+    await mesh.close()
+  }, 120_000)
+
+  it('of a key that never signed is new and not lost: its device takes its seats while all others are offline, and votes once they are back', async () => {
+    const { sessions, mesh, clock } = await log(), [first, second, , fresh] = sessions
+    const mine = [await mesh.seat(fresh!, 'a'), await mesh.seat(fresh!, 'b')]
+    for (const d of ['a', 'b']) await write(fresh!, d, 'alone')
+    clock.t += SLACK + 10
+    await mesh.run(30_000)
+    expect(fresh!.signing!.lost).toBeNull()
+    for (const m of mine) {
+      expect(m.status().error).toBeNull()
+      expect(m.status().committee).toMatchObject({ error: null })
+      expect(m.status().committee!.phase).not.toBe('failed')
+      expect(m.status().committee!.waiting?.state).not.toBe('journal-lost')
+    }
+    // Three of four are enough, so its vote is needed
+    mesh.all(first!, second!, fresh!)
+    for (const s of [first!, second!]) for (const d of ['a', 'b']) await mesh.seat(s, d)
+    for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
+    for (const s of [first!, second!, fresh!]) for (const d of ['a', 'b']) expect(finalTexts(s, d)).toEqual(['alone'])
+    expect(mesh.liars).toEqual([])
+    await mesh.close()
+  }, 120_000)
+})
+
 describe('different orderings in one log', () => {
   /** 0 is the owner and authority signer, 1 to 4 the BFT committee, 4 also the sequencer, 1 to 3 the crash quorum. */
   const mixed = () => committeeLog(5, keys => [
@@ -510,7 +610,7 @@ describe('different orderings in one log', () => {
     }
 
     // A new device: the whole log over links, and another from the checkpoints
-    const late = open(genesis, createLogIdentity(), clock), quick = open(genesis, createLogIdentity(), clock)
+    const late = await open(genesis, createLogIdentity(), clock), quick = await open(genesis, createLogIdentity(), clock)
     await reconcilePeerSessions(sequencer!, late)
     for (const d of DOMAINS) expect([finalTexts(late, d), live(late, d), late.finality(d).sequence?.head]).toEqual([finalTexts(owner!, d), live(owner!, d), owner!.finality(d).sequence?.head])
     await quick.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
@@ -566,7 +666,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     expect(owner!.finality('secret').sequence!.conflicts).toEqual([])
 
     // The same sequencer key on a device that holds no group key
-    const blind = open(genesis, ids[1]!, clock)
+    const blind = await open(genesis, ids[1]!, clock)
     await reconcilePeerSessions(owner!, blind)
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
     // Not even the empty batch that would take the chain past a change of the rules

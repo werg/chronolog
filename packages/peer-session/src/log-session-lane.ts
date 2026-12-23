@@ -2,7 +2,7 @@
  * A log session's domains on the `settled-sequence` lane (docs/SOVEREIGN_DOMAINS.md §2, §7).
  *
  * A domain's history is a list of lane segments the authority domain states: stretches in authored
- * order, final under anchor statements, and stretches certified batch by batch. `decide` composes
+ * order, final by votes, and stretches certified batch by batch. `decide` composes
  * one record of them: the final facts in the order they fold (`order`), those refused, and the author
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
@@ -11,7 +11,8 @@ import { NO_STEP, type StepName } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { laneOfPolicy } from './domain-records.js'
-import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
+import type { VerifierHeldFact } from './finality-call.js'
+import type { DomainDecisions, FactDecision } from './log-anchors.js'
 import type { ChainRow, LogRows } from './log-rows.js'
 import type { FinalityVerifierReport } from './finality-runtime.js'
 import type { ResolveRegistry } from './log-session-finality.js'
@@ -66,7 +67,7 @@ export interface LaneRecord extends DomainDecisions {
 
 export interface LaneInput {
   readonly segments: readonly LaneSegment[]
-  readonly held: readonly HeldFact[]
+  readonly held: readonly VerifierHeldFact[]
   /** The authority domain's final cut. */
   readonly ceiling: number
   /** A fact dated before it is refused. */
@@ -79,7 +80,7 @@ export interface LaneInput {
   readonly mayGiveUp?: (batch: HeldSince) => boolean
   readonly base?: { readonly throughMs: number; readonly log: Pick<LogRows, 'settled'> }
   /** Decide one authored-order segment over the facts dated in it. */
-  readonly authored: (segment: LaneSegment, held: readonly HeldFact[]) => DomainDecisions | null
+  readonly authored: (segment: LaneSegment, held: readonly VerifierHeldFact[]) => DomainDecisions | null
 }
 
 export interface SessionLanesOptions {
@@ -177,7 +178,7 @@ export class SessionLanes {
         const inside = held.filter(f => f.t >= segment.from && f.t <= segment.until && base?.log.settled.has(f.id) !== true)
         const decided = input.authored(segment, inside)
         const cut = decided?.finalThroughMs ?? null
-        const final: HeldFact[] = []
+        const final: VerifierHeldFact[] = []
         for (const f of inside) {
           const d = decided?.decisions.get(f.id)
           if (d !== undefined) decisions.set(f.id, d)

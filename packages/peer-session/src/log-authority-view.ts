@@ -10,7 +10,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey,
+import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
   applyAuthorityFact,
   bindingProgramHash,
@@ -176,19 +176,20 @@ export class LogAuthorityView {
   pastFacts(): readonly SignedFact[] { return [...this.#past.values()] }
 
   /**
-   * Whether the facts kept (`keepPast`) are the history the base stands for: all of it folds to its very registers, which
-   * have a digest of every fact applied. From then on this view answers for every time. Any others answer nothing.
+   * Take the facts kept (`keepPast`) for the history the base stands for. `complete`: they are, and from then on this view answers for every
+   * time. `other`: they aren't those it was made of, by the digest in its registers. `wrong`: they are, and come to other registers.
    */
-  completeHistory(facts = this.pastFacts()): boolean {
+  completeHistory(facts = this.pastFacts()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
-    if (base === null || this.#pastSnapshots !== null) return true
+    if (base === null || this.#pastSnapshots !== null) return 'complete'
     const history = foldLogAuthority(this.#genesis, facts, undefined, true)
-    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return false
+    if (history.registers.history !== base.registers.history) return 'other'
+    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
     for (const fact of facts) { this.#past.set(computeFactId(fact), fact); this.#keepInlineBodies(fact) }
     this.#pastSnapshots = history.snapshots
     this.#times.clear()
-    return true
+    return 'complete'
   }
 
   /** The digest of every fact applied through `throughMs` (`AuthorityRegisters.history`), or through the start where that is later. */
@@ -468,6 +469,12 @@ export class LogAuthorityView {
   withdrawn(domain: string, id: string, cutTimeMs?: number): boolean {
     const { withdrawn } = cutTimeMs === undefined ? this.latest().registers : this.atTime(cutTimeMs).registers
     return withdrawn.size > 0 && withdrawn.has(domainFactKey(domain, id))
+  }
+
+  /** When something of `domain` was withdrawn last. */
+  lastWithdrawalMs(domain: string): number {
+    const { withdrawn } = this.latest().registers
+    return Math.max(...[...factsNamedIn(withdrawn, domain)].map(id => withdrawn.get(domainFactKey(domain, id))!), Number.NEGATIVE_INFINITY)
   }
 
   /** The height that settled the fact or entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */

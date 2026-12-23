@@ -28,7 +28,7 @@ type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }
 /** All that a host has to hand over: the two fields, and nothing else an identity has. */
 const orderingKeyOf = ({ publicKeyHex, signingSeed }: Identity): OrderingKey => ({ publicKeyHex, signingSeed })
-type Start = { create?: true; fromLog?: true }
+type Start = { create?: true | 'lost'; fromLog?: true }
 
 const session = (genesis: DomainLogGenesis, identity: Identity, clock: Clock, extra: { store?: MemoryBytesStore; orderingKey?: OrderingKey; signing?: ProtocolStepJournal } = {}) => ({
   logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
@@ -39,8 +39,7 @@ const settled = (s: LogSession): unknown[] => s.finalCommands('notes', { limit: 
 const batches = (s: LogSession) => s.sequenceCertificates('notes').map(c => c.batch)
 
 async function journalOf(store: MemoryBytesStore, logId: string, signer: Identity, start: Start = {}): Promise<ProtocolStepJournal> {
-  const identity = { store, logId, signer: signer.publicKeyHex }
-  return ProtocolStepJournal.open({ ...identity, owner: 'test', expectedFence: await ProtocolStepJournal.fenceOf(identity) ?? 0, ...start })
+  return ProtocolStepJournal.open({ store, logId, signer: signer.publicKeyHex, owner: 'test', ...start })
 }
 async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
   const to = new MemoryBytesStore()

@@ -28,7 +28,7 @@ const first = new Map(questions.map(q => [q, firstToPropose(DOMAIN, q, voters, 0
 const answer = new Uint8Array(32).fill(0xab), named = Array.from({ length: Math.min(1_024, Math.ceil(n * 2 / 3)) }, (_, i) => idOf('first', String(i).padStart(4, '0')))
 
 const store = new MemoryBytesStore(), log: AgreeingVote[] = [], own: AgreementStep[][] = [], agreed: AgreedAnswer[] = []
-const journal = await ProtocolStepJournal.open({ store, logId: 'aa'.repeat(32), signer: 'bb'.repeat(32), owner: 'bench', expectedFence: 0, create: true })
+const journal = await ProtocolStepJournal.open({ store, logId: 'aa'.repeat(32), signer: 'bb'.repeat(32), owner: 'bench', create: true })
 // A try without an answer ends by its timers: they fire when nothing else is to do
 const timers = new Set<() => void>()
 const driver = new VoteAgreements({

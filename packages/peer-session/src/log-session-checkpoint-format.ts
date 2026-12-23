@@ -4,7 +4,6 @@ import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { LogRows } from './log-rows.js'
-import type { AnchorChainHead } from './log-anchors.js'
 import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
 
 /** How a device writes the bases it starts from. One of another format is dropped, and the domain read again from its start. */
@@ -50,20 +49,19 @@ export interface LogCheckpointBase {
   /** Where the parts of the state are found (domain-tree.ts). Absent for the authority, whose registers stand below. */
   readonly state?: StateRef
   readonly authority?: AuthorityHint
-  /** Until votes decide (they go with the statements). */
-  readonly anchorHeads?: readonly AnchorChainHead[]
-  readonly settled?: readonly string[]
   /** When this device got it, or the oldest batch it replaced here (`SequenceBase.since`). */
   readonly since?: Since
+  /** The ids of those who signed the root; absent for a state of this device's own. */
+  readonly signedBy?: readonly string[]
 }
 /** The one a domain's final fold starts from here, with what the log goes by there, out of its state. The authority's has none. */
 export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
 
 /** What a signed root says of its domain, and what stands under it. */
-export function baseOf(logId: string, domain: string, root: { readonly stateRoot: string; readonly cut: LogCheckpointBase['cut'] }, { log, ...hint }: Pick<LogCheckpointBase, 'state' | 'authority' | 'since' | 'anchorHeads' | 'settled'> & { readonly log: LogRows }): LogBase {
-  const throughMs = log.chain?.throughMs ?? root.cut.throughMs
+export function baseOf(logId: string, domain: string, { stateRoot, cut }: Pick<LogCheckpointBase, 'stateRoot' | 'cut'>, { log, ...hint }: Pick<LogCheckpointBase, 'state' | 'authority' | 'since' | 'signedBy'> & { readonly log: LogRows }): LogBase {
+  const throughMs = log.chain?.throughMs ?? cut.throughMs
   return {
-    format: LOG_CHECKPOINT_FORMAT, logId, domain, throughMs, positionMs: Math.max(throughMs, log.chain?.authorityMs ?? throughMs), ...root,
+    format: LOG_CHECKPOINT_FORMAT, logId, domain, throughMs, positionMs: Math.max(throughMs, log.chain?.authorityMs ?? throughMs), stateRoot, cut,
     withdrawn: log.withdrawn, ...(log.chain === null ? {} : { height: log.chain.height }), ...hint, log,
   }
 }
@@ -130,16 +128,14 @@ export function sameCheckpointBase(a: { readonly throughMs: number; readonly sta
 export interface CheckpointHints {
   readonly state?: StateRef
   readonly authority?: AuthorityHint
-  readonly anchorHeads?: readonly AnchorChainHead[]
-  readonly settled?: readonly string[]
   readonly votes: readonly string[]
   readonly first: readonly Uint8Array[]
   readonly programs: readonly Uint8Array[]
 }
 
 /** The hints' bytes (what is stored as content and fetched by readers). */
-export function encodeCheckpointBundle({ base: { state, authority, anchorHeads, settled }, votes, first, programs }: Pick<LogCheckpointBundle, 'votes' | 'first' | 'programs'> & { readonly base: Pick<LogCheckpointBase, 'state' | 'authority' | 'anchorHeads' | 'settled'> }): Uint8Array {
-  return encodeKernelCbor({ named: encodeLogWire({ ...(state === undefined ? {} : { state }), ...(authority === undefined ? {} : { authority }), ...(anchorHeads === undefined ? {} : { anchorHeads }), ...(settled === undefined ? {} : { settled }), votes }), first, programs })
+export function encodeCheckpointBundle({ base: { state, authority }, votes, first, programs }: Pick<LogCheckpointBundle, 'votes' | 'first' | 'programs'> & { readonly base: Pick<LogCheckpointBase, 'state' | 'authority'> }): Uint8Array {
+  return encodeKernelCbor({ named: encodeLogWire({ ...(state === undefined ? {} : { state }), ...(authority === undefined ? {} : { authority }), votes }), first, programs })
 }
 
 const CHECKPOINT_CBOR_LIMITS = Object.freeze({

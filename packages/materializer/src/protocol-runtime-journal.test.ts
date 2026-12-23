@@ -7,14 +7,14 @@ import { ProtocolStepJournal, type SignedThere, type SigningPlace } from './prot
 async function openJournal() {
   const store = new MemoryBytesStore()
   const signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey())
-  const options = { store, logId: ref(4), signer, owner: 'first', expectedFence: 0 }
+  const options = { store, logId: ref(4), signer, owner: 'first' }
   const journal = await ProtocolStepJournal.open({ ...options, create: true })
-  return { journal, contract: ref(5), reopen: () => ProtocolStepJournal.open({ ...options, owner: 'next', expectedFence: journal.fence }) }
+  return { journal, contract: ref(5), reopen: () => ProtocolStepJournal.open({ ...options, owner: 'next' }) }
 }
 
 describe('fenced append/delta protocol journal', () => {
   it('recovers checkpoints plus bounded deltas and fences old writers without rewriting large history per step', async () => {
-    const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(1), signer, owner: 'first', expectedFence: 0 }
+    const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(1), signer, owner: 'first' }
     const journal = await ProtocolStepJournal.open({ ...options, create: true }), contract = ref(2)
     let state = await journal.initializeCore(contract, { revision: 0, entries: ['x'.repeat(100_000)], outbox: [] })
     for (let revision = 1; revision <= 130; revision++) {
@@ -25,7 +25,7 @@ describe('fenced append/delta protocol journal', () => {
     expect(coreKeys.length).toBeLessThan(65)
     const large = (await store.entries()).filter(entry => entry.value.length > 50_000)
     expect(large).toHaveLength(1)
-    const recovered = await ProtocolStepJournal.open({ ...options, owner: 'next', expectedFence: journal.fence })
+    const recovered = await ProtocolStepJournal.open({ ...options, owner: 'next' })
     expect(await recovered.recoverCore(contract)).toEqual(state)
     await expect(journal.write([{ key: 'stale', value: true }])).rejects.toThrow('CONSENSUS_FENCED')
     expect(await recovered.get('stale')).toBeNull()
@@ -40,12 +40,12 @@ describe('fenced append/delta protocol journal', () => {
         return result
       }
     }
-    const store = new LostAckStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(3), signer, owner: 'first', expectedFence: 0 }
+    const store = new LostAckStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(3), signer, owner: 'first' }
     const journal = await ProtocolStepJournal.open({ ...options, create: true })
     store.armed = true
     await expect(journal.write([{ key: 'signed-intent', value: { id: ref(9), signature: null } }])).rejects.toThrow('test:lost-ack')
     await expect(journal.assertCurrent()).rejects.toThrow('RECOVERY_REQUIRED')
-    const next = await ProtocolStepJournal.open({ ...options, owner: 'recovered', expectedFence: journal.fence })
+    const next = await ProtocolStepJournal.open({ ...options, owner: 'recovered' })
     expect(await next.get('signed-intent')).toEqual({ id: ref(9), signature: null })
   })
   it('refuses a stale delta even when it matches a stale caller snapshot', async () => {
@@ -114,15 +114,56 @@ describe('what a key signs, place by place', () => {
 
   it('goes past what it knows only for whoever opened it with that, and only that time', async () => {
     const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(6), signer, owner: 'a' }
-    const journal = await ProtocolStepJournal.open({ ...options, expectedFence: 0, create: true, fromLog: true })
+    const journal = await ProtocolStepJournal.open({ ...options, create: true, fromLog: true })
     await journal.settled(batch(7), ref(31))
     expect(await journal.last('main', 'batch')).toEqual({ n: 7, id: ref(31), bytes: null, settled: true })
     // What another process sent there is not here to be sent again, nor signed anew
     await expect(journal.sign(batch(7), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
+    expect(journal.takesFromLog('main', 'batch')).toBe(true)
     await journal.sign(batch(8), () => signed(32))
-    const next = await ProtocolStepJournal.open({ ...options, expectedFence: journal.fence })
+    // From here on it knows itself, so more than that comes from a copy that is running elsewhere
+    expect([journal.takesFromLog('main', 'batch'), journal.takesFromLog('other', 'batch')]).toEqual([false, true])
+    await expect(journal.settled(batch(9), ref(33))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+    const next = await ProtocolStepJournal.open({ ...options })
     await next.settled(batch(8), ref(32))
     await expect(next.settled(batch(9), ref(33))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+  })
+
+  it('says that it was lost to whoever asks, and then signs no batch unless the log is said to hold all', async () => {
+    const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(9), signer, owner: 'a' }
+    const journal = await ProtocolStepJournal.open({ ...options, create: 'lost' }), number = journal.lost
+    expect(number).toMatch(/^[0-9a-f]{64}$/u)
+    await expect(journal.sign(batch(1), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+    // An entry may go out: it is what shows the others where the loss was
+    expect(await journal.sign({ domain: 'main', kind: 'entry', n: 0 }, () => signed(81))).toEqual(signed(81))
+    const next = await ProtocolStepJournal.open({ ...options, fromLog: true })
+    expect(next.lost).toBe(number)
+    await next.sign(batch(1), () => signed(82))
+    await next.settled(batch(1), ref(82))
+    // Found to be an old copy afterwards, it stops: what it was told at the start was wrong
+    await next.lose()
+    await expect(next.sign(batch(2), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+    const third = await ProtocolStepJournal.open({ ...options, fromLog: true })
+    expect(await third.sign(batch(2), () => signed(83))).toEqual(signed(83))
+    await third.settled(batch(2), ref(83))
+    // From there on it knows what it signed there, but not in another domain
+    const last = await ProtocolStepJournal.open(options)
+    expect(await last.sign(batch(3), () => signed(84))).toEqual(signed(84))
+    await expect(last.sign(batch(1, 'other'), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+    // What is written goes out again after a loss, and nothing after it
+    await last.lose()
+    expect(last.lost).not.toBe(number)
+    expect(await last.sign(batch(3), never)).toEqual(signed(84))
+    await last.settled(batch(3), ref(84))
+    await expect(last.sign(batch(4), never)).rejects.toThrow('CONSENSUS_JOURNAL_LOST')
+  })
+
+  it('is the journal of one key in one log', async () => {
+    const [mine, other] = (await testSigningKeys(2)).map(k => bytesToHex(k.publicKey())), options = { store: new MemoryBytesStore(), logId: ref(10), signer: mine!, owner: 'a' }
+    const journal = await ProtocolStepJournal.open({ ...options, create: true })
+    expect([journal.isOf(ref(10), mine!), journal.isOf(ref(11), mine!), journal.isOf(ref(10), other!)]).toEqual([true, false, false])
+    expect(journal.lost).toBeNull()
+    await expect(ProtocolStepJournal.open({ ...options, create: 'lost' })).rejects.toThrow('CONSENSUS_SAFETY_STATE_EXISTS')
   })
 
   it('keeps domains and kinds apart, and asks at one place only once at a time', async () => {
@@ -152,12 +193,12 @@ describe('what a key signs, place by place', () => {
       }
     }
     const store = new LostAckStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(8), signer, owner: 'a' }
-    const journal = await ProtocolStepJournal.open({ ...options, expectedFence: 0, create: true })
+    const journal = await ProtocolStepJournal.open({ ...options, create: true })
     store.armed = true
     await expect(journal.sign(batch(1), () => signed(61))).rejects.toThrow('test:lost-ack')
     await expect(journal.sign(batch(1), () => signed(62))).rejects.toThrow('RECOVERY_REQUIRED')
     // It was written: opened again, that one is the one
-    const next = await ProtocolStepJournal.open({ ...options, expectedFence: journal.fence })
+    const next = await ProtocolStepJournal.open({ ...options })
     expect(await next.sign(batch(1), never)).toEqual(signed(61))
   })
 

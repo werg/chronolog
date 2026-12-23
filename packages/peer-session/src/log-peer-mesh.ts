@@ -258,8 +258,8 @@ export class LogPeerMesh {
       // Not back over the link they came by: it already holds them
       for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, ids); else link.facts.pushVotes(on, ids) }
     }))
-    this.#unsubscribe.push(host.session.onAnchors((domains, from) => {
-      for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)
+    this.#unsubscribe.push(host.session.onEvidence((domains, from) => {
+      for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushEvidence(d)
     }))
     // A group key a link brought opens the group's domains: ask the links for what they hold there
     this.#unsubscribe.push(host.session.onPeerKeys(() => {

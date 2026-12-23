@@ -7,12 +7,11 @@
  */
 import { assertKnownOptions, optionKeys, utf8, type StepName } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { BytesStore } from '@chronolog/records'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { systemClock, type AgreementKind, type AgreementTiming, type AnswerVerdict, type CommitteeClock } from './agreement.js'
 import type { ByteReader, ByteWriter } from './finality-call.js'
 import {
-  maxLeadOf, certificateProblem, sequenceId, sequenceMembers,
+  maxLeadOf, certificateProblem, sequenceMembers,
   type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy,
 } from './settled-sequence.js'
 
@@ -86,20 +85,16 @@ export interface SequenceCommitteeOptions {
   /** This member's signing seed. Its public key must be in the policy. */
   readonly signer: { readonly key: string; readonly signingSeed: Uint8Array }
   readonly engine: ProtocolEngineFactory
-  readonly store: BytesStore
-  /** Names this writer in the journal; opening it shuts out whoever had it before. */
-  readonly owner: string
   /**
-   * Start a new journal. Only for a key that has never voted on this domain. A `bft-qc` member whose
-   * journal is lost opens without it, and votes again behind an entry of its own (`ownEntry`). A
-   * `crash-quorum` one can't (`CONSENSUS_SAFETY_STATE_MISSING`), and needs a new key.
+   * What `signer` signed in this log, one journal for all its committees. If it says that one was lost, a `bft-qc` member
+   * votes again behind an entry of its own (`ownEntry`). A `crash-quorum` one can't (`CONSENSUS_SAFETY_STATE_MISSING`), and needs a new key.
    */
-  readonly create?: true
+  readonly journal: ProtocolStepJournal
   readonly host: SequenceCommitteeHost
   readonly clock?: CommitteeClock
   readonly timing?: Partial<CommitteeTiming>
 }
-const OPTIONS = optionKeys<SequenceCommitteeOptions>()(['logId', 'domain', 'policy', 'step', 'epoch', 'signer', 'engine', 'store', 'owner', 'create', 'host', 'clock', 'timing'])
+const OPTIONS = optionKeys<SequenceCommitteeOptions>()(['logId', 'domain', 'policy', 'step', 'epoch', 'signer', 'engine', 'journal', 'host', 'clock', 'timing'])
 const TIMING = optionKeys<CommitteeTiming>()(['proposeMs', 'voteMs', 'roundMs', 'wantMs', 'tickMs'])
 
 /** A batch this member gave no vote, because it names another application state than this device's. */
@@ -160,14 +155,7 @@ export function checkCommitteeOptions(options: SequenceCommitteeOptions, driver:
   if (options.policy.kind !== driver.kind) throw new Error(`COMMITTEE_POLICY_UNSUPPORTED: a ${driver.kind} policy`)
   if (options.engine.manifest.profile !== driver.profile) throw new Error(`COMMITTEE_ENGINE_UNSUPPORTED: a ${driver.profile} engine`)
   if (!sequenceMembers(options.policy).some(m => m.key === options.signer.key)) throw new Error('COMMITTEE_MEMBER_REQUIRED: the signer is not in the policy')
-}
-
-/** One journal per domain and key: members of several domains run side by side. */
-/** `lost`: what a new journal says under a key that may have voted already; without it such a one is refused. */
-export async function openCommitteeJournal(options: SequenceCommitteeOptions, lost?: { readonly records: readonly { readonly key: string; readonly value: unknown }[] }): Promise<ProtocolStepJournal> {
-  const identity = { store: options.store, logId: sequenceId(options.logId, options.domain), signer: options.signer.key }
-  const fence = await ProtocolStepJournal.fenceOf(identity)
-  return ProtocolStepJournal.open({ ...identity, owner: options.owner, expectedFence: fence ?? 0, ...(fence !== null ? {} : options.create === true ? { create: true as const } : lost !== undefined ? { create: lost } : {}) })
+  if (!options.journal.isOf(options.logId, options.signer.key)) throw new Error('CONSENSUS_JOURNAL_IDENTITY: the journal is of another key or log')
 }
 
 /** Take part at `height` and never below it again; the answer is the new floor. The journals of heights left behind go. */
@@ -181,6 +169,9 @@ export async function enterHeight(journal: ProtocolStepJournal, committee: strin
   for (let i = 0; i < old.length; i += 100) await journal.write(old.slice(i, i + 100).map(e => ({ key: e.key, value: null })))
   return height
 }
+
+/** Another member of the same key had a write whose outcome is unknown: that stops all of them until the journal is opened again. */
+export const journalError = (journal: ProtocolStepJournal): string | null => (journal.failed ? 'CONSENSUS_JOURNAL_RECOVERY_REQUIRED' : null)
 
 /** The application's state here at `chain`; null while it is not known. */
 export function ownAppState({ host, policy }: SequenceCommitteeOptions, chain: SequenceChain, batch?: SequenceBatch): string | null {

@@ -234,10 +234,10 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   if (!spec || domainLabel(spec) !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
   // The service pages in its own order: gather everything behind the checkpoint, then sort
   const behind: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
-  let cursor = '', anchorsAfter = ''
+  let cursor = '', votesAfter = ''
   for (let pages = 0; pages < 10_000; pages++) {
-    const page = await session.host.pullAfter(session.logId, domain, cursor, { anchorsAfter })
-    checkPullProgress(page, cursor, anchorsAfter)
+    const page = await session.host.pullAfter(session.logId, domain, cursor, { votesAfter })
+    checkPullProgress(page, cursor, votesAfter)
     for (const e of page.entries) {
       if (!validLogEntry(genesis, spec, e)) throw new Error('FAMILY_HISTORY_INVALID')
       const listed = e.authorTime > base.throughMs || e.publicFact === undefined ? null : familyListing(e.publicFact, e.factId)
@@ -246,7 +246,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
       behind.push(listed)
     }
     if (!page.more) break
-    anchorsAfter = page.nextAnchors
+    votesAfter = page.nextVotes
     cursor = page.next
   }
   behind.sort((a, b) => compareAuthored({ t: a.authorTimeMs, id: a.factId }, { t: b.authorTimeMs, id: b.factId }))
@@ -329,7 +329,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     const role = options?.admitAuthors
     if (role !== undefined) await admitImportedAuthors(session, foreign, role, results)
     const batch = foreign.filter(f => results[f.index]!.ok)
-    // Each import is a write of this device, dated now: after every anchor and admission it holds
+    // Each import is a write of this device, dated now: after every closing and admission it holds
     const imports = batch.map(({ fact }) => signFact({
       v: 1,
       author: session.identity.publicKey,

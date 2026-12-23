@@ -356,9 +356,9 @@ export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetent
 export function domainFactKey(domain: string, factId: string): string { return `${domain}/${factId}` }
 
 /** The ids of `domain` that `domainFactKey`s name. */
-export function factsNamedIn(keys: Iterable<string>, domain: string): ReadonlySet<string> {
+export function factsNamedIn(named: ReadonlyMap<string, unknown>, domain: string): ReadonlySet<string> {
   const out = new Set<string>()
-  for (const key of keys) if (key.length === domain.length + 65 && key.startsWith(domain)) out.add(key.slice(-64))
+  for (const key of named.keys()) if (key.length === domain.length + 65 && key.startsWith(domain)) out.add(key.slice(-64))
   return out
 }
 
@@ -2732,7 +2732,7 @@ export interface AuthorityRegistersRecord {
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
-  readonly withdrawn: ReadonlySet<string>
+  readonly withdrawn: ReadonlyMap<string, number>
   /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
   readonly hidden: ReadonlyMap<string, number>
   /** Members' display names, by `displayNameKey`. */
@@ -3433,7 +3433,7 @@ export class AuthorityRegisters {
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
-  readonly withdrawn: Set<string>
+  readonly withdrawn: Map<string, number>
   /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
   readonly hidden: Map<string, number>
   /** Members' display names (`display_name`), by `displayNameKey`. */
@@ -3493,7 +3493,7 @@ export class AuthorityRegisters {
       this.tracks = new LayeredMap()
       this.recoveryRequests = new LayeredMap()
       this.banned = new LayeredSet()
-      this.withdrawn = new LayeredSet()
+      this.withdrawn = new LayeredMap()
       this.hidden = new LayeredMap()
       this.displayNames = new LayeredMap()
       this.domainFinality = new LayeredMap()
@@ -3571,7 +3571,7 @@ export class AuthorityRegisters {
     this.historyRetention = src.historyRetention
     this.tookGuests = src.tookGuests
     this.banned = cloneSet(src.banned)
-    this.withdrawn = cloneSet(src.withdrawn)
+    this.withdrawn = cloneMap(src.withdrawn)
     this.hidden = cloneMap(src.hidden)
     this.displayNames = cloneMap(src.displayNames)
     this.domainFinality = cloneMap(src.domainFinality)
@@ -3773,7 +3773,7 @@ export class AuthorityRegisters {
     r.historyRetention = record.historyRetention
     r.tookGuests = record.tookGuests
     for (const v of record.banned) r.banned.add(v)
-    for (const v of record.withdrawn) r.withdrawn.add(v)
+    for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
     for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
     for (const [k, v] of record.domainFinality) r.domainFinality.set(k, v)
@@ -5657,7 +5657,7 @@ export function applyAuthorityFact(
           if (!ordered && a.relation === 'hide') return reject('AUTHORITY_HIDE_UNORDERED', `${a.domain} has no order of its own: withdraw the fact`)
           for (const id of a.factIds) {
             const key = domainFactKey(a.domain, id)
-            if (a.relation === 'withdraw') next.withdrawn.add(key)
+            if (a.relation === 'withdraw') { if (!next.withdrawn.has(key)) next.withdrawn.set(key, nowMs) }
             else next.hidden.set(key, a.height)
           }
           break
@@ -6362,6 +6362,7 @@ export type HostRequestAction =
   | 'store_lockboxes'
   | 'pull'
   | 'publish_export'
+  | 'publish_checkpoint'
   | 'delete_log'
   | 'restore_log'
   | 'put_content'
