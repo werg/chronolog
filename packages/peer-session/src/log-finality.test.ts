@@ -3,7 +3,7 @@ import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
-import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
+import { computeFactId, DomainFoldEngine, signFact, type DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { committeePolicy, notaryPolicy, signAnchorStatement, type SettlementPolicy } from './log-anchors.js'
@@ -303,6 +303,27 @@ describe('finality with no service', () => {
     const late = open(genesis, createLogIdentity(), clock)
     await gossip(a, late)
     expect([liveState(a), liveState(r), liveState(late)]).toEqual([['y', 'z'], ['y', 'z'], ['y', 'z']])
+  }, 60_000)
+
+  it('a withdrawal that comes after a fold broke off leaves the final state too', async () => {
+    const clock = { t: 60_000 }
+    const owner = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
+    const a = open(genesis, owner, clock)
+    await a.ingestPeerFacts('authority', facts)
+    clock.t += 10
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
+    expect([liveState(a), finalTexts(a)]).toEqual([['x', 'y'], ['x', 'y']])
+    // The fold of the next write breaks off: its live fold is gone, the final prefix stays
+    const broken = vi.spyOn(DomainFoldEngine.prototype, 'fold').mockRejectedValue(new Error('BROKE_OFF'))
+    await write(a, 'z').catch(() => undefined)
+    broken.mockRestore()
+    expect(await a.submitAuthority([{ relation: 'withdraw', factIds: [x] }])).toMatchObject({ ok: true })
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
+    expect((liveState(a) as string[]).includes('x')).toBe(false)
+    expect((await a.queryFinal('notes', 'list', null) as { value?: unknown }).value ?? []).not.toContain('x')
   }, 60_000)
 
   it('a signer back from offline accepts what reached it meanwhile, but not what came after its statement', async () => {

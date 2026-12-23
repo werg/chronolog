@@ -765,8 +765,8 @@ export class LogSession {
   readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
   readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly importedViewRoots: Readonly<Record<string, string>> }>()
   #nextSnapshotPinId = 1
-  /** Each domain's settled prefix, applied once: a sync applies only the records it added. */
-  readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number }>()
+  /** Each domain's settled prefix, applied once: a sync applies only the records it added. `withdrawn`: the withdrawals it was folded under. */
+  readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number; readonly withdrawn: ReadonlySet<string> }>()
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
   readonly #programs = new Map<string, DomainProgram>()
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
@@ -1953,7 +1953,8 @@ export class LogSession {
       if (base === undefined) {
         if (!this.#domainSpecs.has(domain) || (this.#settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
         // A domain with no final fact yet: its final prefix is empty (or its checkpoint)
-        base = { engine: await this.#baseEngine(domain), applied: 0 }
+        const withdrawn = this.#withdrawnNow()
+        base = { engine: await this.#baseEngine(domain), applied: 0, withdrawn }
         this.#settledEngines.set(domain, base)
       }
       if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
@@ -8304,6 +8305,8 @@ export class LogSession {
     for (const folds of [this.#settledEngines, this.#liveFolds]) if (domain === undefined) folds.clear(); else folds.delete(domain)
   }
 
+  #withdrawnNow(): ReadonlySet<string> { return new Set(this.#authorityView?.latest().registers.withdrawn ?? []) }
+
   /** Whether the log withdrew the same facts now as when `held` was folded. */
   #withdrawnAsIn(held: { readonly withdrawn: ReadonlySet<string> }): boolean {
     const withdrawn = this.#authorityView?.latest().registers.withdrawn
@@ -8465,14 +8468,14 @@ export class LogSession {
    * Start folding `todo` onto `from.engine`, which holds `from.items`. Returns at once: the run goes
    * on, facts may join it (`#join`), and `end` runs when nothing of it is left to fold.
    */
-  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number }, todo: readonly LogRow[],
+  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number; readonly withdrawn?: ReadonlySet<string> }, todo: readonly LogRow[],
     committed: (run: LiveRun) => void, end: (run: LiveRun, stopped: FoldInterruptedError | null) => Promise<void> | void): LiveRun {
     const view = this.#authorityView
     let over!: () => void
     const run: { -readonly [K in keyof LiveRun]: LiveRun[K] } = {
       engine: from.engine, items: [...from.items, ...todo.map(itemOf)], committed: from.items.length,
       authorityVersion: view?.version ?? -1,
-      authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: new Set(view?.latest().registers.withdrawn ?? []),
+      authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: from.withdrawn ?? this.#withdrawnNow(),
       base: this.#checkpointBases.get(domain), drops: from.drops ?? this.#foldDrops(domain), tried: from.tried ?? new Set(), visible: from.visible, boundAt: null,
       joined: new Set(), waiting: new Map(), over: new Promise<void>(resolve => { over = resolve }), done: Promise.resolve(),
     }
@@ -8766,9 +8769,10 @@ export class LogSession {
       const done = going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) })
       return { done, held: () => this.#foldedThrough(domain, going, done) }
     }
-    const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain)
+    // One that comes while this folds counts for none of it: the fold after it starts over
+    const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain), withdrawn = this.#withdrawnNow()
     // A withdrawal takes a fact out of the final prefix too, whenever it came
-    const cached = tip === undefined || this.#withdrawnAsIn(tip) ? this.#settledEngines.get(domain) : undefined
+    const before = this.#settledEngines.get(domain), cached = before !== undefined && this.#withdrawnAsIn(before) ? before : undefined
     if (rows.length === 0 && this.#knownFacts.get(domain)!.size === 0 && cached !== undefined && cached.applied === 0 &&
         tip !== undefined && tip.items.length === 0 && tip.authorityVersion === (view?.version ?? -1) &&
         !this.#interrupted.has(domain) && this.#engines.has(domain)) return { done: Promise.resolve() }
@@ -8847,7 +8851,7 @@ export class LogSession {
       await prefetch(todo)
       // Readers follow it unless it folds again what they already see
       const visible = tip === undefined || (start === resumed && resumed.whole) || count >= tip.items.length
-      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops }, todo, going => {
+      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops, withdrawn }, todo, going => {
         if (settled === null && going.committed === finalCount) settled = { engine: going.engine.clone(), applied: finalCount }
         if (copyAt(going.committed, going.items.length)) copies.push({ count: going.committed, engine: going.engine.clone() })
       }, async (going, stopped) => {
@@ -8861,7 +8865,7 @@ export class LogSession {
             interruption = err
           }
         }
-        this.#settledEngines.set(domain, settled)
+        this.#settledEngines.set(domain, { ...settled, withdrawn })
         this.#settledFactIds.set(domain, new Set(final.slice(0, settled.applied).map(r => r.id)))
         const records = final.map(r => ({ factId: r.id, fact: r.fact }))
         this.#settledHistory.set(domain, records)
@@ -9002,7 +9006,7 @@ export class LogSession {
       }
     }
     const settled = this.#settledEngines.get(domain)
-    if (settled !== undefined && !this.#folding.has(domain) && prefix((this.#settledHistory.get(domain) ?? []).map(r => r.factId), settled.applied)) {
+    if (settled !== undefined && this.#withdrawnAsIn(settled) && !this.#folding.has(domain) && prefix((this.#settledHistory.get(domain) ?? []).map(r => r.factId), settled.applied)) {
       consider(settled.applied, () => settled.engine)
     }
     // The latest checkpoint at or before the cut (this domain's base, or a published one kept for
