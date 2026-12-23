@@ -2350,7 +2350,7 @@ export class QuickJsSandbox {
                 throw new Error('PAGES_WRITE_BYTES_INVALID')
               }
               chargeBytes(bytes.byteLength)
-              metered.run(meterNodes, () => entry.file.writeRange(offset, bytes))
+              metered.run(meterNodes, () => entry.file.writeFrom(offset, bytes))
             })
             bindFn('pagesTruncate', (idH, sizeH) => {
               const entry = pageFile(idH)

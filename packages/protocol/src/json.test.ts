@@ -3,7 +3,7 @@ import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonical
 import { cborToJson, encodeCanonicalJsonCbor, JSON_MAX_VALUES, jsonToCbor, normalizeJsonValue } from './json.js'
 import { CONTROL_TOPICS, DEFAULT_GENESIS_LIMITS, isControlTopic } from './reducers.js'
 
-/** Bounded JSON values and the control topics (carried over from the deleted v2 codec suite). */
+/** Bounded JSON values and the control topics. */
 describe('JSON values and control topics', () => {
   it('never encodes an object as a number: an object whose only key is $f is escaped', () => {
     const hex = (v: Parameters<typeof encodeCanonicalJsonCbor>[0]) => bytesToHex(encodeCanonicalJsonCbor(v))
@@ -30,7 +30,7 @@ describe('JSON values and control topics', () => {
     expect(() => normalizeJsonValue(undefined)).toThrow()
   })
 
-  it('bounds JSON values generously: by values far past the old 16,384, under the byte limits', () => {
+  it('bounds JSON values generously: by the byte limits, not by the number of values', () => {
     // 20,000 rows x 5 values (an SQL batch of 20,000 inserts): 100,001 values, accepted.
     const rows = Array.from({ length: 20_000 }, (_, i) => ({ id: i, body: 'x', ok: true, n: i }))
     expect((normalizeJsonValue({ rows }) as { rows: unknown[] }).rows).toHaveLength(20_000)
@@ -39,9 +39,9 @@ describe('JSON values and control topics', () => {
     expect(DEFAULT_GENESIS_LIMITS).toMatchObject({ maxMemoryBytes: 256 * 1024 * 1024, maxTopicStateBytes: 16 * 1024 * 1024, maxUpdatesPerOp: 64 })
   })
 
-  it('names only the control topics a standard program still reads; `$admission` left with the v2 records profile', () => {
+  it('names only the control topics a standard program reads', () => {
     expect([...CONTROL_TOPICS]).toEqual(['$publications', '$builders'])
-    expect(isControlTopic('$admission')).toBe(false)
+    expect(isControlTopic('notes')).toBe(false)
     expect(isControlTopic('$builders')).toBe(true)
   })
 })

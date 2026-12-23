@@ -589,11 +589,6 @@ export class MerklePageFile {
     }
   }
 
-  /** Convenience alias for `writeFrom`. */
-  writeRange(offset: number, src: Uint8Array): void {
-    this.writeFrom(offset, src)
-  }
-
   truncate(newSize: number): void {
     assertNonNegativeSafeInt(newSize, 'MERKLE_PAGE_INVALID_SIZE')
     this.#mutated = true

@@ -14,8 +14,7 @@ const CHANGELOG = 'changelog'
 const CHANGELOG_META = 'changelog-meta'
 const FLOOR_KEY = 'floor'
 const CURSOR_PREFIX = 'cursor:'
-// 5: writers take the store's exclusive lock (the read cache's lease); a tab still on 4 is closed
-const VERSION = 5
+const VERSION = 1
 const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
 /**
  * The read cache holds content-addressed bodies only: the content store checks each body against
@@ -38,7 +37,7 @@ function readLatestSeq(tx: IDBTransaction): () => number {
   const last = tx.objectStore(CHANGELOG).openKeyCursor(null, 'prev')
   return () => {
     const key = last.result?.key
-    return Math.max(typeof key === 'number' ? key : 0, floorValue(floor.result))
+    return Math.max(typeof key === 'number' ? key : 0, metaFloorOf(floor.result).floor)
   }
 }
 
@@ -128,19 +127,15 @@ export class IndexedDbBytesStore implements BytesStore {
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
       const request = indexedDB.open('chronolog-data:' + name, VERSION)
-      request.onupgradeneeded = event => {
+      request.onupgradeneeded = () => {
         if (blocked) { request.transaction?.abort(); return }
-        if (!create && event.oldVersion === 0) {
+        if (!create) {
           missing = true
           request.transaction?.abort()
           return
         }
-        if (!request.result.objectStoreNames.contains(TABLE)) request.result.createObjectStore(TABLE)
-        if (!request.result.objectStoreNames.contains(STAGING)) request.result.createObjectStore(STAGING)
-        if (!request.result.objectStoreNames.contains(CHANGELOG)) {
-          request.result.createObjectStore(CHANGELOG, { autoIncrement: true })
-        }
-        if (!request.result.objectStoreNames.contains(CHANGELOG_META)) request.result.createObjectStore(CHANGELOG_META)
+        for (const name of [TABLE, STAGING, CHANGELOG_META]) request.result.createObjectStore(name)
+        request.result.createObjectStore(CHANGELOG, { autoIncrement: true })
       }
       request.onerror = () => {
         reject(missing ? new Error('APPLICATION_DATA_STORAGE_MISSING') : request.error ?? new Error('INDEXEDDB_STORE_OPEN_FAILED'))
@@ -738,20 +733,7 @@ export class IndexedDbBytesStore implements BytesStore {
 }
 
 function metaFloorOf(value: unknown): MetaFloorRecord {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return { floor: value, casGen: 0 }
-  if (value !== null && typeof value === 'object') {
-    const f = (value as { readonly floor?: unknown }).floor
-    const g = (value as { readonly casGen?: unknown }).casGen
-    return {
-      floor: typeof f === 'number' && Number.isSafeInteger(f) && f >= 0 ? f : 0,
-      casGen: typeof g === 'number' && Number.isSafeInteger(g) && g >= 0 ? g : 0,
-    }
-  }
-  return { floor: 0, casGen: 0 }
-}
-
-function floorValue(value: unknown): number {
-  return metaFloorOf(value).floor
+  return value === undefined ? { floor: 0, casGen: 0 } : value as MetaFloorRecord
 }
 
 /** Scratch-only conformance probe; never opens the device's actual database. */

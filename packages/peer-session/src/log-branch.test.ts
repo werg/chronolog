@@ -3,7 +3,6 @@ import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { encodeKernelCbor } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -633,26 +632,6 @@ describe('LogApplicationSession.branch', () => {
       }
     }
     expect(await app.query('counter', null)).toBe(0)
-  })
-
-  it('replays the recorded command of a save made before unnamed updates used the parent default', async context => {
-    const { app, store } = await setupCounter(context)
-    const open = () => app.branch({ domain: 'app', persist: 'previous' })
-    const branch = await open()
-    await branch.write('counter', 'write', { delta: 3 })
-    const entry = branch.pending[0]!
-    await branch.close()
-    // Reproduce the old representation. The receipt names the folded
-    // command, while the journal stores only the caller's unnamed input.
-    await store.put(`lp/${app.logId}/branch/previous/entries`, encodeKernelCbor([{
-      ...entry, submission: { updates: [{ topic: 'counter', input: { delta: 3 } }] },
-    }]))
-    const reopened = await open()
-    expect(await reopened.query('counter', 'log')).toEqual(['write'])
-    await reopened.rebase()
-    expect(await reopened.query('counter', 'log')).toEqual(['write'])
-    expect(reopened.pending[0]!.submission.updates[0]!.command).toBe('write')
-    await reopened.destroy()
   })
 
   it('previews ordered batches on a local snapshot without publishing or retaining them', async context => {

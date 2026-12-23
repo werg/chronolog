@@ -108,6 +108,14 @@ export async function unsubscribeNotices(session: LogSessionNoticesAccess, group
   return removed
 }
 
+/**
+ * Poll pending notices from the host:
+ *  - a Layer-1 `epoch_rotation` wakeup: fetch the new epoch key's lockbox and register the
+ *    Layer-2 opaque tags derived from the new key;
+ *  - a Layer-2 `opaque_tag` notice: decrypt the fact and check its tags against the notification
+ *    view its header names (`viewHash`), which for a sender that was offline may not be the newest;
+ *    forged tags are reported (`reportBadNotice`, `confirmBadNotice`).
+ */
 export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const host = session.host
@@ -241,15 +249,6 @@ export async function pollAndVerifyNotices(session: LogSessionNoticesAccess, opt
   }
 }
 
-/**
- * Poll pending notices from the host:
- *  - On Layer-1 `epoch_rotation` wakeup: fetches the new epoch key lockbox and automatically
- *    re-registers Layer-2 opaque tags derived from the new epoch key!
- *  - On Layer-2 `opaque_tag` notice: decrypts the fact and verifies tags against the EXACT
- *    pinned `viewHash` named in the outer notice header (so honest offline senders using an
- *    older notification view version before an upgrade are NEVER falsely flagged, while forged
- *    tags are flagged via `reportBadNotice` / `confirmBadNotice`!).
- */
 /** The domains a notice of `group` can name a fact in: those holding that label (`preferred` first). */
 function noticeDomains(session: LogSessionNoticesAccess, group: string, preferred?: string): string[] {
   const out: string[] = []
