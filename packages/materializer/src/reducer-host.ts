@@ -1075,7 +1075,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #longTimer: ReturnType<typeof setTimeout> | undefined
   readonly #cap: number
   readonly #ceiling: number
-  readonly #casIds = new WeakMap<ContentAddressedStore, { readonly id: number; readonly sweepEpoch: bigint }>()
+  readonly #casIds = new WeakMap<ContentAddressedStore, { readonly id: number; readonly store: object }>()
   readonly #sandboxes = new Set<number>()
   /** Each sandbox's builtin runtime (`QuickJsSandboxOptions.builtins`), by sandbox id. */
   readonly #runtimes = new Map<number, NonNullable<QuickJsSandboxOptions['builtins']>>()
@@ -1136,13 +1136,13 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   nextId(): number { return ++this.#nextId }
 
   /**
-   * The id a worker keeps `cas`'s content under. A new one once `cas` deleted content: a worker takes
-   * what it holds to be in the session's store, and would not send it again.
+   * The id a worker keeps `cas`'s content under. A new one once `cas` deleted content or gave up a
+   * batch: a worker takes what it holds to be in the session's store, and would not send it again.
    */
   casId(cas: ContentAddressedStore): number {
     let known = this.#casIds.get(cas)
-    if (known === undefined || known.sweepEpoch !== cas.sweepEpoch) {
-      known = { id: ++this.#nextCas, sweepEpoch: cas.sweepEpoch }
+    if (known === undefined || known.store !== cas.readCacheIdentity) {
+      known = { id: ++this.#nextCas, store: cas.readCacheIdentity }
       this.#casIds.set(cas, known)
     }
     return known.id
