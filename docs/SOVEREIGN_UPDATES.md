@@ -134,8 +134,10 @@ so use broad prefixes for sensitive names. Private proofs never update public bi
 Private relay currently supports quorum cuts only.
 
 A QuickJS migration exports a default object with a `derive` method. Its output CAS
-node holds JSON with `passed: true` and `state`. WASI migrations write the same JSON
-to standard output. An optional test program checks the new state before installation.
+node holds JSON with `passed: true` and `state`. A migration can also be a
+`wasi-proc-v3` command, named by its descriptor. It reads
+`{ state, fromSchemaVersion, toSchemaVersion, topicConfig }` as JSON from standard
+input and writes the same JSON as a QuickJS migration to standard output. An optional test program checks the new state before installation.
 The track register describes the release selected by authority. Check
 `page.session.interruptedFolds` before treating it as executable on this device.
 Missing artifacts are retried on sync. A failed migration leaves the previous state
