@@ -72,6 +72,13 @@ describe('a key that orders a domain', () => {
     expect(fact(admitAs(member.publicKeyHex, 'writer'))).toBeNull()
   })
 
+  it('is removed by no fact that removes a device, so that it can still be replaced', () => {
+    const fact = authority(logOf(orders.publicKeyHex).genesis), next = createLogIdentity()
+    expect(fact([{ relation: 'revoke_device', principalHex: orders.publicKeyHex }])).toBe('ORDERING_KEY_IN_USE')
+    expect(fact([names(next.publicKeyHex)])).toBeNull()
+    expect(fact([{ relation: 'revoke_device', principalHex: orders.publicKeyHex }])).toBe('ORDERING_KEY_IN_USE')
+  })
+
   it('does not let itself in, on a page open to anyone', () => {
     const fact = authority(logOf(orders.publicKeyHex, { grants: [{ subject: '@anyone', role: 'reader', target: PAGE }] }).genesis)
     expect(fact([{ relation: 'open_join' }], orders)).toBe('ORDERING_KEY_IN_USE')

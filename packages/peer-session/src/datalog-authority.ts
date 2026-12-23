@@ -4263,7 +4263,8 @@ export function applyAuthorityFact(
   }
   const removeDevice = (device: string): void => {
     const subject = deviceSubjectOf(device)
-    next.devices.set(subject, device)
+    // A removed key counts as one that was a device, so a key that orders cannot be removed this way: its rule is replaced
+    enrol(subject, device)
     next.revoked.add(device)
     const owner = next.keyringOwners.get(device), scope = next.keyringScopes.get(device)
     if (owner?.accountId !== undefined && scope !== undefined) {

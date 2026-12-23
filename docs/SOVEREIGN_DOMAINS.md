@@ -334,7 +334,8 @@ without touching anybody's device.
 - `ORDERING_KEY_IN_USE` refuses a genesis or an authority fact that would mix the two: a policy that names
   a device of the log (also a removed one), a key with a role or in a group, a trusted issuer, or a key
   that makes a domain in authored order final. It also refuses to admit a key that orders or has ordered,
-  or to give it a role. A delegation from another log that lists such a key gives it nothing.
+  to give it a role, or to remove it as a device: replace it in the policy instead. A delegation from another
+  log that lists such a key gives it nothing.
 - It protects against a stolen key, not against a stolen machine: there both keys are gone, and the
   device has to be removed too.
 
