@@ -421,6 +421,31 @@ it('reads what a directory holds once, also where files replace the directories 
   } finally { h.sandbox.dispose() }
 })
 
+it('writes into a directory of many files a replica has only in storage, without starting over for each', async () => {
+  const store = new MemoryBytesStore()
+  const warm = await vfsHarness({ cas: new ContentAddressedStore({ store }), maxFuel: 4_000_000 })
+  const held: Files = await Promise.all(Array.from({ length: 1500 }, async (_, i) => {
+    const text = `held ${i}`
+    return [`held/${String(i).padStart(4, '0')}`, casRef(await warm.cas.put(utf8(text), [], 'public')), text.length] as const
+  }))
+  expect((await warm.run('writeTree', { path: '/app', tree: await putFileList(warm.cas, held) })).ok).toBe(true)
+  const added: Files = [['new', casRef(await warm.cas.put(utf8('new'), [], 'public')), 3]]
+  const tree = await putFileList(warm.cas, added)
+
+  const cold = await vfsHarness({ cas: new ContentAddressedStore({ store }), maxFuel: 4_000_000, state: warm.state() })
+  cold.cas.markPartial() // as a session that opens its store again
+  let loads = 0
+  const one = cold.cas.ensureLoaded.bind(cold.cas), many = cold.cas.ensureLoadedMany.bind(cold.cas)
+  cold.cas.ensureLoaded = (...args) => { loads++; return one(...args) }
+  cold.cas.ensureLoadedMany = (...args) => { loads++; return many(...args) }
+  const there = await cold.run('writeTree', { path: '/app', tree }, undefined, 2)
+  const here = await warm.run('writeTree', { path: '/app', tree }, undefined, 2)
+  expect(there).toEqual(here)
+  expect(there.ok).toBe(true)
+  expect(cold.state()).toEqual(warm.state())
+  expect(loads).toBeLessThan(30)
+})
+
 it('writes 1,200 files of different content within the default fuel', async () => {
   const h = await vfsHarness()
   try {

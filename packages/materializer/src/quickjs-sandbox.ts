@@ -30,11 +30,14 @@ import {
   createEmptyProllyTreeSync,
   getProllyEntrySync,
   getProllyRootInfoSync,
+  missingRangeValuesSync,
   mutateProllyTreeSync,
   rangeProllyEntriesSync,
   prollyValueLinks,
   type ProllyKeyMode,
   type ProllyMutation,
+  type ProllyRangeEntry,
+  type ProllySyncRangeOptions,
 } from '@chronolog/prolly'
 import {
   casRef,
@@ -1523,6 +1526,21 @@ export class QuickJsSandbox {
     const meterNodes: CasNodeMeter = (kind, bytes) => {
       fuel.chargeResource(kind === 'read' ? 'pageReads' : 'pageWrites', 1, hostBytesFuel(bytes))
     }
+    /**
+     * The entries of a range. Each miss runs the whole call again, so one names everything the range is
+     * going to read next: a leaf its siblings, a value the other values the store has to load.
+     */
+    const rangeEntries = (root: string, range: Omit<ProllySyncRangeOptions, 'onMissingCas'>): readonly ProllyRangeEntry[] =>
+      metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+        ...range,
+        onMissingCas: (hash, parent) => {
+          const values = parent === undefined ? missingRangeValuesSync(cas, root, range) : []
+          if (!values.includes(hash)) return tripMissing(hash, 'cas', parent)
+          const absent = new MissingContentNodesError(hash, values)
+          interruption ??= absent
+          throw absent
+        },
+      }))
     /** Roots this invocation produced or read out of a tree: reachable from its output or state, never an input. */
     const producedRoots = new Set<string>()
     let stateRoots: ReadonlySet<string> | null = null
@@ -2451,13 +2469,12 @@ export class QuickJsSandbox {
               }
               const limit = typeof opts.limit === 'number' ? opts.limit : undefined
               // Every leaf and value the scan visits is charged as it goes: an unbounded scan stops at the fuel budget.
-              const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+              const entries = rangeEntries(root, {
                 partition: readPartition,
                 ...(start !== undefined ? { start } : {}),
                 ...(end !== undefined ? { end } : {}),
                 ...(limit !== undefined ? { limit } : {}),
-                onMissingCas: h => tripMissing(h, 'cas'),
-              }))
+              })
               const out = entries.map(e => {
                 noteValueRefs(e.value)
                 return { key: decodeUtf8(e.key), value: decodeUtf8(e.value), valueHash: e.valueHash }
@@ -2644,13 +2661,12 @@ export class QuickJsSandbox {
               }
 
               const rangeFrom = (start: Uint8Array, bounds: { readonly end?: Uint8Array | undefined; readonly limit?: number }) => {
-                const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+                const entries = rangeEntries(root, {
                   partition: readPartition,
                   start,
                   ...(bounds.end !== undefined ? { end: bounds.end } : {}),
                   ...(bounds.limit !== undefined ? { limit: bounds.limit } : {}),
-                  onMissingCas: h => tripMissing(h, 'cas'),
-                }))
+                })
                 for (const entry of entries) noteValueRefs(entry.value)
                 return entries
               }
