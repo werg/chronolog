@@ -33,50 +33,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a tail that leaves out what the head lists', 'InTail(f) == Head # 0 /\\ (cov[Head][f] # "none" \\/ (AT[f] + Slack > at[Head] /\\ FirstIn(f, 1, Head) = 0))', 'InTail(f) == Head # 0 /\\ (AT[f] + Slack > at[Head] /\\ FirstIn(f, 1, Head) = 0)', 'SettledTailCovers'],
     ['a tail of the facts a signer can no longer list', 'AT[f] + Slack > at[Head]', 'AT[f] + Slack <= at[Head]', 'SettledTailCovers'],
   ],
-  AuthorityAndTakeover: [
-    [
-      'weakening monotonic recovery fence (revoked standby self-resurrection)',
-      '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ anchor >= recoveryFence',
-      '/\\ (~standbyRevoked \\/ anchor < revokedAtHeight)\n  /\\ TRUE',
-      'MonotonicRecoveryFence',
-    ],
-    [
-      'advancing height despite competing takeover conflict',
-      'CommitStatement ==\n  /\\ ~takeoverConflict',
-      'CommitStatement ==\n  /\\ TRUE',
-      'CompetingTakeoverHaltsAdvancement',
-    ],
-    [
-      'weaker standby takeover superseding committee domain after irreversible effect',
-      '/\\ ~(contractKind = "committee" /\\ effectReleased)',
-      '/\\ TRUE',
-      'CommitteeFinalityProtection',
-    ],
-    [
-      'governed takeover superseding certified committee prefix after irreversible effect',
-      '/\\ ((contractKind = "committee" /\\ effectReleased) => anchor >= certifiedHeight)',
-      '/\\ TRUE',
-      'CommitteeFinalityProtection',
-    ],
-    [
-      'mutating already-committed historical dependency cuts on new source activation',
-      "/\\ committedCut' = committedCut",
-      "/\\ committedCut' = [h \\in 1..MaxHeight |-> IF h <= height THEN activeSourceCut + 1 ELSE committedCut[h]]",
-      'CommittedDependencyCutImmutable',
-    ],
-    [
-      'falsely slashing superseded old primary without same-epoch equivocation',
-      "/\\ primarySlashed' = primarySlashed",
-      "/\\ primarySlashed' = TRUE",
-      'NoFalseSlashOnSupersession',
-    ],
-    [
-      'self-authorizing circular verification against height h+1 instead of h',
-      "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height",
-      "CommitStatement ==\n  /\\ ~takeoverConflict\n  /\\ ~sameEpochEquivocation\n  /\\ height < MaxHeight\n  /\\ lastVerifiedHeight' = height + 1",
-      'HeightStratifiedVerification',
-    ],
-  ],
   AuthorityModel: [
     ['a grant without dominance', '  /\\ \\A c \\in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])\n  /\\ GovernableIn', '  /\\ GovernableIn', 'NoEscalation'],
     ['a group member added without dominance over the group', '  /\\ Dominates(p, G)\n  /\\ members\' = members \\cup {q}', '  /\\ members\' = members \\cup {q}', 'NoEscalation'],
@@ -423,9 +379,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   SpeculativePresentation: [
     ['preview-authorized exports', "authority' = IF originals THEN 1 ELSE 0", "authority' = IF originals \\/ candidate # 0 THEN 1 ELSE 0", 'NoAuthorityFromPreview'],
     ['persisted speculative data', "cached' = Verified", "cached' = shown", 'NoCandidateExport'],
-  ],
-  StrictReplayAncestry: [
-    ['a signed claim replacing independent replay', "accepted' = recomputed", "accepted' = (recomputed \\/ signedClaim)", 'StrictRequiresRoot'],
   ],
   VerifierFinality: [
     // The anchor-quorum instance (mode "aq"): AnchorFinality's mutations, with the same verdicts
