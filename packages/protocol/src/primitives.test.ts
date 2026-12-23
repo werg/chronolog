@@ -5,7 +5,7 @@ import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from './primitives.js'
 import {
   DOMAINS, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
   generateSigningKeyPair, exportSigningPrivateKey, signingDomainBytes,
-  importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
+  mldsa65PublicKeyFromSeedSync, importSigningPrivateKey, importSigningPublicKey, destroySigningPrivateKey,
   signDomain, signMLDSA65, signMLDSA65Sync, signingPublicKey, utf8,
   verifyDomain, verifyMLDSA65, verifyMLDSA65Sync, clearMLDSA65Memo,
   isSigningPublicKeyHex, isSignatureHex, bytesToHex,
@@ -170,6 +170,21 @@ describe('ML-DSA-65 protocol signatures', () => {
     for (let i = 0; i < 2; i++) expect(verifyMLDSA65Sync(pair.publicKeyBytes, message, signature)).toBe(true)
     expect(checks() - before).toBe(2)
     expect(collect().receipts).toEqual(first.receipts)
+  })
+
+  it('knows a signature this device made and will meet again, and only that one', async () => {
+    clearMLDSA65Memo()
+    const seed = crypto.getRandomValues(new Uint8Array(32)), key = mldsa65PublicKeyFromSeedSync(seed), message = utf8('my vote')
+    const checks = () => perfCounters()['mldsa65.verify'] ?? 0, before = checks()
+    const mine = signMLDSA65Sync(seed, message, key), tail = mine.slice(); tail[3308]! ^= 1
+    expect(verifyMLDSA65Sync(key, message, mine)).toBe(true)
+    expect(checks() - before).toBe(0)
+    expect([verifyMLDSA65Sync(key, utf8('another'), mine), verifyMLDSA65Sync(key, message, tail)]).toEqual([false, false])
+    expect(checks() - before).toBe(2)
+    // It is a good signature to everybody else
+    clearMLDSA65Memo()
+    expect(verifyMLDSA65Sync(key, message, mine)).toBe(true)
+    expect(checks() - before).toBe(3)
   })
 
   it('hashes nothing to find a short message’s verdict again', async () => {

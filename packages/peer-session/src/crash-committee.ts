@@ -413,7 +413,7 @@ export class CrashCommittee {
   /** Tell the others this member committed `batch`: written down already. */
   #say(d: Deciding, batch: SequenceBatch): void {
     const digest = sequenceBatchDigest(this.#options.logId, this.#options.domain, batch)
-    const commit: Commit = { member: this.#self, batch, digest, signature: signMLDSA65Sync(this.#options.signer.signingSeed, crashCommitMessage(this.#committee, digest)) }
+    const commit: Commit = { member: this.#self, batch, digest, signature: signMLDSA65Sync(this.#options.signer.signingSeed, crashCommitMessage(this.#committee, digest), this.#keys[this.#self]) }
     d.commits.set(this.#self, commit)
     this.#host.send(this.#encodeCommit(d.height, commit))
   }

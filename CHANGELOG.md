@@ -56,6 +56,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A fact's program runs once on each device.** While newer writes were on the screen, a fact that turned final was run a second time, on the state kept for final reads and checkpoints. The final state now takes over what the fact came to on the live one, as long as the same facts are before it and nothing that judges it changed. A device keeps this for at most 512 facts or 16 MB of topic states. Facts past that, and facts that settle in another order than they were shown in, run again.
 
+- **A device no longer checks its own closings and votes.** A signer's anchor statement, and a committee member's proposal, votes and commit, were checked once more on the device that had just made them. `signMLDSA65Sync` takes the public key as a third argument, and the signature then counts as checked in this process.
+
 ### On-log modules
 
 - **Programs can ask for capabilities the log declares.** After a `capability` fact declares `escrow.arbiter`, `ctx.can('escrow.arbiter', key)`, SQL `chronolog_can()` and a session's `can` answer from the roles that carry it. A name that is neither declared nor a standard word is still `capability:unknown`. The answer is for the page; a grant on a single topic is not seen.
