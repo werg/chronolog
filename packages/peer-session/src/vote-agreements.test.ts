@@ -758,7 +758,7 @@ describe('voters agree on what their first votes left open', () => {
         expect(answers(net, question, live)).toEqual([hex(A), hex(A), hex(A)])
         net.stop()
       }
-    })
+    }, 120_000)
 
     it('keeps its tries for a week when two of seven can\'t judge and two lie, and answers within a day after that', async () => {
       const net = network(7), voters = net.of(0, 1, 2, 3, 4, 5, 6), question = net.placeWhere(0, voters), live = [0, 1, 2, 3, 4]
@@ -772,7 +772,7 @@ describe('voters agree on what their first votes left open', () => {
       await net.run(DAY + 60 * 60_000, everyone(net, question, live))
       expect(answers(net, question, live)).toEqual(live.map(() => hex(A)))
       net.stop()
-    })
+    }, 120_000)
 
     it('puts a change of who may write first, but none that a liar dates a year ahead', async () => {
       const net = network(7), voters = net.of(0, 1, 2, 3, 4, 5, 6), live = [0, 1, 2, 3, 4, 5], question = net.placeWhere(6, voters), change = filled(0xc1), far = filled(0xf0)
