@@ -1,4 +1,4 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, type DomainRows } from '@chronolog/kernel'
 import { decodeStateNode, encodeStateNode } from '@chronolog/materializer'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -23,6 +23,27 @@ function rowsOf(topics: Record<string, unknown>, results: Record<string, number>
 }
 const big = (of: string): Record<string, unknown> => Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`${of}-${i}`, { text: `${of} says ${i}`.repeat(3), n: i }]))
 const topicsOf = (n: number): Record<string, unknown> => ({ small: { n: 1 }, ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`big-${i}`, big(`t${i}`)])) })
+
+it('goes through and writes what changed alone, however many topics there are', () => {
+  const work = (many: number) => {
+    const tree = new DomainTree(), rows = rowsOf(Object.fromEntries(Array.from({ length: many }, (_, i) => [`account/${String(i).padStart(6, '0')}`, { i }])))
+    tree.save(rows)
+    const roots = tree.topicRoots(rows), topic = `account/${String(many / 2).padStart(6, '0')}`
+    const next = { ...rows, states: rows.states.snapshot(), writes: rows.writes.copy() }
+    next.states.set(topic, { i: -1 })
+    next.writes.set(topic, id(5))
+    const before = perfCounters()['kernel.shared-map.visited'] ?? 0
+    const { nodes } = tree.save(next), after = tree.topicRoots(next)
+    expect([...after.changedSince(roots)]).toEqual([topic])
+    const visited = (perfCounters()['kernel.shared-map.visited'] ?? 0) - before
+    tree.close()
+    return { parts: nodes.length, visited }
+  }
+  const few = work(100), many = work(10_000)
+  expect(many.visited).toBe(few.visited)
+  // One part more for each level of the tree
+  expect(many.parts).toBeLessThan(few.parts + 8)
+})
 
 /** A store that tells which parts were read. */
 function store() {
