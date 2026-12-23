@@ -533,7 +533,9 @@ of each stream. A step that still does not fit is refused as below, and the proc
 step before; the same step would be refused again. `chronolog/proc-tree` keeps the four fields in the
 process's record beside the texts (of several steps in one fact, the blob of the last one cut), and
 shows a child's in the processes above it. A parent reads in
-its next step what its children wrote; of a cut text, its end.
+its next step what its children wrote; of a cut text, its end. Where that makes the step's inputs too
+long for a derivation (64 KiB of canonical JSON), it gets the last 32,768 units of it, then half as
+many, and so on until they fit; the lengths in its own record count what it was given.
 A stream past `WASI_PROC_V3_MAX_STDIO_BYTES` (4 MiB), or an output that still does not fit, refuses
 the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that keeps its read
 set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before

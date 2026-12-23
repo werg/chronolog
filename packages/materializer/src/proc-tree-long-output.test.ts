@@ -18,6 +18,7 @@ async function harness(context: TestContext) {
   const sandbox = new QuickJsSandbox()
   context.onTestFinished(() => sandbox.dispose())
   let state: JsonValue = null, time = 0, asked = 0
+  const inputs: Row[] = []
   const answers: Row[] = []
   const run = async (command: string, args: Row, ...outputs: Row[]) => {
     time++
@@ -30,8 +31,10 @@ async function harness(context: TestContext) {
       tx: { logId: LOG, author: OWNER, authorTimestampMs: time, opId, operationId: opId }, authorityGrants: { [OWNER]: ['writer'] },
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
-        answer() {
+        answer(request) {
           asked++
+          // What the derivation table hashes: over 64 KiB it throws
+          inputs.push(JSON.parse(canonicalJson(request.inputs)) as Row)
           return { output: { status: 'suspended', checkpointRoot: ROOT(1000 + asked), memoryRoot: ROOT(2000 + asked), commands: [],
             cumulativeFuelUsed: String(asked), quantumFuelUsed: 1, frame: null, waitReason: 'quantum', ...answers.shift() } }
         },
@@ -44,7 +47,9 @@ async function harness(context: TestContext) {
     state = result.state
   }
   const proc = (pid: string) => (state as unknown as { procs: Record<string, Row> }).procs[pid]!
-  return { run, proc, digest: () => createHash('sha256').update(canonicalJson(state, { maxDepth: 64, maxBytes: 1 << 24, maxNodes: 1 << 20 })).digest('hex') }
+  /** What the last step was given. */
+  const delivered = () => (inputs.at(-1)!.quantum as Row).deliveries as Row[]
+  return { run, proc, delivered, digest: () => createHash('sha256').update(canonicalJson(state, { maxDepth: 64, maxBytes: 1 << 24, maxNodes: 1 << 20 })).digest('hex') }
 }
 const FIELDS = ['stdoutBytes', 'stderrBytes', 'stdoutDeltaBytes', 'stdoutDeltaRef'] as const
 const lengths = (row: Row) => Object.fromEntries(FIELDS.filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]]))
@@ -103,4 +108,37 @@ it('of steps whose output was not cut it keeps what it kept before', async conte
   await run('signal', { pid: 'past', signal: 'SIGKILL' })
   // The digest of the state the program of Chronolog 0.3.5 makes of the same commands.
   expect(digest()).toBe('b6927598f289e432f8170a27c3b735fe0033a3474655030dc92931580e974374')
+})
+
+it('a parent whose children wrote more than a step takes goes on, with the end of it', async context => {
+  const { run, proc, delivered } = await harness(context)
+  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, spawned: [{ ...child.spawned[0]!, maxFuel: 500_000 }], stdout: '', stdoutDelta: '' }, { stdout: '', stdoutDelta: '', stderr: '' })
+  const prints = (text: string, err = '') => run('step', { pid: 'p.2' }, { stdout: '', stdoutDelta: text, stderr: err })
+  const goesOn = () => run('step', { pid: 'p' }, { waitReason: 'child', waitPid: 2 })
+  const output = (data: string, fd = 1) => ({ kind: 'output', fd, data })
+  // What fits goes to it whole.
+  for (const digit of '0123') await prints(digit.repeat(15_000))
+  await goesOn()
+  expect(delivered()).toEqual([output([...'0123'].map(digit => digit.repeat(15_000)).join(''))])
+  // Of more, the last 32,768 units, 32 of them for the delivery. The signal stays.
+  await run('signal', { pid: 'p', signal: 'SIGUSR1' })
+  for (const digit of '45678') await prints(digit.repeat(15_000))
+  // No step could be given more than this.
+  expect((proc('p').inbox as Row[]).map(d => (d.data as string | undefined)?.length)).toEqual([undefined, 65_504])
+  await goesOn()
+  expect(delivered()).toEqual([expect.objectContaining({ kind: 'signal' }), output('6'.repeat(2_736) + '7'.repeat(15_000) + '8'.repeat(15_000))])
+  expect(proc('p').inbox).toEqual([])
+  // Characters of two units and four bytes: none is halved.
+  for (let i = 0; i < 3; i++) await prints('\u{1f600}'.repeat(8_000))
+  await prints('9')
+  await goesOn()
+  expect(delivered()).toEqual([output('\u{1f600}'.repeat(8_175) + '9')])
+  // Characters JSON writes as six.
+  for (let i = 0; i < 4; i++) await prints('\u0001'.repeat(5_000))
+  await goesOn()
+  expect(delivered()).toEqual([output('\u0001'.repeat(8_160))])
+  // Both streams in turn: the oldest goes first.
+  for (let i = 0; i < 12; i++) await prints(i % 2 === 0 ? 'o'.repeat(6_000) : '', i % 2 === 0 ? '' : 'e'.repeat(6_000))
+  await goesOn()
+  expect(delivered()).toEqual([output('o'.repeat(2_576)), ...[2, 1, 2, 1, 2].map(fd => output((fd === 1 ? 'o' : 'e').repeat(6_000), fd))])
 })

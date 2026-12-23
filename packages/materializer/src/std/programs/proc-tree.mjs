@@ -462,6 +462,38 @@ function showing(proc, shown, tx) {
       stdoutDeltaBytes: (before.bytes ?? utf8Length(before.text)) + (shown.bytes ?? utf8Length(shown.text)) }) };
 }
 
+// `deliveries` with the last `units` of what children wrote there, counting 32 for each delivery (its
+// JSON has more); all else stays.
+function lastOutput(deliveries, units) {
+  const kept = [];
+  for (const d of deliveries.slice().reverse()) {
+    if (d.kind !== 'output') { kept.push(d); continue; }
+    units -= 32;
+    if (units <= 0) continue;
+    const half = d.data.length > units && /^[\udc00-\udfff]/.test(d.data.slice(-units)) ? 1 : 0;
+    kept.push(d.data.length > units ? { ...d, data: d.data.slice(half - units) } : d);
+    units -= d.data.length;
+  }
+  return kept.reverse();
+}
+
+// The most a derivation's inputs hold (canonical JSON).
+const REQUEST_LIMITS = { maxBytes: 65536, maxNodes: 8192, maxDepth: 32 };
+
+// The inputs of a step within what a derivation takes: where they are too long, the end of what the
+// process's children wrote, as of any output that is too long. Without it the process, whose inbox
+// nobody can empty, could never step again.
+function withinRequest(inputs) {
+  const deliveries = inputs.quantum.deliveries ?? [];
+  if (!deliveries.some(d => d.kind === 'output')) return inputs;
+  let cut = inputs;
+  for (let units = 32768; units >= 512; units /= 2) {
+    try { canonicalJson(cut, REQUEST_LIMITS); return cut; } catch { /* too long */ }
+    cut = { ...inputs, quantum: { ...inputs.quantum, deliveries: lastOutput(deliveries, units) } };
+  }
+  return cut;
+}
+
 // A process and the children it waits for, down to the one that runs: the foreground chain that
 // terminal input and signals sent to a job reach.
 function foreground(cur, proc) {
@@ -638,7 +670,8 @@ function forwardOutput(cur, child, shown, err, tx) {
     if (last && last.kind === 'output' && last.fd === fd) inbox[inbox.length - 1] = { ...last, data: last.data + data };
     else inbox.push({ kind: 'output', fd, data });
   }
-  const parent = { ...p, inbox };
+  // Of more than a step can take, what no step could be given is not kept.
+  const parent = { ...p, inbox: lastOutput(inbox, REQUEST_LIMITS.maxBytes) };
   parent.stateRoot = computeProcRoot(parent);
   cur.procs[p.pid] = parent;
   // Every process above it that waits shows it too: a terminal follows the job it started.
@@ -911,7 +944,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   const context = driveState != null ? { drive: driveState } : {};
   const out = derive({
     fn: proc.descriptorRef,
-    inputs: {
+    inputs: withinRequest({
       quantum: {
         inspect: true,
         ...capabilities,
@@ -935,7 +968,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       ...(proc.packages ? { packages: proc.packages } : {}),
       timeMs: nowMs,
       intentId: tx.opId,
-    },
+    }),
     context,
   });
   if (!out || out.rejected !== undefined) {
