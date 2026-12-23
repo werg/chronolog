@@ -1373,6 +1373,7 @@ export class LogApplicationSession {
     this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
     this.#store = options.store
+    this.#clock = options.now ?? Date.now
     this.#own = new OwnWrites({
       store: options.store,
       logId: options.genesis.logId,
@@ -4821,6 +4822,8 @@ export class LogApplicationSession {
     return due > 0 ? Math.min(delay, due) : delay
   }
 
+  readonly #clock: () => number
+
   /** The service said the log is gone (`LogApplicationStatus.hostGone`): nothing is asked until someone asks. */
   #hostGone = false
 
@@ -4953,7 +4956,7 @@ export class LogApplicationSession {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
         res = await this.session.syncWithHost(response)
       }
-      this.session.settlingOnly(new Set([...behind, ...stale]))
+      this.session.settlingOnly(new Set(behind))
       if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()

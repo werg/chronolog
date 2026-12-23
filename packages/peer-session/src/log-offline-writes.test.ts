@@ -48,8 +48,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   expect((await setup.bindTopic({ domain: 'app', topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
 
-  /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost, `mute` that no statement of the page's signers comes, `unoffered` that it names no checkpoint. */
-  const link = { dropped: new Set<string>(), cut: 0, down: false, deaf: false, mute: false, unoffered: false }
+  /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost and `mute` that no statement of the page's signers comes. */
+  const link = { dropped: new Set<string>(), cut: 0, down: false, deaf: false, mute: false }
   /** Every entry of the page the owner's device read. */
   const read = new Set<string>()
   const drop = (entries: readonly StoredLogEntry[]) => entries.map(e => {
@@ -70,7 +70,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       }
       if (name === 'boot') {
         const boot = answer as BootResponse
-        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}), ...(link.unoffered ? { bestCheckpoints: { ...boot.bestCheckpoints, app: null } } : {}) }
+        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { anchors: { ...boot.anchors, app: [] } } : {}) }
       }
       return answer
     }
@@ -391,36 +391,6 @@ it.each(['visible', 'hidden'] as const)('a device behind dropped history asks le
   expect(app.session.prunedBehind()).toEqual([])
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
 }, 120_000)
-
-it('a checkpoint that is no longer offered is not waited for', async () => {
-  const p = await smallPage('sealed', 'one'), store = new MemoryBytesStore()
-  await p.owned.write('count', 'add', { id: 'before' })
-  await p.settle()
-  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
-  let app = await p.open(p.writer, store, p.pruning)
-  await app.close()
-  await makeStale(store)
-  app = await p.open(p.writer, store, p.pruning)
-  goOffline(app)
-  p.clock.t += 5
-  await app.write('count', 'add', { id: 'mine' })
-  await app.close()
-  p.clock.t += 5
-  await p.owned.write('count', 'add', { id: 'after' })
-  await p.settle()
-  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
-  p.link.mute = true
-  app = await p.open(p.writer, store, p.pruning)
-  await app.sync()
-  // Offered, it waits for the device's own write, sync after sync
-  expect([app.session.settlingOwnWrites, app.session.staleCheckpointBases()]).toEqual([true, ['app']])
-  p.link.unoffered = true
-  await app.sync()
-  await app.sync()
-  p.clock.t += 61_000
-  await app.sync()
-  expect([app.session.settlingOwnWrites, app.session.ownWritesDueAt, app.session.staleCheckpointBases()]).toEqual([false, null, ['app']])
-}, 60_000)
 
 it('of two domains that wait for their own writes, the one whose time has passed does not hide when the other\'s ends', async () => {
   const clock = { t: 1_000_000 }, now = () => clock.t, owner = createLogIdentity()
