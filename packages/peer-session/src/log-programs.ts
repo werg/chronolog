@@ -6,7 +6,7 @@ import { TopicState, registerTopicMirror } from '@chronolog/kernel'
  * contract: `reduce(state, tx, ctx)` gets the command's input as `tx.payload` and answers
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, setOwn } from '@chronolog/canonical'
 import { type WriteResult, FoldInterruptedError, RESULTS_MAX, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
@@ -213,12 +213,12 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const b = options.bindingOf(hash, binding.domain)
       if (b === undefined) continue
       const sameImports = b.imports === binding.imports || JSON.stringify(b.imports) === selfImportsJson
-      out[topic] = {
+      setOwn(out, topic, {
         module: b.module,
         export: b.exportName,
         ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
         ...(!sameImports ? { imports: b.imports } : {}),
-      }
+      })
     }
     return out
   }

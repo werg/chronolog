@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -395,9 +395,9 @@ export interface LogOperation {
   readonly operationId: string
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
-  /** Its outcome as folded here, once folded (never waits for finality; the final outcome can differ). */
+  /** Its outcome as folded here, once folded, or `rejected` with `withdrawn` (never waits for finality; the final outcome can differ). */
   materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
-  /** The outcome once it is final (or `rejected` with `late` or the service's code if refused). */
+  /** The outcome once it is final (or `rejected`: with `late` or the service's code if refused, with `withdrawn` once its withdrawal is final). */
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
@@ -2189,7 +2189,9 @@ export class LogApplicationSession {
       const refused = this.session.refusalOf(factId)
       if (refused !== undefined) {
         if (newest && this.session.requeuePending(factId)) return { state: { kind: 'pending' }, attempts }
-        rejected = { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
+        // The service takes no withdrawn write: that is why, not the author's rights
+        rejected = this.session.withdrawal(factId) !== 'none' ? { kind: 'rejected', factId, code: 'withdrawn', reason: 'the log withdrew it', final: true }
+          : { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
         continue
       }
       const outcome = this.#outcomes({ ...base, factId })
@@ -2558,7 +2560,8 @@ export class LogApplicationSession {
   #operation(operationId: string, first: StoredOperation): LogOperation {
     const inspect = (): LogOperationInspection => {
       const { record, revisions } = this.#current(operationId, first)
-      const materialized = this.#outcomes(record)
+      const withdrawal = this.session.withdrawal(record.factId)
+      const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
       return {
         applicationId: this.applicationId,
         author: this.publicKeyHex,
@@ -2569,7 +2572,7 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized === null ? 'key' : null,
         materialized,
-        finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
+        finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
         status: this.#status(record),
         excluded: false,
         revisions,
@@ -2610,9 +2613,14 @@ export class LogApplicationSession {
     return { record, revisions }
   }
 
-  /** Where a write of this device stands (`refused`: the service refused it for good, or its signers refused it as late). */
+  /** A write the log withdrew counts as never sent, whatever its signers decided and the fold still shows. */
+  #withdrawnOutcome(record: StoredOperation): LogMaterialized {
+    return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: 'withdrawn' }
+  }
+
+  /** Where a write of this device stands (`refused`: the service refused it for good, its signers refused it as late, or the log withdrew it). */
   #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
-    if (this.session.refusalOf(record.factId) !== undefined) return 'refused'
+    if (this.session.refusalOf(record.factId) !== undefined || this.session.withdrawal(record.factId) === 'final') return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
   }
@@ -2644,6 +2652,9 @@ export class LogApplicationSession {
     // written again in a later window: past the guest limits, `quota`)
     const read = (): LogMaterialized | null => {
       const { record } = this.#current(operationId, first)
+      // Withdrawn: the local outcome says so at once, the final one when no signer can refuse the withdrawal any more
+      const withdrawal = this.session.withdrawal(record.factId)
+      if (withdrawal !== 'none') return withdrawal === 'final' || waiters === this.#foldWaiters ? this.#withdrawnOutcome(record) : null
       const refused = this.session.refusalOf(record.factId)
       // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
       if (refused !== undefined && this.session.requeuePending(record.factId)) return null
@@ -5687,7 +5698,7 @@ export class LogApplicationSession {
     const unsubChild = child.onChange(() => { if (!closed) history.notify() })
     const snapshotStates = (): Record<string, unknown> => {
       const states: Record<string, unknown> = {}
-      for (const t of child.session.getEngine(domain).topics) states[t] = child.topic(t)
+      for (const t of child.session.getEngine(domain).topics) setOwn(states, t, child.topic(t))
       return states
     }
     const collectSharedEntries = (): readonly LogBranchEntry[] => {

@@ -2,6 +2,7 @@ import {
   bytesToHex,
   encodeCanonicalCbor,
   utf8,
+  setOwn,
 } from '@chronolog/canonical'
 import {
   createEmptyProllyTree,
@@ -67,7 +68,7 @@ export function datalogValueToJson(value: DatalogValue): unknown {
     case 'record': {
       const out: Record<string, unknown> = {}
       const keys = [...value.fields.keys()].sort()
-      for (const k of keys) out[k] = datalogValueToJson(value.fields.get(k)!)
+      for (const k of keys) setOwn(out, k, datalogValueToJson(value.fields.get(k)!))
       return out
     }
   }

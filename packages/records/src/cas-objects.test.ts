@@ -66,6 +66,16 @@ describe('Unified CAS Merkle-DAG objects', () => {
     expect(namedInputs.__proto__).toBe(tree.ref)
   })
 
+  it('keeps a package file and an environment variable called __proto__', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const named = (value: string) => Object.fromEntries([['__proto__', value], ['constructor', value]])
+    const pkg = await putPackageDag(cas, { name: 'p', version: '1', runtime: 'esm-quickjs', files: { ...named('text'), 'index.js': 'export default 1' }, exports: { '.': 'index.js' }, builtins: [],
+      tool: { bin: named('index.js'), env: named('v') } })
+    const node = decodePackageNode((await cas.get(pkg.hash))!.bytes)
+    expect(Object.keys(node.files).sort()).toEqual(['__proto__', 'constructor', 'index.js'])
+    expect([node.tool!.env, node.tool!.bin].map(v => JSON.stringify(v))).toEqual([JSON.stringify(named('v')), JSON.stringify(named('index.js'))])
+  })
+
   it('refuses a wasi-proc-v1 derivation node at encode and at decode, DRV_PROFILE_INVALID', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
