@@ -1,6 +1,6 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
+import { authorId, byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type LogStep, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -12,7 +12,9 @@ import { firstToPropose, questionKey, VoteAgreements, type AgreedAnswer, type Ag
 export const DOMAIN = 'pay', START = 1_766_400_000_000
 const LOG_ID = new Uint8Array(32).fill(0xaa)
 export const filled = (n: number) => new Uint8Array(32).fill(n)
-export const place = (topic: string, from = START): VoteQuestion & { topic: string } => ({ topic, after: HISTORY_START, from })
+export const place = (topic: string, from = START, under: LogStep | null = null): VoteQuestion & { topic: string } => ({ under, topic, after: HISTORY_START, from })
+/** Where everything under `under` goes on. */
+export const goesOn = (under: LogStep): VoteQuestion => ({ under, topic: null, after: under.hash, from: 0 })
 
 export interface Voter {
   readonly index: number
@@ -92,7 +94,7 @@ export class VoteNetwork {
 
   /** A vote signed by `voter`, wherever it goes. */
   sign(voter: Voter, vote: Parameters<typeof voteParts>[0]): Uint8Array {
-    const head: EntryHead = { log: LOG_ID, domain: `votes/${DOMAIN}`, recovery: 0, by: voter.id, at: this.clock.time }
+    const head: EntryHead = { log: LOG_ID, domain: `votes/${DOMAIN}`, by: voter.id, at: this.clock.time }
     const parts: EntryPart[] = [['request', `v-${voter.said++}`], ['after', voter.last], ...voteParts(vote)]
     const seed = new Uint8Array(32).fill(voter.said & 255), id = entryId(head, entryRoot(seed, parts))
     voter.last = id
@@ -114,11 +116,11 @@ export class VoteNetwork {
     if (vote.by === to.id) to.last = vote.id
     to.driver?.receive(vote)
     if (vote.places.length > 0) to.driver?.poke()
-    if (this.naysayers.has(to.index)) for (const { topic, after, from, try: round } of vote.agreements) {
-      const key = `${to.index}/${round}/${questionKey(DOMAIN, { topic, after, from })}`
+    if (this.naysayers.has(to.index)) for (const { under, topic, after, from, try: round } of vote.agreements) {
+      const question = { under, topic, after, from }, key = `${to.index}/${round}/${questionKey(DOMAIN, question)}`
       if (this.#denied.has(key)) continue
       this.#denied.add(key)
-      this.say(to, { agreements: (['prevote', 'precommit'] as const).map(step => ({ topic, after, from, try: round, step, answer: null })) })
+      this.say(to, { agreements: (['prevote', 'precommit'] as const).map(step => ({ ...question, try: round, step, answer: null })) })
     }
   }
   send(from: Voter, bytes: Uint8Array, to: readonly Voter[] = this.voters): void {
@@ -158,7 +160,7 @@ export class VoteNetwork {
       votes: () => voter.log.values(),
       propose: q => {
         fails('propose')
-        return q.topic === null ? this.closing && { ...this.closing, votes: [voter.log.values().next().value!.id] } : proposeForPlace(this.#asking(voter, q), this.#first(voter, q))
+        return q.topic === null ? this.closing && { ...this.closing, votes: byStep(q) ? [] : [voter.log.values().next().value!.id] } : proposeForPlace(this.#asking(voter, q), this.#first(voter, q))
       },
       judge: (q, proposal, by) => {
         fails('judge')
@@ -209,15 +211,15 @@ export class VoteNetwork {
   drive(voter: Voter, voters: SignerSegment): VoteAgreements {
     if (voter.driver !== null) return voter.driver
     voter.driver = new VoteAgreements({
-      domain: DOMAIN, self: voter.id, voters, journal: voter.journal!, clock: this.clock, host: this.host(voter),
+      domain: DOMAIN, self: voter.id, voters, under: null, journal: voter.journal!, clock: this.clock, host: this.host(voter),
       engine: () => { voter.engines++; return this.engine() },
     })
     for (const s of this.#shown) voter.driver.follow(s.voters, s.shown)
     return voter.driver
   }
   /** The closing by which `voters` end, up to where the next ones begin. Enough of them agree on it. */
-  close(voters: SignerSegment, until: number): SegmentShown {
-    const question: VoteQuestion = { topic: null, after: HISTORY_START, from: voters.from }, closing = { throughMs: until - 1, count: 0, root: HISTORY_START }
+  close(voters: SignerSegment, until: number, question: VoteQuestion = { under: null, topic: null, after: HISTORY_START, from: voters.from }): SegmentShown {
+    const closing = { throughMs: until - 1, count: 0, root: HISTORY_START }
     const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.throughMs, closing.count, closing.root) }]
     const votes = this.voters.filter(v => voters.signers.includes(bytesToHex(v.id))).map(v => this.read(this.sign(v, { agreements }))!)
     return { voters, question, closing, votes }

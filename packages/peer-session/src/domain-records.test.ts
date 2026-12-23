@@ -24,10 +24,12 @@ import {
 import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
+import { logSignalDomain } from './log-service-runtime.js'
 import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, metadataHiddenAt } from './log-session.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
@@ -148,7 +150,7 @@ describe('genesis v2', () => {
     const base = { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'sideways' as never }] })).rejects.toThrow('DOMAIN_LANE_INVALID')
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'authored-order', finality: sequencerPolicy(owner.publicKeyHex) }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
+    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'authored-order', finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex) }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
     for (const factFuel of [0, -5, 1.5, MAX_FACT_FUEL + 1]) {
       await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], factFuel }] })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
     }
@@ -170,6 +172,21 @@ describe('genesis v2', () => {
     const unknownRules = { ...genesis, authorityRules: programRef(utf8(RULES_SOURCE)) }
     await expect(service.openLog({ genesis: { ...unknownRules, logId: computeGenesisLogId(unknownRules) } })).rejects.toThrow('AUTHORITY_RULES_UNKNOWN')
     await expect(service.openLog({ genesis: forge({}) })).resolves.toMatchObject({ v: 2 })
+  })
+
+  it('names the domain its signals go by, one of its own, and a hand-built genesis that names none is refused', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const domains = [{ domain: 'a', topics: ['x'] }, { domain: 'b', topics: ['y'], isDefaultDomain: true }, { domain: 'c', topics: ['z'], privacy: { content: { group: 'a'.repeat(64) } } }]
+    const made = (signals?: string) => buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: 1000, domains, ...(signals !== undefined ? { signals } : {}) }).genesis
+    expect(made().signals).toBe('b')
+    expect(logSignalDomain(made('c'))).toMatchObject({ domain: 'c' })
+    for (const signals of ['nope', 'authority', '']) expect(() => made(signals)).toThrow('GENESIS_SIGNALS_INVALID')
+    const { signals: _, ...without } = made()
+    for (const body of [without, { ...without, signals: 'nope' }]) {
+      const genesis = { ...body, logId: computeGenesisLogId(body as unknown as DomainLogGenesis) } as unknown as DomainLogGenesis
+      await expect(service.openLog({ genesis })).rejects.toThrow('GENESIS_SIGNALS_INVALID')
+      expect(() => new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains })).toThrow('GENESIS_INVALID')
+    }
   })
 
   it('refuses two domains marked default, at creation and when a service opens a hand-built genesis', async () => {
@@ -357,7 +374,7 @@ describe('domain relations', () => {
     const sequenced = [
       { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
       { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(owner.publicKeyHex)) },
+      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(owner).publicKeyHex)) },
     ] as const
     expect(refused(apply(owner, t, [...sequenced]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
     const both = ok(apply(owner, t, [...sequenced, { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))

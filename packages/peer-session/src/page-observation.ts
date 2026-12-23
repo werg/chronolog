@@ -384,8 +384,6 @@ function oracleOf(view: LogAuthorityView, spec: DomainRecord): AuthorityOracle {
     declaredCapabilities: position => view.declaredCapabilities(position),
     guest: (fact, topic, position, timeMs) => view.guest(fact, topic, position, timeMs),
     account: (principalHex, position) => view.account(principalHex, position),
-    // A withdrawn fact never happened: the covered set's latest withdrawals apply wherever it stands
-    withdrawn: factId => view.withdrawn(factId, Number.MAX_SAFE_INTEGER),
     // The domain's declared per-fact budget, as the session folds it
     fuelBudget: () => ({ mode: 'metered', max: factFuelOf(spec) }),
   }
@@ -460,6 +458,8 @@ export async function foldPageDomain(input: {
   }
   const oracle = oracleOf(view, spec)
   for (const fact of facts.slice(start)) {
+    // A withdrawn fact never happened: the covered set's latest withdrawals apply wherever it stands
+    if (view.withdrawn(domain, computeFactId(fact))) continue
     const at = fact.authorTime ?? 0
     await syncBindings(engine, view, programs, domain, at)
     await engine.fold([{ fact, authorityPosition: at, authority: oracle, timeMs: at }])

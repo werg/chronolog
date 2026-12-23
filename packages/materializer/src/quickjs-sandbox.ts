@@ -12,9 +12,9 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { clearMLDSA65Memo, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
+import { LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
   applicationEffectId,
   commandRequestKey,
@@ -42,6 +42,7 @@ import {
   diffMerklePageRoots,
   MerklePageFile,
   openBlobDagSync,
+  openContentList,
   parseCasRef,
   readBlobDagSync,
   readMerklePageFile,
@@ -52,6 +53,7 @@ import {
   type ChronologBuiltinName,
   type ChronologPackageNode,
   type ContentAddressedStore,
+  type ContentList,
   type MerklePageSize,
 } from '@chronolog/records'
 import {
@@ -77,7 +79,7 @@ import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type Deriv
 import { jsonDigest } from './json-tree.js'
 import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
 import { executionAuthorHead, executionReceipt, executionTopicHead, publicExecutionView, type ExecutionStateView } from './execution-view.js'
-import { HostFaultError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
+import { HostFaultError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
@@ -94,8 +96,6 @@ const verifyMemo = new Map<string, boolean>()
  * reduce and every nested query costs one verification. The caller charges fuel
  * before asking, so fuel and results never depend on a hit. Keyed by the message's SHA-256.
  */
-/** Forget remembered signature results, P-256 and ML-DSA-65 (benches measuring first verifications; tests). */
-export function clearVerifyMemo(): void { verifyMemo.clear(); clearMLDSA65Memo() }
 
 function memoVerify(key: string, message: Uint8Array, verify: () => boolean): boolean {
   const full = `${key}:${bytesToHex(sha256Sync(message))}`
@@ -600,6 +600,9 @@ export function openDb(dbRoot = null) {
  * (the JSON view bridge of `vm-json-bridge.ts`).
  */
 const DETERMINISM_PRELUDE = `
+// A key called __proto__ is data like any other: without this accessor, \`copy[key] = value\` and Object.assign
+// set it as the copy's own property, not its prototype. Object.getPrototypeOf and { __proto__: … } work as ever.
+delete Object.prototype.__proto__;
 Object.defineProperty(globalThis, 'Date', { value: undefined, writable: false, configurable: false });
 // No dynamic code: reducers are hash-pinned modules, and the parser behind eval / Function spends the
 // most native stack per deterministic stack byte of any path (see QUICKJS_STACK_BYTES). The
@@ -1088,7 +1091,7 @@ export class QuickJsSandbox {
     }
     const node = cas.getSync(hash, readPartition)
     if (node === null) onMissing(hash)
-    const pkg = tryDecodePackageNode(node.bytes)
+    const pkg = tryDecodePackageNode(node.bytes, node.links)
     let entry: DecodedCasModule
     if (pkg !== null) {
       entry = { kind: 'package', pkg }
@@ -1172,13 +1175,13 @@ export class QuickJsSandbox {
           // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
           const targetRef = tryParseCasRef(input.moduleSpecifier) !== null
             ? input.moduleSpecifier
-            : input.imports[input.moduleSpecifier]
+            : getOwn(input.imports, input.moduleSpecifier)
           const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
           if (targetHash !== null && input.method !== 'derive') {
             const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
             const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
             if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
-              const wasmFileRef = inspected.pkg.files[inspected.pkg.wasm.entry]
+              const wasmFileRef = getOwn(inspected.pkg.files, inspected.pkg.wasm.entry)
               if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
               const wasmHash = parseCasRef(wasmFileRef)
               const wasmResult = this.#wasmSandbox.invokeReducer({
@@ -1223,7 +1226,9 @@ export class QuickJsSandbox {
             // Absent from local disk: ask the session to fetch the page file's whole closure in one pass
             throw new MissingDependencyError(err.pageFileRoot, 'cas')
           }
-          if (err instanceof MissingDependencyError && await input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent })) {
+          if (err instanceof MissingDependencyError && await (err instanceof MissingContentNodesError
+            ? input.cas.ensureLoadedMany(err.nodes, readPartition).then(held => held.every(Boolean))
+            : input.cas.ensureLoaded(err.hash, readPartition, err.parent === undefined ? {} : { siblingsOf: err.parent }))) {
             if (faulted.has(err.hash)) repeats++
             faulted.add(err.hash)
             continue
@@ -1294,7 +1299,7 @@ export class QuickJsSandbox {
       return null
     }
     const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
-    const binding = input.topicBindings?.[topicName]
+    const binding = getOwn(input.topicBindings, topicName)
     if (binding === undefined) {
       return topicState
     }
@@ -1586,7 +1591,7 @@ export class QuickJsSandbox {
       try {
         const inspected = inspectModule(hash)
         if (inspected.kind === 'package') {
-          const exported = inspected.pkg.exports[subpath]
+          const exported = getOwn(inspected.pkg.exports, subpath)
           if (exported !== undefined) return `pkg:${hash}/${exported}`
           // Allow direct file path fallback when subpath starts with './'
           const direct = subpath.startsWith('./') ? subpath.slice(2) : subpath
@@ -1735,7 +1740,7 @@ export class QuickJsSandbox {
             try {
               const inspected = inspectModule(pkgHash)
               if (inspected.kind !== 'package') return { error: new Error(`PACKAGE_EXPECTED:${pkgHash}`) }
-              const fileRef = inspected.pkg.files[filePath]
+              const fileRef = getOwn(inspected.pkg.files, filePath)
               if (fileRef === undefined) return { error: new Error(`PACKAGE_FILE_NOT_FOUND:${pkgHash}/${filePath}`) }
               const fileHash = parseCasRef(fileRef)
               const fileEntry = inspectModule(fileHash)
@@ -1833,12 +1838,12 @@ export class QuickJsSandbox {
             try {
               const inspected = inspectModule(pkgHash)
               if (inspected.kind === 'package') {
-                const exactDep = inspected.pkg.dependencies[requestedName]
+                const exactDep = getOwn(inspected.pkg.dependencies, requestedName)
                 if (exactDep !== undefined) {
                   return resolveCasTargetToCanonical(exactDep, '.')
                 }
                 const { pkgName, subpath } = splitBareSpecifier(requestedName)
-                const scopedDep = inspected.pkg.dependencies[pkgName]
+                const scopedDep = getOwn(inspected.pkg.dependencies, pkgName)
                 if (scopedDep !== undefined) {
                   return resolveCasTargetToCanonical(scopedDep, subpath)
                 }
@@ -1854,12 +1859,12 @@ export class QuickJsSandbox {
           if (input.closedImports === true) {
             return { error: new Error(`MODULE_CLOSED_IMPORTS:${requestedName}`) }
           }
-          const directRef = input.imports[requestedName]
+          const directRef = getOwn(input.imports, requestedName)
           if (directRef !== undefined) {
             return resolveCasTargetToCanonical(directRef, '.')
           }
           const { pkgName, subpath } = splitBareSpecifier(requestedName)
-          const pkgRef = input.imports[pkgName]
+          const pkgRef = getOwn(input.imports, pkgName)
           if (pkgRef !== undefined) {
             return resolveCasTargetToCanonical(pkgRef, subpath)
           }
@@ -2029,7 +2034,7 @@ export class QuickJsSandbox {
                 const bounds = { maxBytes: 2 * 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
                 if (Object.keys(limits).length !== 3 || Object.entries(bounds).some(([key, bound]) =>
                   !Number.isSafeInteger(limits[key]) || (limits[key] as number) < 1 || (limits[key] as number) > bound)) throw new Error('CANONICAL_JSON_LIMITS_INVALID')
-                text = canonicalJson(exactDump(valH) as JsonValue, limits as unknown as typeof bounds)
+                text = canonicalJson(normalizeJsonValue(exactDump(valH)), limits as unknown as typeof bounds)
               }
               chargeBytes(text.length)
               return ctx.newString(text)
@@ -2280,7 +2285,7 @@ export class QuickJsSandbox {
           if (builtin === 'chronolog:pages') {
             if ((registeredBuiltins & 16) !== 0) return
             registeredBuiltins |= 16
-            const lenientUtf8 = new TextDecoder()
+            const lenientUtf8 = new TextDecoder('utf-8', { ignoreBOM: true })
             const pageFile = (idH: QuickJSHandle): { readonly file: MerklePageFile; readonly readOnly: boolean } => {
               const entry = openPageFiles?.get(ctx.getNumber(idH))
               if (entry === undefined) throw new Error('PAGES_HANDLE_CLOSED')
@@ -2352,7 +2357,7 @@ export class QuickJsSandbox {
                 throw new Error('PAGES_WRITE_BYTES_INVALID')
               }
               chargeBytes(bytes.byteLength)
-              metered.run(meterNodes, () => entry.file.writeRange(offset, bytes))
+              metered.run(meterNodes, () => entry.file.writeFrom(offset, bytes))
             })
             bindFn('pagesTruncate', (idH, sizeH) => {
               const entry = pageFile(idH)
@@ -2522,7 +2527,7 @@ export class QuickJsSandbox {
               const TREE_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
               const VALID_CONC = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww'])
               const basePath = typeof spec.path === 'string' ? spec.path : ''
-              if (!basePath.startsWith('/') || basePath === '/' || basePath.endsWith('/') || basePath.includes('\0') || basePath.includes('\\')) {
+              if (!basePath.startsWith('/') || (basePath !== '/' && basePath.endsWith('/')) || basePath.includes('\0') || basePath.includes('\\')) {
                 return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_path' }))
               }
               if (typeof spec.tree !== 'string' || !TREE_REF_RE.test(spec.tree)) {
@@ -2531,11 +2536,25 @@ export class QuickJsSandbox {
               const listHash = parseCasRef(spec.tree)
               admitContent(listHash)
               reportRootRead(listHash)
-              let listRaw: Uint8Array
+              let listRaw: Uint8Array, list: ContentList
               try {
+                list = metered.run(meterNodes, () => openContentList(listHash, hashes => {
+                  const missing = hashes.filter(hash => cas.getSyncView(hash, readPartition) === null)
+                  if (missing.length > 0) {
+                    const absent = new MissingContentNodesError(missing[0]!, missing)
+                    interruption ??= absent
+                    throw absent
+                  }
+                  return hashes.map(hash => {
+                    const node = metered.cas.getSyncView(hash, readPartition)!
+                    if (contentScope !== undefined) for (const link of node.links) linkedContent.add(link)
+                    return node
+                  })
+                }))
+                const textHash = parseCasRef(list.text as string)
                 listRaw = metered.run(meterNodes, () => readBlobDagSync(
                   metered.cas,
-                  listHash,
+                  textHash,
                   readPartition,
                   (h, parent) => tripMissing(h, 'cas', parent),
                 ))
@@ -2606,6 +2625,8 @@ export class QuickJsSandbox {
                 previous = rel
                 files.push([rel, blobRef, size])
               }
+              // A file the list does not link never came with it
+              try { list.check(files.map(([, ref]) => parseCasRef(ref))) } catch { return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' })) }
 
               const beneath = (p: string, prefix: string): boolean => prefix === '/' || p === prefix || p.startsWith(prefix + '/')
               const adminPrefixes = Array.isArray(spec.adminPrefixes) ? spec.adminPrefixes : []
@@ -2654,31 +2675,49 @@ export class QuickJsSandbox {
                 return JSON.parse(decodeUtf8(raw)) as Record<string, unknown>
               }
 
-              const pathPrefix = basePath + '/'
-              const rootExisting = getEntry(basePath)
-              const existingRaw = new Map<string, string>()
-              if (rootExisting !== null && rootExisting.kind === 'dir') {
-                const prefixBytes = utf8(pathPrefix)
-                const prefixEnd = nextPrefixEnd(prefixBytes)
-                const rangeEntries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+              const rangeFrom = (start: Uint8Array, bounds: { readonly end?: Uint8Array | undefined; readonly limit?: number }) => {
+                const entries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
                   partition: readPartition,
-                  start: prefixBytes,
-                  ...(prefixEnd !== undefined ? { end: prefixEnd } : {}),
+                  start,
+                  ...(bounds.end !== undefined ? { end: bounds.end } : {}),
+                  ...(bounds.limit !== undefined ? { limit: bounds.limit } : {}),
                   onMissingCas: h => tripMissing(h, 'cas'),
                 }))
-                for (const entry of rangeEntries) {
-                  noteValueRefs(entry.value)
-                  existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
+                for (const entry of entries) noteValueRefs(entry.value)
+                return entries
+              }
+              const entriesBelow = (dir: string) => {
+                const prefix = utf8(dir + '/')
+                return rangeFrom(prefix, { end: nextPrefixEnd(prefix) })
+              }
+
+              // What a directory holds is read at once. The whole drive may be too much for that: at the
+              // root, the first entry from a file's path on, which also answers for the files up to it.
+              const atRoot = basePath === '/'
+              const pathPrefix = atRoot ? '/' : basePath + '/'
+              const rootExisting = getEntry(basePath)
+              const existingRaw = new Map<string, string>()
+              if (!atRoot && rootExisting !== null && rootExisting.kind === 'dir') {
+                for (const entry of entriesBelow(basePath)) existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
+              }
+              let seen: { readonly from: Uint8Array; readonly next: { readonly key: Uint8Array; readonly value: Uint8Array } | undefined } | null = null
+              const seekEntry = (p: string): Record<string, unknown> | null => {
+                const key = utf8(p)
+                if (seen === null || compareBytes(key, seen.from) < 0 || (seen.next !== undefined && compareBytes(key, seen.next.key) > 0)) {
+                  seen = { from: key, next: rangeFrom(key, { limit: 1 })[0] }
                 }
+                return seen.next !== undefined && compareBytes(seen.next.key, key) === 0
+                  ? JSON.parse(decodeUtf8(seen.next.value)) as Record<string, unknown>
+                  : null
+              }
+              const heldEntry = (p: string): Record<string, unknown> | null => {
+                const raw = existingRaw.get(p)
+                return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
               }
 
               const lookupEntry = (p: string): Record<string, unknown> | null => {
                 if (p === basePath) return rootExisting
-                if (p.startsWith(pathPrefix)) {
-                  const raw = existingRaw.get(p)
-                  return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
-                }
-                return getEntry(p)
+                return !atRoot && p.startsWith(pathPrefix) ? heldEntry(p) : getEntry(p)
               }
 
               let nextIno = typeof spec.nextIno === 'number' && Number.isSafeInteger(spec.nextIno) ? spec.nextIno : 1
@@ -2715,23 +2754,17 @@ export class QuickJsSandbox {
               }
 
               dirAt(basePath)
-              const hasExisting = existingRaw.size > 0
               for (const [rel, blobRef, size] of files) {
                 const target = pathPrefix + rel
-                let existing: Record<string, unknown> | null = null
-                if (hasExisting) {
-                  const raw = existingRaw.get(target)
-                  if (raw !== undefined) existing = JSON.parse(raw) as Record<string, unknown>
-                }
+                let existing = atRoot ? seekEntry(target) : heldEntry(target)
                 if (existing !== null && existing.kind === 'dir') {
                   if (hasSubtreeRule) {
                     const code = checkDenial(target, true)
                     if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
                   }
-                  const subPrefix = target + '/'
-                  for (const key of existingRaw.keys()) {
-                    if (key.startsWith(subPrefix)) muts.push({ type: 'delete', key: utf8(key) })
-                  }
+                  const below = atRoot ? entriesBelow(target).map(e => e.key)
+                    : [...existingRaw.keys()].filter(key => key.startsWith(target + '/')).map(utf8)
+                  for (const key of below) muts.push({ type: 'delete', key })
                   existing = null
                 } else if (hasSubtreeRule) {
                   const code = checkDenial(target, false)

@@ -545,7 +545,7 @@ export function createTlaTsDerivationRunner(options?: { readonly engineRef?: str
     const specReadPartition: CasPartition = specSalted ? 'private' : partition
     const specNode = await cas.get(parseCasRef(specRef), specReadPartition)
     if (specNode === null) throw new Error(`TLA_DRV_SPEC_MISSING:${specRef}`)
-    const tree = decodeTreeNode(specNode.bytes)
+    const tree = decodeTreeNode(specNode.bytes, specNode.links)
     const files: Record<string, string> = {}
     for (const [path, fileRef] of Object.entries(tree.entries)) {
       const bytes = await readBlobDag(cas, parseCasRef(fileRef), specReadPartition)

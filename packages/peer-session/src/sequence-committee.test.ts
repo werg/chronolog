@@ -8,7 +8,7 @@ import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { prepareProgram } from './finality-runtime.js'
-import { DOMAIN, factId, keys, LOG, Network, verified, type Kind } from './committee-network.fixture.js'
+import { batchOver, DOMAIN, factId, keys, LOG, Network, verified, type Kind } from './committee-network.fixture.js'
 import { SequenceCommittee } from './sequence-committee.js'
 import { bftPolicy, bftVoteMessage, certificateSigners, sequenceBatchDigest, sequenceGenesis } from './settled-sequence.js'
 
@@ -235,7 +235,7 @@ describe('a committee orders a domain', () => {
     for (const i of [0, 1, 2]) await net.start(i)
     // The third can't judge the first batch in time
     net.fact(1, net.members.slice(0, 2))
-    const batch = { height: 1, prev: net.members[0]!.chain.head, atMs: 1_000_000, authorityMs: 1_000_000, ids: [factId(1)] }
+    const batch = batchOver(net.members[0]!.chain, { atMs: 1_000_000, ids: [factId(1)] })
     const word = prevoteOf3(net, sequenceBatchDigest(LOG, DOMAIN, batch))
     net.members[2]!.driver!.receive(prevoteOf3(net, 'f'.repeat(64)), 3)
     for (const i of [0, 1]) net.members[i]!.driver!.receive(word, 3)

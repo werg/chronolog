@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { accountBanSubject, createAuthorityFact, credentialPart, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
+import { accountBanSubject, createAuthorityFact, credentialPart, domainFactKey, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { guestQuotaExcluded, type GuestQuotaItem } from './log-guest-quota.js'
 import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './datalog-authority.js'
@@ -250,10 +250,11 @@ describe('guest writes: writing to a public log without joining it', () => {
     const settled = owned.history().commands.find(c => c.authorHex === k1.publicKeyHex)!
     expect(settled.parts.map(p => p.topic)).toEqual(['book'])
     expect(settled.credentialAccount).toBe('acct:spam')
+    const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
     expect(await owned.withdrawBy('account:acct:spam')).toEqual([settled.factId])
-    expect(owned.history().commands.find(c => c.factId === settled.factId)?.withdrawn).toBe(true)
+    expect(owned.history().commands.some(c => c.factId === settled.factId)).toBe(false)
     expect(await owned.withdrawBy('account:acct:spam')).toEqual([])
-    expect(owned.session.authority!.latest().registers.withdrawn.has(settled.factId)).toBe(true)
+    expect(owned.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', settled.factId))).toBe(true)
     expect((await book(owned)).n).toBe(0)
     await owned.sync()
     expect([...owned.checkpointNotes]).toEqual([])
@@ -272,7 +273,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const entry = pulled.entries.find(e => e.factId === settled.factId)!
     expect(entry.publicFact).toBeUndefined()
     expect(entry.encryptedEnvelope).toBeUndefined()
-    const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
+    expect((await owned.session.peerFacts('app', [settled.factId])).facts).toEqual([])
     const again = await host.submitEntry(genesis.logId, { domain: 'app', publicFact: body })
     expect(again).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     expect((again as { reason: string }).reason).toMatch(/FACT_WITHDRAWN/u)
@@ -549,8 +550,8 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
 
 /**
  * An open page never gains a join step (docs/AUTHORITY_MODEL.md §2.8). A grant on the page itself
- * (the old open role) makes a visitor's first write a member's: it lands at once, joins the page and
- * carries the role's limits. A grant on topics only (the old guest writes) keeps the visitor a guest
+ * makes a visitor's first write a member's: it lands at once, joins the page and
+ * carries the role's limits. A grant on topics only keeps the visitor a guest
  * under the guest limits. The grants decide, never whether the key joined before.
  */
 describe('a visitor\'s first write', () => {
@@ -858,7 +859,7 @@ describe('guest limits in the fold', () => {
     const third = (await ops[2]!.inspect()).opId
     // The guest hears of the withdrawal before the signer does
     clock.t += 10
-    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', factIds: [third] }] })
+    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [third] }] })
     await guest.session.ingestPeerFacts(AUTHORITY_DOMAIN, [withdraw])
     await guest.sync()
     expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
@@ -869,7 +870,7 @@ describe('guest limits in the fold', () => {
     await owned.sync()
     await guest.sync()
     await guest.session.requeueQuotaWrites()
-    expect(guest.session.authority!.latest().registers.withdrawn.has(third)).toBe(outcome === 'taken')
+    expect(guest.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', third))).toBe(outcome === 'taken')
     expect(guest.session.revisedWrite(third) !== undefined).toBe(outcome === 'refused')
     expect(guest.session.requeuePending(third)).toBe(false)
     expect(await texts(guest)).toEqual(outcome === 'refused' ? ['a', 'b', 'c'] : ['a', 'b'])
@@ -904,8 +905,8 @@ describe('guest limits in the fold', () => {
     const revised = await op.inspect()
     expect(revised.revisions).toEqual([{ factId: third.opId, code: 'quota' }])
     expect(Number(revised.authorTimestampMs) % WINDOW).toBe(0)
-    // The same command, by the first fact's id (it named none of its own)
-    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.opId)
+    // The same command, by the id programs and events know the first fact's by (it named none of its own)
+    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.operationId)
     expect(await texts(back)).toEqual(['a', 'b', 'c'])
     // Due: it lands once, everywhere
     clock.t = Number(revised.authorTimestampMs) + 10

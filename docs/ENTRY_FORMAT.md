@@ -9,7 +9,7 @@ claim. There is one entry, one way to sign it and one id.
 
 ```
 entry = [ head, seed, parts, seal ]
-head  = [ 2, log, domain, recovery, by, at ]
+head  = [ 2, log, domain, by, at ]
 parts = [ [ name, value … ] … ]
 seal  = [ signatures ]                                 or [ signatures, count, index, path ] for one of several signed together
 ```
@@ -20,11 +20,12 @@ Everything is canonical kernel CBOR. Hashes, ids and salts are 32 bytes, never h
 |---|---|
 | `2` | The format. It fixes the names of the parts (below) |
 | `log`, `domain` | Where it belongs. The label (public, or which group) follows from the domain's record, so the entry has none |
-| `recovery` | The log's recovery number as the author knew it, 0 in the beginning. The recovery's own rules say what becomes of an entry signed before it and arriving after it |
 | `by` | The author's id (section 4) |
 | `at` | The author's date in ms, always set. `null` only outside, where the author is hidden (section 5) |
 
 **The head has nothing else,** so nothing else shows with every part that is shown. All the rest is a part.
+
+In particular it doesn't say how often the log has changed who decides or orders (its steps): an entry stays good after each of them, and at most gets a new place.
 
 | Part | Holds | Where |
 |---|---|---|
@@ -38,7 +39,7 @@ Everything is canonical kernel CBOR. Hashes, ids and salts are 32 bytes, never h
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | as today the target `family` |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
-| `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
+| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
 
 Numbered parts stand in their order, from 0 without a gap. `content` is the first part where there is one.
 
@@ -149,15 +150,21 @@ run = [ entry, … ]     by one author in one domain, the earlier first; the las
 covers the sealing, so a new sealing needs nobody else again. `signatures` has the author's first and then theirs in the order of `with`. If one is
 missing or wrong, the entry is not there yet. The names are in a part, so nobody can leave one out.
 
-**A request is named by its id, and by its end if it has one.** `["request", id]` is the normal case. `["request", id, ends]` is for a thing that may
-happen only once, however often somebody asks for it (`fee-2026-12`): `ends` is a time in ms, or `null` for good. The same id with another end is another
-request. So wherever something goes by the request (effects, random numbers, the page's list of what is waiting), the end goes in as well. Programs get
-both with every command.
+**A request is named by its id, and by its end if it has one.** `["request", id]` is the normal case, with a random id. `["request", id, ends]` is for a
+thing that may happen only once, however often somebody asks for it (`fee-2026-12`): `ends` is a time in ms, or `null` for good. The same id with another
+end is another request. So wherever something goes by the request (random numbers, the page's list of what is waiting), the end goes in as well. Programs
+get both with every command.
 
-**In a private domain a request with an end also has the number of a key:** `["request", id, ends, n]`, from 1. There the id is made from the name with a key
-of the person, so the service can't test guesses, and that key can change. If one device used the old one and another the new one, the same bill would have
-two ids. So the entry says which key it used, and one with the wrong number is refused (`operation:key`) before anything is marked. The mark leaves the number out:
-it follows from the end or the date. In a public domain, or without an end, there is no number, and one with it is refused.
+**The id of a named request** is `K(request)` over `BLAKE3(CBOR([log, person, name, ends])) ‖ zeros`, in hex. `person` is the one the mark names (below).
+Every device of theirs makes the same one from the name, with no key and nothing to agree on first.
+
+- **Two people get different ids for the same name,** and so do two pseudonyms of one person. Otherwise two that pay the same bill would show that they
+  belong together.
+- **So a request never says that something may happen only once among several people.** Two members who both pay a shared bill, or both close a poll, make
+  two requests, and both count. Whoever wants the first one only keeps that in the program's own state: the bill has a row that says it is paid.
+- **Known limit:** whoever can read a request's id can test a guess at its name. In a private domain that is every member, also for entries they can't read
+  themselves: those withdrawn with their request shown, those from before their first checkpoint, and marks that stand for good. The service can't, since
+  it sees neither ids nor marks there. So keep nothing secret in a name.
 
 **Without an end** nothing is remembered. A device signs such a request anew, with a new date, only once the first entry is out for good, so on its own it
 never makes two that count. A person can still do it, for instance on a second device or after a loss of storage. Then both are entries, each with its own
@@ -170,15 +177,16 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
 - **Signed anew,** a late entry keeps id and end. If the new date is past the end, it isn't written again, and the person is told that it has ended.
 - **The mark** is `K(once)` over `BLAKE3(CBOR([person, id, ends])) ‖ zeros`, with the id of the entry that counts beside it. It stands under the domain's
-  root, or two devices could judge the next entry differently. It goes once nothing dated up to the end can come in any more.
+  root, or two devices could judge the next entry differently. In a private domain the state tree salts it like every other row, so whoever is shown
+  another row learns nothing about it. It goes once nothing dated up to the end can come in any more.
 - **In a domain that settles its topics singly** the mark is one more topic which the entry writes, called `once/` and the mark in hex: it has a place there,
   and an entry with the same mark comes after it. Otherwise nobody could say which of two entries on different topics was first.
 
 **Withdrawn.** If the entry that counted is withdrawn, its mark has to stay, or a second try that everybody saw refused would come to life. But a new
 device never gets the withdrawn contents. So a withdrawal has two forms:
 
-- **With the request shown:** the entry's head and its part `request`, with salt, place and way as any shown part, in a private log sealed for the entry's
-  group. That says that it counted. *An entry withdrawn like this stands at its own place and writes nothing but its mark, and only if no earlier entry has
+- **With the request shown:** the entry's head and its part `request`, with salt, place and way as any shown part. Where the entry's domain is private it is sealed for the
+  entry's group, also if the domain of the authority is public: otherwise anybody could test guesses at the name. That says that it counted. *An entry withdrawn like this stands at its own place and writes nothing but its mark, and only if no earlier entry has
   set it.* So a device with the contents and one without come to the same state, also when an older entry with the same request arrives later.
   The author's device adds it by itself where an entry with an end counted.
 - **By the id alone:** the entry is out and its request is free. That is right for everything without an end, for refused entries, and for those that nobody
@@ -186,10 +194,20 @@ device never gets the withdrawn contents. So a withdrawal has two forms:
 - **A shown part that doesn't lead to the entry's id, or has no end, makes the withdrawal invalid.** So nobody can block a request that isn't the entry's own.
 - Whoever leaves out the request of an entry that counted lets in another try, which the person could make under a new id as well. Whoever shows
   that of a refused one blocks further tries, which they could withdraw as well. So a lie gains them nothing, and a new device couldn't check it.
-- The id of a request is what remains to be read after withdrawing. In a private domain it doesn't give away the name.
+- The id of a request is what remains to be read after withdrawing. Members can test guesses at its name, as above.
 
-**Two ids remain of three.** Programs, effects and random numbers go by the request (log, domain, author, `request`), everything else by the entry's
-id. The intent id goes. A note inside an entry means that entry and needs no id for it.
+**Two ids remain of three.** Programs and random numbers go by the request (log, domain, author, `request`), everything else by the entry's id. The
+intent id goes. A note inside an entry means that entry and needs no id for it.
+
+**What an entry sets off** (an effect, such as a payout) has the id `K(effect)` over the entry's id ‖ `BLAKE3(CBOR([command, slot]))`: `command` is the
+command's place in the entry (`do/n`), `slot` the name its program gives it.
+
+- An effect goes out only once its entry is final and accepted. A write is signed anew only once the first entry is out for good. So one write gives one effect.
+- **What must not happen twice needs a request with an end.** A person can ask twice without one, and then both entries count and each has its effect.
+- **An application that calls out by itself,** before the entry is final, uses the request's id with its `ends` against doubles, not the id of an effect.
+- **Known limit:** an effect's id is made from its entry's id, so nobody can test guesses without knowing the entry. Whoever knows it, like the service,
+  can only try names of slots. Keep nothing secret in those.
+- An entry can't contain the id of its own effect, since its id covers all its parts. It names the command and the slot instead.
 
 ## 4. The author's id and key
 
@@ -267,15 +285,19 @@ chained domains.
 The ledger's payments come in without a carrier. The domain's record says so: `enters: program`.
 
 ```
-entry = [ head, payload, seal ]            seal: what the program checks, here the payer's signature
+entry = [ head, payload, seal ]            seal: only the payer's signature
 id    = K(id/program) over BLAKE3(CBOR(head)) ‖ BLAKE3(CBOR([ "do/0", payload ]))
 ```
 
-- `by` and `at` are what the program reads from the payload, and so is the request. There is one part, and no salt.
+- **The payload** is `01 ‖ payment ‖ card`. The payer signs the entry's id, and so the card and the form only as part of the payload.
+- `by` and `at` are what the program reads from the payload, and so is the request. There is one part, and none of the salts of section 2.
 - **In a private ledger a member brings the payment in,** since somebody has to seal it: an entry of theirs, whose only sealed part is `entry` with the
   payment in the form above. If two members bring in the same one, the inner id is the same and the first in the order counts, as with hidden authors.
-- **The inner id may be shown to outsiders:** nobody can test guesses for payer, payee and amount with it, *because* every payment has a `commandId` with
-  at least 28 random bytes. The kit refuses one that a caller has made up in the clear.
+- **The inner id may be shown to outsiders:** nobody can test guesses for payer, payee and amount with it, *because* every payment has a
+  `salt` of 16 random bytes under its signature. The kit makes it, and no caller can set it.
+- **A payment's mark goes by its `commandId` alone,** so for one payer one name stands for exactly one bill. Two payers can both pay it, unless the payee's
+  program keeps whether it is paid. A device that is refused looks at the payment beside the mark
+  before it says "paid": it may be another one under the same name.
 - **Everybody who brings a payment in makes the same bytes and the same id.** Two copies are one entry by themselves, whoever carried them and however
   often the payer signed. Nobody can bring it in under another date.
 - **It is also the ledger's own id.** The payer's signature and `chain.after` name it. That takes about 10 hash steps for a plain payment instead of 4
@@ -349,20 +371,47 @@ together with others, so that a shown one stays small.
 
 | Part | Says |
 |---|---|
+| `under` = number, hash | The log's last step, as the voter knows it. `under` = `null` before the first one. Every vote has it |
 | `list/n` = copy, date | The voter lists this copy of an entry. In the order of dates, then of copies. The date is `null` where the entry shows none (a hidden author), and those come first. No copy stands there twice |
 | `also` = [vote, …] | The voter lists what those votes list, by their ids, ascending, each once and at least one |
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
-| `root` = F, A, R | The domain's root R at the cut F, under the authority as of A |
+| `root` = F, A, R | The domain's root R at the cut F, under the authority as of A. With F = `null` an early one, see below |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, through |
 
-**A vote with a wrong value in one of these parts says nothing at all, but keeps its place in the chain.** The same goes for one with none of them.
+**A vote with a wrong value in one of these parts says nothing at all, but keeps its place in the chain.** The same goes for one without `under`, and one
+with none of them.
 Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts`)
 
 **One signature stands for a voter's whole chain,** as for all entries (section 3): a vote counts if it is signed, or if a later signed one of the same
 voter names it by `after`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
 by `also`. Whoever passes on votes without their signatures sends the signed one along.
+
+**`under`, the step a vote is given under.** A step changes who decides in the log or orders it. Steps count from 1, and each names the one before it.
+This part goes for the whole vote:
+
+- **A question belongs to its step.** After another one the voter gives a new first word on the same place. It has to: an entry whose author was removed by
+  that step can't come there any more, and the voters would stay bound to it.
+- **So two words contradict each other only under the same step,** by its number and its hash: places, steps of an agreement, and two roots for one F and A.
+  Two steps can come after the same one, and an honest voter that goes over from one to the other would otherwise look like a liar.
+- **The voter's chain goes on over all steps.** Two votes after the same one prove a lie under any of them.
+- **The number says nothing about which vote is newer.** Whoever goes over to a stronger step can come from the fourth to another third one. So a chain can go
+  from 4 to 3, and that is no lie.
+- `list/n`, `also` and `closed` mean the same under every step.
+- **`null` has to stand there before the first step.** Somebody who is shown only one part of a vote can't tell that another one is missing.
+- **Two questions are answered by whom the step itself names, whatever the time.** They have `from` = 0 and the step's hash as `after`, and no other question has 0 there:
+  - *The closing that everything under this step goes on from:* topic `null`. The answer is its digest and T its time (zeros and the last ms before the first segment, if there is none yet). The
+    voters of the step alone settle it, before they vote on anything else, and their first segment begins right after T. From then on votes under the step before count only for what this
+    closing has in. Otherwise some that come later, or are made later with a stolen key, would make two devices disagree.
+    A place that had enough votes under the step before, but in no closing yet, is to come again: so the new voters first ask everybody for such votes, and
+    give their first word there to that entry. If nobody shows them in time and another entry excludes it, it falls away, and devices that held it as final go back.
+    *The latest closing goes by its step first and by its time second.* One under an earlier step of the same chain, or else the answer agreed on under that step, beats every closing
+    under the steps before it. Whoever checks a proposal says no to one that has been left out like that, or a later step would bring it back.
+  - *The next step, where several parties decide:* topic `steps` in the domain of the authority, where programs have no topics. The answer is the hash of the new step. Before the
+    first one `under` is `null` and `after` is zeros.
+- **On these two nobody gives a first word,** and a `place/n` is malformed. A party votes only for what its person has agreed to, and people can agree later. If two parties had named one step
+  and two another, they would all stay bound to it. So a proposal names no votes there, `[]`, and does so nowhere else.
 
 **`list/n`:** the date has to stand there, since a listing already counts when the entry itself is still missing. As a part of its own it can be shown
 alone.
@@ -392,12 +441,37 @@ is what enough validators have reached together.
 - **Whether a listing comes before or after a `closed` is decided by the chain, never by which arrived first.** A listing after a `closed` that covers its
   date never makes the entry accepted, and on a second branch of a chain neither.
 
-**What waits for the votes before it, and what doesn't.** `list/n`, `also` and `closed` count only once the voter's chain up to them is there without a
-gap: with a gap nobody can tell "didn't list it" from "I lack the vote that did". `place/n` and `agree/n` say by themselves all there is to say, so **they
-count at once** in a vote that is signed itself, whatever is missing before it. So one lost vote doesn't hold up other questions, and several questions can
-share one vote and its signature. A vote without a signature of its own waits for the later signed one, as always.
+**A root with a cut can be shown without the listings.** The head, `under` and `root` with their ways to the entry's root, and the seal are enough to count it.
+In a private domain the digest over the sealing goes along, since the signature is over the copy.
 
-**A question** is topic, `after` and `from`: what comes after `after` there? `after` stands for the whole history before, `K(place)` over `after_before ‖
+- **Both ways have to lead to the same root.** Without `under`, or with that of another vote, it counts for nothing.
+- **It counts even if another part makes the vote say nothing.** Only its signer can bring that about, and it did sign this root.
+- **Who counts for it** follows from the list `roots` of the step named in `under`, and before the first step from the genesis.
+- **In a domain ordered in batches F is the date of a batch.** The root is over the state after every batch dated up to F, and A is that batch's `authorityMs`.
+  Dates of batches rise strictly, so there is only one such state.
+
+**An early root** (F = `null`) lets a validator show at once what it has just listed, such as that somebody was removed. It can't close that time yet, or it would
+refuse everything still on its way.
+
+- **What it is over:** the state at the validator's last root with a cut, F₀, and on top of it every entry dated after F₀ that its chain up to this vote
+  lists, by `also` too. That never changes, whatever comes later, so any device with these entries can work it out again. In a new
+  domain F₀ is its start: the empty state, and all that the chain lists. So without a root with a cut before it, it counts only from somebody who has been a
+  validator since the domain began.
+- **It closes nothing and is only this validator's word.** An entry in it can still turn out to be refused, and one that it lacks can be accepted.
+- **A is a cut of the authority,** as for every root. Only in the authority's own domain it is `null` too: there the list says what the authority is. In
+  another domain a vote can't name entries of the authority, since it is only about its own, so there an early root with A = `null` counts for nothing.
+- **An early root counts at the date of its vote, and one with a cut at F.** Whoever follows a voter's roots goes by the latest, and of two for the same time by
+  the one later in the chain. So a root with a cut that comes later in the chain can still be the older one: its F may lie before the entries the early one is
+  about, and somebody just removed would be back in it.
+- **Two roots for one F and A under one step prove a lie.** Two early ones don't, and neither does an early one beside one with a cut. One wrong for its own list is only
+  found by working it out.
+
+**What waits for the votes before it, and what doesn't.** `list/n`, `also`, `closed` and an early root count only once the voter's chain up to them is there
+without a gap: with a gap nobody can tell "didn't list it" from "I lack the vote that did". `place/n`, `agree/n` and a root with a cut say by themselves all
+there is to say, so **they count at once** in a vote that is signed itself, whatever is missing before it. So one lost vote doesn't hold up other questions,
+and several questions can share one vote and its signature. A vote without a signature of its own waits for the later signed one, as always.
+
+**A question** is the step, topic, `after` and `from`: what comes after `after` there? `after` stands for the whole history before, `K(place)` over `after_before ‖
 entry_before`, zeros at the start, with the closing's digest in place of the entry where closings are asked about. Two votes with the same `after` agree on
 everything before it, which the last entry's id alone wouldn't say. `from` is the time in ms since when the set of voters counts, that is the start of its
 segment. Votes are only compared within one segment, and only those who are voters in it answer.
@@ -408,7 +482,7 @@ segment. Votes are only compared within one segment, and only those who are vote
 - **A closing's digest** is `K(closing)` over `BLAKE3(CBOR([T, count])) ‖ root`. The root is over the copies that are in, ascending, in the tree for entries
   signed together (section 3), and zeros if there are none. So one entry can be shown to be in without the others.
 - **Two different signed answers of one voter to one question prove a lie,** wherever they stand in its chain, just as two votes after the same one do. In an
-  agreement that means the same question, try and step.
+  agreement that means the same question, try and step of the agreement.
 
 **`place/n`, the voter's first and only word on a question:** `entry` comes there. In the order of topic, `after` and `from`, and never the same three twice.
 
@@ -433,7 +507,7 @@ parts and nothing of their own kind. In the order of topic (`null` first), `afte
 - **try** counts from 0. **step** is `propose`, `prevote` or `precommit`, and they stand in this order. **answer** is an entry's id, or a closing's digest. In
   the last two steps it can also be `null`: none in this try. It never says that nothing comes there.
 - **A proposal** also has `backed`, the earlier try whose prevotes back the answer, or `null`; the first votes it rests on, by their ids, ascending, each once
-  and at least one; and T for a closing, otherwise `null`.
+  and at least one (none where `from` is 0, see `under`); and T for a closing, otherwise `null`.
 - **Everybody judges a proposal by the votes it names,** never by what other votes they hold. Whoever lacks one of these fetches it. If more than half of
   them name one entry, all come to the same answer. Otherwise each also goes by its own clock, on which of the entries are dated too far ahead, so one try can
   end without an answer. A later one brings it, and never two. Which votes it has to name and which answer they allow is a rule for counting. A voter who sent two different first votes still counts once,

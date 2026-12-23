@@ -15,7 +15,7 @@
  * start the voter first asks the others what they have of it (`askOwn`).
  */
 import { bytesToHex, compareBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, overClosing, type AgreementStep, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
+import { byStep, encodeKernelCbor, HISTORY_START, overClosing, sameLogStep, type AgreementStep, type LogStep, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { Agreement, agreementPlace, agreementQuorum, ROUND_WINDOW, sameWord, systemClock, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict, type CommitteeClock } from './agreement.js'
@@ -30,7 +30,7 @@ export interface AgreeingVote {
   readonly agreements: readonly AgreementStep[]
 }
 
-/** An answer with the first votes that allow it; `throughMs` is null in a topic's history. */
+/** An answer with the first votes that allow it, none for a question `byStep`; `throughMs` is null in a topic's history. */
 export interface AnswerProposal {
   readonly answer: Uint8Array
   readonly votes: readonly Uint8Array[]
@@ -48,14 +48,15 @@ export interface AgreedAnswer {
 
 /**
  * What shows that the voters of a newer segment have the say: the closing by which those before ended
- * theirs. Without it two sets of voters could each answer for the same time.
+ * theirs, or the one that everything under a step goes on from (`byStep`). Without it two sets of
+ * voters could each answer for the same time.
  */
 export interface SegmentShown {
-  /** The segment that ended, which this device follows already. */
+  /** Those who agreed on it, whom this device follows already. */
   readonly voters: SignerSegment
-  /** The question its last closing answered. */
   readonly question: VoteQuestion
-  readonly closing: { readonly throughMs: number; readonly count: number; readonly root: Uint8Array }
+  /** `null`: a step came before anything was closed, so its voters begin where the log's first ones did. */
+  readonly closing: { readonly throughMs: number; readonly count: number; readonly root: Uint8Array } | null
   readonly votes: readonly AgreeingVote[]
 }
 
@@ -101,6 +102,8 @@ export interface VoteAgreementsOptions {
   readonly self: Uint8Array
   /** The segment this device starts from: the log's first one, or that of the checkpoint it took. Others follow (`follow`). */
   readonly voters: SignerSegment
+  /** The step under which those have the say, `null` before the log's first one. */
+  readonly under: LogStep | null
   /** Asked for once, when this device is a voter in an open question. */
   readonly engine: () => Promise<ProtocolEngineFactory>
   readonly journal: ProtocolStepJournal
@@ -238,9 +241,11 @@ export function firstToPropose(domain: string, q: VoteQuestion, voters: SignerSe
 
 /** The name of a question in this device's journal. */
 export function questionKey(domain: string, q: VoteQuestion): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/vote-question/v1', domain, q.topic, q.after, q.from])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/vote-question/v1', domain, q.under === null ? null : [q.under.number, q.under.hash], q.topic, q.after, q.from])))
 }
-const sameQuestion = (a: VoteQuestion, b: VoteQuestion): boolean => a.topic === b.topic && a.from === b.from && compareBytes(a.after, b.after) === 0
+const sameQuestion = (a: VoteQuestion, b: VoteQuestion): boolean => a.topic === b.topic && a.from === b.from && compareBytes(a.after, b.after) === 0 && sameLogStep(a.under, b.under)
+/** Voters by the step that they have the say under and their start; 0 for whom the step itself names. */
+const segmentKey = (under: LogStep | null, from: number): string => under === null ? `/${from}` : `${under.number}-${bytesToHex(under.hash)}/${from}`
 const sameVoters = (a: SignerSegment, b: SignerSegment): boolean => a === b || a.from === b.from && a.signers.join() === b.signers.join() && weightsOf(a).join() === weightsOf(b).join()
 const weightsOf = (voters: SignerSegment): number[] => voters.signers.map((_, i) => signerWeight(voters, i))
 /** Those whose votes count. The others still weigh in what an answer needs, so nobody decides alone by stopping them. */
@@ -311,6 +316,14 @@ class PrecommitCount {
   }
 }
 
+/** Take the first words given under `under` out of `words`, at most `count`. */
+function takeUnder<T extends VoteQuestion>(words: T[], under: LogStep | null, count: number): T[] {
+  const taken: T[] = [], left: T[] = []
+  for (const w of words) (taken.length < count && sameLogStep(w.under, under) ? taken : left).push(w)
+  words.splice(0, words.length, ...left)
+  return taken
+}
+
 /** What `votes` agreed on for `question` among `voters`, or null: needs neither engine nor journal. */
 export function agreedBy(question: VoteQuestion, voters: SignerSegment, votes: readonly AgreeingVote[]): Pick<AgreedAnswer, 'answer' | 'try' | 'votes'> | null {
   if (voters.from !== question.from || voters.signers.length === 0) return null
@@ -340,8 +353,8 @@ export class VoteAgreements {
   /** First words, and steps the engines committed to, for the next vote. */
   readonly #places: TopicPlace[] = []
   readonly #steps: AgreementStep[] = []
-  /** The segments whose voters have the say, by their start. */
-  readonly #segments = new Map<number, SignerSegment>()
+  /** The segments whose voters have the say (`segmentKey`). */
+  readonly #segments = new Map<string, SignerSegment>()
   /** When it began to ask the others what it said before, who answered, and what waits for that. */
   #askedMs: number | null = null
   readonly #heardFrom = new Set<string>()
@@ -363,20 +376,33 @@ export class VoteAgreements {
     this.#timing = { ...DEFAULT_TIMING, ...options.timing }
     this.#self = bytesToHex(options.self)
     this.#pace = new Pace(this.#timing.proposeMs, this.#self)
-    this.#segments.set(options.voters.from, options.voters)
+    this.#segments.set(segmentKey(options.under, options.voters.from), options.voters)
   }
 
   /**
-   * From `voters.from` on these have the say. They begin right behind a closing of the ones before, and
-   * this refuses them until it is shown that one.
+   * `under` names these voters, by a step this device has checked (`null`: the log's start does). They
+   * answer the questions `byStep`: where everything under it goes on, and what the next step is. They
+   * have no say on anything else until the first of them is agreed and shown (`follow`).
+   */
+  named(under: LogStep | null, voters: SignerSegment): void {
+    const key = segmentKey(under, 0), known = this.#segments.get(key)
+    if (voters.from !== 0 || (known !== undefined && !sameVoters(known, voters))) throw new Error('AGREEMENT_SEGMENT: a step names its voters once, whatever the time')
+    this.#segments.set(key, voters)
+  }
+
+  /**
+   * From `voters.from` on these have the say. They begin right behind a closing, and this refuses them
+   * until it is shown who agreed on that one.
    */
   follow(voters: SignerSegment, shown: SegmentShown): void {
-    const { question, closing } = shown, before = this.#segments.get(shown.voters.from), agreed = agreedBy(question, shown.voters, shown.votes)
-    if (before === undefined || !sameVoters(before, shown.voters) || question.topic !== null || voters.from <= before.from || closing.throughMs !== voters.from - 1 || agreed === null ||
-      compareBytes(agreed.answer, overClosing(closing.throughMs, closing.count, closing.root)) !== 0) {
+    const { question, closing } = shown, { under } = question, before = this.#segments.get(segmentKey(under, shown.voters.from)), agreed = agreedBy(question, shown.voters, shown.votes)
+    const answer = closing === null ? HISTORY_START : overClosing(closing.throughMs, closing.count, closing.root), from = closing === null ? this.#options.voters.from : closing.throughMs + 1
+    if (before === undefined || !sameVoters(before, shown.voters) || question.topic !== null || voters.from <= before.from || voters.from !== from || agreed === null || compareBytes(agreed.answer, answer) !== 0 ||
+      // Whom a step names begin themselves
+      (byStep(question) && !sameVoters({ ...before, from }, voters))) {
       throw new Error('AGREEMENT_SEGMENT: new voters begin only behind a closing by the ones before, up to where they start')
     }
-    this.#segments.set(voters.from, voters)
+    this.#segments.set(segmentKey(under, voters.from), voters)
   }
 
   #checkVoters(question: VoteQuestion, voters: SignerSegment): void {
@@ -384,7 +410,7 @@ export class VoteAgreements {
     if (from !== question.from || signers.length === 0 || signers.some((id, i) => i > 0 && signers[i - 1]! >= id) || weightsOf(voters).some(w => !Number.isSafeInteger(w) || w < 1)) {
       throw new Error('AGREEMENT_VOTERS: the voters of the question\'s segment, ascending, each with a positive weight')
     }
-    const known = this.#segments.get(from)
+    const known = this.#segments.get(segmentKey(question.under, from))
     if (known === undefined || !sameVoters(known, voters)) throw new Error('AGREEMENT_SEGMENT: nothing shows that these voters have the say then (`follow`)')
   }
 
@@ -396,6 +422,7 @@ export class VoteAgreements {
    */
   first(question: VoteQuestion & { readonly topic: string }, voters: SignerSegment, choose: () => Uint8Array | null): Promise<Uint8Array | null> {
     this.#checkVoters(question, voters)
+    if (byStep(question)) throw new Error('AGREEMENT_FIRST: nobody gives a first word on what a step\'s voters settle')
     const key = questionKey(this.#options.domain, question), at = `place/${key}`, journal = this.#options.journal
     return new Promise((resolve, reject) => {
       const say = async () => {
@@ -406,7 +433,7 @@ export class VoteAgreements {
         const written = await journal.get<string>(at), entry = written !== null ? hexToBytes(written) : choose()
         if (entry !== null) {
           if (written === null) await journal.write([{ key: at, value: bytesToHex(entry) }])
-          this.#places.push({ topic: question.topic, after: question.after, from: question.from, entry })
+          this.#places.push({ under: question.under, topic: question.topic, after: question.after, from: question.from, entry })
           this.#saidMs.set(key, this.#clock.now())
           // Whoever spoke before this device is no slower
           for (const vote of this.#host.votes(question)) if (vote.places.some(p => sameQuestion(p, question))) this.#pace.took(bytesToHex(vote.by), 0)
@@ -457,6 +484,14 @@ export class VoteAgreements {
   /** First votes, entries or a topic's state arrived: what waited for one may go on. */
   poke(): void {
     for (const o of this.#open.values()) this.#enqueue(o, () => { o.asks = 0; return this.#again(o) })
+  }
+
+  /** Say nothing more on `question` for now, as after a change of steps. `open` takes it up where it was. */
+  leave(question: VoteQuestion): void {
+    const key = questionKey(this.#options.domain, question)
+    this.#quit(this.#open.get(key))
+    this.#open.delete(key)
+    for (let i = this.#steps.length - 1; i >= 0; i--) if (sameQuestion(this.#steps[i]!, question)) this.#steps.splice(i, 1)
   }
 
   /** What `question` was asked for stands in the log for good, and nobody asks it again: its record goes, the first word too. */
@@ -630,7 +665,8 @@ export class VoteAgreements {
             // A liar may have shown the prevotes it rests on to this device alone
             const prevotes = step.backed === null ? [] : agreement.prevotes(step.backed, m.answer!).map(p => hexToBytes(p.vote))
             // What decides goes out on its own (`#settle`)
-            this.#insist(o, () => o.agreed === null ? this.#host.handOn([...step.votes, ...prevotes]) : undefined)
+            const restsOn = [...step.votes, ...prevotes]
+            if (restsOn.length > 0) this.#insist(o, () => o.agreed === null ? this.#host.handOn(restsOn) : undefined)
           }
           return null
         },
@@ -796,14 +832,15 @@ export class VoteAgreements {
 
   // --- Votes out ---
 
-  /** One vote for all that is to say once the steps before it are done. */
+  /** One vote for all that is to say once the steps before it are done, under one step of the log. */
   #flushSoon(): void {
     if (this.#flushing || this.#steps.length + this.#places.length === 0) return
     this.#flushing = true
     this.#enqueue(null, async () => {
       this.#flushing = false
-      const places = this.#places.splice(0, MAX_STEPS), agreements = this.#steps.splice(0, MAX_STEPS - places.length)
-      if (places.length + agreements.length === 0 || this.#error !== null) return
+      const next = this.#places[0] ?? this.#steps[0]
+      if (next === undefined || this.#error !== null) return
+      const places = takeUnder(this.#places, next.under, MAX_STEPS), agreements = takeUnder(this.#steps, next.under, MAX_STEPS - places.length)
       const id = await this.#host.vote({ places, agreements })
       this.#mine.add(bytesToHex(id))
       await this.#take({ id, by: this.#options.self, places, agreements })

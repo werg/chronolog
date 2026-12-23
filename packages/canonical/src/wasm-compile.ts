@@ -37,8 +37,8 @@ export function resetWasmCompileCounters(): void {
 let syncOnly = false
 
 /**
- * Tests: compile every module synchronously, as before async compiles existed (`compileWasm`
- * compiles on this thread, and no caller stops a run to compile ahead), to compare outcomes, fuel
+ * Tests: compile every module synchronously (`compileWasm` compiles on this thread, and no caller
+ * stops a run to compile ahead), to compare outcomes, fuel
  * and receipts with the async path. Off by default.
  */
 export function setSyncWasmCompiles(on: boolean): void { syncOnly = on }

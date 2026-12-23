@@ -50,7 +50,7 @@ function portPair(): readonly [LogOwnerPort, LogOwnerPort] {
 
 const COUNTER = `export default { reduce(state) { return { ok: true, state: { n: (state?.n ?? 0) + 1 } } }, query(state) { return state } }`
 
-const names = (list: unknown) => ((list as { entries: { path: string }[] }).entries).map(e => e.path).sort()
+const names = (list: unknown) => (list as { path: string }[]).map(e => e.path).sort()
 
 describe('reading the machine at a past moment', () => {
   it('shows each moment as the live view showed it, before and after an rm -rf, without running a step', async context => {
@@ -85,7 +85,7 @@ describe('reading the machine at a past moment', () => {
     const record = async (op: LogOperation) => {
       expect((await op.materialized()).outcome).toBe('accepted')
       const view = await writer.readView()
-      moments.push({ id: op.id, root: view.stateRoot, files: names(await view.query('vfs', { query: 'list', arguments: { path: '/proj' } })), process: view.topic('process') ?? null })
+      moments.push({ id: op.id, root: view.stateRoot, files: names(await view.query('vfs', { query: 'readdir', arguments: { path: '/proj' } })), process: view.topic('process') ?? null })
       view.release()
     }
     await record(await writer.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/proj/a.txt', text: 'a' } }))
@@ -101,7 +101,7 @@ describe('reading the machine at a past moment', () => {
       for (const m of moments) {
         const view = await app.readViewAt({ factId: m.id })
         expect(view.at).toMatchObject({ factId: m.id, pending: [], withheld: [] })
-        expect(names(await view.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(m.files)
+        expect(names(await view.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(m.files)
         expect(view.topic('process') ?? null).toEqual(m.process)
         expect(view.stateRoot).toBe(m.root)
         view.release()
@@ -135,10 +135,10 @@ describe('reading the machine at a past moment', () => {
 
     // A branch from before the rm -rf: the files are there, and the log goes on without it
     const branch = await writer.branch({ at: { factId: moments[2]!.id } })
-    expect(names(await branch.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
+    expect(names(await branch.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
     expect((await branch.submit({ updates: [{ topic: 'vfs', command: 'writeFile', input: { command: 'writeFile', arguments: { path: '/proj/c.txt', text: 'c' } } }] })).accepted).toBe(true)
-    expect(names(await branch.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt', '/proj/c.txt'])
-    expect(names(await writer.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual([])
+    expect(names(await branch.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt', '/proj/c.txt'])
+    expect(names(await writer.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual([])
     await branch.close()
     await expect(writer.branch({ at: { factId: moments[2]!.id }, follow: true })).rejects.toMatchObject({ code: 'BRANCH_AT_FOLLOW_UNSUPPORTED' })
 
@@ -158,7 +158,7 @@ describe('reading the machine at a past moment', () => {
     expect(step.at.pending).toEqual([{ domain: 'os', factId: moments[2]!.id, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
     expect(step.at.final).toBe(false)
     expect(step.topic('process') ?? null).toEqual(moments[1]!.process)
-    expect(names(await step.query('vfs', { query: 'list', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
+    expect(names(await step.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
     await expect(doubter.branch({ at: { factId: moments[2]!.id } })).rejects.toMatchObject({ code: 'BRANCH_AT_PENDING' })
   })
 
@@ -361,10 +361,10 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     expect(reopened.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([first!.throughMs])
     expect(await seen(reopened, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
 
-    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, and the fact counts for nothing
+    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, without the fact
     await writer.withdraw([ids[0]!])
     await settle()
     await replay.caughtUp()
-    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 6 } })
+    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 5 } })
   })
 })

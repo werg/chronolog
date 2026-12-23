@@ -7,6 +7,7 @@ import {
   type CborMapKey,
   type CborValue,
   compareEntryKeys,
+  setOwn,
 } from '@chronolog/canonical'
 import { computeCasHash, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
@@ -352,6 +353,11 @@ function encodeBlobTreeNode(node: BlobTreeNode): { readonly bytes: Uint8Array; r
   return { bytes, links }
 }
 
+/**
+ * A node of a chunked blob, null for any other. What follows the content a node names needs every one of
+ * its links: a child they leave out does not arrive with the node, so it would be read on one device and
+ * waited for on another. Such a node is none, here and for packages and trees below.
+ */
 export function tryDecodeBlobTreeNode(rawBytes: Uint8Array, links: readonly string[]): BlobTreeNode | null {
   if (links.length === 0) return null
   try {
@@ -372,6 +378,8 @@ export function tryDecodeBlobTreeNode(rawBytes: Uint8Array, links: readonly stri
       if (!HEX32.test(item[0]) || item[1] < 0n) return null
       children.push({ hash: item[0], bytes: Number(item[1]) })
     }
+    const linked = new Set(links)
+    if (!children.every(child => linked.has(child.hash))) return null
     return { format: 'chronolog-blob/v1', bytes: Number(totalBytes), children }
   } catch {
     return null
@@ -509,6 +517,8 @@ function decodeCanonicalBlobBranch(node: CasNode): BlobTreeNode {
 
 export interface BlobDagReader {
   readonly byteLength: number
+  /** The blob's root, where the content is one. */
+  readonly root?: string
   /** Copy up to target.byteLength bytes, returning zero at or beyond EOF. */
   readInto(offset: number, target: Uint8Array): number
 }
@@ -564,6 +574,7 @@ export function openBlobDagSync(
   }
   return {
     byteLength,
+    root: rootHash,
     readInto(offset, target) {
       if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('CAS_BLOB_OFFSET_INVALID')
       const take = Math.min(Math.max(0, byteLength - offset), target.byteLength)
@@ -910,7 +921,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
   const files: Record<string, string> = {}
   for (const [rawPath, ref] of Object.entries(pkg.files).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
-    files[path] = casRef(parseCasRef(ref))
+    setOwn(files, path, casRef(parseCasRef(ref)))
   }
   if (Object.keys(files).length === 0) throw new Error('PKG_FILES_EMPTY')
 
@@ -930,7 +941,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
     if (typeof spec !== 'string' || spec.length === 0 || spec.length > 256 || spec.startsWith('.') || spec.startsWith('/')) {
       throw new Error(`PKG_DEPENDENCY_SPEC_INVALID:${spec}`)
     }
-    dependencies[spec] = casRef(parseCasRef(ref))
+    setOwn(dependencies, spec, casRef(parseCasRef(ref)))
   }
 
   const builtinsSet = new Set<ChronologBuiltinName>()
@@ -960,7 +971,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
         if (!/^[A-Za-z0-9._+-]{1,64}$/u.test(cmdName)) throw new Error(`PKG_TOOL_BIN_INVALID:${cmdName}`)
         const normTarget = normalizePosixPath(relPath)
         if (!Object.hasOwn(files, normTarget)) throw new Error(`PKG_TOOL_BIN_MISSING_FILE:${cmdName}:${normTarget}`)
-        bin[cmdName] = normTarget
+        setOwn(bin, cmdName, normTarget)
       }
     }
     let libRoot: string | undefined
@@ -972,7 +983,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       env = {}
       for (const [k, v] of Object.entries(raw.env).sort(compareEntryKeys)) {
         if (k.length === 0 || k.length > 128 || typeof v !== 'string' || v.length > 4096) throw new Error(`PKG_TOOL_ENV_INVALID:${k}`)
-        env[k] = v
+        setOwn(env, k, v)
       }
     }
     let description: string | undefined
@@ -986,7 +997,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       continuation = {}
       for (const [cmdName, ref] of Object.entries(raw.continuation).sort(compareEntryKeys)) {
         if (bin === undefined || !Object.hasOwn(bin, cmdName)) throw new Error(`PKG_TOOL_CONTINUATION_INVALID:${cmdName}`)
-        continuation[cmdName] = casRef(parseCasRef(ref))
+        setOwn(continuation, cmdName, casRef(parseCasRef(ref)))
       }
     }
     let builds: Record<string, string> | undefined
@@ -1105,12 +1116,13 @@ function limitsRecord(m: ReadonlyMap<CborMapKey, CborValue>): Record<string, num
   const out: Record<string, number> = {}
   for (const [k, v] of m) {
     if (typeof k !== 'string' || typeof v !== 'bigint' || v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('PKG_TOOL_LIMITS_INVALID')
-    out[k] = Number(v)
+    setOwn(out, k, Number(v))
   }
   return out
 }
 
-export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode | null {
+/** With `links`, a package node names nothing they leave out. */
+export function tryDecodePackageNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologPackageNode | null {
   // Fast reject plain JS source text (CBOR maps have major type 5 => 0xa0..0xbf)
   if (rawBytes.byteLength === 0 || (rawBytes[0]! & 0xe0) !== 0xa0) return null
   try {
@@ -1136,7 +1148,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       const out: Record<string, string> = {}
       for (const [k, v] of m) {
         if (typeof k !== 'string' || typeof v !== 'string') throw new Error('PKG_MAP_INVALID')
-        out[k] = v
+        setOwn(out, k, v)
       }
       return out
     }
@@ -1186,7 +1198,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
         ...(rawPinned instanceof Map ? { builds: toStringRecord(rawPinned as ReadonlyMap<CborMapKey, CborValue>) } : {}),
       }
     }
-    return assertValidPackageNode({
+    const pkg = assertValidPackageNode({
       format: 'chronolog-pkg/v1',
       ...(typeof name === 'string' ? { name } : {}),
       ...(typeof version === 'string' ? { version } : {}),
@@ -1198,13 +1210,20 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       ...(wasm === undefined ? {} : { wasm }),
       ...(tool === undefined ? {} : { tool }),
     })
+    const named = [...Object.values(pkg.files), ...Object.values(pkg.dependencies), ...Object.values(pkg.tool?.continuation ?? {}), ...(pkg.tool?.libRoot === undefined ? [] : [pkg.tool.libRoot])]
+    return links === undefined || allLinked(named, links) ? pkg : null
   } catch {
     return null
   }
 }
 
-export function decodePackageNode(rawBytes: Uint8Array): ChronologPackageNode {
-  const pkg = tryDecodePackageNode(rawBytes)
+function allLinked(refs: readonly string[], links: readonly string[]): boolean {
+  const linked = new Set(links)
+  return refs.every(ref => linked.has(parseCasRef(ref)))
+}
+
+export function decodePackageNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologPackageNode {
+  const pkg = tryDecodePackageNode(rawBytes, links)
   if (pkg === null) throw new Error('PKG_NODE_INVALID')
   return pkg
 }
@@ -1233,13 +1252,13 @@ export async function putPackageDag(
   const fileRefs: Record<string, string> = {}
   const enc = new TextEncoder()
   for (const [rawPath, ref] of Object.entries(input.fileRefs ?? {}).sort(compareEntryKeys)) {
-    fileRefs[normalizePosixPath(rawPath)] = casRef(parseCasRef(ref))
+    setOwn(fileRefs, normalizePosixPath(rawPath), casRef(parseCasRef(ref)))
   }
   for (const [rawPath, content] of Object.entries(input.files ?? {}).sort(compareEntryKeys)) {
     const path = normalizePosixPath(rawPath)
     const bytes = typeof content === 'string' ? enc.encode(content) : content
     const stored = await putBlobDag(cas, bytes, partition)
-    fileRefs[path] = casRef(stored.hash)
+    setOwn(fileRefs, path, casRef(stored.hash))
   }
   const runtime = input.runtime ?? (input.wasm !== undefined && Object.keys(fileRefs).length === 1 ? 'wasm-pure' : 'esm-quickjs')
   const firstFile = Object.keys(fileRefs).sort()[0]
@@ -1259,12 +1278,6 @@ export async function putPackageDag(
   const encoded = encodePackageNode(manifest)
   const hash = await cas.put(encoded.bytes, encoded.links, partition)
   return { hash, ref: casRef(hash), manifest }
-}
-
-/** Compute the exact deterministic hash of a package manifest without storing it. */
-export function computePackageHash(pkg: ChronologPackageNode): string {
-  const encoded = encodePackageNode(pkg)
-  return computeCasHash(encoded.bytes, encoded.links)
 }
 
 // ---------------------------------------------------------------------------
@@ -1291,7 +1304,15 @@ export function encodeTreeNode(tree: ChronologTreeNode): {
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
 }
 
-export function decodeTreeNode(rawBytes: Uint8Array): ChronologTreeNode {
+/** With `links`, a tree node names nothing they leave out. One that is none is a `CasContentInvalidError`. */
+export function decodeTreeNode(rawBytes: Uint8Array, links?: readonly string[]): ChronologTreeNode {
+  let tree: ChronologTreeNode
+  try { tree = parseTreeNode(rawBytes) } catch (error) { throw new CasContentInvalidError(error instanceof Error ? error.message : 'TREE_NODE_INVALID', { cause: error }) }
+  if (links !== undefined && !allLinked(Object.values(tree.entries), links)) throw new CasContentInvalidError('TREE_LINKS_INVALID')
+  return tree
+}
+
+function parseTreeNode(rawBytes: Uint8Array): ChronologTreeNode {
   const decoded = assertCanonicalCbor(rawBytes, DEFAULT_DECODE_LIMITS)
   if (!(decoded instanceof Map)) throw new Error('TREE_NODE_INVALID')
   const map = decoded as ReadonlyMap<CborMapKey, CborValue>

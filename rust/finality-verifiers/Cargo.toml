@@ -11,9 +11,10 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 # Build the `settled-sequence` verifiers instead of anchor-quorum (one artifact each).
-sequence = ["dep:ml-dsa", "dep:sha2"]
+sequence = ["dep:chronolog-tree", "dep:ml-dsa", "dep:sha2"]
 
 [dependencies]
+chronolog-tree = { path = "../core/tree", optional = true }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }
 sha2 = { version = "=0.10.9", default-features = false, optional = true }
 

@@ -1,8 +1,7 @@
 import { shake256 } from '@noble/hashes/sha3'
-import { hkdf } from '@noble/hashes/hkdf'
 import { hmac } from '@noble/hashes/hmac'
 import { sha256 } from '@noble/hashes/sha256'
-import { mldsa65PublicKeyFromSeedSync, verifyMLDSA65MuSync, protocolInvariant, utf8, SIGNING_CONTEXT, concatBytes } from '@chronolog/protocol'
+import { verifyMLDSA65MuSync, protocolInvariant, utf8, SIGNING_CONTEXT, concatBytes } from '@chronolog/protocol'
 
 /** One signature implementation for protocol, sessions and deterministic reducers. */
 export { verifyMLDSA65Sync, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync } from '@chronolog/protocol'
@@ -12,24 +11,6 @@ export { acceptMLDSA65Receipts, collectMLDSA65Receipts, MLDSA65_VERIFY_MEMO_ENTR
 /** Synchronous HMAC-SHA256 for pure deterministic QuickJS reducers. */
 export function hmacSha256Sync(key: Uint8Array, message: Uint8Array): Uint8Array {
   return Uint8Array.from(hmac(sha256, key, message))
-}
-
-const MAILBOX_SIGNER_INFO = utf8('chronolog/mailbox-signer/ML-DSA-65/v1')
-
-/**
- * Deterministically derive an epoch's non-decrypting anonymous mailbox authentication keypair
- * from `epochKey`. Publishing `publicKey` in `$keys.epochs[epoch].mailboxVerifyKey` lets blind
- * hosts reject non-member mailbox spam while hiding writer identity (`author` = all zeros) and
- * leaking zero bits of `epochKey`.
- */
-export function deriveEpochMailboxKeyPair(epochKey: Uint8Array): {
-  readonly seed: Uint8Array
-  readonly publicKey: Uint8Array
-} {
-  protocolInvariant(epochKey.length === 32, 'INVALID_KEY', 'Epoch key must be 32 bytes')
-  const seed = Uint8Array.from(hkdf(sha256, epochKey, new Uint8Array(0), MAILBOX_SIGNER_INFO, 32))
-  const publicKey = mldsa65PublicKeyFromSeedSync(seed)
-  return { seed, publicKey }
 }
 
 /** FIPS 204 message representative for Chronolog's fixed external context.

@@ -2,7 +2,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { declaredContent } from './log-programs.js'
 import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
+import { domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { LogSessionStore } from './log-session-store.js'
@@ -25,6 +25,8 @@ export interface LogSessionRecoveryAccess {
   logGenesis(): Promise<DomainLogGenesis>
   readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
+  /** Note durably that somebody gets these. */
+  handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
   readonly logId: LogSession['logId']
   unrestorable(): string | null
   syncClock(): Promise<void>
@@ -37,9 +39,10 @@ export interface LogSessionRecoveryAccess {
   readonly cas: ContentAddressedStore | undefined
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
+  readonly contentGone: LogSession['contentGone']
 }
 
-/** Export the locally held entries and anchor statements, by author-time range or fact id. Sealed facts named by id disclose their plaintext. */
+/** Export the locally held entries and anchor statements, by author-time range or fact id, without those the log withdrew or hid. Sealed facts named by id disclose their plaintext. */
 export async function exportHistory(session: LogSessionRecoveryAccess, request: LogHistoryRequest): Promise<LogHistoryExport> {
   const store = session.store
   if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
@@ -50,7 +53,7 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   await store.flush()
   const loaded = await store.load()
   if (!loaded) throw historyFailure('notHeld','no local history')
-  const {received, anchors: heldAnchors} = loaded
+  const {anchors: heldAnchors} = loaded, received = loaded.received.filter(e => !session.contentGone(e.domain, e.factId))
   const facts: LogHistoryFact[] = []
   let entries: readonly StoredLogEntry[]
   if ('factIds' in request) {
@@ -60,7 +63,8 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
       let found = false
       for (const [domain,known] of session.knownFacts) {
         const fact = known.get(id)
-        if (!fact) continue
+        if (!fact || session.contentGone(domain, id)) continue
+        await session.handOut(domain, [id])
         const entryId = session.aliases(domain, id).find(alias => received.some(e => e.domain === domain && e.factId === alias)) ?? (received.some(e => e.domain === domain && e.factId === id) ? id : undefined)
         facts.push({domain, fact, settled: entryId !== undefined ? {entryId} : null})
         if (entryId !== undefined) wanted.add(`${domain}:${entryId}`)
@@ -108,13 +112,13 @@ export async function restoreLog(params:{service:LogServiceApi; history:LogHisto
 }
 
 /** Only signed declarations authorize republication. A cached root alone does not mean this replica has its public DAG. */
-async function restoreDeclaredContent(session: LogSessionRecoveryAccess, entries: readonly StoredLogEntry[], withdrawn: ReadonlySet<string>): Promise<void> {
+async function restoreDeclaredContent(session: LogSessionRecoveryAccess, entries: readonly StoredLogEntry[], gone: ReadonlySet<string>): Promise<void> {
   session.hostHolds.clear()
   const cas = session.cas
   if (!cas) return
   const roots = new Set<string>()
   for (const entry of entries) {
-    if (withdrawn.has(entry.factId)) continue
+    if (gone.has(domainFactKey(entry.domain, entry.factId))) continue
     for (const hash of entry.publicFact ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []) roots.add(hash)
   }
   for (const root of roots) {
@@ -147,14 +151,20 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   const store = session.store!
   await store.flush()
   const loaded = (await store.load())!
-  const history: LogHistorySource = {genesis:session.genesis!,entries:loaded.received,anchors:loaded.anchors}
+  // What the log withdrew or hid goes back without its body
+  const entries = loaded.received.map(e => {
+    if (!session.contentGone(e.domain, e.factId)) return e
+    const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = e
+    return stub
+  })
+  const history: LogHistorySource = {genesis:session.genesis!,entries,anchors:loaded.anchors}
   await session.syncClock()
   const res = await session.withHostClock(() => restoreLog({ service: host, history, signer: session.identity, now: () => session.hostNow() }))
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
   const authorityFacts = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.publicFact ? [e.publicFact] : [])
   await prepareAuthorityHooks({ facts: authorityFacts })
   const { registers } = evaluateLogAuthority(history.genesis, authorityFacts)
-  await restoreDeclaredContent(session, history.entries, registers.withdrawn)
+  await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn, ...registers.hidden.keys()]))
   // This device's own lockboxes, for every epoch key it holds that the log lists
   const lockboxes: GroupLockbox[] = []
   for (const [group, byEpoch] of session.groupKeys) {

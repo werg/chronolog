@@ -1,3 +1,4 @@
+import { setOwn } from '@chronolog/canonical'
 import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { HOST_BYTES_PER_FUEL } from './wasm-sandbox.js'
 import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODES, normalizeShared, withinJsonLimits } from './json-tree.js'
@@ -246,10 +247,6 @@ export class BridgeOutputError extends Error {}
 
 type Container = Readonly<Record<string, JsonValue>> | readonly JsonValue[]
 
-function defineOwnProp(target: Record<string, JsonValue>, key: string, value: JsonValue): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
-}
-
 /**
  * Host half of the bridge for one invocation: assigns view ids, answers fills, and rebuilds
  * exported results around the host's own objects. `charge(units)` debits the invocation's fuel.
@@ -366,6 +363,12 @@ export class JsonBridge {
     this.#meter(text.length, (message[2] as unknown[]).length)
     if ((message[0] as unknown[]).length === 0) return normalizeJsonValue(undefined)
     try {
+      // `JSON.stringify` writes half of a character as its escape: only then a text needs mending
+      if (text.includes('\\ud')) {
+        const mend = (items: unknown[] | undefined): void => items?.forEach((item, i) => { if (typeof item === 'string') items[i] = item.toWellFormed() })
+        mend(message[0] as unknown[])
+        for (const node of message[2] as unknown[][]) { mend(node[1] as unknown[]); mend(node[3] as unknown[] | undefined) }
+      }
       return this.#rebuild(message as [JsonValue[], number[], [0 | 1, JsonValue[], number[], string[]?][]])
     } catch (err) {
       // Only a reducer that tampered with the prelude's intrinsics can produce a malformed export.
@@ -428,8 +431,7 @@ export class JsonBridge {
         if (sorted) {
           for (let i = 0; i < names.length; i++) {
             const k = names[i]!
-            if (k === '__proto__') defineOwnProp(rec, k, vals[i]!)
-            else rec[k] = vals[i]!
+            setOwn(rec, k, vals[i]!)
           }
         } else {
           const order = new Array<number>(names.length)
@@ -439,8 +441,7 @@ export class JsonBridge {
             const idx = order[i]!
             const k = names[idx]!
             if (i > 0 && k === names[order[i - 1]!]!) throw new BridgeOutputError('VIEW_EXPORT_INVALID')
-            if (k === '__proto__') defineOwnProp(rec, k, vals[idx]!)
-            else rec[k] = vals[idx]!
+            setOwn(rec, k, vals[idx]!)
           }
         }
         out = rec

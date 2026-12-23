@@ -15,14 +15,3 @@ export function awaitOwnedTask<T>(signal: AbortSignal, call: () => T | PromiseLi
     }, error => { clear(); reject(error) })
   })
 }
-
-/** Run `flush` whenever the page is hidden or unloaded (browsers); returns the cleanup, or undefined elsewhere. */
-export function onPageHidden(flush: () => void): (() => void) | undefined {
-  const doc = (globalThis as { readonly document?: { readonly visibilityState?: string; addEventListener?(type: string, fn: () => void): void; removeEventListener?(type: string, fn: () => void): void } }).document
-  const win = globalThis as { addEventListener?(type: string, fn: () => void): void; removeEventListener?(type: string, fn: () => void): void }
-  if (doc?.addEventListener === undefined || typeof win.addEventListener !== 'function') return undefined
-  const onHidden = (): void => { if (doc.visibilityState !== 'visible') flush() }
-  doc.addEventListener('visibilitychange', onHidden)
-  win.addEventListener('pagehide', onHidden)
-  return () => { doc.removeEventListener?.('visibilitychange', onHidden); win.removeEventListener?.('pagehide', onHidden) }
-}

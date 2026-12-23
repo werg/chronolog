@@ -14,10 +14,11 @@ import { buildLogGenesis, createLogIdentity, encodeCheckpointBundle, groupEpoch,
 import { generateEpochKey } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { signCheckpointClaim } from './log-signatures.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import {
-  bftPolicy, crashQuorumPolicy, sequencerPolicy, signSequencerCertificate,
+  bftPolicy, crashQuorumPolicy, sequencerPolicy, signSequencerCertificate, type SequenceBatch,
 } from './settled-sequence.js'
 
 /**
@@ -31,7 +32,7 @@ const LIST: DomainProgram = {
 }
 const SLACK = 200
 const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
-const TIMING = { windowMs: 60_000, intervalMs: 0 } as const
+const TIMING = { windowMs: 60_000, intervalMs: 0, quietMs: 0 } as const
 type Identity = ReturnType<typeof createLogIdentity>
 
 let engine: ProtocolEngineFactory, raft: ProtocolEngineFactory
@@ -63,7 +64,7 @@ class Clock {
 
 function open(genesis: DomainLogGenesis, identity: Identity, clock: Clock): LogSession {
   return new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
+    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, programs: [LIST],
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })), now: clock.now,
   })
 }
@@ -148,7 +149,7 @@ async function committeeLog(count: number, domains: (keys: readonly string[]) =>
   const clock = new Clock()
   const ids = Array.from({ length: count }, () => createLogIdentity())
   const { genesis, facts } = buildLogGenesis({
-    creator: ids[0]!, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => i.publicKeyHex)),
+    creator: ids[0]!, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })
   const sessions = ids.map(i => open(genesis, i, clock))
@@ -175,7 +176,7 @@ describe('a crash-quorum domain in a log session', () => {
     await mesh.settle()
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['one', 'two', 'three'])
     clock.t += 10
-    const next = bftPolicy([ids[0]!.publicKeyHex, ids[2]!.publicKeyHex, ids[3]!.publicKeyHex], TIMING)
+    const next = bftPolicy([0, 2, 3].map(i => orderingKeyOf(ids[i]!).publicKeyHex), TIMING)
     // The log was founded with the Raft verifier alone: it names the other as the domain turns to it
     expect(await sessions[0]!.submitAuthority([
       { relation: 'registry_entry', name: 'bft-qc', ...SEQUENCE_REGISTRY.get('bft-qc')! },
@@ -248,7 +249,7 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.settle()
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members'])
     clock.t += 10
-    const next = bftPolicy([{ key: ids[2]!.publicKeyHex, weight: 2 }, ids[3]!.publicKeyHex, ids[4]!.publicKeyHex], TIMING)
+    const next = bftPolicy([{ key: orderingKeyOf(ids[2]!).publicKeyHex, weight: 2 }, orderingKeyOf(ids[3]!).publicKeyHex, orderingKeyOf(ids[4]!).publicKeyHex], TIMING)
     expect(await sessions[0]!.submitAuthority([{ relation: 'domain_finality', domain: 'pay', verifier: finalityBinding(next) }])).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
     expect(mesh.members.map(m => m.status().committee === null)).toEqual([true, true, false, false, false])
@@ -338,6 +339,90 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     expect(finalTexts(owner, 'pay')).toEqual(['one', 'two'])
     expect(finalTexts(fresh, 'pay')).toEqual(['two'])
     expect(owner.sequenceCertificates('pay').at(-1)!.batch).toMatchObject({ ids: [], stateBefore: { format: FORMAT, root: stateOf(['one', 'two']) } })
+    await mesh.close()
+  }, 120_000)
+})
+
+describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain writes its state under', kind => {
+  const size = kind === 'bft-qc' ? 4 : 3, quorum = kind === 'bft-qc' ? 3 : 2
+  const group = bytesToHex(sha256Sync(utf8('test:group'))), key = (n: number) => sha256Sync(utf8(`group key ${n}`))
+  const start = async () => {
+    const log = await committeeLog(size, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], privacy: { content: { group } }, finality: (kind === 'bft-qc' ? bftPolicy : crashQuorumPolicy)(keys, { ...TIMING, stateBefore: FORMAT }) }], [groupEpoch(group, key(1))])
+    for (const s of log.sessions) { s.setGroupKey(group, 1, key(1)); s.attachAppState('pay', at => stateOf([finalTexts(s, 'pay'), at.stateKey])) }
+    log.mesh.all(...log.sessions)
+    for (const s of log.sessions) await log.mesh.seat(s, 'pay')
+    const { mesh, clock, sessions: [owner] } = log
+    return {
+      ...log, keys: (s = owner!) => s.sequenceCertificates('pay').map(c => c.batch.stateBefore!.key),
+      settle: async () => { await mesh.exchange(); for (let i = 0; i < 3; i++) await mesh.settle() },
+      rotate: async (epoch: number) => { clock.t += 10; expect(await owner!.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(group, key(epoch), epoch) }])).toMatchObject({ ok: true }) },
+      /** The authority changes, so the quiet domain makes a batch. */
+      stir: async () => { clock.t += 10; expect(await owner!.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))).toMatchObject({ ok: true }) },
+    }
+  }
+
+  it('stays the old one while nobody, or one member too few, holds the new; a quorum that has it goes on, and the last member votes again once it has it', async () => {
+    const { sessions, mesh, clock, keys, settle, rotate, stir } = await start(), last = sessions[size - 1]!
+    await write(sessions[1]!, 'pay', 'one')
+    await settle()
+    expect(finalTexts(last, 'pay')).toEqual(['one'])
+    expect(new Set(keys())).toEqual(new Set([1]))
+    // Sealed to nobody
+    await rotate(2)
+    let height = keys().length
+    await settle()
+    expect(keys().length).toBeGreaterThan(height)
+    // To one too few, who tried it once they had it for a while
+    for (const s of sessions.slice(0, quorum - 1)) s.setGroupKey(group, 2, key(2))
+    for (let i = 0; i < 3; i++) {
+      clock.t += 61_000
+      await stir()
+      height = keys().length
+      await settle()
+      expect(keys().length).toBeGreaterThan(height)
+    }
+    expect(new Set(keys())).toEqual(new Set([1]))
+    // To a quorum
+    sessions[quorum - 1]!.setGroupKey(group, 2, key(2))
+    for (let i = 0; i < 8 && keys().at(-1) !== 2; i++) { clock.t += 600_000; await stir(); await settle() }
+    expect(keys().at(-1)).toBe(2)
+    // The last one has no part in it: it can't read what is written now, and says so
+    await write(sessions[0]!, 'pay', 'two')
+    await settle()
+    expect(finalTexts(sessions[0]!, 'pay')).toEqual(['one', 'two'])
+    expect(finalTexts(last, 'pay')).toEqual(['one'])
+    last.setGroupKey(group, 2, key(2))
+    await settle()
+    expect(finalTexts(last, 'pay')).toEqual(['one', 'two'])
+    expect(last.finality('pay').sequence!.head).toBe(sessions[0]!.finality('pay').sequence!.head)
+    // The others are one short without it
+    await mesh.members.shift()!.close()
+    await write(sessions[1]!, 'pay', 'three')
+    await settle()
+    expect(finalTexts(last, 'pay')).toEqual(['one', 'two', 'three'])
+    expect(keys(last).at(-1)).toBe(2)
+    await mesh.close()
+  }, 240_000)
+
+  it('is never the public one, an older one or one the log does not know; a member without it says nothing about the batch', async () => {
+    const { sessions, mesh, clock, settle, rotate } = await start(), [owner, other] = sessions
+    await write(owner!, 'pay', 'one')
+    await settle()
+    await rotate(2)
+    await settle()
+    owner!.setGroupKey(group, 2, key(2))
+    await write(owner!, 'pay', 'two')
+    clock.t += SLACK + 10
+    await owner!.publishAnchors()
+    await reconcilePeerSessions(owner!, other!)
+    const host = other!.sequenceHost('pay'), chain = host.chain(), batch = owner!.sequenceHost('pay').propose(chain) as SequenceBatch
+    const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain)
+    expect([0, 1, 2, 3].map(verdict)).toEqual(['invalid', 'valid', 'wait', 'invalid'])
+    // Another key than the log committed to
+    other!.setGroupKey(group, 2, key(9))
+    expect(verdict(2)).toBe('wait')
+    other!.setGroupKey(group, 2, key(2))
+    expect(verdict(2)).toBe('valid')
     await mesh.close()
   }, 120_000)
 })
@@ -456,7 +541,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     // Neither domain's evidence stands in the other, even signed by the right key for the wrong domain
     const secret = owner!.sequenceCertificates('secret')[0]!, open_ = owner!.sequenceCertificates('open')[0]!
     expect((await owner!.ingestCertificates([{ ...secret, domain: 'open' }, { ...open_, domain: 'secret' }])).accepted).toEqual([])
-    expect((await owner!.ingestCertificates([signSequencerCertificate(ids[1]!, genesis.logId, 'open', { ...open_.batch, ids: [] })])).accepted).toEqual([])
+    expect((await owner!.ingestCertificates([signSequencerCertificate(orderingKeyOf(ids[1]!), genesis.logId, 'open', { ...open_.batch, ids: [] })])).accepted).toEqual([])
     expect(owner!.finality('secret').sequence!.conflicts).toEqual([])
 
     // The same sequencer key on a device that holds no group key
@@ -465,7 +550,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
     // Not even the empty batch that would take the chain past a rotation
     clock.t += 10
-    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(ids[2]!.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[2]!).publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
     clock.t += SLACK + 10
     await owner!.publishAnchors()
     await reconcilePeerSessions(owner!, blind)

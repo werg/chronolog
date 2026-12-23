@@ -13,8 +13,8 @@ page Worker the tab owner's pool (`serveTabWorkerOwner`), in Node the pool of
 `createNodeReducerHostAt(...)` when passed as `reducerHost`. Where no worker can run (no `spawn`,
 Cloudflare Workers, a Node process that passed none) the same host runs every call on its
 **in-process endpoint**: the worker protocol served on the calling thread, so messages, host reads,
-proxies and errors take one code path. A bare `QuickJsSandbox` (`inProcessReducerHost`) remains for
-tests and callers that pass `sandbox`.
+proxies and errors take one code path. A caller can pass a bare
+`QuickJsSandbox` as `sandbox` instead.
 
 ## The boundary
 

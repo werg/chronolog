@@ -1,4 +1,4 @@
-import { encodeCanonicalCbor, JSON_MAX_VALUES, JSON_VALUE_LIMITS, utf8, type CborMapKey, type CborValue } from '@chronolog/canonical'
+import { encodeCanonicalCbor, JSON_MAX_VALUES, JSON_VALUE_LIMITS, utf8, type CborMapKey, type CborValue, setOwn } from '@chronolog/canonical'
 import { ProtocolError, protocolInvariant } from './errors.js'
 
 export type JsonValue = null | boolean | number | string | readonly JsonValue[] | { readonly [key: string]: JsonValue }
@@ -59,10 +59,6 @@ export function canonicalEventPayload(payload: EventPayload): string {
   return canonicalJson(payload, { maxBytes: MAX_EVENT_BYTES, maxNodes: 4096, maxDepth: 32 })
 }
 
-function defineOwnProp<T>(target: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
-}
-
 /**
  * Most values (containers and primitives) one JSON value may hold: an op's update input, a reducer
  * output, a topic state. Sized to the byte limits it sits under (16 MiB ops, 16 MiB states), not
@@ -73,13 +69,15 @@ export { JSON_MAX_VALUES, JSON_VALUE_LIMITS } from '@chronolog/canonical'
 
 export interface JsonTraversalLimits { readonly maxDepth?: number; readonly maxNodes?: number }
 
+/** `value` as canonical data: object keys sorted, -0 as 0, and U+FFFD for each half of a character, in keys too (two that become the same are refused). */
 export function normalizeJsonValue(value: unknown, limits: JsonTraversalLimits = {}): JsonValue {
   const maxDepth = limits.maxDepth ?? JSON_VALUE_LIMITS.maxDepth
   const maxNodes = limits.maxNodes ?? JSON_MAX_VALUES
   let nodes = 0
   const visit = (v: unknown, depth: number): JsonValue => {
     protocolInvariant(depth <= maxDepth && ++nodes <= maxNodes, 'SCHEMA_INVALID', 'Value exceeds depth/node limits')
-    if (v === null || typeof v === 'boolean' || typeof v === 'string') return v
+    if (v === null || typeof v === 'boolean') return v
+    if (typeof v === 'string') return v.toWellFormed()
     if (typeof v === 'number') {
       protocolInvariant(Number.isFinite(v), 'SCHEMA_INVALID', 'Non-finite number is prohibited')
       // Normalize -0 to 0 and require safe integer or finite IEEE float via string roundtrip
@@ -102,11 +100,19 @@ export function normalizeJsonValue(value: unknown, limits: JsonTraversalLimits =
     )
     const keys = Object.keys(v).sort()
     protocolInvariant(Reflect.ownKeys(v).length === keys.length, 'SCHEMA_INVALID', 'Objects require enumerable string keys only')
+    // Mended keys sort anew
+    if (keys.some(key => !key.isWellFormed())) {
+      const items = keys.map(key => [key.toWellFormed(), visit((Object.getOwnPropertyDescriptor(v, key) as { value: unknown }).value, depth + 1)] as const).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      protocolInvariant(items.every(([key], i) => i === 0 || key !== items[i - 1]![0]), 'SCHEMA_INVALID', 'Two keys are the same text')
+      const out: Record<string, JsonValue> = {}
+      for (const [key, item] of items) setOwn(out, key, item)
+      return out
+    }
     const out: Record<string, JsonValue> = {}
     for (const key of keys) {
       const desc = Object.getOwnPropertyDescriptor(v, key)!
       protocolInvariant('value' in desc, 'SCHEMA_INVALID', 'Accessors are prohibited')
-      defineOwnProp(out, key, visit(desc.value, depth + 1))
+      setOwn(out, key, visit(desc.value, depth + 1))
     }
     return out
   }
@@ -151,7 +157,7 @@ export function cborToJson(value: CborValue, limits: JsonTraversalLimits = {}): 
         if (Array.isArray(raw)) {
           protocolInvariant(raw.length === 1, 'SCHEMA_INVALID', 'Invalid $f object encoding')
           const out: Record<string, JsonValue> = {}
-          defineOwnProp(out, '$f', convert(raw[0] as CborValue))
+          setOwn(out, '$f', convert(raw[0] as CborValue))
           return out
         }
         protocolInvariant(typeof raw === 'string', 'SCHEMA_INVALID', 'Invalid float encoding')
@@ -162,7 +168,7 @@ export function cborToJson(value: CborValue, limits: JsonTraversalLimits = {}): 
       const out: Record<string, JsonValue> = {}
       for (const [k, item] of v as ReadonlyMap<CborMapKey, CborValue>) {
         protocolInvariant(typeof k === 'string', 'SCHEMA_INVALID', 'JSON map keys must be strings')
-        defineOwnProp(out, k, convert(item))
+        setOwn(out, k, convert(item))
       }
       return out
     }

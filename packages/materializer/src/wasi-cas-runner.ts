@@ -1,5 +1,5 @@
 import { assertWasmCompilable } from './wasm-compile-budget.js'
-import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, getOwn, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync, setOwn } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -35,6 +35,9 @@ import {
   WASM_MAX_CALL_DEPTH,
   WasmStackExhaustedError,
 } from './wasm-sandbox.js'
+
+/** Paths as the module names them (U+FEFF at the start is part of the name). */
+const pathText = new TextDecoder('utf-8', { ignoreBOM: true })
 
 const ERRNO_SUCCESS = 0
 const ERRNO_BADF = 8
@@ -139,12 +142,13 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
 
       // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
       try {
-        const pkg = decodePackageNode(builderNode.bytes)
+        const pkg = decodePackageNode(builderNode.bytes, builderNode.links)
         const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
-        if (entryPath === undefined || pkg.files[entryPath] === undefined) {
+        const entryRef = entryPath === undefined ? undefined : getOwn(pkg.files, entryPath)
+        if (entryRef === undefined) {
           throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
         }
-        wasmHash = parseCasRef(pkg.files[entryPath])
+        wasmHash = parseCasRef(entryRef)
         if (!compiledCache.has(cacheKeyOf(wasmHash))) {
           wasmBytes = await readBlobDag(cas, wasmHash, partition)
         }
@@ -165,7 +169,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       if (node === null) throw new Error(`WASI_INPUT_MISSING:${inputName}:${ref}`)
       let loadedTree = false
       try {
-        const tree = decodeTreeNode(node.bytes)
+        const tree = decodeTreeNode(node.bytes, node.links)
         for (const [relPath, fileRef] of Object.entries(tree.entries)) {
           const fBytes = await readBlobDag(cas, parseCasRef(fileRef), partition)
           if (fBytes === null) throw new Error(`WASI_INPUT_FILE_MISSING:${relPath}`)
@@ -282,7 +286,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       ): number {
         const dir = fds.get(dirFd)
         if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-        const rawPath = new TextDecoder().decode(memU8().subarray(pathPtr, pathPtr + pathLen))
+        const rawPath = pathText.decode(memU8().subarray(pathPtr, pathPtr + pathLen))
         const norm = resolvePath(dir.path, rawPath)
         if (norm === null) return ERRNO_INVAL
         const wantsCreate = (oflags & 1) !== 0
@@ -444,7 +448,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
     }
     const filesRecord: Record<string, Uint8Array> = {}
     for (const [k, v] of [...outFiles.entries()].sort(compareEntryKeys)) {
-      filesRecord[k] = v
+      setOwn(filesRecord, k, v)
     }
     const tree = await putTreeDag(cas, filesRecord, partition)
     return tree.ref
@@ -876,7 +880,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       guestRange(outFdPtr, 4)
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-      const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
+      const rawPath = pathText.decode(pathBytes(pathPtr, pathLen))
       const norm = resolvePath(dir.path, rawPath)
       if (norm === null || norm.length === 0) return ERRNO_INVAL
       const wantsCreate = (oflags & 1) !== 0
@@ -1007,7 +1011,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       guestRange(bufPtr, 64)
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-      const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
+      const rawPath = pathText.decode(pathBytes(pathPtr, pathLen))
       const norm = resolvePath(dir.path, rawPath)
       if (norm === null) return ERRNO_INVAL
       const data = vfs.get(norm)
@@ -1025,7 +1029,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     path_unlink_file(dirFd: number, pathPtr: number, pathLen: number): number {
       const dir = fds.get(dirFd)
       if (dir === undefined || dir.kind !== 'preopen') return ERRNO_BADF
-      const rawPath = new TextDecoder().decode(pathBytes(pathPtr, pathLen))
+      const rawPath = pathText.decode(pathBytes(pathPtr, pathLen))
       const norm = resolvePath(dir.path, rawPath)
       if (norm === null) return ERRNO_INVAL
       if (!vfs.delete(norm)) return ERRNO_NOENT
@@ -1132,8 +1136,8 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
     path_rename(oldFd: number, oldPathPtr: number, oldPathLen: number, newFd: number, newPathPtr: number, newPathLen: number): number {
       const d1 = fds.get(oldFd); const d2 = fds.get(newFd)
       if (d1 === undefined || d1.kind !== 'preopen' || d2 === undefined || d2.kind !== 'preopen') return ERRNO_BADF
-      const p1 = resolvePath(d1.path, new TextDecoder().decode(pathBytes(oldPathPtr, oldPathLen)))
-      const p2 = resolvePath(d2.path, new TextDecoder().decode(pathBytes(newPathPtr, newPathLen)))
+      const p1 = resolvePath(d1.path, pathText.decode(pathBytes(oldPathPtr, oldPathLen)))
+      const p2 = resolvePath(d2.path, pathText.decode(pathBytes(newPathPtr, newPathLen)))
       if (p1 === null || p2 === null) return ERRNO_INVAL
       const data = vfs.get(p1)
       if (data === undefined) return ERRNO_NOENT

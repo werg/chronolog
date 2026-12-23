@@ -22,10 +22,13 @@ closePagesAfterEach()
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 const counted = (key: string) => perfCounters()[`mldsa65.verify:${key}`] ?? 0
 
-/** A page of an owner (0) and a writer (1) whose service anchors alone, with a short window. */
-const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
+/**
+ * A page of an owner (0) and a writer (1) whose service anchors alone. The window is short, but longer
+ * than a loaded machine stands still: a write that reaches the service after it is refused as late.
+ */
+const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 10_000, intervalMs: 0 }) })
 
-/** Write `n` entries to `topic` as `app`, uploading as it goes (a write that reaches the service after its window closed is refused as late). */
+/** Write `n` entries to `topic` as `app`, uploading as it goes. */
 async function write(app: LogApplicationSession, topic: 'feed' | 'notes', n: number, tag: string): Promise<void> {
   for (let i = 0; i < n; i++) {
     await app.write(topic, 'add', topic === 'feed' ? `${tag} ${i}` : { text: `${tag} ${i}` })
@@ -36,7 +39,7 @@ async function write(app: LogApplicationSession, topic: 'feed' | 'notes', n: num
 
 /** Sync `app` until `count` facts of `domain` are final there. */
 async function finalAt(app: LogApplicationSession, domain: string, count: number): Promise<void> {
-  await expect.poll(async () => { await app.sync(); return app.session.finality(domain).finalCount }, { timeout: 30_000, interval: 200 }).toBe(count)
+  await expect.poll(async () => { await app.sync(); return app.session.finality(domain).finalCount }, { timeout: 120_000, interval: 200 }).toBe(count)
 }
 
 /** Device 1 again, cold (a new store) and unable to pull anything from the service. */
@@ -182,10 +185,10 @@ describe('checkpoints on a link', () => {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(mine)
       const fetched = client.link.fetchCheckpoint('feed')
-      expect(await next(theirs)).toEqual({ v: 2, t: 'ckpt-want', d: 'feed' })
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
+      expect(await next(theirs)).toEqual({ t: 'ckpt-want', d: 'feed' })
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
       const bytes = new Uint8Array([1, 2, 3, 4])
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt-nodes', d: 'feed', nodes: [{ hash: 'ee'.repeat(32), at: 0, total: bytes.byteLength, bytes }] }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt-nodes', d: 'feed', nodes: [{ hash: 'ee'.repeat(32), at: 0, total: bytes.byteLength, bytes }] }))
       expect(await fetched).toBeNull()
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_MISMATCH'])
       expect(await b.cas.get('ee'.repeat(32), 'public')).toBeNull()
@@ -193,7 +196,7 @@ describe('checkpoints on a link', () => {
     {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(mine)
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_UNASKED'])
     }
     {
@@ -202,7 +205,7 @@ describe('checkpoints on a link', () => {
       const client = link(mine)
       const fetched = client.link.fetchCheckpoint('feed', { idleMs: 600_000 })
       await next(theirs)
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt-none', d: 'feed' }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt-none', d: 'feed' }))
       expect(await fetched).toBeNull()
       expect(client.violations).toEqual([])
     }

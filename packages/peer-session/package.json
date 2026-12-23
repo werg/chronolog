@@ -34,6 +34,7 @@
     "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
+    "@chronolog/state-tree": "workspace:*",
     "chronolog-db": "workspace:*",
     "@chronolog/transport-webrtc": "workspace:*"
   },

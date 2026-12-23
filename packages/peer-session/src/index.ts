@@ -19,7 +19,6 @@ export * from '@chronolog/kernel'
  * Read them in the realm that runs the session (its Worker).
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export {
   bytesToHex,
   hexToBytes,
@@ -27,7 +26,9 @@ export {
   DEFAULT_RUNTIME_MANIFEST,
   DEFAULT_GENESIS_LIMITS,
   CHRONOLOG_VERSION,
-  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_PROTOCOL,
+  PROTOCOL_MISMATCH_CLOSE,
+  protocolMismatch,
   CHRONOLOG_RUNTIME_INFO,
   isValidSemver,
   parseSemver,
@@ -39,10 +40,8 @@ export type {
   ParsedSemver,
   RuntimeCompatibilityResult,
   EventPayload,
-  FuelPolicy,
   JsonValue,
   RuntimeManifest,
-  TopicBinding,
   TopicUpdate,
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
@@ -66,17 +65,7 @@ export type { MerkleDbDiff } from '@chronolog/records'
 export {
   splitSecret,
   combineShares,
-  deriveEpochMailboxKeyPair,
   verifyMLDSA65Sync,
-  KEY_TREE_SUITE_MLKEM,
-  buildTreeEpochUpdate,
-  openTreeEpoch,
-  writeKeyTreeToCas,
-  readKeyTreeFromCas,
-  type KeyTreeSuite,
-  type KeyTreeEpochPayload,
-  type KeyTreeDagRootNode,
-  type KeyTreeSubtreeNode,
   type ShamirShare,
 } from '@chronolog/crypto'
 
@@ -108,6 +97,7 @@ export {
 
 /** workerd compiles no wasm at run time: import this package's `mldsa65.wasm` and install it before any signature. */
 export { installMLDSA65Module, preloadMLDSA65 } from '@chronolog/protocol'
+export { installStateTree, preloadStateTree } from '@chronolog/state-tree'
 export { SIGNING_ALGORITHM, SIGNING_CONTEXT, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isSigningPublicKeyHex, isSignatureHex, generateSigningKeyPair, importSigningPrivateKey, exportSigningPrivateKey, importSigningPublicKey, signingPublicKey, destroySigningPrivateKey, signMLDSA65, verifyMLDSA65, signMLDSA65Sync, mldsa65PublicKeyFromSeedSync, type SigningPrivateKey, type SigningKeyPair } from '@chronolog/protocol'
 
 export { MLKEM_PUBLIC_KEY_BYTES, MLKEM_SEED_BYTES, MLKEM_ENCAPSULATED_KEY_BYTES, generateMlKemKeyPair, mlkemPublicKeyFromSeed, hpkeSealBase, hpkeOpenBase } from '@chronolog/crypto'
@@ -163,7 +153,7 @@ export { CONTENT_PROGRESS_INTERVAL_MS, type ContentProgress } from './log-conten
 export { LogSignals, LogPresence, linkDigestOf, signalMember, signalMemberDevice, type LogSignalsHost, type LogSignalRoute, type LogPresenceMember } from './log-signals.js'
 export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, signalRecipientDigest, signalKeyId, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody, type SignalKeyResolver } from './log-signal-frame.js'
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
-export { reconcilePeerSessions, PeerFactLink, PEER_FACT_PROTOCOL_VERSION, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
+export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
 export * from './log-recovery.js'
@@ -195,7 +185,6 @@ export * from './datalog-authority.js'
 export * from './program-registry.js'
 export { PAGE_PROOF_VERIFIER, proofVerifierAt } from './page-observation-registry.js'
 export * from './delegation-import.js'
-export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
@@ -214,9 +203,10 @@ export {
 export * from './log-anchors.js'
 // The `settled-sequence` lane: policies, batches and certificates (docs/SOVEREIGN_DOMAINS.md §2, §3)
 export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequencePolicyProblem, sequenceMembers, sequenceQuorum, sequenceGenesis, sequenceGenesisHead,
-  sequenceBatchDigest, sequenceHeader, sequenceHeaderDigest, sequenceHeaderProblem, sequenceIdsHash, headerNamesIds, encodeSequenceHeader, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
+  sequenceBatchDigest, sequenceHeader, sequenceHeaderDigest, sequenceHeaderProblem, sequenceIdsRoot, proveBatchId, batchIdAt, headerNamesIds, encodeSequenceHeader, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
-  type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
+  type BatchState, type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
+export { authorityRoot, programsRoot } from './authority-roots.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'

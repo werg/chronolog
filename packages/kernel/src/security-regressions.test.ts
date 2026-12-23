@@ -1,21 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { bytesToHex, encodeCanonicalCbor, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
 import {
   NegentropyReconciler,
-  computeFactId,
-  signFact,
-  signOuterNoticeHeader,
-  verifySignedFact,
 } from './index.js'
-
-const hashHex = (n: number): string => n.toString(16).padStart(64, '0')
-
-function makeDsa(label: string) {
-  const seed = sha256Sync(utf8(`security-reg-dsa:${label}`))
-  const pub = mldsa65PublicKeyFromSeedSync(seed)
-  return { seed, pub, hex: bytesToHex(pub) }
-}
 
 describe('kernel security & consensus regressions', () => {
   it('NegentropyReconciler preserves skip ranges across >256 items when diff is in the second split', () => {
@@ -45,39 +32,10 @@ describe('kernel security & consensus regressions', () => {
     expect([...clientNeeds]).toEqual([allItems[252]!.id])
     expect([...serverNeeds]).toEqual([])
   })
-
-  it('verifySignedFact rejects mismatched outerNoticeHeader.signer on public facts', () => {
-    const alice = makeDsa('notice-alice')
-    const bob = makeDsa('notice-bob')
-    const signed = signFact(
-      {
-        v: 1,
-        author: alice.pub,
-        authorTime: 1000,
-        target: { kind: 'log', logId: hashHex(7) },
-        label: 'public',
-        parts: [{ kind: 'command', topic: 'chat', command: 'say', input: { text: 'hello' } }],
-      },
-      alice.seed,
-    )
-    const forgedHeader = signOuterNoticeHeader(
-      {
-        v: 1,
-        factHash: computeFactId(signed),
-        group: 'public',
-        epoch: 1,
-        viewHash: hashHex(8),
-        tags: ['ping'],
-        signer: bob.pub,
-      },
-      bob.seed,
-    )
-    expect(verifySignedFact({ ...signed, outerNoticeHeader: forgedHeader })).toBe(false)
-  })
 })
 
 describe('kernel CBOR value mapping round-trips application data exactly', () => {
-  it('keeps prototype-named keys and refuses the reserved $f64 shape', async () => {
+  it('keeps prototype-named keys, and tells data under the key $f64 from a number', async () => {
     const { encodeKernelCbor, decodeKernelCbor } = await import('./cbor-helper.js')
     const value = { constructor: 1, prototype: 'p', __proto__x: true, x: 2, nested: { constructor: { a: 1 } } }
     const decoded = decodeKernelCbor(encodeKernelCbor(value)) as Record<string, unknown>
@@ -87,8 +45,9 @@ describe('kernel CBOR value mapping round-trips application data exactly', () =>
     const proto = decodeKernelCbor(encodeKernelCbor(JSON.parse('{"__proto__":{"polluted":1}}'))) as Record<string, unknown>
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
     expect(Object.getPrototypeOf(proto)).toBe(null)
-    expect(() => encodeKernelCbor({ $f64: '1.5' })).toThrow('CBOR_RESERVED_F64_KEY')
-    expect(() => encodeKernelCbor(new Map([['$f64', '1.5']]))).toThrow('CBOR_RESERVED_F64_KEY')
+    for (const value of [1.5, { $f64: '1.5' }, { $f64: ['1.5'] }, { $f64: { $f64: 1.5 } }]) expect(decodeKernelCbor(encodeKernelCbor(value))).toEqual(value)
+    const written = (value: CborValue) => encodeCanonicalCbor(new Map([['$f64', value]]))
+    for (const value of ['1', '1.50', '01.5', '1e3', 'x', 'Infinity', 1n, [], ['1.5', '1.5']] as CborValue[]) expect(() => decodeKernelCbor(written(value))).toThrow(/^CBOR_/u)
     expect(decodeKernelCbor(encodeKernelCbor({ v: 1.5, w: { $f64: 1, y: 2 } }))).toEqual({ v: 1.5, w: { $f64: 1, y: 2 } })
   })
 })

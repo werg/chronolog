@@ -1,0 +1,26 @@
+[package]
+name = "chronolog-tree"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The state tree of Chronolog's logs and ledgers (docs/STATE_TREE.md): maps, lists and values under one 32-byte root"
+
+[features]
+default = []
+# Finds out what the processor can do while it runs, which hashes several nodes at once natively. A program that runs natively wants it, a prover does not
+std = ["blake3/std"]
+# On wasm32, several nodes at once. Not by default: Chronolog's sandbox refuses a module with any such instruction
+simd = ["blake3/wasm32_simd"]
+
+[dependencies]
+# `platform` (many nodes at once) is public but not promised, so the version is exact
+blake3 = { version = "=1.8.9", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"
+
+# Natively, as fast as a program would run it
+[[example]]
+name = "measure"
+required-features = ["std"]

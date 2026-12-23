@@ -44,7 +44,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 
 `evaluateDerivation()` runs a node deterministically (CAS to CAS) and memoizes `drvHash -> outputHash` only for complete recomputations. `derivationInputRefs(node)` and `derivationInput(node, name)` read public inputs.
 
-The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v2`) is the primary Chronolog-native Wasm process and process-tree runtime:
+The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v3`) is the primary Chronolog-native Wasm process and process-tree runtime:
 - Mounts `chronolog/vfs` demand-paged at `/mnt` with fine-grained path/directory read-set digests (`validateWasiProcV3Reads`), immutable CAS `/pkg/<name>` tool packages (`chronolog-pkg/v1`, `runtime: 'wasi-proc-v3'`, including lazy CAS `tool.libRoot` trees), and ephemeral `/tmp`.
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports Asyncify 4 KiB Merkle-paged resumable continuations inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
 - Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
@@ -200,9 +200,7 @@ edge before using its stored step reference as a predecessor.
 
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
-The current process runner accepts `wasi-proc-v2` only. A `wasi-proc-v1` node is
-refused at encode and decode (`DRV_PROFILE_INVALID:wasi-proc-v1`), and a v1 claim or
-memo result never stands for a v2 computation. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
+The process runner accepts `wasi-proc-v2` only.
 
 ## Process derivations and views
 
@@ -228,7 +226,7 @@ A node in the public partition (served by mirrors, readable by the blind host) m
 - `salted = sha256(salt ‖ hash)`
 - `sealed = AES-256-GCM(HKDF(epochKey, "chronolog/drv-seal/v1:<group>:<epoch>"), nonce = salted[0..12], hash)`
 
-The node records the key group and epoch. A member opens the input with that epoch key (`openSaltedDerivationInput`, or `evaluateDerivation({ saltKeys })`) and the opening is checked against `salted`. With the key chain, members reach old epochs' keys, so old nodes stay openable. The host and the public see only `salted`, which is not a CAS link. The seal is deterministic (synthetic IV), so every member who salts the same input builds the same node bytes and the same `drvRef`.
+The node records the key group and epoch. A member opens the input with that epoch key (`openSaltedDerivationInput`, or `evaluateDerivation({ saltKeys })`) and the opening is checked against `salted`. A member holds the keys of the epochs it was given lockboxes for, so old nodes stay openable to it. The host and the public see only `salted`, which is not a CAS link. The seal is deterministic (synthetic IV), so every member who salts the same input builds the same node bytes and the same `drvRef`.
 
 Salting is the default: `putDerivationNode(cas, node, 'public')` rejects an unsalted input that the store holds only in the private partition (`DRV_PRIVATE_INPUT_UNSALTED`). Build input lists with `derivationInputs([{ name, ref, private: { group, epoch, epochKey } }, …])`. Public inputs stay unsalted. A node stored in the encrypted partition (for example the replay derivation of a private log's state) is sealed as a whole and does not salt its inputs.
 

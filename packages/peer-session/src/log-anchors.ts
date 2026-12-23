@@ -12,9 +12,10 @@
  * weight `e` show them different chains, and every replica holding the same statements decides the
  * same. Nothing here reads a clock.
  */
-import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
+import { check as checkTree, Tree, TreeDeviceError, WitnessError } from '@chronolog/state-tree'
 
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
@@ -153,6 +154,7 @@ function settlementKeyOf(k: unknown): { readonly key: string; readonly weight: n
 
 /** Why `policy` cannot be used, or null. */
 export function settlementPolicyProblem(policy: SettlementPolicy): string | null {
+  perfCount('anchor.policy.checked')
   if (policy === 'none') return null
   if (typeof policy !== 'object' || policy === null || typeof policy.signers !== 'object' || policy.signers === null) return 'signers required'
   const roles = policy.signers.roles ?? []
@@ -195,6 +197,25 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
     maxFutureSkewMs: p.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs,
     equivocators: p.equivocators ?? null,
   }
+}
+
+const SETTLEMENTS = new WeakMap<object, ResolvedSettlement>()
+
+/**
+ * The settlement of a finality binding a log has (`resolveSettlement`), worked out once for each
+ * policy object. Whether a fact is final rests on it, so the policy is frozen first: other signers are
+ * another object. What is remembered goes with the policy.
+ */
+export function settlementOf(binding: { readonly policy: SettlementPolicy | { readonly kind: string } }): ResolvedSettlement | null {
+  const { policy } = binding
+  if (policy === 'none' || 'kind' in policy) return null
+  let settlement = SETTLEMENTS.get(policy)
+  if (settlement === undefined) {
+    for (const part of [policy, policy.signers, policy.signers?.roles, policy.signers?.keys, ...policy.signers?.keys ?? []]) Object.freeze(part)
+    settlement = resolveSettlement(policy)!
+    SETTLEMENTS.set(policy, Object.freeze(settlement))
+  }
+  return settlement
 }
 
 /** The accepting weight `q` among signers weighing `w` in all (`refuseQuorumOf` vetoes refuse). */
@@ -253,9 +274,36 @@ export interface AnchorStatement {
 
 export type AnchorStatementBody = Omit<AnchorStatement, 'v' | 'signature'>
 
-function statementBytes(s: AnchorStatementBody): Uint8Array {
-  return concatBytes(utf8('chronolog/anchor/v1'), encodeKernelCbor([s.logId, s.domain, s.signer, s.seq, s.prev, s.atMs, s.covers.map(c => [c[0], c[1]])]))
+/** What a signer signs: its statement with the list by root and length, so that the signature can be checked without the list. */
+export interface AnchorHeader extends Omit<AnchorStatement, 'covers'> {
+  /** The root of the list as a state tree (docs/STATE_TREE.md): a path of it shows one entry. */
+  readonly covers: string
 }
+
+/** A listed entry as an item of that list: its id, then its author time (8 bytes, little-endian) unless hidden. */
+function coverItem([id, t]: AnchorCover): Uint8Array {
+  const item = new Uint8Array(t === null ? 32 : 40)
+  item.set(hexToBytes(id))
+  if (t !== null) new DataView(item.buffer).setBigUint64(32, BigInt(t), true)
+  return item
+}
+
+const coverRoots = new WeakMap<readonly AnchorCover[], string>()
+function coversRoot(covers: readonly AnchorCover[]): string {
+  let root = coverRoots.get(covers)
+  if (root === undefined) {
+    const list = Tree.of(covers.map(coverItem))
+    root = bytesToHex(list.root)
+    list.release()
+    coverRoots.set(covers, root)
+  }
+  return root
+}
+
+function headerBytes(h: Omit<AnchorHeader, 'v' | 'signature'>): Uint8Array {
+  return concatBytes(utf8('chronolog/anchor/v2'), encodeKernelCbor([h.logId, h.domain, h.signer, h.seq, h.prev, h.atMs, h.covers]))
+}
+const statementBytes = (s: AnchorStatementBody): Uint8Array => headerBytes({ ...s, covers: coversRoot(s.covers) })
 
 /** Why the statement's fields are malformed, or null (the signature is checked separately). */
 export function anchorStatementProblem(s: AnchorStatement): string | null {
@@ -278,6 +326,7 @@ export function anchorStatementProblem(s: AnchorStatement): string | null {
 }
 
 export function anchorStatementHash(s: AnchorStatementBody): string {
+  perfCount('anchor.statement.hashed')
   return bytesToHex(sha256Sync(statementBytes(s)))
 }
 
@@ -301,8 +350,40 @@ export function anchorSignatureCheck(s: AnchorStatement): { readonly mldsa: { re
 export function verifyAnchorStatement(s: AnchorStatement): boolean {
   try {
     return anchorStatementProblem(s) === null && verifyMLDSA65Sync(hexToBytes(s.signer), statementBytes(s), s.signature)
-  } catch {
+  } catch (error) {
+    // This device could not tell: no verdict about the statement
+    if (error instanceof TreeDeviceError) throw error
     return false
+  }
+}
+
+/** The statement for whoever needs its signature and not its list. */
+export function anchorHeader({ covers, ...s }: AnchorStatement): AnchorHeader {
+  return { ...s, covers: coversRoot(covers) }
+}
+
+export function verifyAnchorHeader(h: AnchorHeader): boolean {
+  if (typeof h.covers !== 'string' || !HASH.test(h.covers) || anchorStatementProblem({ ...h, covers: [] }) !== null) return false
+  return verifyMLDSA65Sync(hexToBytes(h.signer), headerBytes(h), h.signature)
+}
+
+/** Shows that `statement` lists its entry number `index`. */
+export function proveAnchorCover(statement: AnchorStatement, index: number): Uint8Array {
+  const list = Tree.of(statement.covers.map(coverItem))
+  try { return list.prove([index]) } finally { list.release() }
+}
+
+/** The entry a header lists as number `index`, by its proof; null when the proof shows none. */
+export function anchorCoverAt(header: AnchorHeader, index: number, proof: Uint8Array): AnchorCover | null {
+  try {
+    const answer = checkTree(hexToBytes(header.covers), [index], proof)
+    if (answer.found !== 'value' || !(answer.value instanceof Uint8Array)) return null
+    const item = answer.value
+    if (item.length !== 32 && item.length !== 40) return null
+    return [bytesToHex(item.subarray(0, 32)), item.length === 32 ? null : Number(new DataView(item.buffer, item.byteOffset).getBigUint64(32, true))]
+  } catch (error) {
+    if (error instanceof WitnessError) return null
+    throw error
   }
 }
 
@@ -365,8 +446,9 @@ export class AnchorBook {
   readonly #equivocations: AnchorEquivocation[] = []
   /** Every statement held, by its hash. */
   readonly #held = new Map<string, AnchorStatement>()
-  /** Hashes in the order taken, those no longer held included: a reader goes on from where it was (`heldSince`). */
-  readonly #taken: string[] = []
+  /** The hashes of those held, numbered in the order taken: a reader goes on from where it was (`heldSince`). */
+  #taken: { readonly at: number; readonly hash: string }[] = []
+  #takenAt = 0
   #version = 0
 
   /** Called with each item the book links (a statement appended to its chain, a fork found). */
@@ -453,7 +535,7 @@ export class AnchorBook {
     for (let next = c.waiting.get(c.base + c.statements.length); next !== undefined; next = c.waiting.get(c.base + c.statements.length)) {
       c.waiting.delete(next.seq)
       const nextHash = anchorStatementHash(next)
-      if (this.#append(c, next, nextHash) !== 'added') { this.#held.delete(nextHash); break }
+      if (this.#append(c, next, nextHash) !== 'added') { this.#drop([nextHash]); break }
     }
     return 'added'
   }
@@ -461,7 +543,12 @@ export class AnchorBook {
   #hold(hash: string, s: AnchorStatement): void {
     if (this.#held.has(hash)) return
     this.#held.set(hash, s)
-    this.#taken.push(hash)
+    this.#taken.push({ at: ++this.#takenAt, hash })
+  }
+
+  #drop(hashes: Iterable<string>): void {
+    for (const hash of hashes) this.#held.delete(hash)
+    this.#taken = this.#taken.filter(t => this.#held.has(t.hash))
   }
 
   /** Link `s` at the chain's next position (`s.seq - c.base`); the first statement of a chain started at a head has no predecessor here. */
@@ -514,7 +601,7 @@ export class AnchorBook {
     const old = this.#chains.get(head.signer)
     if (old !== undefined && old.forkedAt !== null) return false
     this.#chains.delete(head.signer)
-    for (const hash of [...old?.hashes ?? [], ...[...old?.waiting.values() ?? []].map(anchorStatementHash)]) this.#held.delete(hash)
+    if (old !== undefined) this.#drop([...old.hashes, ...[...old.waiting.values()].map(anchorStatementHash)])
     this.startAt(head)
     if (old !== undefined) for (const s of [...old.statements, ...old.waiting.values()]) if (s.seq >= head.seq) this.add(s, true)
     return true
@@ -525,15 +612,6 @@ export class AnchorBook {
     const out: AnchorStatement[] = []
     for (const c of this.#chains.values()) out.push(...c.statements, ...c.waiting.values())
     return out
-  }
-
-  /** Every statement held, by its hash (`anchorStatementHash`). */
-  held(): ReadonlyMap<string, AnchorStatement> { return this.#held }
-
-  /** The hashes of statements held that were taken after the first `at` ones, and the `at` to go on from. */
-  heldSince(at: number): { readonly hashes: readonly string[]; readonly at: number } {
-    // A chain started again takes its statements once more (`restartAt`)
-    return { hashes: [...new Set(this.#taken.slice(at))].filter(h => this.#held.has(h)), at: this.#taken.length }
   }
 
   /**
@@ -547,6 +625,16 @@ export class AnchorBook {
       for (let i = c.statements.length - 1; i >= 0 && n < limit && c.statements[i]!.atMs > afterMs; i--) if (c.statements[i]!.atMs <= throughMs) n++
     }
     return n
+  }
+
+  /** Every statement held, by its hash (`anchorStatementHash`). */
+  held(): ReadonlyMap<string, AnchorStatement> { return this.#held }
+
+  /** The hashes of statements held that were taken after `at` (0: all), in that order, and the `at` to go on from. */
+  heldSince(at: number): { readonly hashes: readonly string[]; readonly at: number } {
+    let from = this.#taken.length
+    while (from > 0 && this.#taken[from - 1]!.at > at) from--
+    return { hashes: this.#taken.slice(from).map(t => t.hash), at: this.#takenAt }
   }
 
   /** The signer's last usable statement. */

@@ -14,7 +14,6 @@ export async function standardSandbox(initial: Record<string, JsonValue>, grants
   const sandbox = new QuickJsSandbox()
   const logId = 'ab'.repeat(32)
   const topicBindings = {
-    $keys: { module: 'chronolog/groups', export: 'keyGroups' },
     $publications: { module: 'chronolog/publications', export: 'signedReleases' },
   }
   type Topic = keyof typeof topicBindings

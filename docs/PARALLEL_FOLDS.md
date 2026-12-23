@@ -27,9 +27,9 @@ The apply happens at the run's position. That is the only position every replica
 
 A derivation answer is identified by its derivation and its read set, as claims already are. If no answer exists for a request's exact context, the table reuses an earlier executed answer of the same derivation (same inputs, intent and time) whose recorded read set is still valid in the new context (`validateWasiProcV3Reads`). A run folded provisionally and then folded again after unrelated drive writes, a run that did not stand, and a submit after a simulation all run the program once.
 
-A one-shot `wasi-proc-v3` run that is refused or crashes names what it had read by then, as any other: files that were not there, listings, log queries, accounts, and what its children read. A read set that is empty is `pure: true` when nothing was read. One that is empty and `pure: false` does not say what was read, and a refusal with it is never taken for another context, nor from a claim: the program runs again. Chronolog 0.3.5 and before recorded refusals that way.
+A one-shot `wasi-proc-v3` run that is refused or crashes names what it had read by then, as any other: files that were not there, listings, log queries, accounts, and what its children read. A read set that is empty is `pure: true` when nothing was read.
 
-A run may read more than a read set holds (64 KiB, about 700 files). Its read set then names the drive in place of paths and listings: `{ drive, log, users?, pure: false }`, with the hash of the drive's tree. It holds where the drive is the same and the queries and accounts answer the same; any change on the drive runs the program again. Where the queries alone are too many, it is `{ pure: false }`, which holds for no other context. Chronolog 0.3.5 takes neither form and runs the program itself.
+A run may read more than a read set holds (64 KiB, about 700 files). Its read set then names the drive in place of paths and listings: `{ drive, log, users?, pure: false }`, with the hash of the drive's tree. It holds where the drive is the same and the queries and accounts answer the same; any change on the drive runs the program again. Where the queries alone are too many, it is `{ pure: false }`, which holds for no other context.
 
 ## OS commands (chronolog-os, Tendriller)
 
@@ -39,7 +39,7 @@ A run is signed and submitted at once (submit-first). Its only part is `os/<name
 
 A command may answer with a `result`: plain data, at most 1 MiB (`RESULT_TOO_LARGE`). It is part of the write's outcome (`getOutcome`, and the outcomes of `simulate` and of a branch's `submit`), and the topic keeps the newest of them: 32, or the binding's `config.results` (0 to 4,096). Kept results are committed in the domain's state root and carried by checkpoints, so every replica holds the same ones.
 
-Text in a result is kept as UTF-8 can carry it, object keys too: half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD, and byte order marks (U+FEFF) at the start of a text are dropped. A result that still has no encoding, or two of whose keys become the same, refuses the write with `vm:invalid_output`. A state is not changed: while a topic's state holds such text, or an object whose only key is `$f64`, its domain has no checkpoint (`CHECKPOINT_STATE_TEXT`, which names the topic and the place). Its state root is taken over an escaped form (`topicDigest`), so writes, revisions and read views go on. A signed input loses a leading byte order mark before it is signed.
+Text a program makes is kept as UTF-8 can carry it, in the state and in results, object keys too: half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. Every other character stays, U+FEFF at the start of a text included. A write that makes two keys of one object the same this way is refused with `vm:invalid_output`.
 
 A command that returns `keep: true` leaves its topic's state as it was. Such commands do not conflict, so any number of them on one topic run at once. Results are added in log order at commit.
 

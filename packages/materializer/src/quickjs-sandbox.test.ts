@@ -183,12 +183,12 @@ describe('QuickJsSandbox ctx', () => {
     const { sandbox, input } = await setup(`
       export default { query(state, payload, ctx) {
         const reads = [ctx.topicLastOpId('t'), ctx.authorLastOpId('a'), ctx.authorLastOpTime('a'), ctx.opOutcome('x'), ctx.views];
-        return payload ? reads : [reads, ctx.query('$keys', true)];
+        return payload ? reads : [reads, ctx.query('$builders', true)];
       } };
     `, new QuickJsSandbox(), 'public')
     try {
       expect(await value(sandbox, input({
-        method: 'query', topicBindings: { $keys: { module: 'app/m' } },
+        method: 'query', topicBindings: { $builders: { module: 'app/m' } },
         interpretationContext: 'private', publicInterpretationContext: 'public',
         executionState: {
           public: { authors: new Map<string, DomainAuthorHead>([['a', { opId: 'pub', authorTimestampMs: 1 }]]) },

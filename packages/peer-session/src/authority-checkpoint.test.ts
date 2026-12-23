@@ -160,6 +160,7 @@ describe('authority checkpointing & partial boot reuse', () => {
       domain: AUTHORITY_DOMAIN,
       throughMs: adminBundle!.header.throughMs,
       stateRoot: adminBundle!.stateRoot,
+      content: [],
       signer: admin,
     })
     const bootAfterAdmin = await host.boot({ logId: genesis.logId })

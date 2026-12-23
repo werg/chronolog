@@ -178,10 +178,10 @@ describe('the peer mesh and cross-log cut gossip', () => {
     await vi.advanceTimersByTimeAsync(10)
     expect(mesh.list()).toHaveLength(1)
     expect(calls.attached).toBe(1)
-    expect(importCuts(facts.sent)).toEqual([{ v: 2, t: 'import-cut', ...CUT }])
+    expect(importCuts(facts.sent)).toEqual([{ t: 'import-cut', ...CUT }])
 
     // A cut the peer sends reaches the source; the link stays
-    facts.push(encodePeerFactMessage({ v: 2, t: 'import-cut', ...CUT }))
+    facts.push(encodePeerFactMessage({ t: 'import-cut', ...CUT }))
     await vi.advanceTimersByTimeAsync(10)
     expect(received).toEqual([CUT])
     expect(mesh.list()).toHaveLength(1)
@@ -189,12 +189,12 @@ describe('the peer mesh and cross-log cut gossip', () => {
     // Detached: the bridge is released and later cuts do not reach the source
     detach()
     expect(calls.detached).toBe(1)
-    facts.push(encodePeerFactMessage({ v: 2, t: 'import-cut', ...CUT }))
+    facts.push(encodePeerFactMessage({ t: 'import-cut', ...CUT }))
     await vi.advanceTimersByTimeAsync(10)
     expect(received).toHaveLength(1)
 
     // A malformed cut is a protocol violation: the link closes
-    facts.push(encodePeerFactMessage({ v: 2, t: 'import-cut', ...CUT, cut: { ...CUT.cut, v: 1 } as unknown as ExportedViewCut }))
+    facts.push(encodePeerFactMessage({ t: 'import-cut', ...CUT, cut: { ...CUT.cut, v: 1 } as unknown as ExportedViewCut }))
     await vi.advanceTimersByTimeAsync(10)
     expect(mesh.list()).toEqual([])
     life.abort()

@@ -4,11 +4,12 @@ import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { LogSessionStore, StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
+import type { LoadedSessionState, LogSessionStore, StoredCertificate, StoredOutboxItem, StoredQuotaRefusal } from './log-session-store.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
+import { entryFactId } from './log-entries.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
@@ -41,7 +42,7 @@ export interface LogSessionPersistenceAccess {
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  ingestClaims(fact: SignedFact, timeMs?: number): void
+  ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
@@ -50,6 +51,12 @@ export interface LogSessionPersistenceAccess {
   /** A fact read back from this device's store: one this device wrote is looked at once its signers decide it. */
   restoreOwnWrite(domain: string, factId: string, fact: SignedFact, origin: number | null): void
   rebuildDomainEngine(domain: string): Promise<void>
+  /** This device's stored writes nobody was given yet (`StoredOutboxItem.unsent`), whichever session wrote them. */
+  noteUnsent(outbox: readonly StoredOutboxItem[]): void
+  /** A sibling session wrote `moved.factId` again (`LogSessionStore.moveAuthored`): the new facts stand for it here too. Whether this session's state changed. */
+  takeMoved(moved: StoredQuotaRefusal, loaded: LoadedSessionState): boolean
+  /** Note an id a sealed write of this device is known by. */
+  noteEntryId(domain: string, factId: string, entryId: string): void
   /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
   dropFolds(domain: string): void
   readonly setGroupKey: LogSession['setGroupKey']
@@ -73,7 +80,7 @@ function storedFactIntact(id: string, fact: SignedFact): boolean {
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
-  const genesis = loaded.genesis as DomainLogGenesis
+  const { genesis } = loaded
   assertGenesisV2(genesis)
   if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.genesis = genesis
@@ -131,7 +138,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (!known.has(id)) {
         if (!storedFactIntact(id, fact)) continue
         known.set(id, fact)
-        session.ingestClaims(fact)
+        session.ingestClaims(domain, fact)
       }
       const origin = loaded.origins.get(id)
       if (origin !== undefined) session.restoreOwnWrite(domain, id, known.get(id)!, origin)
@@ -151,7 +158,10 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
       ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
     })
+    // A signer that got it (its answer was lost) lists it by this id
+    if (item.envelope !== undefined) session.noteEntryId(item.domain, item.factId, entryFactId({ encryptedEnvelope: item.envelope })!)
   }
+  session.noteUnsent(loaded.outbox)
   for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
@@ -173,7 +183,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   const changed: string[] = []
   session.changeSource = 'store'
   try {
-    session.genesis ??= loaded.genesis as DomainLogGenesis
+    session.genesis ??= loaded.genesis
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const anchored = session.takeStoredAnchors(loaded.anchors)
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
@@ -199,6 +209,9 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       session.disproved.add(d.disproof)
       disproved.add(d.domain)
     }
+    session.noteUnsent(loaded.outbox)
+    const moved = new Set<string>()
+    for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
       const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
@@ -206,10 +219,10 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       for (const [id,f] of loaded.facts.get(domain) ?? []) {
         if (known.has(id) || !storedFactIntact(id, f)) continue
         known.set(id,f)
-        session.ingestClaims(f)
+        session.ingestClaims(domain, f)
         added++
       }
-      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain)) {
+      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain) || moved.has(domain)) {
         if (disproved.has(domain)) session.dropFolds(domain)
         await session.rebuildDomainEngine(domain)
         changed.push(domain)

@@ -107,17 +107,17 @@ describe('CAS at-rest compression', () => {
       const pages = [ramPage(3), textPage(4), randomBytes(4096, 5)]
       const hashes = [] as string[]
       for (const page of pages) hashes.push(await writer.put(page, [], 'public'))
-      const legacy = await plainWriter.put(ramPage(6), [], 'public')
+      const plain = await plainWriter.put(ramPage(6), [], 'public')
       for (const [index, page] of pages.entries()) expect(hashes[index]).toBe(hashCasNode(encodeCasNode(page)))
 
-      const stored = await Promise.all([...hashes, legacy].map(hash => store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`)))
+      const stored = await Promise.all([...hashes, plain].map(hash => store.get(`${PUBLIC_CAS_STORE_PREFIX}${hash}`)))
       expect(stored.map(value => casBodyEncoding(value!))).toEqual(['deflate-raw', 'deflate-raw', 'identity', 'identity'])
       expect(stored[0]!.byteLength).toBeLessThan(512)
 
       // A fresh reader over the same store: both encodings read, sync after a fault.
       const reader = new ContentAddressedStore({ store: await open() })
       reader.markPartial()
-      for (const [index, hash] of [...hashes, legacy].entries()) {
+      for (const [index, hash] of [...hashes, plain].entries()) {
         expect(reader.getSync(hash)).toBeNull()
         expect(await reader.ensureLoaded(hash, 'public')).toBe(true)
         expect(reader.getSync(hash, 'public')!.bytes).toEqual(index < 3 ? pages[index] : ramPage(6))

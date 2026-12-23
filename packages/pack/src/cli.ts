@@ -920,7 +920,7 @@ async function inspectSqliteDevice(
     }
     const state = await new LogSessionStore(store, logId).load()
     if (state === null) throw new Error(`INSPECT_LOG_NOT_FOUND:${logId}`)
-    const genesis = state.genesis as DomainLogGenesis
+    const genesis = state.genesis
     if (genesis.logId !== logId || computeGenesisLogId(genesis) !== logId) throw new Error('INSPECT_GENESIS_MISMATCH')
     const domains = genesis.domains.map(({ domain }) => ({
       domain, facts: state.facts.get(domain)?.size ?? 0, checkpoint: state.checkpointBases.has(domain),

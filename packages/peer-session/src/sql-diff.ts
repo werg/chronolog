@@ -3,6 +3,7 @@
  * pure helpers shared by SQL branches (`sql-extensions.ts`, `log-sql-branch.ts`), free of the
  * SQLite runtime so passive entries can load them.
  */
+import { setOwn } from '@chronolog/canonical'
 import type { MerkleDbDiff } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -40,7 +41,7 @@ export function diffTableRows(table: string, before: SqlTableSnapshot, after: Sq
   const keyFor = (row: Record<string, JsonValue>): string => JSON.stringify(keyColumns.map(k => row[k] ?? null))
   const keyObjFor = (row: Record<string, JsonValue>): Record<string, JsonValue> => {
     const out: Record<string, JsonValue> = {}
-    for (const k of keyColumns) out[k] = row[k] ?? null
+    for (const k of keyColumns) setOwn(out, k, row[k] ?? null)
     return out
   }
   const beforeMap = new Map<string, Record<string, JsonValue>>()
@@ -74,7 +75,7 @@ export function sqlRowGuards(tables: readonly TableRowDiff[]): JsonValue[] {
     }
     for (const del of tbl.deleted) {
       const where: Record<string, JsonValue> = {}
-      for (const k of tbl.keyColumns) where[k] = del[k] ?? null
+      for (const k of tbl.keyColumns) setOwn(where, k, del[k] ?? null)
       if (typeof del._last_op_id === 'string') preconditions.push({ kind: 'based_on_row', table: tbl.table, where, lastOpId: del._last_op_id })
     }
   }

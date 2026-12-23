@@ -25,7 +25,7 @@ import { createSqliteCasDriver } from 'chronolog-db'
 const WORDS = ['administrator', 'publisher', 'writer', 'reader', 'member', 'agent'] as const
 /** The reference meaning of the grammar on the page log, by role. */
 type Role = 'owner' | 'admin' | 'courier' | 'writer' | 'reader'
-/** A courier carries keys and reads: it no longer writes (docs/AUTHORITY_MODEL.md §2.4). */
+/** A courier carries keys and reads: it does not write (docs/AUTHORITY_MODEL.md §2.4). */
 const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   owner: ['administrator', 'publisher', 'writer', 'reader', 'member'],
   admin: ['administrator', 'publisher', 'writer', 'reader', 'member'],
@@ -86,8 +86,7 @@ const CHAIN = (() => {
     const who = { name: 'Dev', email: 'dev@example.com', timestampSec: 1_700_000_000 + i, tzOffset: '+0000' }
     const raw = encodeGitCommitPayload({ treeSha: sha1Hex(utf8(`tree:${i}`)), parents: i === 0 ? [] : [out[i - 1]!.sha], author: who, committer: who, message: `c${i}\n` })
     const sha = sha1Hex(new Uint8Array([...utf8(`commit ${raw.byteLength}\0`), ...raw]))
-    out.push({ sha, item: { sha, raw: b64(raw), treeHash: hex64(i + 1), files: 1, bytes: 10,
-      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: hex64(i + 1), bytes: 20, mediaType: 'application/vnd.chronolog.source-tree+json' } } })
+    out.push({ sha, item: { sha, raw: b64(raw), files: 1, bytes: 10, treeRef: `cas:sha256-${hex64(i + 1)}` } })
   }
   return out
 })()

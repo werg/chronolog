@@ -85,12 +85,18 @@ AnchorStatement = {
   seq,               // 0, 1, 2, … per (logId, domain, signer)
   prev,              // hash of statement seq-1; null at seq 0
   atMs,              // the signer's clock (T); non-decreasing along the chain
-  covers: [[entryId, authorTime | null], …],   // ascending entryId, at most 4,096
+  covers: [[entryId, authorTime | null], …],   // the list: ascending entryId, at most 4,096
   signature,
 }
-hash      = SHA-256("chronolog/anchor/v1" ‖ CBOR([logId, domain, signer, seq, prev, atMs, covers]))
+list      = root of the state tree over the list, one byte string an entry:
+            entryId (32) ‖ authorTime (8, little-endian; left out when hidden)
+hash      = SHA-256("chronolog/anchor/v2" ‖ CBOR([logId, domain, signer, seq, prev, atMs, list]))
 signature = ML-DSA-65(signer, the same bytes)
 ```
+
+The signature covers the list by its [root](STATE_TREE.md). So whoever holds no entries needs the statement
+without the list (`anchorHeader`) to check it, and a path of at most 12 steps for one entry in it
+(`proveAnchorCover`). Devices always get the list with the statement.
 
 An `entryId` is a fact id on a public domain. On a private domain it is the envelope id the service
 stores (`entryFactId`) or the inner fact id. A replica counts a listing for a fact if either id
@@ -127,13 +133,65 @@ the signer signs no statement that would pass its window. The next statement aft
 it, so a signer never vetoes its own write. A device's write that reached the signers after its
 window (the device was offline, or its upload was slow) is refused as `late` like any other.
 Unless it was dated at a time the caller asked for (`authorTimeMs`), the device writes it again
-in the open window, as a new fact with the same command id, at most three times. It stays refused
-where it would undo a newer write of the same device: the session tries it on a copy of the state,
-then that device's newer writes to the topic on top, and each must be accepted and change nothing.
-So a late edit of one record returns beside newer edits of others, and never over a newer edit of
-its own. The app's outcome
+in the open window, as a new fact with the same command id, at most three times. The app's outcome
 follows the new fact (`LogSession.revisedWrite`). A write refused for good reads as refused
 (`refusalOf`) and is counted as `session.ownWrite.refused:<code>`.
+
+**Late writes keep their order.** Someone offline for hours writes twice to one list, and only the
+second write is still in time when the device is back. The first alone, written again now, would come
+after the second. So the device reads what the signers said before it sends anything, and tries the
+late write on a copy of the state, then its own newer writes to those topics on top:
+
+- Each is accepted and changes nothing (two notes on one topic): only the late write is written
+  again. The newer ones keep their dates.
+- One would change something (a second entry of a list, a newer edit of the same record): the late
+  write and the newer ones are written again now, in their old order. "Newer" is followed from write
+  to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
+  another that moves (`assumes`) names the new one. Nothing limits how many move. With more than 256
+  newer ones the device doesn't try first whether the late one disturbs them: they all move.
+- One would change something and has to keep its place: it is in the log, or its date was asked for.
+  Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
+  offer to send it again. One in its place that the moved writes leave as it is holds up nothing.
+
+After such a move the person's writes stand behind what others wrote meanwhile, also where one of
+them was still in time under its old date. `tx.opId`, `tx.factId` and `tx.authorTimestampMs` are those
+of the new fact, while `tx.operationId` stays. A program that names a record by `tx.opId` gives it another name
+then, so take record names from the input or from `tx.operationId`. `op.inspect().revisions` lists the
+old fact with the code `late`, or `moved` where it was in time.
+
+**No write counts twice.** A write moves only when no copy of it can count any more: the signers
+refused it, or it never left the device. The store marks a write made offline as unsent
+(`StoredOutboxItem.unsent`) and takes the mark off, durably, before the write goes to a link or the
+service or into an exported history. Anything without the mark may be with somebody. The old facts
+go and the new ones come in one step (`LogSessionStore.moveAuthored`): they are stored apart first, in
+parts of about 1 MiB, then one small record makes them valid, and the next session finishes what is
+left if the page dies in it. Two tabs over one store never both move a write.
+
+**A reader who holds both copies shows one.** The new fact carries the id of the request, its author
+and its commands, so a device that gets it before the signers' statement leaves the old copy out of what it
+shows (`LogSession.#writtenAgain`). This decides nothing: which of them counts is up to the signers, and
+the same on every device. Somebody else's write under the same id takes nothing out.
+
+**The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
+Until its signers decide it, the late write waits, and with it everything newer on those topics: it
+shows on the device, counts in `status.pendingOperations`, and is given to nobody. Other topics are
+not held up.
+
+- The signers refuse it: all go out in their old order.
+- They accept it, or it comes back from the service or a link in time: somebody had it. The late
+  write stays refused, and the others go out at once.
+- Nobody says anything until its window and two statement intervals have passed: the signers are
+  away. All go out as they are, and the late write is refused and named.
+
+Signers state something only when there is something new. So where nobody else writes, the device
+sends the late write itself once the newer ones' windows are over. It is refused already and counts
+nowhere, but a service that signs lists it, seals the authority domain as far as that statement
+reaches, and so decides the newer ones. In two cases the wait still runs to its end in such a log, and
+the late write stays refused and named: the service holds it already, so there is nothing new to
+state, or the device was asleep until the wait was over.
+
+A log where that takes longer than 30 minutes (`LATE_HOLD_MAX_MS`) never waits: the others go out at
+once and the late write is named. With the default settings it takes 12 minutes.
 
 ### Votes and decisions
 
@@ -174,7 +232,8 @@ command it carries ([forks](FORKS.md#fork-families-following-and-merging)).
 A command dated before its topic's first on-log binding is **refused** by the fold
 (`TOPIC_UNBOUND_AT_TIME:<topic>`). Each fold knows the binding's author time from the authority
 timeline, so the answer is the same whether the fold already holds the binding (a live fold, bound
-at the newest time) or has not reached it yet (a settled fold, bound at each fact's time). The fold
+at the newest time) or has not reached it yet (a settled fold, bound at each fact's time, or in a
+domain with an order at the authority cut of the batch that settled it). The fold
 goes on past the refused command, and the facts after it can still become final. Treating the
 command as a fault of the device would stop the settled fold for good. A session will not author
 such a command at an explicit time (`AUTHOR_TIME_BEFORE_BINDING`). A write dated by the device's
@@ -428,20 +487,56 @@ after its ban but dated before it, while that date is within the slack (`slackMs
 then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs, provisional: true })`
 withdraws the subject's facts dated from `sinceMs`, final and provisional, at once (no finality
 wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
-fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
-happened: it does not fold when delivered again, and the service never sequences it. A log with a domain
-whose batches name its state takes no withdrawal ([why](SOVEREIGN_DOMAINS.md#the-applications-state-in-a-batch)).
+fact, since no fact dated before the ban is taken after that (it is `late`).
 
-Withdrawing takes away a fact's effect. It doesn't recall its content everywhere:
+**A ban keeps nobody out of a page that anyone may join or write to.** It holds for a key or an
+account, and whoever is banned comes back with a new key. Close the page to new writers as well, or
+admit them by name.
 
-- In a public domain the service drops the fact's body and hands out only its id and position.
-- In a private domain the sealed entry stays with the service for now, which still hands it out.
-  Whoever holds the group's key of that epoch can read it.
-- Devices that already hold the fact keep their copy.
+Banning an account stops each of its devices, and so do signals and direct links. Banning and lifting
+a ban need `moderate` or `admit` on the page, and every capability that the account and each of its
+devices hold (devices already removed don't count). The creator is never banned.
 
-On the `settled-sequence` lane, a device that joins after a withdrawal may settle the batch before the
-withdrawn fact reaches it. The fact then stays `provisional` there for good. The state is the same as
-everywhere, but `whenFinal()` may not return on that device.
+**Withdrawing** (`app.withdraw(factIds)`, needs `moderate`) takes facts out of a domain in authored
+order. A withdrawn fact never happened: every device folds without it, it is in no list and no count,
+it does not fold when delivered again, and the service never sequences it. A device that holds one
+reads it as refused, with the code `withdrawn`. Once the withdrawal is final, the signers' votes on the
+fact hold nothing up any more, whatever they were: finality goes past it, on devices that hold it and
+on those that never got it.
+
+**Hiding** (`app.hide(factIds)`, needs `moderate`) is for a domain with an order
+([`settled-sequence`](SOVEREIGN_DOMAINS.md)). Nobody takes a settled fact out of an order, neither the
+creator nor any number of voters: `withdraw` is refused there (`AUTHORITY_WITHDRAW_ORDERED`), also
+after the domain went back to authored order. `hide` takes only the content away. The fact's id, its
+place, its outcome and what it did to the state stay the same on every device, and lists show it with
+`hidden: true` and no `input`. It works once a batch has settled the fact, so nobody who runs a log
+can keep a write out with it. `withdrawBy` hides in such a domain what it would withdraw in others.
+
+Whoever keeps a copy of the final commands (a table fed from `finalCommands`) asks
+`session.takenBack(domain)` after each sync: the ids of all withdrawn and all hidden facts, once final.
+The list is complete however long the copy was away, so nobody has to ask for each row.
+
+What goes, for both:
+
+- The service hands out neither the body nor any content that only this fact declared. In a private
+  domain that is the sealed entry, so an old copy of the group's key gets nothing from the service.
+- The service drops the domain's earlier checkpoints as soon as there is a new one, since their state
+  may hold the content.
+- Devices no longer pass the fact on, neither over links nor in exports nor when they give a service
+  its history back.
+
+What can't be recalled:
+
+- Copies on devices that already have the fact, and in HTTP caches on the way.
+- What a program keeps of it in its state. The state must stay the same everywhere, so only a command
+  of the program can remove that.
+- The stored bytes, until the operator's next sweep (`sweepUnretainedRoots`). Nobody gets them from the
+  service in the meantime, unless another log on it holds the same content.
+
+No program can fold a fact without its body. A device that never had a hidden fact therefore starts
+from a checkpoint past it. An owner's or administrator's device publishes one when it hides something,
+or else at its next sync. Until there is one, a new device waits and says so (`HISTORY_PRUNED` in
+`status.syncError`); so does a device that is set to trust no checkpoint.
 
 ## Policies
 
@@ -575,6 +670,8 @@ Server load is at most one statement per domain per `intervalMs`, only while the
 one closing statement, not one signature per fact. A statement that lists new writes also seals the
 windows that have passed. A domain without writes of its own costs a service that signs for it about
 eight statements per `slackMs` while the log's other domains are written to.
+Entries that come after their window cost at most one more statement of the authority domain per
+`intervalMs`, however many there are and however many domains the log has. The other domains get none.
 A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
 `await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
@@ -859,8 +956,7 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Checkpoint claims | `log-service-runtime.ts` | Watermark | Fold-relevant | The final cut `F`. When to publish stays local |
 | Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Service clock and watermark | Local | Behind a checkpoint at a final cut. The age floor stays local |
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
-| Notices | `log-session-notices.ts` | Service clock | Local | Unsigned hint |
-| Request freshness, boot proofs, signal nonces | `log-service-runtime.ts`, `log-session-identity.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
+| Request freshness, signal nonces | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
 | Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
 | Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |

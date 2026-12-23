@@ -4,13 +4,12 @@
  * folded topic state), not written by hand, and each run is checked against its specification with
  * `runTlaTraceValidation`. Each trace has a negative control the validator must refuse.
  *
- * - KeyGroupsAndRewrap (historyPolicy "direct": lockboxes, no key chain): admit, removal with
- *   rotation, and an offline write rewrapped and applied once.
+ * - KeyGroupsAndRewrap (lockboxes): admit, removal with rotation, and an offline write rewrapped
+ *   and applied once.
  * - SnapshotTrust: a signed checkpoint adopted only from an owner, a tampered one refused and
  *   replaced by replay, and a checkpoint signed only from a replayed fold.
- * - DerivedCommands (the page-log counterpart of the deleted v2 builders governance): a
- *   trusting replica folds a dishonest derivation claim, an executing replica does not, and the
- *   claim is overturned by re-execution before anything is released.
+ * - DerivedCommands: a trusting replica folds a dishonest derivation claim, an executing replica
+ *   does not, and the claim is overturned by re-execution before anything is released.
  */
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -99,14 +98,11 @@ describe('live page-log traces against the TLA+ specifications', () => {
       const envelopes = (await cluster.factsOf('b')).find(d => d.domain === 'team')?.envelopes ?? []
       const notes = (pa.session.getEngine('team').getTopicState('notes') ?? []) as string[]
       return {
-        historyPolicy: 'direct',
         activeMembers: { $tlaSet: active.map(m => names.get(m.publicKeyHex)!).sort() },
         removedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.publicKeyHex)!, removedAt(m)])),
         joinedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.publicKeyHex)!, firstHeld(m) ?? 0])),
         currentEpoch: current,
         epochHolders: { $tlaFn: [0, 1, 2, 3].map(e => [e, { $tlaSet: members.filter(m => holds(m, e)).map(m => names.get(m.publicKeyHex)!).sort() }]) },
-        // A page log has no key chain: a member reaches an epoch only through its own lockbox
-        prevLink: { $tlaFn: [0, 1, 2, 3].map(e => [e, false]) },
         offlineOpEpoch: envelopes.length === 0 ? 0 : Math.max(...envelopes.map(e => e.epoch)) - 1,
         offlineApplied: notes.filter(t => t === 'offline-b').length,
       }
@@ -158,7 +154,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const options = {
       specModuleName: 'KeyGroupsAndRewrap', specSource: await spec('KeyGroupsAndRewrap'),
       constantsConfig: 'CONSTANTS\n  Members = {"a", "b", "c"}\n  MaxEpoch = 3\n',
-      stateVars: ['historyPolicy', 'activeMembers', 'removedAtEpoch', 'joinedAtEpoch', 'currentEpoch', 'epochHolders', 'prevLink', 'offlineOpEpoch', 'offlineApplied'],
+      stateVars: ['activeMembers', 'removedAtEpoch', 'joinedAtEpoch', 'currentEpoch', 'epochHolders', 'offlineOpEpoch', 'offlineApplied'],
     }
     const proved = await runTlaTraceValidation({ ...options, trace: trace.build() })
     expect(proved.verdict, proved.reason ?? '').toBe('proved')
@@ -236,10 +232,10 @@ describe('live page-log traces against the TLA+ specifications', () => {
     ownerTrace.record('DeliverFacts', {}, { ...base, factsHeld: true })
     const folded = await project(ownerApp, false)
     ownerTrace.record('Recompute', {}, folded)
-    await expect(publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: writer })).rejects.toThrow(/CHECKPOINT_CLAIM_UNAUTHORIZED/u)
+    await expect(publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: bundle.stateRoot, signer: writer })).rejects.toThrow(/CHECKPOINT_CLAIM_UNAUTHORIZED/u)
     const ref = await ownerApp.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' })
     await ownerApp.session.publishContent([(ref as { hash: string }).hash])
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(ref as { hash: string }).hash], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(ref as { hash: string }).hash], refs: [ref] } })
     const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
     expect(sealerOf(latest?.claim.signer)).toBe('s1')
     ownerTrace.record('SignCheckpoint', {}, await project(ownerApp, true))
@@ -258,7 +254,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const lying = { ...bundle.header, state: { ...bundle.header.state, topics: bundle.header.state.topics.map(([t, h, v]) => [t, h, t === 'counter' ? { n: 1000 } : v] as const) } }
     const lyingRef = await ownerApp.content.put(encodeCheckpointBundle({ header: lying, stateRoot: checkpointStateRoot(lying), nodes: bundle.nodes }), { visibility: 'public' })
     await ownerApp.session.publishContent([(lyingRef as { hash: string }).hash])
-    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(lyingRef as { hash: string }).hash], refs: [lyingRef] } })
+    await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, content: bundle.content, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [(lyingRef as { hash: string }).hash], refs: [lyingRef] } })
     const victim = await open(createLogIdentity())
     const victimTrace = new DstCluster(3).createTrace('SnapshotTrust/victim', await project(victim, false))
     await victim.caughtUp()

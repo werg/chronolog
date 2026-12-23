@@ -2,8 +2,6 @@ import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  casRef,
-  computeCasHash,
   decodePackageNode,
   decodeVerifyResultNode,
   parseCasRef,
@@ -505,9 +503,4 @@ export async function verifyReducerPackage(
   } finally {
     if (ownSandbox) sandbox.dispose()
   }
-}
-
-/** Compute the CAS hash of `chronolog-prop-qjs` source without needing a store (for diagnostics). */
-export function propQjsSourceDigest(): string {
-  return casRef(computeCasHash(utf8(CHRONOLOG_PROP_QJS_SOURCE), []))
 }

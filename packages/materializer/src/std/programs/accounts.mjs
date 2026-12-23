@@ -1,4 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 function hasCap(ctx, cap, author) {
   return ctx.can(cap, author);
 }
@@ -29,7 +30,7 @@ function reservedAmount(state, accountId, nowMs) {
 }
 
 function availableBalance(state, accountId, nowMs) {
-  const acct = state.accounts[accountId];
+  const acct = getOwn(state.accounts, accountId);
   if (!acct) return 0;
   return acct.balance - reservedAmount(state, accountId, nowMs);
 }
@@ -54,7 +55,7 @@ export const doubleEntryAccountsComponent = {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : null;
       if (!id) return { ok: false, code: 'accounts:invalid_account_id' };
-      if (cur.accounts[id]) return { ok: false, code: 'accounts:account_exists' };
+      if (Object.hasOwn(cur.accounts, id)) return { ok: false, code: 'accounts:account_exists' };
       const allowNegative = input.allowNegative === true;
       if (allowNegative && !isAdmin) return { ok: false, code: 'admin_required' };
       cur.accounts[id] = {
@@ -77,16 +78,16 @@ export const doubleEntryAccountsComponent = {
         if (!p || typeof p.account !== 'string' || !Number.isSafeInteger(p.delta) || p.delta === 0) {
           return { ok: false, code: 'accounts:invalid_posting' };
         }
-        const acct = cur.accounts[p.account];
+        const acct = getOwn(cur.accounts, p.account);
         if (!acct) return { ok: false, code: 'accounts:account_not_found', detail: p.account };
         currencies.add(acct.currency);
         sum += p.delta;
-        deltas[p.account] = (deltas[p.account] || 0) + p.delta;
+        deltas[p.account] = (getOwn(deltas, p.account) || 0) + p.delta;
       }
       if (currencies.size !== 1) return { ok: false, code: 'accounts:currency_mismatch' };
       if (sum !== 0) return { ok: false, code: 'accounts:unbalanced' };
       for (const [acctId, delta] of Object.entries(deltas)) {
-        const acct = cur.accounts[acctId];
+        const acct = getOwn(cur.accounts, acctId);
         if (delta < 0 && !isAdmin && acct.owner !== tx.author) {
           return { ok: false, code: 'accounts:owner_required', detail: acctId };
         }
@@ -113,11 +114,11 @@ export const doubleEntryAccountsComponent = {
     if (action === 'hold') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const holdId = typeof input.holdId === 'string' && input.holdId.length > 0 ? input.holdId : tx.opId;
-      if (cur.holds[holdId]) return { ok: false, code: 'accounts:hold_exists' };
+      if (Object.hasOwn(cur.holds, holdId)) return { ok: false, code: 'accounts:hold_exists' };
       const amount = Number(input.amount);
       if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, code: 'accounts:invalid_amount' };
-      const fromAcct = cur.accounts[input.from];
-      const toAcct = cur.accounts[input.to];
+      const fromAcct = getOwn(cur.accounts, input.from);
+      const toAcct = getOwn(cur.accounts, input.to);
       if (!fromAcct || !toAcct) return { ok: false, code: 'accounts:account_not_found' };
       if (!isAdmin && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
@@ -142,7 +143,7 @@ export const doubleEntryAccountsComponent = {
 
     if (action === 'captureHold') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
-      const h = cur.holds[input.holdId];
+      const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
       if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       if (h.expiresAtMs !== null && nowMs > h.expiresAtMs) return { ok: false, code: 'accounts:hold_expired' };
@@ -165,7 +166,7 @@ export const doubleEntryAccountsComponent = {
 
     if (action === 'releaseHold') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
-      const h = cur.holds[input.holdId];
+      const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
       if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       cur.holds[h.holdId] = { ...h, status: 'released' };
@@ -175,10 +176,10 @@ export const doubleEntryAccountsComponent = {
     if (action === 'grantAllowance') {
       if (!isAdmin) return { ok: false, code: 'admin_required' };
       const allowanceId = typeof input.allowanceId === 'string' && input.allowanceId.length > 0 ? input.allowanceId : tx.opId;
-      if (cur.allowances[allowanceId]) return { ok: false, code: 'accounts:allowance_exists' };
+      if (Object.hasOwn(cur.allowances, allowanceId)) return { ok: false, code: 'accounts:allowance_exists' };
       const amount = Number(input.amount);
       if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, code: 'accounts:invalid_amount' };
-      const fromAcct = cur.accounts[input.fromAccount];
+      const fromAcct = getOwn(cur.accounts, input.fromAccount);
       if (!fromAcct) return { ok: false, code: 'accounts:account_not_found' };
       if (typeof input.grantee !== 'string' || input.grantee.length === 0) return { ok: false, code: 'accounts:invalid_grantee' };
       if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, nowMs) < amount) {
@@ -201,7 +202,7 @@ export const doubleEntryAccountsComponent = {
     }
 
     if (action === 'spendFromAllowance') {
-      const al = cur.allowances[input.allowanceId];
+      const al = getOwn(cur.allowances, input.allowanceId);
       if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
       if (al.grantee !== tx.author && !isAdmin) return { ok: false, code: 'accounts:grantee_required' };
       if (al.expiresAtMs !== null && nowMs > al.expiresAtMs) return { ok: false, code: 'accounts:allowance_expired' };
@@ -209,8 +210,8 @@ export const doubleEntryAccountsComponent = {
       if (!Number.isSafeInteger(amount) || amount <= 0 || amount > al.remaining) {
         return { ok: false, code: 'accounts:allowance_exceeded' };
       }
-      const toAcct = cur.accounts[input.toAccount];
-      const fromAcct = cur.accounts[al.fromAccount];
+      const toAcct = getOwn(cur.accounts, input.toAccount);
+      const fromAcct = getOwn(cur.accounts, al.fromAccount);
       if (!toAcct || !fromAcct) return { ok: false, code: 'accounts:account_not_found' };
       if (toAcct.id === fromAcct.id) return { ok: false, code: 'accounts:self_transfer_forbidden' };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
@@ -232,7 +233,7 @@ export const doubleEntryAccountsComponent = {
 
     if (action === 'reclaimAllowance') {
       if (!isAdmin) return { ok: false, code: 'admin_required' };
-      const al = cur.allowances[input.allowanceId];
+      const al = getOwn(cur.allowances, input.allowanceId);
       if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
       cur.allowances[al.allowanceId] = { ...al, status: 'reclaimed', remaining: 0 };
       return { ok: true, state: cur, events: [{ topic: 'accounts.allowance_reclaimed', payload: { allowanceId: al.allowanceId } }] };
@@ -247,7 +248,7 @@ export const doubleEntryAccountsComponent = {
     const atMs = Number.isSafeInteger(q.atMs) ? q.atMs : 0;
     const kind = q.query || 'balances';
     if (kind === 'account' && typeof q.id === 'string') {
-      const a = cur.accounts[q.id];
+      const a = getOwn(cur.accounts, q.id);
       if (!a) return null;
       return { ...a, available: availableBalance(cur, a.id, atMs) };
     }
@@ -259,7 +260,7 @@ export const doubleEntryAccountsComponent = {
     if (kind === 'entries') return { entries: cur.entries };
     const balances = {};
     for (const id of Object.keys(cur.accounts).sort()) {
-      const a = cur.accounts[id];
+      const a = getOwn(cur.accounts, id);
       balances[id] = { currency: a.currency, balance: a.balance, available: availableBalance(cur, id, atMs) };
     }
     return { balances };

@@ -3,6 +3,7 @@ import { openDb } from 'chronolog:sqlite';
 import { applyRls } from 'chronolog/rls';
 
 import { rowsToObjects, withDb } from './shared/sqlite-db.mjs';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 
 export { rowsToObjects, withDb };
 
@@ -96,7 +97,7 @@ export function defineSqlComponent(spec) {
               const info = db.query('SELECT * FROM "' + String(obj.name).replace(/"/g, '""') + '" LIMIT 0', []);
               columns = Array.isArray(info.columns) ? info.columns.slice() : [];
             } catch { /* a table whose columns cannot be listed keeps none */ }
-            tables.push({ name: obj.name, type: obj.type, owner: null, columns, rls: policies && policies[obj.name] ? policies[obj.name] : null });
+            tables.push({ name: obj.name, type: obj.type, owner: null, columns, rls: getOwn(policies, obj.name) ?? null });
           }
           return { dbRoot: cur.dbRoot, schemaVersion: 1, policies: policies || {}, allowUserDdl: false, userOwnedObjects: {}, tables, objects };
         });

@@ -72,8 +72,3 @@ export function assertKnownIntegerKeys(
     protocolInvariant(known.has(key), 'SCHEMA_INVALID', `${name} contains unknown critical field ${String(key)}`)
   }
 }
-
-export function expectVersion(map: IntegerMap, expected: bigint, name: string): void {
-  const version = expectUint64(required(map, 0, `${name}.version`), `${name}.version`)
-  protocolInvariant(version === expected, 'UNSUPPORTED_VERSION', `Unsupported ${name} version`, { version: version.toString() })
-}

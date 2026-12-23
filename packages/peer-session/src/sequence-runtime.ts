@@ -48,6 +48,11 @@ export interface SequenceBinding {
   readonly from: number
   readonly policy: SequencePolicy
   readonly program: SequenceProgram
+  /**
+   * How often the log was taken from its signers by a recovery before this binding (0: never). Every header under it
+   * names the number, so nobody can hide a recovery, and of two headers at one height that with the higher number is the later.
+   */
+  readonly recovery: number
 }
 
 /** One stretch of a domain's history on this lane, in the authority domain's positions. */
@@ -92,6 +97,8 @@ export type SequenceWait =
   | { readonly kind: 'conflict' }
   | { readonly kind: 'start'; readonly height: number }
   | { readonly kind: 'closed' }
+  /** A certificate came that names a later recovery than any known here: the acts of that recovery are missing, unless the certificate is a forgery. */
+  | { readonly kind: 'recovery'; readonly recovery: number }
   /** This device certifies the batches of a private domain whose key it does not hold: it orders nothing (`LogSession.finality`). */
   | { readonly kind: 'key' }
   /** This device certifies the batches of a domain whose policy asks for the application's state, and does not know it here yet (`LogSession.attachAppState`; `error`: why the host has none). */
@@ -118,6 +125,8 @@ export interface SequenceRecord {
   readonly chain: SequenceChain
   /** Ids settled past the base, in order. */
   readonly order: readonly string[]
+  /** For each of them the authority cut of the batch that settled it. */
+  readonly cuts: readonly number[]
   readonly refused: ReadonlySet<string>
   readonly waiting: SequenceWait
   readonly conflicts: readonly SequenceConflict[]
@@ -139,14 +148,15 @@ export function sequenceViolation(before: SequenceChain, d: SequenceDecision, as
   readonly proposal: ReadonlyMap<string, number>
 }): { readonly rule: SequenceViolationRule; readonly detail: string } | null {
   const stays = d.chain.height === before.height
-  if (stays ? d.chain.head !== before.head || d.chain.atMs !== before.atMs || d.chain.authorityMs !== before.authorityMs || d.chain.floorMs !== before.floorMs : false) {
+  if (stays ? d.chain.head !== before.head || d.chain.atMs !== before.atMs || d.chain.authorityMs !== before.authorityMs || d.chain.floorMs !== before.floorMs || d.chain.stateKey !== before.stateKey : false) {
     return { rule: 'chain', detail: `height ${before.height} answered with another chain` }
   }
   if (stays && d.order.length > 0) return { rule: 'height', detail: `${d.order.length} facts settled at height ${before.height} again` }
   if (!stays) {
     if (asked.certificate === null || d.chain.height !== before.height + 1) return { rule: 'height', detail: `height ${d.chain.height} after ${before.height}` }
     const { batch } = asked.certificate
-    if (batch.height !== d.chain.height || batch.prev !== before.head || d.chain.head !== asked.digest || d.chain.atMs !== batch.atMs || d.chain.authorityMs !== batch.authorityMs) {
+    if (batch.height !== d.chain.height || batch.prev !== before.head || d.chain.head !== asked.digest || d.chain.atMs !== batch.atMs || d.chain.authorityMs !== batch.authorityMs
+      || d.chain.stateKey !== (batch.stateBefore?.key ?? before.stateKey)) {
       return { rule: 'chain', detail: `height ${d.chain.height} is not the batch asked about` }
     }
     if (batch.atMs <= before.atMs || batch.authorityMs < before.authorityMs || d.chain.floorMs < before.floorMs) return { rule: 'chain', detail: 'the batch does not go on in time' }
@@ -175,7 +185,7 @@ const REFS = new WeakMap<SequenceBinding, string>()
 /** A binding's identity: its position, policy and program. */
 export function sequenceBindingRef(b: SequenceBinding): string {
   let ref = REFS.get(b)
-  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref }))))
+  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref, recovery: b.recovery }))))
   return ref
 }
 
@@ -201,6 +211,7 @@ interface Entry {
   /** The settled batch's digest, by height (past the base). */
   readonly heads: Map<number, string>
   order: string[]
+  readonly cuts: number[]
   settled: Set<string>
   refused: Set<string>
   conflicts: SequenceConflict[]
@@ -331,6 +342,8 @@ export class SequenceRuntime {
       this.#hold(c.domain, now, { certificate: c, digest, by })
       return now.conflicts.length > before ? 'conflict' : 'added'
     }
+    // Made before a recovery known here, under a number no binding has: nothing will ever certify it
+    if (bindings.some(b => b.recovery > c.batch.recovery) && !bindings.some(b => b.recovery === c.batch.recovery)) return 'invalid'
     if (!e.unjudged.some(h => sequenceBatchDigest(h.logId, h.domain, h.batch) === digest)) {
       e.unjudged.push(c)
       // The lowest heights are what settles next: past the bound, the highest goes
@@ -461,7 +474,11 @@ export class SequenceRuntime {
         continue
       }
       const next = [...e.certificates.get(height)?.values() ?? []].find(h => h.by.includes(ref) && (named === undefined || h.digest === named))
-      if (next === undefined) { e.waiting = { kind: 'certificate' }; break }
+      if (next === undefined) {
+        const recovery = Math.max(binding.recovery, ...e.unjudged.map(c => c.batch.recovery))
+        e.waiting = recovery > binding.recovery ? { kind: 'recovery', recovery } : { kind: 'certificate' }
+        break
+      }
       const { batch } = next.certificate
       if (batch.prev !== e.chain.head) {
         // Certified over another history than the settled one: the batch below it is contradicted
@@ -473,7 +490,7 @@ export class SequenceRuntime {
       if (batch.authorityMs > input.ceiling) { e.waiting = { kind: 'authority', throughMs: batch.authorityMs }; break }
       const kept = e.restored.get(height)
       if (kept !== undefined && kept.head === next.digest && kept.bindingRef === ref && kept.order.every(id => aliases.has(id) && open(aliases.get(id)!))) {
-        this.#apply(domain, e, binding, { height, head: next.digest, atMs: kept.atMs, authorityMs: kept.authorityMs, floorMs: kept.floorMs }, kept.order, [], true)
+        this.#apply(domain, e, binding, { height, head: next.digest, atMs: kept.atMs, authorityMs: kept.authorityMs, floorMs: kept.floorMs, stateKey: kept.stateKey }, kept.order, [], true)
         continue
       }
       const missing = batch.ids.filter(id => !aliases.has(id) && !e.settled.has(id) && input.isVoid?.(id) !== true)
@@ -513,7 +530,7 @@ export class SequenceRuntime {
       for (const f of input.held) if (open(f)) { e.refused.add(f.id); e.record = null }
     }
     if (e.record === null || JSON.stringify(before) !== JSON.stringify(e.waiting)) {
-      e.record = { chain: e.chain, order: e.order.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, ends: new Map(e.ends) }
+      e.record = { chain: e.chain, order: e.order.slice(), cuts: e.cuts.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, ends: new Map(e.ends) }
     }
     return e.record
   }
@@ -533,7 +550,7 @@ export class SequenceRuntime {
   #apply(domain: string, e: Entry, binding: SequenceBinding, chain: SequenceChain, order: readonly string[], refused: readonly string[], restored: boolean): void {
     e.chain = chain
     e.heads.set(chain.height, chain.head)
-    for (const id of order) { e.order.push(id); e.settled.add(id) }
+    for (const id of order) { e.order.push(id); e.cuts.push(chain.authorityMs); e.settled.add(id) }
     for (const id of refused) e.refused.add(id)
     e.record = null
     e.restored.delete(chain.height)
@@ -567,7 +584,7 @@ export class SequenceRuntime {
     if (evidence !== null && evidence.length > MAX_CERTIFICATE_BYTES) return null
     const input = encodeVerifierCall({
       state: chain.height === start.height ? new Uint8Array() : encodeSequenceState(chain), evidence, decide: true,
-      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
+      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.recovery, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
     })
     perfCount('finality.verifierCalls')
     const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
@@ -588,6 +605,8 @@ export interface HeaderCheck {
   readonly domain: string
   readonly policy: SequencePolicy
   readonly epoch: number
+  /** The recovery the caller knows of (`SequenceBinding.recovery`): a header after a later one is an error of its own (`SEQUENCE_RECOVERY_UNKNOWN`). */
+  readonly recovery: number
   readonly header: SequenceHeader
   readonly proof: Uint8Array
 }
@@ -598,13 +617,14 @@ export interface HeaderCheck {
  * the next one). That the binding is the one in force at that height is the caller's to know.
  */
 export async function checkSequenceHeader(check: HeaderCheck, program: SequenceProgram = SEQUENCE_PROGRAM): Promise<{ readonly valid: boolean; readonly digest: string }> {
-  const { logId, domain, policy, epoch, header, proof } = check
-  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 160 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
+  const { logId, domain, policy, epoch, recovery, header, proof } = check
+  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 256 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
   if (problem !== null) throw new Error(`SEQUENCE_HEADER_INVALID: ${problem}`)
+  if (header.recovery > recovery) throw new Error(`SEQUENCE_RECOVERY_UNKNOWN: the header names recovery ${header.recovery}, and ${recovery} is the last one known here`)
   const compiled = await prepareProgram(program, undefined)
   const input = encodeVerifierCall({
     state: new Uint8Array(), evidence: encodeHeaderEvidence(header, proof), decide: true, check: true,
-    context: encodeSequenceContext(logId, domain, policy, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
+    context: encodeSequenceContext(logId, domain, policy, recovery, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
   })
   const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
   if (!out.ok) throw new Error(`SEQUENCE_HEADER_UNCHECKED: ${out.reason}`)
@@ -615,7 +635,7 @@ export async function checkSequenceHeader(check: HeaderCheck, program: SequenceP
 
 function freshEntry(base: SequenceBase): Entry {
   return {
-    base, chain: base.chain, certificates: new Map(), heads: new Map(), order: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
+    base, chain: base.chain, certificates: new Map(), heads: new Map(), order: [], cuts: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
     active: null, unjudged: [], restored: new Map(), lateKey: '', ends: new Map(), record: null,
   }
 }

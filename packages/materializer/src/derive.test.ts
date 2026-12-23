@@ -260,20 +260,20 @@ describe('chronolog:derive', () => {
     sandbox.dispose()
   })
 
-  it('an untagged claim names no profile and counts for nothing: a claims-only replica still waits', async () => {
+  it('a claim of another profile counts for nothing: a claims-only replica still waits', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const policy: DerivePolicy = { mode: 'claims-only', trustedSigners: new Set([ALICE]), threshold: 1 }
     const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
-    const untagged = table(env, sandbox, policy, [{ ...right, runtime: null }])
-    const err = await sandbox.invoke(call(env, untagged.t, { req })).then(() => null, (e: unknown) => e)
+    const foreign = table(env, sandbox, policy, [{ ...right, runtime: 'wasi-proc-v3' }])
+    const err = await sandbox.invoke(call(env, foreign.t, { req })).then(() => null, (e: unknown) => e)
     expect(err).toBeInstanceOf(FoldInterruptedError)
     expect((err as FoldInterruptedError).detail).toMatch(/^DERIVATION_AWAITING_ATTESTATION:/u)
-    expect(untagged.counts.runs).toBe(0)
-    // The same claim tagged with the machine profile is taken
-    const tagged = table(env, sandbox, policy, [right])
-    expect(value(await sandbox.invoke(call(env, tagged.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(foreign.counts.runs).toBe(0)
+    // The same claim of the machine profile is taken
+    const own = table(env, sandbox, policy, [right])
+    expect(value(await sandbox.invoke(call(env, own.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
     sandbox.dispose()
   })
 
@@ -347,6 +347,38 @@ describe('chronolog:derive', () => {
     const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [])
     expect(value(await sandbox.invoke(call(env, t, { req: { fn: env.fn, inputs: {}, context: null }, swallow: true })))).toEqual({ caught: 'DERIVE_FN_NOT_GRANTED' })
     expect(counts.runs).toBe(0)
+    sandbox.dispose()
+  })
+
+  it('refuses content that is no descriptor in any version, as an error the guest sees', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    for (const content of ['no JSON', '', '{"format":', 'null', '7', '[{"profile":"machine-v1"}]']) {
+      const fn = `cas:sha256-${await env.cas.put(utf8(content), [], 'public')}`
+      const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [fn])
+      const req = { fn, inputs: {}, context: null }
+      // Asked for again, now that the table knows: the same outcome, for the same fuel
+      const [first, again] = [await sandbox.invoke(call(env, t, { req, swallow: true })), await sandbox.invoke(call(env, t, { req, swallow: true }))]
+      expect(value(first), content).toEqual({ caught: 'DERIVE_DESCRIPTOR_INVALID' })
+      expect(again).toEqual(first)
+      const { t: trusting } = table(env, sandbox, { mode: 'trust', trustedSigners: '*', threshold: 1 }, [], [fn])
+      expect(value(await sandbox.invoke(call(env, trusting, { req, swallow: true })))).toEqual({ caught: 'DERIVE_DESCRIPTOR_INVALID' })
+      expect(counts.runs).toBe(0)
+      // Uncaught, it is the program's own refusal
+      expect(await sandbox.invoke(call(env, t, { req }))).toMatchObject({ ok: false, code: 'reducer:crash', detail: expect.stringContaining('DERIVE_DESCRIPTOR_INVALID') as string })
+    }
+    sandbox.dispose()
+  })
+
+  it('stops at a descriptor a later version may know, whatever the guest catches', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const known = JSON.parse(new TextDecoder().decode((await env.cas.get(env.fn.slice('cas:sha256-'.length), 'public'))!.bytes)) as Record<string, JsonValue>
+    for (const later of [{}, { ...known, profile: 'machine-v9' }, { ...known, aLaterField: true }, { ...known, maxFuel: 'unlimited' }]) {
+      const fn = await put(env, later)
+      const { t } = table(env, sandbox, { mode: 'execute' }, [], [fn])
+      await expect(sandbox.invoke(call(env, t, { req: { fn, inputs: {}, context: null }, swallow: true })), canonicalJson(later)).rejects.toThrow()
+    }
     sandbox.dispose()
   })
 

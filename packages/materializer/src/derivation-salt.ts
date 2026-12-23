@@ -16,8 +16,7 @@ import {
  * nothing about a guessed private object. `sealed` carries the hash for members: AES-256-GCM
  * under `HKDF(epochKey, "chronolog/drv-seal/v1:<group>:<epoch>")` with the nonce `salted[0..12]`
  * (synthetic IV: deterministic, unique per hash), so every member derives the same node bytes.
- * Members open with the epoch key (reachable for old epochs through the key chain) and recheck
- * `salted`.
+ * Members open with the epoch key and recheck `salted`.
  */
 
 /** Key lookup for salted inputs: the epoch key of `group` at `epoch`, or null when not held. */

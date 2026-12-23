@@ -51,7 +51,7 @@ export interface LogCheckpointHeader {
   /** Per-topic externalized public CAS topic pages (keyed by topic name); inline value slot in `state.topics` is `null`. */
   readonly topicPages?: Readonly<Record<string, CheckpointTopicPage>>
   readonly nodes: readonly string[]
-  /** How many facts the log had withdrawn when the checkpoint was made: they are left out of it. */
+  /** How many ids of the domain the log had withdrawn when the checkpoint was made: they are left out of it. */
   readonly withdrawn: number
   /**
    * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
@@ -110,6 +110,8 @@ export interface GuestQuotaCarried {
 export interface LogCheckpointBundle {
   /** Publication work only. The signed state already commits to these subtrees. */
   readonly externalPublicRoots: readonly string[]
+  /** The content the state names, by root, public or sealed (`PublishedCheckpoint.content`). */
+  readonly content: readonly string[]
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
   readonly nodes: readonly TransferredCasNode[]
@@ -169,7 +171,7 @@ export function sameCheckpointBase(a: { readonly throughMs: number; readonly sta
 }
 
 /** A checkpoint bundle's bytes (what is stored as content and fetched by readers). */
-export function encodeCheckpointBundle(bundle: Omit<LogCheckpointBundle, 'externalPublicRoots'>): Uint8Array {
+export function encodeCheckpointBundle(bundle: Pick<LogCheckpointBundle, 'header' | 'stateRoot' | 'nodes'>): Uint8Array {
   return encodeKernelCbor({ header: encodeCheckpointHeader(bundle.header), nodes: bundle.nodes })
 }
 

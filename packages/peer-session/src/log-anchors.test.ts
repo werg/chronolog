@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, AnchorChains, anchorHeadsAt, anchorStatementHash, settledTailAt, validAnchorHeads, validSettledTail, committeePolicy, decideDomain as decideBook, equivocatorsOf, MAX_SETTLEMENT_WEIGHT, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, staticSignerSegments, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorCoverAt, anchorHeader, anchorHeadsAt, anchorStatementHash, settledTailAt, validAnchorHeads, validSettledTail, committeePolicy, decideDomain as decideBook, equivocatorsOf, MAX_ANCHOR_COVERS, MAX_SETTLEMENT_WEIGHT, proveAnchorCover, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, staticSignerSegments, verifyAnchorHeader, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -45,6 +45,21 @@ describe('anchor statements', () => {
     expect(verifyAnchorStatement({ ...s, atMs: 11 })).toBe(false)
     expect(verifyAnchorStatement({ ...s, covers: [[id(1), null]] })).toBe(false)
     expect(verifyAnchorStatement({ ...s, signer: bob.publicKeyHex })).toBe(false)
+  })
+
+  it('a header and one path show an entry of a full statement without its list', () => {
+    const covers: AnchorCover[] = Array.from({ length: MAX_ANCHOR_COVERS }, (_, i) => [id(i + 1), i % 3 === 0 ? null : 1_000_000_000_000 + i])
+    const s = signAnchorStatement(alice, { logId, domain, seq: 0, prev: null, atMs: 10, covers }), header = anchorHeader(s)
+    expect(verifyAnchorHeader(header)).toBe(true)
+    for (const at of [0, 1, 2_047, MAX_ANCHOR_COVERS - 1]) {
+      const proof = proveAnchorCover(s, at)
+      expect(proof.length).toBeLessThan(600)
+      expect(anchorCoverAt(header, at, proof)).toEqual(covers[at])
+      expect(anchorCoverAt(header, at + 1, proof)).toBeNull()
+      expect(anchorCoverAt(anchorHeader(signAnchorStatement(alice, { ...s, covers: covers.slice(1) })), at, proof)).toBeNull()
+    }
+    expect(verifyAnchorHeader({ ...header, covers: id(1) })).toBe(false)
+    expect(verifyAnchorHeader({ ...header, covers: s.covers as never })).toBe(false)
   })
 
   it('chain per signer: link, hold past a gap, record equivocation and ignore the fork', () => {
@@ -92,8 +107,17 @@ describe('anchor statements', () => {
     expect(book.restartAt({ signer: alice.publicKeyHex, seq: 2, hash: hashes[2]!, carried: [] })).toBe(true)
     expect([...book.held().keys()].sort()).toEqual([other, hashes[2]!, hashes[3]!].sort())
     expect([...book.heldSince(0).hashes].sort()).toEqual([...book.held().keys()].sort())
+    // However often a later checkpoint takes the place of one, nothing is kept of statements no longer held
+    const more = Array.from({ length: 40 }, () => a.next(100)), before = book.heldSince(0).at
+    for (const m of more) {
+      book.add(m)
+      expect(book.restartAt({ signer: alice.publicKeyHex, seq: m.seq, hash: anchorStatementHash(m), carried: [] })).toBe(true)
+      expect([...book.heldSince(0).hashes].sort()).toEqual([other, anchorStatementHash(m)].sort())
+    }
+    // One that went on from before hears of what is held now
+    expect(book.heldSince(before).hashes).toEqual([anchorStatementHash(more.at(-1)!)])
     // A statement that does not link is not held
-    const backwards = signAnchorStatement(alice, { logId, domain, seq: 4, prev: hashes[3]!, atMs: 5, covers: [] })
+    const backwards = signAnchorStatement(alice, { logId, domain, seq: more.at(-1)!.seq + 1, prev: anchorStatementHash(more.at(-1)!), atMs: 5, covers: [] })
     expect(book.add(backwards)).toBe('invalid')
     expect(book.held().has(anchorStatementHash(backwards))).toBe(false)
   })
@@ -105,8 +129,8 @@ describe('anchor statements', () => {
     const waiting = a.next(40)
     expect(book.add(s0)).toBe('added')
     expect(book.add(waiting)).toBe('waiting')
-    const checks = () => perfCounters()['mldsa65.verify:chronolog/anchor/v1'] ?? 0
-    const memo = () => perfCounters()['mldsa65.memo:chronolog/anchor/v1'] ?? 0
+    const checks = () => perfCounters()['mldsa65.verify:chronolog/anchor/v2'] ?? 0
+    const memo = () => perfCounters()['mldsa65.memo:chronolog/anchor/v2'] ?? 0
     const before = checks() + memo()
     expect(book.add({ ...s0 })).toBe('known')
     expect(book.add({ ...waiting })).toBe('known')
