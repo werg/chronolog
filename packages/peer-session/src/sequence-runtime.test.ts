@@ -26,16 +26,16 @@ const keyAt = (n: number) => {
 }
 const keys = Array.from({ length: 5 }, (_, i) => keyAt(i))
 const [alice, bob] = keys as [typeof keys[0], typeof keys[0]]
-const binding = (policy: SequencePolicy, from = 0): SequenceBinding => ({ from, policy, program: SEQUENCE_PROGRAM })
+const binding = (policy: SequencePolicy, from = 0, recovery = 0): SequenceBinding => ({ from, policy, program: SEQUENCE_PROGRAM, recovery })
 const whole = (...bindings: SequenceBinding[]): SequenceInput['segment'] => ({ from: Number.NEGATIVE_INFINITY, until: Number.POSITIVE_INFINITY, bindings })
 const digestOf = (batch: SequenceBatch, domain = DOMAIN) => sequenceBatchDigest(LOG, domain, batch)
 const genesis = sequenceGenesis(LOG, DOMAIN)
 
 /** Batches of one chain, each over the one before. */
-function chainOf(batches: readonly Omit<SequenceBatch, 'height' | 'prev'>[], start = { height: 0, head: genesis.head }): SequenceBatch[] {
+function chainOf(batches: readonly (Pick<SequenceBatch, 'atMs' | 'authorityMs' | 'ids'> & Partial<SequenceBatch>)[], start = { height: 0, head: genesis.head }): SequenceBatch[] {
   let { height, head } = start
   return batches.map(b => {
-    const batch = { height: ++height, prev: head, ...b }
+    const batch = { height: ++height, prev: head, recovery: 0, programs: id(0xc0de), ...b }
     head = digestOf(batch)
     return batch
   })
@@ -179,6 +179,34 @@ describe('a contradicted chain', () => {
   })
 })
 
+describe('a recovery', () => {
+  const held = [fact(1, 990), fact(2, 995), fact(3, 1000)]
+  const [one, two] = chainOf([{ atMs: 1000, authorityMs: 1000, ids: [id(1)] }, { atMs: 1010, authorityMs: 1010, ids: [id(2)] }])
+  const [after] = chainOf([{ atMs: 1600, authorityMs: 1600, ids: [id(3)], recovery: 1 }], { height: 1, head: digestOf(one!) })
+  const next = binding(sequencerPolicy(bob.hex, { windowMs: 1000, start: { height: 1, head: digestOf(one!) } }), 1501, 1)
+
+  it('is unknown to a replica that was not told: it says so, goes on with what it knows, and takes the batch once it is told', async () => {
+    const r = await runtime(), segment = whole(solo)
+    for (const [key, b] of [[alice, one!], [bob, after!]] as const) await r.take(sign(key, b), [solo])
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1600 })).toMatchObject({ order: [id(1)], waiting: { kind: 'recovery', recovery: 1 } })
+    // Whoever made that batch up holds nobody up
+    const forged = await runtime()
+    for (const [key, b] of [[alice, one!], [bob, after!], [alice, two!]] as const) await forged.take(sign(key, b), [solo])
+    expect(forged.evaluate(DOMAIN, { segment, held, ceiling: 1600 }).order).toEqual([id(1), id(2)])
+    expect((await r.rejudge(DOMAIN, [solo, next])).map(c => c.batch)).toEqual([after])
+    expect(r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1600 })).toMatchObject({ order: [id(1), id(3)], waiting: { kind: 'certificate' } })
+  })
+
+  it('puts an end to every batch under an older number', async () => {
+    const r = await runtime(), stale = { ...after!, recovery: 0 }
+    await r.take(sign(alice, one!), [solo, next])
+    expect(await r.take(sign(bob, stale), [solo, next])).toBe('unjudged')
+    expect(r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1600 })).toMatchObject({ order: [id(1)], waiting: { kind: 'certificate' } })
+    // A number that stands under no binding any more
+    expect(await r.take(sign(bob, stale), [next])).toBe('invalid')
+  })
+})
+
 describe('rotations at a cut', () => {
   it('judges from the height after the batch whose authority cut includes the rotation', async () => {
     const r = await runtime()
@@ -313,7 +341,7 @@ describe('the guard', () => {
   const [batch] = chainOf([{ atMs: 1000, authorityMs: 1000, ids: [id(1), id(2), id(3)] }])
   const certificate = sign(alice, batch!), digest = digestOf(batch!)
   const asked = { certificate, digest, named: [id(1), id(2), id(3)], proposal: new Map([[id(1), 950], [id(2), 960], [id(4), 10]]) }
-  const chain = { height: 1, head: digest, atMs: 1000, authorityMs: 1000, floorMs: 900 }
+  const chain = { height: 1, head: digest, atMs: 1000, authorityMs: 1000, floorMs: 900, stateKey: 0 }
   it('passes what the batch says, and refuses every other answer by its rule', () => {
     expect(sequenceViolation(genesis, { chain, order: [id(1), id(2)], refused: [id(4)] }, asked)).toBeNull()
     expect(sequenceViolation(genesis, { chain: genesis, order: [], refused: [id(4)] }, asked)).toBeNull()

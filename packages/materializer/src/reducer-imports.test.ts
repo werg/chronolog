@@ -49,4 +49,15 @@ describe('selected reducer module closure', () => {
     const malformed = casRef(await cas.put(utf8('export {'), [], 'public'))
     await expect(collectReducerModuleImports({ ...config, imports: { selected: malformed } }, ['chosen'], cas)).rejects.toThrow('REDUCER_IMPORT_COMPILE')
   })
+
+  it('finds only modules, packages and exports the log names, not what every object inherits', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const text = async (source: string) => casRef(await cas.put(utf8(source), [], 'public'))
+    const collect = (imports: Record<string, string>) => collectReducerModuleImports({ runtime: DEFAULT_RUNTIME_MANIFEST, imports, topics: { chosen: { module: 'selected' } } }, ['chosen'], cas)
+    const selected = await text(`import 'constructor';`), named = await text('export {};')
+    await expect(collect({ selected })).rejects.toThrow('MODULE_NOT_FOUND:constructor')
+    expect((await collect({ selected, constructor: named })).imports).toEqual({ constructor: named, selected })
+    const pkg = await putPackageDag(cas, { files: { 'index.js': `import 'toString';` } })
+    await expect(collect({ selected: pkg.ref })).rejects.toThrow('MODULE_NOT_FOUND:toString')
+  })
 })

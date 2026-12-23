@@ -1,5 +1,5 @@
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, concatBytes, decodeUtf8, equalBytes, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, concatBytes, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -722,9 +722,10 @@ function executableEntry(
   const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
   const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
   const entry = binEntry ?? pkg.wasm?.entry ?? firstBin ?? pkg.exports['.']
-  if (entry === undefined || pkg.files[entry] === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
+  const entryRef = entry === undefined ? undefined : getOwn(pkg.files, entry)
+  if (entryRef === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
   return {
-    root: hash, wasmHash: parseCasRef(pkg.files[entry]), packaged: true,
+    root: hash, wasmHash: parseCasRef(entryRef), packaged: true,
     ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
     ...(pkg.tool?.limits !== undefined ? { limits: pkg.tool.limits } : {}),
   }

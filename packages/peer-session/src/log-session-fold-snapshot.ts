@@ -94,12 +94,12 @@ export function compareFolded(a: FoldItem, b: FoldItem): number {
   return compareAuthored(a, b)
 }
 
-/** `rows` with their positions: each at its author time, or at the latest one before it (`from`: where the fold starts). */
+/** `rows` with their positions: each at its own (its author time, or the authority cut of the batch that settled it), or at the latest one before it (`from`: where the fold starts). */
 export function positioned<R extends FoldItem>(rows: readonly R[], from = Number.NEGATIVE_INFINITY): R[] {
   let at = from
   return rows.map(r => {
-    at = Math.max(at, r.t)
-    if (at === r.t) return r
+    at = Math.max(at, positionOf(r))
+    if (at === positionOf(r)) return r
     return { ...r, at }
   })
 }

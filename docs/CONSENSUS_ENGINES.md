@@ -35,6 +35,9 @@ to a session and changes it with a rotation. Both work alike:
   batch orders, so a certificate also says that a quorum holds it.
 - **Batches wait for the state they name.** Where the policy asks for `stateBefore`, a member votes only
   for a batch that names its own application's state before that batch ([how a host supplies it](SOVEREIGN_DOMAINS.md#the-applications-state-in-a-batch)).
+  In a private domain it also votes for no batch that names a key it does not hold. A Raft member signs one
+  batch a height, so there a leader must not try: every Raft message says which new keys its sender holds, and
+  a leader names a new one only once a majority holds it.
 - **Lost frames are asked for** (`want`). Malachite members pass on each other's messages. Raft
   messages are for one reader, so every member of a Raft committee needs a link to every other.
 

@@ -1313,7 +1313,7 @@ export function parseGuestLimits(raw: unknown): GuestLimits | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const out: Record<string, number> = {}
   for (const [k, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!(k in DEFAULT_GUEST_LIMITS) || !isInt(value) || value < 0) return null
+    if (!(Object.hasOwn(DEFAULT_GUEST_LIMITS, k)) || !isInt(value) || value < 0) return null
     if (k === 'windowMs' && (value < 1_000 || value > 86_400_000)) return null
     if (k === 'maxFactBytes' && value > 4 * 1024 * 1024) return null
     out[k] = value

@@ -1,4 +1,4 @@
-import { compareCodePoints, compareEntryKeys } from '@chronolog/canonical'
+import { compareCodePoints, compareEntryKeys, setOwn } from '@chronolog/canonical'
 import type { CasPartition } from '@chronolog/records'
 import { createLockfile, type ChronologLockfile } from './lockfile.js'
 import type { PackedBundleResult, PackedCasNode } from './packer.js'
@@ -40,7 +40,7 @@ export function serializePackedBundle(
 ): SerializedPackedBundle {
   const sortedImports: Record<string, string> = {}
   for (const key of Object.keys(bundle.imports).sort()) {
-    sortedImports[key] = bundle.imports[key]!
+    setOwn(sortedImports, key, bundle.imports[key]!)
   }
   const sortedNodes = [...bundle.casNodes]
     .sort((a, b) => compareCodePoints(a.partition, b.partition) || compareCodePoints(a.hash, b.hash))
@@ -78,7 +78,7 @@ export function deserializePackedBundle(raw: string | SerializedPackedBundle): D
   const imports: Record<string, string> = {}
   for (const [k, v] of Object.entries(obj.imports as Record<string, unknown>).sort(compareEntryKeys)) {
     if (typeof v !== 'string') throw new Error(`PACKED_BUNDLE_IMPORT_INVALID:${k}`)
-    imports[k] = v
+    setOwn(imports, k, v)
   }
   const casNodes: PackedCasNode[] = []
   for (const item of obj.casNodes as unknown[]) {

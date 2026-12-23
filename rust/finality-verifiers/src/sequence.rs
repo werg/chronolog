@@ -9,18 +9,22 @@
 //! Flags: bit 0 evidence, bit 1 decide, bit 2 check (the certificate alone, whatever the state).
 //!
 //! State: empty (the chain starts at the context's start), or
-//! `u8 1, chain`, a chain being `u64 height, [32] head, i64 atMs, i64 authorityMs, i64 floorMs`.
+//! `u8 1, chain`, a chain being `u64 height, [32] head, i64 atMs, i64 authorityMs, i64 floorMs, u32 stateKey`.
 //!
-//! Context: `u8 kind (0 sequencer, 1 bft-qc, 2 crash-quorum), u8 stateBefore (1: headers carry it),
-//! [32] stateFormat (only when stateBefore is 1), [32] sequence, i64 epoch, i64 windowMs, chain start, u32 n, n * ([1952] ML-DSA-65 public key,
-//! u64 weight)`.
+//! Context: `u8 kind (0 sequencer, 1 bft-qc, 2 crash-quorum), u8 state (1: headers carry it), [32] stateFormat (only when state is 1),
+//! [32] sequence, u32 recovery, i64 epoch, i64 windowMs, chain start, u32 n, n * ([1952] ML-DSA-65 public key, u64 weight)`.
 //!
-//! Header: `u64 height, [32] prev, i64 atMs, i64 authorityMs, u32 count, [32] idsHash, u8 hasStateBefore,
-//! and only when that is 1 `[32] stateFormat, [32] stateBefore`; 93 or 157 bytes. `idsHash` is
-//! `SHA-256("chronolog/sequence-ids/v1" ‖ u32 count ‖ [32] * count ids)`; `stateBefore` is the
-//! application's own root over its state before the batch (after the one at `height - 1`), and
-//! `stateFormat` names what kind of root: its characters, then zeros. A batch's digest is
-//! `SHA-256("chronolog/sequence-header/v1" ‖ sequence ‖ header)`, `sequence` naming the log and domain.
+//! Header: `u64 height, [32] prev, u32 recovery, i64 atMs, i64 authorityMs, [32] programs, u32 count, [32] ids, u8 hasState`, and only
+//! when that is 1 `[32] stateFormat, [32] root, u32 key, [32] authority`; 129 or 229 bytes.
+//! - `recovery` counts how often the log was taken from its signers (the context's own, or the header is not of this chain).
+//! - `programs` and `authority` are roots the members compare with their own: which program each topic runs from this batch on, and
+//!   the authority's state at `authorityMs`.
+//! - `ids` is the root of a list of the state tree (docs/STATE_TREE.md, `rust/core/tree`), one byte string of 32 an id.
+//! - `root` is the application's own root over its state before the batch (after the one at `height - 1`), and `stateFormat` names what
+//!   kind of root: its characters, then zeros. `key` numbers the key that hides what this batch writes, 0 in a public domain. That it
+//!   fits the domain is the members' to check, as the roots are.
+//!
+//! A batch's digest is `SHA-256("chronolog/sequence-header/v2" ‖ sequence ‖ header)`, `sequence` naming the log and domain.
 //!
 //! Evidence (one certificate): `header, [32] * count ids, u32 len, proof`; for a check
 //! `header, u32 len, proof`, since the header and the proof are all a certificate rests on. A proof
@@ -41,8 +45,8 @@
 //!
 //! Rules. A certificate extends the chain only at `height + 1`, over the current head, with an `atMs`
 //! past the last one's, an `authorityMs` not before it, `authorityMs <= atMs`, distinct ids and a valid proof; anything else changes
-//! nothing. Its ids are the header's: as many, hashing to `idsHash`. It carries an application state
-//! exactly when the context says so. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
+//! nothing. Its ids are the header's: as many, under its root. It carries a state exactly when the
+//! context says so. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
 //! waits. A batch raises the floor to `atMs - windowMs` (it never falls, whatever window a later
 //! binding declares, so a fact refused on one replica is refused on all). Of the ids a batch names, in
 //! its order: one not proposed (decided already) is skipped; one dated before the floor is refused
@@ -52,6 +56,7 @@
 use crate::{add, put_i64, put_len, put_u32, trap, write_output, Call, Id, Reader};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
+use chronolog_tree::layout;
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
@@ -78,9 +83,10 @@ pub struct Member<'a> {
 
 pub struct Context<'a> {
     pub kind: Kind,
-    /// The format of the state root every header must carry; none: no header carries one.
+    /// The format of the state every header must carry; none: no header carries one.
     pub state_format: Option<Id>,
     pub sequence: Id,
+    pub recovery: u32,
     pub epoch: i64,
     pub window: i64,
     pub start: Chain,
@@ -96,11 +102,13 @@ pub struct Chain {
     pub authority: i64,
     /// An undecided fact dated before it is late.
     pub floor: i64,
+    /// The number of the key its last batch with a state wrote under; 0 before the first and in a public domain.
+    pub key: u32,
 }
 
 impl Chain {
     fn read(r: &mut Reader) -> Self {
-        Chain { height: r.u64(), head: r.id(), at: r.i64(), authority: r.i64(), floor: r.i64() }
+        Chain { height: r.u64(), head: r.id(), at: r.i64(), authority: r.i64(), floor: r.i64(), key: r.u32() }
     }
     fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.height.to_le_bytes());
@@ -108,6 +116,7 @@ impl Chain {
         put_i64(out, self.at);
         put_i64(out, self.authority);
         put_i64(out, self.floor);
+        put_u32(out, self.key);
     }
 }
 
@@ -122,6 +131,7 @@ impl<'a> Context<'a> {
         };
         let state_format = if flag(&mut r) { Some(r.id()) } else { None };
         let sequence = r.id();
+        let recovery = r.u32();
         let epoch = r.i64();
         let window = r.i64();
         let start = Chain::read(&mut r);
@@ -142,7 +152,7 @@ impl<'a> Context<'a> {
             members.push(Member { key, weight });
         }
         r.done();
-        Context { kind, state_format, sequence, epoch, window, start, members }
+        Context { kind, state_format, sequence, recovery, epoch, window, start, members }
     }
 
     /// The least weight that certifies a batch.
@@ -178,16 +188,28 @@ fn flag(r: &mut Reader) -> bool {
     }
 }
 
-/// What a certificate's proof signs, through its digest: the batch, its ids by their hash alone.
+/// The state a header names.
+pub struct State {
+    pub format: Id,
+    /// The application's state before the batch.
+    pub root: Id,
+    /// The number of the key that hides what the batch writes.
+    pub key: u32,
+    /// The authority's state at the batch's authority cut.
+    pub authority: Id,
+}
+
+/// What a certificate's proof signs, through its digest: the batch, its ids by their root alone.
 pub struct Header {
     pub height: u64,
     pub prev: Id,
+    pub recovery: u32,
     pub at: i64,
     pub authority: i64,
+    pub programs: Id,
     pub count: u32,
     pub ids: Id,
-    /// The state root's format, and the root over the state before the batch.
-    pub state_before: Option<(Id, Id)>,
+    pub state: Option<State>,
 }
 
 impl Header {
@@ -195,30 +217,36 @@ impl Header {
         Header {
             height: r.u64(),
             prev: r.id(),
+            recovery: r.u32(),
             at: r.i64(),
             authority: r.i64(),
+            programs: r.id(),
             count: r.u32(),
             ids: r.id(),
-            state_before: if flag(r) { Some((r.id(), r.id())) } else { None },
+            state: if flag(r) { Some(State { format: r.id(), root: r.id(), key: r.u32(), authority: r.id() }) } else { None },
         }
     }
 
     pub fn digest(&self, sequence: &Id) -> Id {
         let mut h = Sha256::new();
-        h.update(b"chronolog/sequence-header/v1");
+        h.update(b"chronolog/sequence-header/v2");
         h.update(sequence);
         h.update(self.height.to_le_bytes());
         h.update(self.prev);
+        h.update(self.recovery.to_le_bytes());
         h.update(self.at.to_le_bytes());
         h.update(self.authority.to_le_bytes());
+        h.update(self.programs);
         h.update(self.count.to_le_bytes());
         h.update(self.ids);
-        match &self.state_before {
+        match &self.state {
             None => h.update([0]),
-            Some((format, root)) => {
+            Some(s) => {
                 h.update([1]);
-                h.update(format);
-                h.update(root);
+                h.update(s.format);
+                h.update(s.root);
+                h.update(s.key.to_le_bytes());
+                h.update(s.authority);
             }
         }
         h.finalize().into()
@@ -227,21 +255,25 @@ impl Header {
     /// Whether the header is well formed on its own, under the context.
     fn well_formed(&self, ctx: &Context) -> bool {
         self.height > 0
+            && self.recovery == ctx.recovery
             && self.authority <= self.at
             && self.count as usize <= MAX_BATCH
-            && self.state_before.as_ref().map(|(format, _)| *format) == ctx.state_format
+            && self.state.as_ref().map(|s| s.format) == ctx.state_format
     }
 }
 
-/// What `Header::ids` is over `ids`.
-pub fn ids_hash(ids: &[Id]) -> Id {
-    let mut h = Sha256::new();
-    h.update(b"chronolog/sequence-ids/v1");
-    h.update((ids.len() as u32).to_le_bytes());
+/// What `Header::ids` is over `ids`: the root of the list, each an item of 32 bytes.
+pub fn ids_root(ids: &[Id]) -> Id {
+    let mut row = Vec::with_capacity(ids.len());
     for id in ids.iter() {
-        h.update(id);
+        // A byte string of 32 in CBOR
+        let mut item = [0u8; 34];
+        item[0] = 0x58;
+        item[1] = 32;
+        item[2..].copy_from_slice(id);
+        row.push(layout::value(&item));
     }
-    h.finalize().into()
+    layout::top(&layout::list_root(row), layout::Kind::List, ids.len() as u64)
 }
 
 pub struct Certificate<'a> {
@@ -268,7 +300,7 @@ impl<'a> Certificate<'a> {
     fn well_formed(&self, ctx: &Context) -> bool {
         self.header.well_formed(ctx)
             && self.ids.iter().collect::<BTreeSet<_>>().len() == self.ids.len()
-            && ids_hash(&self.ids) == self.header.ids
+            && ids_root(&self.ids) == self.header.ids
     }
 }
 
@@ -360,7 +392,8 @@ fn settle(ctx: &Context, chain: &mut Chain, call: &Call) -> (Vec<Id>, BTreeSet<I
             let digest = c.digest(&ctx.sequence);
             if certifies(ctx, c.height, &digest, certificate.proof) {
                 let floor = core::cmp::max(chain.floor, add(c.at, -ctx.window));
-                *chain = Chain { height: c.height, head: digest, at: c.at, authority: c.authority, floor };
+                let key = c.state.as_ref().map_or(chain.key, |s| s.key);
+                *chain = Chain { height: c.height, head: digest, at: c.at, authority: c.authority, floor, key };
                 let mut by_alias: BTreeMap<Id, usize> = BTreeMap::new();
                 for (i, f) in call.held.iter().enumerate() {
                     for alias in f.aliases.iter().chain(core::iter::once(&f.id)) {

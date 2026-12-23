@@ -2,8 +2,10 @@
   "format": "chronolog-std-history/v1",
   "programs": {
     "chronolog/accounts": {
-      "current": "cas:sha256-995b8945d5e62af01a0492beb1a6b65b72ea2d8180ef2c7c66bf140ac5991512",
-      "superseded": []
+      "current": "cas:sha256-bce27da6b5daed51367678c4421eb88e7495c9adb9e52ef4a3d500513dcab976",
+      "superseded": [
+        "cas:sha256-995b8945d5e62af01a0492beb1a6b65b72ea2d8180ef2c7c66bf140ac5991512"
+      ]
     },
     "chronolog/admission": {
       "current": "cas:sha256-0b635613b3a50e4d568649e61ecfc10339fdc0334d3145c6c17bac12336aeb89",
@@ -59,9 +61,10 @@
       ]
     },
     "chronolog/crdt": {
-      "current": "cas:sha256-623c6c603b9f12695cc3b0cbdc5e1f9eb954d4e12cf72821d5839f7c77100418",
+      "current": "cas:sha256-15e52d8e25085a001a2da9de6d39559d00a8d8bd843cc7413aab315e9deefa55",
       "superseded": [
-        "cas:sha256-079f28bc7a0aa9bbf29fcc531e7a3f0bc6c4f048d2e2a5d01ae981b3ecd00a24"
+        "cas:sha256-079f28bc7a0aa9bbf29fcc531e7a3f0bc6c4f048d2e2a5d01ae981b3ecd00a24",
+        "cas:sha256-623c6c603b9f12695cc3b0cbdc5e1f9eb954d4e12cf72821d5839f7c77100418"
       ]
     },
     "chronolog/exports": {
@@ -79,7 +82,7 @@
       ]
     },
     "chronolog/groups": {
-      "current": "cas:sha256-703d86012e43a506343609dc657066d16570fc99c6789946ba4c82e8ea6741aa",
+      "current": "cas:sha256-efb47b116c5113c0aa39d44e73845d8a08711b66bf1cb400fea861c00600cc84",
       "superseded": [
         "cas:sha256-5339a2744d4a61c5098e14d37be386eaf511e8aefb817dbe33e49ad0ea14aeee",
         "cas:sha256-5807d46eafd792cf76aa68f6af9887c549764ab67e215f563c7d5328f4a08a4d",
@@ -157,7 +160,7 @@
       "superseded": []
     },
     "chronolog/proc-tree": {
-      "current": "cas:sha256-fd06640edae0c2529831c43ec4491f1ef2f0e519896301a0e25137dcba0c3922",
+      "current": "cas:sha256-a47068903aa6bff01b257e5bbcded5847327b572c663df362af53f28f1481a5c",
       "superseded": [
         "cas:sha256-887bd9a2b1d4c4cbe1acac3e7e474018dfed45be4e9a4f171b99ed8c5637fffd",
         "cas:sha256-a3ad57f04eb2f41a7c46029ee1353df2771ea7498f9d7df3e90485dd81970bd4",
@@ -187,7 +190,8 @@
         "cas:sha256-afbd1bb55e518bc3375bfa6a7e748bf36cb968dd6a25bf9d1c7ea575683072bd",
         "cas:sha256-d8283c4b8abea698f7626835ff2c3d5e6304733e6cbea9b165c7bcbbbc099fb8",
         "cas:sha256-929f94bb44dbaf1aa3641899859c42bdb02bfcf456a32311eeeb6f7c6c70901d",
-        "cas:sha256-409a4eb0686489cce4be36683bbca1afa22466ffc4b6ceead6b85c89b8cd411e"
+        "cas:sha256-409a4eb0686489cce4be36683bbca1afa22466ffc4b6ceead6b85c89b8cd411e",
+        "cas:sha256-fd06640edae0c2529831c43ec4491f1ef2f0e519896301a0e25137dcba0c3922"
       ]
     },
     "chronolog/publications": {
@@ -213,7 +217,7 @@
       "superseded": []
     },
     "chronolog/quotas": {
-      "current": "cas:sha256-ef260bec7712b3e054fcc96bf447cde48691d8c81d72424d7910fbf5551c2892",
+      "current": "cas:sha256-7892fb79a2134933a31914ad3d2ae820e33a42ce2e030234261d12b00c3b8051",
       "superseded": [
         "cas:sha256-5d2748a9705157e8eaf60a384d2156e4e8854f4b023d952a95ced6370eb19399",
         "cas:sha256-f94ad8a4ce96efcb0c6bb289113fcb5903ab22f58b33d274e4e440b63cffba30",
@@ -297,24 +301,27 @@
       ]
     },
     "chronolog/sql": {
-      "current": "cas:sha256-898a6f17ffcb3eb4a85533babc34ddb0de52d4e3e21bd0ab5528737c8c49b0b8",
+      "current": "cas:sha256-08456a935ec71f5b11087d4078fa6eebd283d9dfc60b421818bd91db3080cdd4",
       "superseded": [
         "cas:sha256-25573486d3e8f8348c7eb73ce7607e2d99b4ab55cdf0c31287485bc33dc1b7be",
         "cas:sha256-c38f88a0bfcec3effa69d6c1deacae596a04d6ec8f77e13490882977460c9c31",
-        "cas:sha256-06d3c71ea6d1e2976546da6fcfecaad895cc52263369b9a34b3f795d4a5833a3"
+        "cas:sha256-06d3c71ea6d1e2976546da6fcfecaad895cc52263369b9a34b3f795d4a5833a3",
+        "cas:sha256-898a6f17ffcb3eb4a85533babc34ddb0de52d4e3e21bd0ab5528737c8c49b0b8"
       ]
     },
     "chronolog/sqlite-helpers": {
-      "current": "cas:sha256-8fb863494f327037f28a28b598e114ed4f12cee9db36fe9db9a954e28e36019c",
+      "current": "cas:sha256-6871b6bb9e455951cf50c320a1f97ed08e8079ab21dc73261c7f56caddf076db",
       "superseded": [
         "cas:sha256-1af99d686598f4e013475bb297cca6d8df8e3bea1808f2485635c4e4b2d237db",
-        "cas:sha256-350dcc649c3f97de3d64aa4c400bfbff2bbd85605a145c1a37bce000d9e59907"
+        "cas:sha256-350dcc649c3f97de3d64aa4c400bfbff2bbd85605a145c1a37bce000d9e59907",
+        "cas:sha256-8fb863494f327037f28a28b598e114ed4f12cee9db36fe9db9a954e28e36019c"
       ]
     },
     "chronolog/text": {
-      "current": "cas:sha256-107cf4bfed278e147a2c726bb6b68f1a4bee691330784b80fd88ff1c5638f793",
+      "current": "cas:sha256-3ee8cdaff06da84da0b7452a625798697f54b1e19040951ea64184163ed69126",
       "superseded": [
-        "cas:sha256-0154569b6ddb449ca55e15031eb99c2236af7c253e20dd7475b7ded140443e75"
+        "cas:sha256-0154569b6ddb449ca55e15031eb99c2236af7c253e20dd7475b7ded140443e75",
+        "cas:sha256-107cf4bfed278e147a2c726bb6b68f1a4bee691330784b80fd88ff1c5638f793"
       ]
     },
     "chronolog/upgrade-planner": {
@@ -346,10 +353,11 @@
       "superseded": []
     },
     "chronolog/workflow": {
-      "current": "cas:sha256-478c105a7bb0af3f3cd29daa92809085570b546fb2a91819b858f04261b65268",
+      "current": "cas:sha256-cc48678c19b7d3440758a92b2b8557a1a04e865ccd947a178efbe4d96ba2d843",
       "superseded": [
         "cas:sha256-8fbced0044eebb59778fbea446eb91733d85e7f398b5a1d242bea517f3e7d63e",
-        "cas:sha256-3f05888e0408c50fe51783a9209883a8b1d84e931d8c7da1a6156b2b24b27061"
+        "cas:sha256-3f05888e0408c50fe51783a9209883a8b1d84e931d8c7da1a6156b2b24b27061",
+        "cas:sha256-478c105a7bb0af3f3cd29daa92809085570b546fb2a91819b858f04261b65268"
       ]
     }
   }
