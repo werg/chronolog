@@ -1042,7 +1042,7 @@ export interface DomainFinality {
   /**
    * What this device lacks to decide anything past the domain's base: `authority-history`, the
    * authority's facts behind the authority checkpoint it started from. Until it has them nothing
-   * there is final or refused.
+   * there is final or refused; a domain it did not show yet shows nothing and takes no write.
    */
   readonly lacking?: 'authority-history'
   /** Facts refused as late. */

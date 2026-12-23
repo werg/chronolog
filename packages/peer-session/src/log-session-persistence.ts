@@ -186,7 +186,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       const next = loaded.serviceCursors.get(domain)
       if (!next || session.serviceCursors.has(domain)) return false
       const stored = loaded.checkpointBases.get(domain)
-      if (domain !== AUTHORITY_DOMAIN && (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain)))) return false
+      if (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain))) return false
       session.serviceCursors.set(domain, next.entries)
       session.anchorCursors.set(domain, next.anchors)
       return true

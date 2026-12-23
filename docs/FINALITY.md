@@ -560,10 +560,21 @@ view that starts from it throws when asked about an earlier time (`LogAuthorityV
 A device that holds a domain from before that cut (a checkpoint of the domain with an earlier cut, or
 none) reads the authority's history first, keeps it, and judges each write by the authority at the
 write's time. Until it has the history it takes no checkpoint of the domain cut before the
-authority's, folds nothing, calls nothing past the domain's base final or refused
-(`DomainFinality.lacking`), takes no write and publishes no checkpoint. So that few devices need the
-history, a publisher cuts the authority's checkpoint before the first write that no checkpoint of its
-own domain covers.
+authority's, folds nothing of that domain, calls nothing past its base final or refused
+(`DomainFinality.lacking`), takes no write there and publishes no checkpoint of it. Other domains go
+on. So that few devices need the history, a publisher cuts the authority's checkpoint before the
+first write that no checkpoint of its own domain covers.
+
+That is for a device that never had the domain. One that shows it keeps showing it and takes writes,
+online or not, and says that nothing new there is final:
+
+- A device keeps the authority it follows. It takes no later checkpoint of the authority in its
+  place, whoever offers it, so what answers for earlier times never goes. A service always keeps the
+  bodies of authority facts; an entry without one is an error (`AUTHORITY_ENTRY_WITHOUT_BODY`).
+- It stores the history before the domain's first facts from that time. Its store takes writes in
+  order, so wherever that stopped (full, switched off), what is left of a domain can be folded.
+- A write from before the authority's checkpoint that only comes later (another device was offline)
+  waits until the history is there. The domain shows the rest meanwhile.
 
 The history leaves out what the log refused as late, as a replica's fold does. The registers alone
 show neither such a fact folded by mistake nor one that is missing: a later fact can overwrite what
@@ -571,10 +582,14 @@ it did. So the checkpoint names the facts it was folded from by a digest over th
 (`authority.history`, `LogAuthorityView.historyThrough`), and only facts with that digest, which fold
 to its registers, are its history. Where the service holds others too, a session of its own, starting
 from no checkpoint, decides by the signers' statements which counted (`LogSession.#decidedAuthority`).
-A checkpoint that the decided history does not make was forged: it is dropped with every domain
-checkpoint taken under it, and the device replays the log. Every device checks this in the
-background, also where no domain needs the history. A kept fold's digest names the authority
-checkpoint it stands on.
+A checkpoint that the decided history does not make was forged, and so is one that names exactly the
+facts the service gives while they fold to something else: it is dropped with every domain
+checkpoint taken under it, and the device replays the log. Any other difference shows nothing: a
+service that lost a fact or the end of the log gives another history too, so the device goes on from
+its checkpoint and asks again. A history that does not end within 4,096 pages is an error of its own
+(`AUTHORITY_HISTORY_INCOMPLETE`). Every device checks this in the
+background, also where no domain needs the history. A kept fold's digest names the authority facts it
+stands on in the same way.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements

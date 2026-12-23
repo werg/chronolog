@@ -400,9 +400,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           if (!capable(rules, registers, signerHex, 'anchor', PAGE, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (existingAuth !== null && existingAuth.latestTimeMs > claim.throughMs &&
             !capable(rules, existingAuth.latest().registers, signerHex, 'anchor', PAGE, existingAuth.latestTimeMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
-          if (rebase.has(AUTHORITY_DOMAIN)) {
-            if (claim.throughMs <= (session.checkpointBases.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
-          } else if (session.checkpointBases.has(AUTHORITY_DOMAIN)
+          // A device that follows the authority goes on from what it holds, `rebase` or not: a later
+          // checkpoint would tell it nothing, and take what answers for the time before it
+          if (session.checkpointBases.has(AUTHORITY_DOMAIN)
             || [...(existingAuth?.facts().values() ?? [])].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
             throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
           }
@@ -418,8 +418,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           })
           session.checkpointBases.set(AUTHORITY_DOMAIN, base)
           session.store?.putCheckpointBase(AUTHORITY_DOMAIN, checkpointBaseRecord(claim.stateRoot, headerText))
-          if (rebase.has(AUTHORITY_DOMAIN)) session.restartChains(AUTHORITY_DOMAIN, header.anchorHeads)
-          else session.startChains(AUTHORITY_DOMAIN, header.anchorHeads)
+          session.startChains(AUTHORITY_DOMAIN, header.anchorHeads)
           session.decide(AUTHORITY_DOMAIN)
           session.checkAuthorityBase()
           installed.push(AUTHORITY_DOMAIN)

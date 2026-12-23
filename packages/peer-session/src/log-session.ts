@@ -644,6 +644,8 @@ export interface OperationHint {
 
 /** How long after the signers' statements did not decide the authority's history they are read again. */
 const AUTHORITY_UNDECIDED_RETRY_MS = 5_000
+/** The most pages the authority's history before a checkpoint is read in. */
+const AUTHORITY_HISTORY_PAGES = 4_096
 
 export class LogSession {
   readonly logId: string
@@ -1931,6 +1933,9 @@ export class LogSession {
     | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' | 'unverified-claims' }
   > {
     this.#assertOpen()
+    // Not under the domain's lock: a wrong checkpoint found on the way folds the domain again
+    const final = this.#decisions.get(domain)?.finalThroughMs ?? null
+    if (final !== null) await this.#coverAuthority([domain], this.#finalPosition(domain, final))
     return this.#withDomainLock(domain, async () => {
       // A final read is what leaves the replica (effects are released from it): nothing in it may
       // rest on a pending step, nor (by default) on a claim this replica has not run. A
@@ -1940,7 +1945,7 @@ export class LogSession {
       if (throughMs === null) return { kind: 'pending', reason: 'prefix-incomplete' } as const
       const lane = this.#laneRecord(domain)
       const position = this.#finalPosition(domain, throughMs)
-      await this.#coverAuthority(position)
+      if (position < (this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY)) return { kind: 'pending', reason: 'prefix-incomplete' } as const
       let base = this.#settledEngines.get(domain)
       if (base === undefined) {
         if (!this.#domainSpecs.has(domain) || (this.#settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
@@ -2126,9 +2131,17 @@ export class LogSession {
   //
   // The registers at the cut answer for no time before it. A domain that starts earlier here (an
   // older checkpoint, or none) is folded once that history is held (`#coverAuthority`), never before.
+  // One this device shows already goes on without it and takes writes: facts dated before the cut
+  // wait, and nothing more of it turns final (`#lacksHistory`).
 
-  /** The read of the authority's history before its base under way, if any (`#loadAuthorityHistory`). */
+  /** The read of the authority's history before its base under way, if any, and the replay it may end in (`#loadAuthorityHistory`). */
   #authorityHistory: Promise<void> | null = null
+  /** The read alone: ends when the history is stored, or was not to be had. Waits for no domain. */
+  #authorityRead: Promise<string | null> | null = null
+  /** The last try to read it failed: a domain that can go on without it does not wait for another. */
+  #authorityReadFailed = false
+  /** The domains that went on without the history, folded again with it. */
+  #authorityLacked: Promise<unknown> = Promise.resolve()
   /** The authority being replayed from its history, until it is whole again (`#replayFromHistory`). */
   #authorityReplay: Promise<unknown> | null = null
   /** Domains whose history is being read again after the authority's was: not folded until it is here. */
@@ -2161,6 +2174,7 @@ export class LogSession {
   async authorityCheckpointChecked(): Promise<void> {
     this.#checkAuthorityBase()
     while (this.#authorityHistory !== null) await this.#authorityHistory.catch(() => undefined)
+    await this.#authorityLacked
   }
 
   /** Check the authority base against the history in the background, once per base (`installCheckpoints`, `restore`, each authority pull). */
@@ -2172,67 +2186,101 @@ export class LogSession {
     void Promise.resolve().then(() => this.#loadAuthorityHistory()).catch(() => undefined)
   }
 
-  /** Whether the authority held here answers for every time its domains ask about. */
-  #authorityCovers(): boolean {
-    const from = this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY
-    if (from === Number.NEGATIVE_INFINITY) return true
-    for (const domain of this.#domainSpecs.keys()) {
-      const base = this.#checkpointBases.get(domain)
-      if (base !== undefined) {
-        if (base.throughMs < from) return false
-        continue
-      }
-      for (const fact of this.#knownFacts.get(domain)?.values() ?? []) if ((fact.authorTime ?? 0) <= from) return false
-      // Decided from its first statement on, by whoever held a signer's role then
-      if (!this.#heldForCheckpoint.has(domain) && this.#finalityBindings(domain).some(b => (resolveSettlement(b.verifier.policy)?.roles.length ?? 0) > 0)) return false
-    }
-    return true
+  /** Whether this device shows something of `domain`: folded in this session, or kept since an earlier one. */
+  #shows(domain: string): boolean {
+    const shown = this.#shownFolds.get(domain)
+    return this.#foldSnapshots.has(domain) || (shown !== undefined && shown.settled.length + shown.provisional.length > 0)
   }
 
   /**
-   * Have the authority answer from `fromMs` on, and for every domain held here: its history is
-   * loaded where its checkpoint is newer. Every fold waits for this first, so none judges a fact by
-   * the authority of a later time. Throws `AUTHORITY_HISTORY_UNAVAILABLE` when nobody gives it.
+   * What `domain` lacks the authority's history before its checkpoint for: `fold`, to show anything
+   * of it, or `finality`: it folds what is dated after that checkpoint, older facts wait
+   * (`#waitsThrough`), and none of it is decided.
    */
-  async #coverAuthority(fromMs = Number.POSITIVE_INFINITY): Promise<void> {
+  #lacksHistory(domain: string): 'fold' | 'finality' | null {
+    const from = this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY
+    if (from === Number.NEGATIVE_INFINITY) return null
+    const base = this.#checkpointBases.get(domain)
+    if (base !== undefined) return base.throughMs < from ? 'fold' : null
+    for (const fact of this.#knownFacts.get(domain)?.values() ?? []) if ((fact.authorTime ?? 0) <= from) return this.#shows(domain) ? 'finality' : 'fold'
+    // Decided from its first statement on, by whoever held a signer's role then
+    return !this.#heldForCheckpoint.has(domain) && this.#finalityBindings(domain).some(b => (resolveSettlement(b.verifier.policy)?.roles.length ?? 0) > 0) ? 'finality' : null
+  }
+
+  /** Facts of `domain` dated at or before this time wait for the authority's history: they are held, and not folded. */
+  #waitsThrough(domain: string): number {
+    return this.#checkpointBases.has(domain) || this.#lacksHistory(domain) !== 'finality' ? Number.NEGATIVE_INFINITY : this.#authorityView!.startsAtMs
+  }
+
+  /**
+   * Have the authority answer from `fromMs` on, and for all of `domains`: its history is loaded
+   * where its checkpoint is newer. Throws `AUTHORITY_HISTORY_UNAVAILABLE` when nobody gives it.
+   */
+  async #coverAuthority(domains: Iterable<string> = this.#domainSpecs.keys(), fromMs = Number.POSITIVE_INFINITY): Promise<void> {
     await this.#authorityReplay
-    if (fromMs >= (this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY) && this.#authorityCovers()) return
+    if (fromMs >= (this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY) && [...domains].every(d => this.#lacksHistory(d) === null)) return
     try { await this.#loadAuthorityHistory() }
     catch (cause) { throw new Error(`AUTHORITY_HISTORY_UNAVAILABLE: ${errorMessage(cause)}`, { cause }) }
   }
 
   /** Load the authority's history through its base (one load at a time) and check that it makes the base. */
   #loadAuthorityHistory(): Promise<void> {
-    const run: Promise<void> = this.#authorityHistory ??= this.#loadAuthorityHistoryNow().finally(() => { if (this.#authorityHistory === run) this.#authorityHistory = null })
+    if (this.#authorityHistory !== null) return this.#authorityHistory
+    const read = this.#authorityRead = this.#loadAuthorityHistoryNow()
+    void read.then(() => { this.#authorityReadFailed = false }, () => { this.#authorityReadFailed = true })
+    const run: Promise<void> = this.#authorityHistory = read.then(async mismatch => {
+      if (mismatch === null) return
+      await this.#replayFromHistory(mismatch)
+      this.#authorityChecked('replayed')
+    }).finally(() => { if (this.#authorityHistory === run) this.#authorityHistory = null })
     return run
   }
 
-  async #loadAuthorityHistoryNow(): Promise<void> {
+  /**
+   * Before `domain` stores its first facts from before the authority's checkpoint: the history that
+   * judges them. Writes go to the store in order, so whatever a reopened device finds of the domain
+   * it can fold, wherever the store stopped (full, or the device switched off).
+   */
+  async #storeHistoryFirst(domain: string, times: Iterable<number>): Promise<void> {
+    const from = this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY
+    if (from === Number.NEGATIVE_INFINITY || this.#store === null || !this.#online || domain === AUTHORITY_DOMAIN || this.#checkpointBases.has(domain)) return
+    if (![...times].some(t => t <= from) || [...this.#knownFacts.get(domain)?.values() ?? []].some(f => (f.authorTime ?? 0) <= from)) return
+    this.#loadAuthorityHistory().catch(() => undefined)
+    // Without it they are stored all the same, and wait
+    await this.#authorityRead?.catch(() => undefined)
+  }
+
+  /** Reads the history and stores it; what is wrong with the base, if it does not make it. */
+  async #loadAuthorityHistoryNow(): Promise<string | null> {
     const base = this.#checkpointBases.get(AUTHORITY_DOMAIN), view = this.#authorityView
-    if (base === undefined || view === null) return
+    if (base === undefined || view === null) return null
+    let lacked: string[] = []
     const complete = async (facts: readonly SignedFact[]): Promise<boolean> => {
       await prepareAuthorityHooks({ facts })
-      return view.completeHistory(facts)
+      const lacking = [...this.#domainSpecs.keys()].filter(d => { const lacks = this.#lacksHistory(d); return lacks === 'finality' || (lacks === 'fold' && this.#interrupted.has(d)) })
+      if (!view.completeHistory(facts)) return false
+      lacked = lacking
+      return true
     }
     // Kept on this device since an earlier session, or read now
     if (view.pastFacts().length === 0 || !await complete(view.pastFacts())) {
       const held = await this.#readAuthorityHistory(base)
       // Replaced or dropped meanwhile: the new base is checked on its own
       const over = (): boolean => this.#checkpointBases.get(AUTHORITY_DOMAIN) !== base || this.#authorityView !== view || this.#closing !== null
-      if (over()) return
+      if (over()) return null
       let taken = held
       if (!await complete(held.map(e => e.publicFact!))) {
         // One is missing, or the service holds one the log refused as late (its effect may be hidden
         // by a later one): the signers' statements say which counted
         const accepted = await this.#decidedAuthority(base)
-        if (over()) return
+        if (over()) return null
         taken = held.filter(e => accepted?.has(e.factId))
-        const forged = accepted === null ? !view.foldsToBase(held.map(e => e.publicFact!)) : !await complete(taken.map(e => e.publicFact!))
+        // Forged only where that is shown: a service that lost a fact, or the end of the log, gives
+        // another history too, and the base is all this device has of what was lost
+        const forged = accepted === null ? view.isHistory(held.map(e => e.publicFact!)) : !await complete(taken.map(e => e.publicFact!))
         if (forged) {
           perfCount('session.checkpoint.authority.mismatch')
-          await this.#replayFromHistory(`AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`)
-          this.#authorityChecked('replayed')
-          return
+          return `AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`
         }
         if (accepted === null) throw new Error('AUTHORITY_UNDECIDED: the statements the service gives do not decide the authority through its checkpoint')
       }
@@ -2242,19 +2290,27 @@ export class LogSession {
     this.#authorityBaseChecked = base.stateRoot
     perfCount('session.checkpoint.authority.verified')
     this.#authorityChecked('verified')
+    if (lacked.length > 0) {
+      // What they went on without is here: what waited is folded in, and they are decided. Nothing
+      // waits for this here: whoever holds a domain may be waiting for the history
+      this.#authorityLacked = Promise.all(lacked.map(d => this.#rebuildDomainEngine(d))).then(() => { this.#notifyChange(lacked) }).catch(() => undefined)
+    }
+    return null
   }
 
   /** The authority entries at or before `base`'s cut that the service holds, checked; those the log refused included. */
   async #readAuthorityHistory(base: LogCheckpointBase): Promise<readonly StoredLogEntry[]> {
     const host = this.host
-    if (host === null) throw new Error('SESSION_NO_HOST')
+    if (host === null || !this.#online) throw new Error('SESSION_NO_HOST')
     const entries: StoredLogEntry[] = []
     let cursor = ''
     for (let pages = 0; ; pages++) {
       if (this.#closing !== null) throw new Error('SESSION_CLOSED')
       const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }))
       for (const e of page.entries) if (e.publicFact !== undefined && e.authorTime <= base.throughMs) entries.push(e)
-      if (!page.more || page.next === cursor || pages >= 4096) break
+      if (!page.more) break
+      // Never folded in part: that would look like a forged checkpoint
+      if (page.next === cursor || pages + 1 >= AUTHORITY_HISTORY_PAGES) throw new Error(`AUTHORITY_HISTORY_INCOMPLETE: the service did not come to the end of the authority's history in ${pages + 1} pages`)
       cursor = page.next
     }
     await this.#prewarm(entries.map(e => ({ fact: e.publicFact! })), 'ingest')
@@ -5917,6 +5973,7 @@ export class LogSession {
       }
       await this.#prewarm(checks, 'ingest')
     }
+    if (source === 'service') await this.#storeHistoryFirst(domain, entries.map(e => e?.authorTime))
     try {
       return await this.#ingestEntriesNow(domain, entries, ingested, source === 'store')
     } finally {
@@ -5942,6 +5999,8 @@ export class LogSession {
         // A body the service dropped: withdrawn, or behind a checkpoint this device has not started from
         const base = this.#checkpointBases.get(domain)
         if (base && e.authorTime <= base.throughMs) continue
+        // No service drops these: nothing is judged without them
+        if (domain === AUTHORITY_DOMAIN) throw new Error('AUTHORITY_ENTRY_WITHOUT_BODY')
         if (this.#authorityView?.withdrawn(e.factId, Number.MAX_SAFE_INTEGER) === true) continue
         if (this.#knownFacts.get(domain)?.has(e.factId) === true) continue
         this.#prunedBehind.add(domain)
@@ -6340,12 +6399,16 @@ export class LogSession {
 
   /** Bring `domain`'s fold to what this device holds: joined to the fold going on, when it can be. */
   async #rebuildDomainEngine(domain: string): Promise<void> {
-    if (this.#authorityReplay !== null || !this.#authorityCovers()) {
-      try { await this.#coverAuthority() }
+    const lacks = this.#lacksHistory(domain)
+    if (this.#authorityReplay !== null || lacks === 'fold' || (lacks === 'finality' && !(this.#shows(domain) && (this.#authorityReadFailed || !this.#online)))) {
+      try { await this.#coverAuthority([domain]) }
       catch (cause) {
-        // Nothing of it is shown until the history comes: the next pull tries again
-        this.#setInterruption(domain, new FoldInterruptedError({ reason: 'host-fault', detail: errorMessage(cause), cause }))
-        return
+        // This device never had it, and what it holds of it cannot be judged yet: the next pull tries
+        // again. Without the finality alone it goes on
+        if (this.#lacksHistory(domain) === 'fold') {
+          this.#setInterruption(domain, new FoldInterruptedError({ reason: 'host-fault', detail: errorMessage(cause), cause }))
+          return
+        }
       }
     }
     if (this.#rereading.has(domain)) return
@@ -6364,7 +6427,7 @@ export class LogSession {
     const authority = this.#decideAuthority()
     if (domain === AUTHORITY_DOMAIN) return authority
     if (this.#finalityBindings(domain).length === 0) return null
-    if (!this.#authorityCovers()) {
+    if (this.#lacksHistory(domain) !== null) {
       // Nothing past the base is final or refused by an authority of a later time; what was decided before stays
       const undecided: DomainDecisions = this.#decisions.get(domain) ?? { decisions: new Map(), finalThroughMs: this.#checkpointBases.get(domain)?.throughMs ?? null, waitingOn: [] }
       this.#decisions.set(domain, undecided)
@@ -7129,7 +7192,7 @@ export class LogSession {
         : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
       signers,
       waitingOn: decided?.waitingOn ?? signers,
-      ...(domain !== AUTHORITY_DOMAIN && !this.#authorityCovers() ? { lacking: 'authority-history' as const } : {}),
+      ...(domain !== AUTHORITY_DOMAIN && this.#lacksHistory(domain) !== null ? { lacking: 'authority-history' as const } : {}),
       refused: this.#refusedCount(domain),
       equivocations: this.#anchors.get(domain)?.equivocations ?? [],
       ...(lane => lane === undefined ? {} : { sequence: {
@@ -8558,13 +8621,13 @@ export class LogSession {
     const decided = this.#decide(domain)
     const decisions = decided?.decisions
     const through = decided?.finalThroughMs ?? null
-    const base = this.#checkpointBases.get(domain)
+    const base = this.#checkpointBases.get(domain), waits = this.#waitsThrough(domain)
     const lane = this.#laneRecord(domain)
     if (lane !== undefined) return { ...this.#laneRows(domain, lane), base }
     const rows = [...this.#knownFacts.get(domain)!]
       .map(([id, fact]) => ({ id, fact, t: fact.authorTime ?? 0 }))
       // A guest fact past the limits is out of the fold, provisionally while past the cut
-      .filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))
+      .filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs) && r.t > waits)
     rows.sort(compareAuthored)
     // The final prefix: every fact at or before the cut is decided (refused ones are out) and held
     return { rows, base, finalCount: through === null ? 0 : rows.filter(r => r.t <= through).length }
@@ -8573,14 +8636,14 @@ export class LogSession {
   /** A lane domain's rows: the final facts in their settled order, then the held facts none has settled, by author time. */
   #laneRows(domain: string, lane: LaneRecord): { readonly rows: LogRow[]; readonly finalCount: number } {
     const known = this.#knownFacts.get(domain)!
-    const base = this.#checkpointBases.get(domain)
+    const base = this.#checkpointBases.get(domain), waits = this.#waitsThrough(domain)
     const from = base === undefined ? undefined : checkpointPosition(base)
     const settled = lane.order.flatMap((id, rank) => { const fact = known.get(id); return fact === undefined ? [] : [{ id, fact, t: fact.authorTime ?? 0, rank }] })
     const placed = new Set(lane.order), behind = new Set(base?.sequence?.settled ?? [])
     const tail: LogRow[] = []
     for (const [id, fact] of known) {
       const t = fact.authorTime ?? 0
-      if (placed.has(id) || lane.decisions.get(id) === 'refused' || (base !== undefined && t <= base.throughMs)) continue
+      if (placed.has(id) || lane.decisions.get(id) === 'refused' || (base !== undefined && t <= base.throughMs) || t <= waits) continue
       if (behind.size > 0 && this.#aliases(domain, id).some(a => behind.has(a))) continue
       tail.push({ id, fact, t })
     }
@@ -8928,7 +8991,7 @@ export class LogSession {
   async #coverMoment(target: LogMomentTarget): Promise<void> {
     if ('factId' in target) await this.#coverAuthority()
     // An invalid time, or one before the log, is refused by `#momentOf`
-    else if (Number.isSafeInteger(target.atMs) && target.atMs >= (this.#genesis?.createdAtMs ?? 0)) await this.#coverAuthority(target.atMs)
+    else if (Number.isSafeInteger(target.atMs) && target.atMs >= (this.#genesis?.createdAtMs ?? 0)) await this.#coverAuthority(undefined, target.atMs)
   }
 
   /**
@@ -9477,6 +9540,7 @@ export class LogSession {
       }
       await this.#prewarm(checks, 'ingest')
     }
+    await this.#storeHistoryFirst(domain, facts.map(f => f.authorTime ?? 0))
     for (const f of facts) {
       let id: string
       try {
@@ -9577,7 +9641,8 @@ export class LogSession {
       if (this.#authorityView !== null) {
         const view = this.#authorityView
         const t = fact.authorTime ?? 0
-        if (t < view.startsAtMs) await this.#coverAuthority(t)
+        // Not judged before the history is held: whoever sent it offers it again
+        if (t < view.startsAtMs) try { await this.#coverAuthority([], t) } catch { continue }
         const registers = view.registersAt(t)
         const minWriteEpoch = registers.groups.get(env.label)?.minWriteEpoch
         if (minWriteEpoch !== undefined && env.epoch < minWriteEpoch) { rejected += 1; continue }
@@ -10000,7 +10065,7 @@ export class LogSession {
       forgetFolds: domain => { this.#dropFolds(domain); this.#pastKept.delete(domain) },
       fetchContent: (hashes, limits, progress) => this.fetchContent(hashes, limits, progress),
       checkAuthorityBase: () => this.#checkAuthorityBase(),
-      coverAuthority: fromMs => this.#coverAuthority(fromMs),
+      coverAuthority: fromMs => this.#coverAuthority([], fromMs),
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },
@@ -10043,7 +10108,7 @@ export class LogSession {
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
       appendLive: (...args) => this.#appendLive(...args),
-      coverAuthority: () => this.#authorityReplay === null && this.#authorityCovers() ? undefined : this.#coverAuthority(),
+      coverAuthority: (domain, atMs) => this.#authorityReplay === null && this.#lacksHistory(domain) !== 'fold' && atMs >= (this.#authorityView?.startsAtMs ?? Number.NEGATIVE_INFINITY) ? undefined : this.#coverAuthority([domain], atMs),
       inDomain: (...args) => this.#inDomain(...args),
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),

@@ -144,7 +144,7 @@ export class LogAuthorityView {
   /** The authority facts held (refused ones included). */
   facts(): ReadonlyMap<string, SignedFact> { return this.#facts }
 
-  /** Start this authority view from a verified checkpoint base; facts after `base.throughMs` fold on top. */
+  /** Start this authority view, which holds no fact up to `base.throughMs`, from a verified checkpoint base; later facts fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
     this.#base = base
     this.#past.clear()
@@ -158,9 +158,6 @@ export class LogAuthorityView {
           // Ignore mismatched inline bodies; the fold refuses any fact referencing them
         }
       }
-    }
-    for (const [id, fact] of this.#facts) {
-      if ((fact.authorTime ?? 0) <= base.throughMs) this.#facts.delete(id)
     }
     this.#refold()
   }
@@ -183,7 +180,7 @@ export class LogAuthorityView {
   completeHistory(facts = this.pastFacts()): boolean {
     const base = this.#base
     if (base === null || this.#pastSnapshots !== null) return true
-    if (historyDigest(NO_HISTORY, facts.map(f => [computeFactId(f), f])) !== base.history) return false
+    if (!this.isHistory(facts)) return false
     const history = foldLogAuthority(this.#genesis, facts, undefined, true)
     if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return false
     this.#past.clear()
@@ -193,20 +190,17 @@ export class LogAuthorityView {
     return true
   }
 
-  /** Whether `facts` alone fold to the base's registers: enough to tell a forged base where nobody says which of them counted. */
-  foldsToBase(facts: readonly SignedFact[]): boolean {
-    return this.#base === null || authorityRegistersDigest(foldLogAuthority(this.#genesis, facts).registers) === authorityRegistersDigest(this.#base.registers)
+  /** Whether `facts` are the very ones the base names, whatever they fold to. */
+  isHistory(facts: readonly SignedFact[]): boolean {
+    return this.#base === null || historyDigest(NO_HISTORY, facts.map(f => [computeFactId(f), f])) === this.#base.history
   }
 
   /**
    * The digest of every fact that counts through `throughMs`: without the ones refused as late, those
-   * the base stands for included (`LogCheckpointHeader.authority.history`). Before the base's cut it
-   * needs the history; without it, it is the base's own.
+   * the base stands for included, all of them (`LogCheckpointHeader.authority.history`).
    */
   historyThrough(throughMs: number): string {
-    const base = this.#base, through = (facts: ReadonlyMap<string, SignedFact>) => [...facts].filter(([, f]) => (f.authorTime ?? 0) <= throughMs)
-    if (base !== null && this.#pastSnapshots !== null && throughMs < base.throughMs) return historyDigest(NO_HISTORY, through(this.#past))
-    return historyDigest(base?.history ?? NO_HISTORY, through(this.#facts).filter(([id, f]) => !this.#excluded.has(id) && (base === null || (f.authorTime ?? 0) > base.throughMs)))
+    return historyDigest(this.#base?.history ?? NO_HISTORY, [...this.#facts].filter(([id, f]) => (f.authorTime ?? 0) <= throughMs && !this.#excluded.has(id)))
   }
 
   /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
