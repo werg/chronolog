@@ -115,7 +115,7 @@ function vectors(): object {
     records: [{ bytes: hex(record), digest: hex(recordNode(record).digest) }],
     stateKey: hex(stateKey),
     /** The keys of places in a private state, and what a place with the value 1 is. */
-    places: places.map(({ path, key }) => ({ path: path.map(stepOf), ...keyHex(key), salt: hex(saltOf(key.secret, digest(1))), blind: hex(blindDigest(saltOf(key.secret, digest(1)), digest(1))) })),
+    places: places.map(({ path, key }) => ({ path: path.map(stepOf), ...keyHex(key), state: '01', salt: hex(saltOf(key.secret, digest(1))), blind: hex(blindDigest(saltOf(key.secret, digest(1)), digest(1))) })),
     states: states.map(v => ({ state: hex(encodeValue(v)), digest: hex(treeOf(v).digest), private: hex(treeOf(v, root).digest) })),
     proofs,
     changes: [undefined, root].map(s => {
@@ -147,6 +147,8 @@ function vectors(): object {
       ['a private state without a key', root, undefined], ['a private state with the key of another', root, wholeKeys(new Uint8Array(32))], ['a public state with a key', undefined, wholeKeys(stateKey)],
       ['the right secret alone, where an entry is put in', root, [{ path: [], key: { secret: root.secret } }]],
     ] as const).map(([why, s, keys]) => ({ why, private: s !== undefined, state: hex(encodeValue([1, 2])), edits: [editOf({ path: [2], value: 3 })], ...(keys && keysHex(keys)) })),
+    /** Whether a read or an edit of a private state needs leave to show neighbours. */
+    neighbours: neighbourCases(),
     covered: coveredCases(),
     /** Keys that `keysOfEdit` makes always cover the edit, whether it is refused (no `after`) or not. */
     randomEdits: randomEdits(),
@@ -272,6 +274,24 @@ function coveredCases(): object {
     state: hex(encodeValue(NUMBERED)), root: hex(tree.digest), publicRoot: hex(open.digest), cases,
     closed: { edits: edits.map(editOf), witness: hex(part), by: [undefined, keys, keys.slice(1), keys.slice(0, 1), wholeKeys(new Uint8Array(32))].map(k => ({ ...(k && { keys: hex(editKeysHash(k).bytes) }), covered: by(tree, part, edits, k) })) },
   }
+}
+
+function neighbourCases(): object {
+  const put = (key: string): Edit => ({ path: [key], value: 2 })
+  const take = (key: string): Edit => ({ path: [key], gone: true })
+  return ([
+    ['a key that is there', { a: 1, b: 1 }, ['a']], ['a missing one in an empty map', {}, ['a']], ['a missing one beside a single entry', { a: 1 }, ['b']], ['past the end of a list', [1], [1]],
+    ['the one entry is set', { a: 1 }, [put('a')]], ['one of two is set', { a: 1, b: 1 }, [put('a')]], ['the first is put in', {}, [put('a')]], ['a second is put in', { a: 1 }, [put('b')]],
+    ['a second is put in, and the first is set', { a: 1 }, [put('a'), put('b')]], ['the one entry goes', { a: 1 }, [take('a')]], ['one of two goes', { a: 1, b: 1 }, [take('a')]],
+    ['one of two goes, and the other is set', { a: 1, b: 1 }, [take('a'), put('b')]], ['a missing one goes', { a: 1 }, [take('b')]], ['the last item goes', [1, 2], [{ path: [1], gone: true }]],
+  ] as const satisfies readonly (readonly [string, unknown, Path | readonly Edit[]])[]).map(([why, state, asked]) => {
+    const tree = treeOf(state, root)
+    const isEdit = (all: Path | readonly Edit[]): all is readonly Edit[] => typeof all[0] === 'object' && 'path' in all[0]
+    return {
+      why, state: hex(encodeValue(state)), ...(isEdit(asked) ? { edits: asked.map(editOf) } : { path: (asked as Path).map(stepOf) }),
+      neighbours: refuses(() => (isEdit(asked) ? recordWitness(tree, t => t.with(asked), wholeKeys(stateKey)) : prove(tree, asked))),
+    }
+  })
 }
 
 function randomEdits(): object {

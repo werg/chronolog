@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { changes, check, checkWhole, type Edit, editKeysHash, keyOf, Tree, treeNodes } from './index.js'
+import { changes, check, checkWhole, type Edit, type EditKeys, editKeysHash, keyOf, Tree, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
 import * as oracle from './oracle/index.js'
 import { anyValue } from './oracle/model.test-support.js'
@@ -192,12 +192,16 @@ describe('the wrapper', () => {
   })
 
   it('gives the answers of the shared vectors', () => {
+    interface Written { path: object[]; gone?: true; state?: string; record?: string }
     const v = JSON.parse(readFileSync(new URL('../vectors/tree-v1.json', import.meta.url), 'utf8')) as {
       proofs: { root: string; path: object[]; proof: string; answer: false | { found: string; digest: string } }[]
       refused: { why: string; root: string; path: object[]; proof: string }[]
       missing: { why: string; root: string; path: object[]; proof: string }[]
       shown: { why: string; root: string; path: object[]; proof: string; value: string }[]
-      refusedEdits: { why: string; state: string; edits: { path: object[]; gone?: true; state?: string }[] }[]
+      refusedEdits: { why: string; state: string; edits: Written[] }[]
+      stateKey: string
+      covered: { state: string; root: string; cases: { why: string; edits: Written[]; witness: string; by: { why: string; keys?: string; covered: boolean }[] }[] }
+      randomEdits: { cases: { edits: Written[]; keys: string; keysHash: string }[] }
     }
     const bytes = (h: string): Uint8Array => new Uint8Array(Buffer.from(h, 'hex'))
     const pathOf = (steps: object[]): Path => steps.map(s => ('text' in s ? s.text as string : 'number' in s ? BigInt(s.number as string) : bytes((s as { bytes: string }).bytes)))
@@ -207,11 +211,29 @@ describe('the wrapper', () => {
     }
     for (const r of [...v.refused, ...v.missing]) expect(() => checkAlone(bytes(r.root), pathOf(r.path), bytes(r.proof)), r.why).toThrow('STATE_TREE_WITNESS')
     for (const s of v.shown) for (const read of [check, checkAlone]) expect(read(bytes(s.root), pathOf(s.path), bytes(s.proof)), s.why).toMatchObject({ found: 'value', value: decodePlain(bytes(s.value)) })
+    const editsOf = (all: Written[]): Edit[] => all.map(e => ({ path: pathOf(e.path), ...(e.gone ? { gone: true } : e.record ? { record: bytes(e.record) } : { value: decodeCanonicalCbor(bytes(e.state!), DEFAULT_DECODE_LIMITS) }) }))
     for (const r of v.refusedEdits) {
       const tree = Tree.of(decodeCanonicalCbor(bytes(r.state), DEFAULT_DECODE_LIMITS))
-      const edits = r.edits.map((e): Edit => ({ path: pathOf(e.path), ...(e.gone ? { gone: true } : { value: decodeCanonicalCbor(bytes(e.state!), DEFAULT_DECODE_LIMITS) }) }))
+      const edits = editsOf(r.edits)
       expect(() => tree.with(edits), r.why).toThrow('STATE_TREE_EDIT')
       tree.release()
     }
+    const whole = Tree.of(decodeCanonicalCbor(bytes(v.covered.state), DEFAULT_DECODE_LIMITS), keyOf(bytes(v.stateKey)))
+    for (const c of v.covered.cases) {
+      const edits = editsOf(c.edits)
+      expect(hex(whole.keysFor(edits)), c.why).toBe(c.by[0]!.keys)
+      expect(hex(whole.record(t => { t.covered(edits) }, ANY)), c.why).toBe(c.witness)
+      for (const b of c.by) {
+        const judge = Tree.open(bytes(v.covered.root), bytes(c.witness), LIMITS, b.keys === undefined ? undefined : bytes(b.keys) as EditKeys)
+        expect(judge.covered(edits), `${c.why}: ${b.why}`).toBe(b.covered)
+        judge.release()
+      }
+    }
+    for (const c of v.randomEdits.cases) {
+      const keys = whole.keysFor(editsOf(c.edits))
+      expect([hex(keys), hex(editKeysHash(keys))]).toEqual([c.keys, c.keysHash])
+    }
+    whole.release()
+    expect(() => editKeysHash(Uint8Array.of(1) as EditKeys)).toThrow('STATE_TREE_EDIT')
   })
 })

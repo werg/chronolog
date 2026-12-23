@@ -67,7 +67,7 @@ export class StateView {
     return orMissing(() => new StateView(treeEdited(this.tree, edits, this.#keys, this.#seen), this.#keys, this.#seen))
   }
 
-  /** Whether `edits` with the keys of this view can fail for these keys. */
+  /** Whether the keys of this view cover `edits`. */
   covered(edits: readonly Edit[]): boolean | NotShown { return orMissing(() => covered(this.tree, edits, this.#keys, this.#seen)) }
 }
 

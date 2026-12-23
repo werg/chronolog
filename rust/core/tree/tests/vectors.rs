@@ -93,7 +93,7 @@ fn keys_places_and_nodes() {
                 assert_eq!((layout::secret(&around, &at), layout::inside(&around, &at)), (secret, inside));
             }
         }
-        let one = layout::value(&[1]);
+        let one = layout::value(&hex(&p["state"]));
         let salt = layout::salt(&secret, &one);
         assert_eq!((salt, layout::blind(&salt, &one)), (digest(&p["salt"]), digest(&p["blind"])));
         around = Some(inside);
@@ -432,5 +432,21 @@ fn keys_cover_an_edit_or_not() {
         assert_eq!(with_edits(&case["edits"], |e| store.covered(tree, e, Some(&keys))), Ok(true));
         let done = with_edits(&case["edits"], |e| store.edit(tree, e, Some(&keys))).map(|t| store.digest(t)).ok();
         assert_eq!(done, case.get("after").map(digest), "{}", case["edits"]);
+    }
+}
+
+#[test]
+fn neighbours_need_leave_where_the_vectors_say() {
+    let v = vectors();
+    let keys = Keys::root(state_key(&v));
+    let mut store = Store::new();
+    for c in list(&v["neighbours"]) {
+        let tree = store.build(&hex(&c["state"]), Some(&state_key(&v))).unwrap();
+        store.start_recording();
+        match c.get("path") {
+            Some(p) => { store.get(tree, &path(p)).unwrap(); }
+            None => { with_edits(&c["edits"], |e| store.edit(tree, e, Some(&keys))).unwrap(); }
+        }
+        assert_eq!(store.recorded(tree, false) == Err(Error::Neighbour), c["neighbours"] == true, "{}", c["why"]);
     }
 }

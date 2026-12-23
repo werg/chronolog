@@ -864,11 +864,17 @@ impl Store {
         // One with an inside comes first, and stays
         let mut all = by_path(all);
         all.dedup_by(|a, b| a.0 == b.0);
-        Ok(Keys(all))
+        let keys = Keys(all);
+        // They cover every edit, as far as anybody has found. If not, the signer learns it here and not from a judge
+        let recordings = core::mem::take(&mut self.recordings);
+        let covered = self.covered(tree, edits, Some(&keys));
+        self.recordings = recordings;
+        if covered? { Ok(keys) } else { Err(Error::Edit("the keys made for this edit do not cover it")) }
     }
 
-    /// Whether an edit with `keys` can fail for these keys: they have a secret for every place that `edits` go through or set, and the right one wherever
-    /// something is there to compare. A judge asks this before the edit. It looks at every such place, so a closed one is `Missing` whatever the keys are.
+    /// Whether `keys` cover `edits`. If they do and the edit is refused, that is not because of them: they have a secret for every place it goes through or
+    /// sets, and the right one at every place it goes through. A judge asks this before the edit. It looks at every such place, so a closed one is `Missing`
+    /// whatever the keys are.
     pub fn covered(&mut self, tree: Id, edits: &[Edit], keys: Option<&Keys>) -> Result<bool> {
         paths_ok(edits)?;
         if edits.is_empty() {

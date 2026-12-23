@@ -779,6 +779,7 @@
    "path": [],
    "secret": "5e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce656",
    "inside": "0d8886a8739c5e5791a924188996d9d60cd9ff81482a77b128b9139e175f024c",
+   "state": "01",
    "salt": "1b4e15ec4b942cccd2ed9907cb6a56a21c7a6d20a0351f2d22904fada7a886b3",
    "blind": "8740cb6ecf71de7453b400f03960a68c69d17ef7c794758aee660be7ec18a4c4"
   },
@@ -790,6 +791,7 @@
    ],
    "secret": "fef3955934ee009aea00c288a2e76606986d6aa536249756987d69f4bd7a6a92",
    "inside": "7c9a63f62883c86a1cb0cfcc9e8e63159258e05d2c13bd1624777d6b191a06d5",
+   "state": "01",
    "salt": "4179e8fbe0bb8f9a178b06482079d990342342212e97b06bccd76b8a8a027d1d",
    "blind": "0ae0f3174ac6dfb629a3d6be2cd970cf6a723373469bf333732261e5e50fb8ff"
   },
@@ -804,6 +806,7 @@
    ],
    "secret": "82cb8b10bbacb6a102b510ec0ef4183f0e05b5b3e4d2ad56b5b0279072a36b6f",
    "inside": "bbb31d7d3589b6da9de79b9f3dc7b6e114ac31f63c6bb635c8a9729de29d56a3",
+   "state": "01",
    "salt": "84f19745a47b61e8cc380409d776a6c5655d877a11349cba8aa9670594a2d082",
    "blind": "dc4cc7a78fd0e12868393caa7ef8eb14442e3dce2c5ff46d76b9e6cccd5d4509"
   },
@@ -821,6 +824,7 @@
    ],
    "secret": "c1de58bedccb538f0acf1707d1a6c30c3870527163f07efeb429a3321d04c22b",
    "inside": "3cef1188fdd0a8fb22c50580a3ab398fc9a487e0df877631285443072542566f",
+   "state": "01",
    "salt": "26051b897f7351f2f980d6625797c2307cd1c7e98c8656b6507c3155c0839a9a",
    "blind": "a79702eb22b6c91f2df94b0317371aa206bb2d6b51e1871dc6faecaf705b688c"
   },
@@ -841,6 +845,7 @@
    ],
    "secret": "e6f02edbcbaeb86e176e551bc49b304bdb71abcb039835cdb565fd14dc30017c",
    "inside": "24d31bcde9b6c830a0114bbbe87ba4673e5c1dfbb32fb897a072f32de0d073cc",
+   "state": "01",
    "salt": "db5a5240e34a13bb84f9a6ec8d27200cf0be80dd0c5581c0c546be24d83a9520",
    "blind": "cc6f9ffd5c4da802e43a53a8c9884ba49de181da55d2c4653769bbb4df20cd71"
   }
@@ -2000,6 +2005,214 @@
    ],
    "keys": "00000000015e72d6a5066e314ab5b00f6e8d218f0610156d707d7eb5a3f23c8953cd5ce656",
    "keysHash": "d4552c61b6d6e20f0189d49a4bbaa23480180aabc0cdf337dcb3914e352ca3c1"
+  }
+ ],
+ "neighbours": [
+  {
+   "why": "a key that is there",
+   "state": "a2616101616201",
+   "path": [
+    {
+     "text": "a"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "a missing one in an empty map",
+   "state": "a0",
+   "path": [
+    {
+     "text": "a"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "a missing one beside a single entry",
+   "state": "a1616101",
+   "path": [
+    {
+     "text": "b"
+    }
+   ],
+   "neighbours": true
+  },
+  {
+   "why": "past the end of a list",
+   "state": "8101",
+   "path": [
+    {
+     "number": "1"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "the one entry is set",
+   "state": "a1616101",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "state": "02"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "one of two is set",
+   "state": "a2616101616201",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "state": "02"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "the first is put in",
+   "state": "a0",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "state": "02"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "a second is put in",
+   "state": "a1616101",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "b"
+      }
+     ],
+     "state": "02"
+    }
+   ],
+   "neighbours": true
+  },
+  {
+   "why": "a second is put in, and the first is set",
+   "state": "a1616101",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "state": "02"
+    },
+    {
+     "path": [
+      {
+       "text": "b"
+      }
+     ],
+     "state": "02"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "the one entry goes",
+   "state": "a1616101",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "gone": true
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "one of two goes",
+   "state": "a2616101616201",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "gone": true
+    }
+   ],
+   "neighbours": true
+  },
+  {
+   "why": "one of two goes, and the other is set",
+   "state": "a2616101616201",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "a"
+      }
+     ],
+     "gone": true
+    },
+    {
+     "path": [
+      {
+       "text": "b"
+      }
+     ],
+     "state": "02"
+    }
+   ],
+   "neighbours": false
+  },
+  {
+   "why": "a missing one goes",
+   "state": "a1616101",
+   "edits": [
+    {
+     "path": [
+      {
+       "text": "b"
+      }
+     ],
+     "gone": true
+    }
+   ],
+   "neighbours": true
+  },
+  {
+   "why": "the last item goes",
+   "state": "820102",
+   "edits": [
+    {
+     "path": [
+      {
+       "number": "1"
+      }
+     ],
+     "gone": true
+    }
+   ],
+   "neighbours": false
   }
  ],
  "covered": {

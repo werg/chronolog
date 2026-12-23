@@ -213,7 +213,7 @@ function memberOf(content: Content, step: Step): Digest | number | bigint | unde
 /** Whether an edit sets a map or list with something in it, whose places need keys of their own. */
 const holdsSomething = (e: Edit): boolean => 'value' in e && (Array.isArray(e.value) ? e.value.length > 0 : isObject(e.value) && members(e.value).length > 0)
 
-/** Whether an edit with `keys` can fail for these keys (§8.8). Looks at every place on the way of every edit, so a closed one is missing in any case. */
+/** Whether `keys` cover `edits`: if the edit is refused then, it is not because of them (§8.8). Looks at every place on the way of every edit, so a closed one is missing in any case. */
 export function covered(tree: TreeNode, edits: readonly Edit[], keys?: Keys, seen?: Seen): boolean {
   checkPaths(edits)
   if (edits.length === 0) return true
@@ -364,7 +364,9 @@ export function keysOfEdit(tree: TreeNode, edits: readonly Edit[], root: Require
       all.set(pathName(path), { path, key: { secret, ...(holds && { inside }) } })
     }
   }
-  return [...all.values()].sort((a, b) => comparePaths(a.path, b.path))
+  const keys = [...all.values()].sort((a, b) => comparePaths(a.path, b.path))
+  if (!covered(tree, edits, keys)) refuse('the keys made for this edit do not cover it')
+  return keys
 }
 
 function comparePaths(a: Path, b: Path): number {

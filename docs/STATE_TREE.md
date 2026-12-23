@@ -238,7 +238,7 @@ Checkpoints v3 and v4 go in the same commit that brings this form, with their re
 | Values over 4 KB are cut up | Nothing | |
 | A state is at most 256 steps deep, as in the kernel's encoder | An error where such a state is made | |
 | The count is visible | Whoever gets a path learns how many entries that map or list has | Do not show a path into a map whose size is a secret; publish an export |
-| The tree is a WebAssembly module | 202 KB (66 KB compressed) where trees are made, 68 KB (23 KB) for a page that only checks paths | Such a page imports `@chronolog/state-tree/check` |
+| The tree is a WebAssembly module | 203 KB (66 KB compressed) where trees are made, 68 KB (23 KB) for a page that only checks paths | Such a page imports `@chronolog/state-tree/check` |
 
 **Exports give order back.** An author names them next to the program. The kernel fills them whenever it makes a
 root, from the topic's state or from one of the program's own queries, so no reducer code is needed:
@@ -545,7 +545,7 @@ An edit at the empty path looks at the root before anything else, by the same ru
 It goes along the path of every edit, from the root on. At each place on the way, and at each that is set, also inside a value that is set, a secret has to be known: a given one, or one made from the inside around it.
 At a place the edit goes *through*, it must also make the salt that stands there. A place only taken away needs none. The root always counts as one on the way.
 
-- A way ends where nothing can be: under a place that is not there or that is neither a map nor a list, and at a step in a list that is no whole number from 0 up. What the path says beyond that needs no secret; the edit is refused anyway.
+- A way ends where nothing can be: under a place that is not there (that place itself still needs its secret) or that is neither a map nor a list, and at a step in a list that is no whole number from 0 up. What the path says beyond that needs no secret; the edit is refused anyway.
 - All of these places are looked at, whatever was found before. So one that is closed on any way is `Missing`, also if a secret is unknown or wrong elsewhere.
 - A public state is covered without keys and by none. No edits at all are always covered, and nothing is looked at.
 - Two edits at one place, a gap in a list and a value that is none do not matter here. Of a value in CBOR only its head counts: a map or a list with something in it needs the inside of its place. A path with bytes that are no step, or with more than 256 steps, is `Edit` here too.
@@ -561,10 +561,10 @@ number of steps (4) ‖ for each step: its length (4) ‖ its bytes (§8.2) ‖ 
 ```
 
 It has exactly the keys listed above, each path once: 2 where the inside is needed and 1 elsewhere, also if whoever makes it knows more. They rise by path: the first step that differs decides, by its bytes, and what is the beginning
-of another comes first, for a step and for a path. In the crate `Store::keys_of_edit` makes the keys and `Keys::hash` this hash. For an edit that is refused these are the keys of the places that `covered` asks about, so what the function makes always covers the edit.
+of another comes first, for a step and for a path. In the crate `Store::keys_of_edit` makes the keys and `Keys::hash` this hash. For an edit that is refused these are the keys of the places that `covered` asks about, so what the function makes always covers the edit. That is tested and not proved, so it asks `covered` itself and gives an error rather than keys that do not. A signer then learns it before signing.
 
 **Neighbours.** In a private state, a witness that shows neighbours is made only if the caller says that it may be (`Neighbour` otherwise). That is one for which, in some map, a key was found missing, put in or taken away
-while the map had, before, more entries than those that this read or edit asked for. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck. For an edit that is refused it may be stricter.
+while the map had, before, more entries than those that were asked for and are there. So asking a map with one entry for another key shows a neighbour. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck. For an edit that is refused it may be stricter.
 
 ### 8.9 What an error means
 
