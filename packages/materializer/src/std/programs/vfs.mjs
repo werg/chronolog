@@ -573,6 +573,28 @@ export const vfsComponent = {
       return { ok: true, state: cur, events: [{ type: 'vfs.chmod', payload: { path, mode: input.mode } }] };
     }
 
+    if (action === 'utimes') {
+      // Modification times beside the operation's own, many at once: { times: { path: nanoseconds } }
+      const times = input.times !== null && typeof input.times === 'object' ? Object.entries(input.times) : [];
+      if (times.length === 0) return { ok: false, code: 'vfs:invalid_time' };
+      for (const [raw, time] of times) {
+        const path = normalizePath(raw);
+        if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+        const refusal = denied(path);
+        if (refusal) return refusal;
+        if (typeof time !== 'string' || !/^(?:0|[1-9][0-9]{0,18})$/.test(time)) return { ok: false, code: 'vfs:invalid_time', detail: path };
+        const e = getEntry(cur.treeRoot, path);
+        if (!e) return { ok: false, code: 'vfs:not_found', detail: path };
+        ops.push({
+          type: 'set',
+          key: path,
+          value: JSON.stringify({ ...e, mtimeNs: time, version: (Number(e.version) || 0) + 1, updatedBy: tx.author, updatedAtMs: nowMs }),
+        });
+      }
+      cur.treeRoot = prollyMutate(cur.treeRoot, ops);
+      return { ok: true, state: cur, events: [{ type: 'vfs.utimes', payload: { paths: times.length } }] };
+    }
+
     if (action === 'move') {
       const from = normalizePath(input.from);
       const to = normalizePath(input.to);
@@ -760,6 +782,7 @@ export const vfsComponent = {
         { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the content list `tree` (chronolog-file-list/v1) below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
+        { name: 'utimes', description: 'Set modification times: { times: { path: nanoseconds as a decimal string } }', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },

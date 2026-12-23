@@ -33,6 +33,7 @@ import { parseJson } from './guest-memory.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StoredContent, type StoredFile } from './paged-file.js'
 import { digestStr, keptFile, missingInTree, readContentList } from './wasi-proc-v3-vfs.js'
 import { MissingContentNodesError, MissingDependencyError } from './sandbox-errors.js'
+import { ENTRY_BYTES, Journal, NODE_BYTES, UndoMap, UndoSet, type HeldVisitor, type Mark } from './wasi-held.js'
 
 const ERRNO_SUCCESS = 0
 const ERRNO_ACCES = 2
@@ -40,6 +41,7 @@ const ERRNO_EXIST = 20
 const ERRNO_INVAL = 28
 const ERRNO_ISDIR = 31
 const ERRNO_NOENT = 44
+const ERRNO_NOSPC = 51
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
 const ERRNO_ROFS = 69
@@ -417,14 +419,15 @@ export class ChronologFs {
   #wwwIndexCache = new Map<string, { files: Map<string, string>; dirs: Set<string> }>()
   #dbTopicsCache: string[] | null = null
   #dbSchemaCache = new Map<string, Record<string, JsonValue> | null>()
+  readonly #journal = new Journal()
   /** Topics that took SQL in this step: they answer nothing until the next one. */
-  readonly #dbWritten = new Set<string>()
+  readonly #dbWritten = new UndoSet(this.#journal)
 
   // Writable overlay for `/src` (default branch) — flushed into a deterministic `source.push`.
-  readonly #srcOverlay = new Map<string, SrcOverlayFile>()
-  readonly #srcDirs = new Set<string>()
+  readonly #srcOverlay = new UndoMap<SrcOverlayFile>(this.#journal)
+  readonly #srcDirs = new UndoSet(this.#journal)
   /** Paths below which nothing of the base commit is left, whatever was made there since. */
-  readonly #srcDeleted = new Set<string>()
+  readonly #srcDeleted = new UndoSet(this.#journal)
   #srcBaseCommit: SrcBase | null = null
   /** Whether this process changed any of it, not only the one it was forked from. */
   #srcChanged = false
@@ -468,6 +471,17 @@ export class ChronologFs {
       })) }),
       ...(this.#srcForkedEarlier ? { forkedEarlier: true as const } : {}),
     }
+  }
+
+  /** Remember the writes below `/src` so far. */
+  mark(): Mark { return this.#journal.mark() }
+
+  /** What the writes below `/src` keep. */
+  walkHeld(visit: HeldVisitor): void {
+    const file = ({ content }: SrcOverlayFile): void => { if (content instanceof PagedFile) content.walk(visit) }
+    for (const [path, value] of this.#srcOverlay) { visit.bytes(NODE_BYTES + 2 * path.length); file(value) }
+    for (const paths of [this.#srcDirs, this.#srcDeleted]) for (const path of paths) visit.bytes(ENTRY_BYTES + 2 * path.length)
+    this.#journal.walk(visit, before => { if (typeof before === 'object') file(before as SrcOverlayFile) })
   }
 
   /** Split a normalized absolute path into a Chronolog virtual namespace, or null if not one. */

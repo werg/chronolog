@@ -104,17 +104,65 @@ export function isModuleRefusal(error: unknown): boolean {
  * `dlerror`): such a program is linked dynamically. It may import any subset of them.
  */
 export function isDynamicMain(bytes: Uint8Array): boolean {
+  return importsFunction(bytes, (module, name) => module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name))
+}
+
+/** Whether a program imports `wasi_ext.fork`: the host then copies its instances itself. */
+export function importsFork(bytes: Uint8Array): boolean {
+  return importsFunction(bytes, (module, name) => module === 'wasi_ext' && name === 'fork')
+}
+
+function importsFunction(bytes: Uint8Array, matches: (module: string, name: string) => boolean): boolean {
   for (const s of sections(bytes, false)) {
     if (s.id !== 2) continue
     const r = new WasmReader(s.body)
     for (let n = r.u32(), i = 0; i < n; i++) {
       const module = r.name(), name = r.name(), kind = r.byte()
-      if (kind === 0 && module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)) return true
+      if (kind === 0 && matches(module, name)) return true
       skipImportDesc(r, kind)
     }
   }
   return false
 }
+
+/** Of a file that is a module, the sections looked at for its exports, and the longest list of them. */
+const EXPORTS_AMONG = 16, MAX_EXPORTS_BYTES = 1024 * 1024
+
+/**
+ * Whether a file is a linked program: a module that exports `_start` (an object file does not). Its
+ * exports are among its first sections, so no more of it is read, whatever its size.
+ */
+export function isProgramModule(file: { readonly byteLength: number; readInto(offset: number, target: Uint8Array): number }): boolean {
+  const head = new Uint8Array(8)
+  if (file.readInto(0, head) < 8 || new DataView(head.buffer).getUint32(0) !== 0x0061736d) return false
+  try {
+    for (let at = 8, i = 0; at < file.byteLength && i < EXPORTS_AMONG; i++) {
+      const r = new WasmReader(head.subarray(0, file.readInto(at, head)))
+      const id = r.byte(), size = r.u32()
+      at += r.pos
+      if (id === 7) {
+        if (size > MAX_EXPORTS_BYTES || at + size > file.byteLength) return false
+        const body = new Uint8Array(size)
+        file.readInto(at, body)
+        return exportsStart(new WasmReader(body))
+      }
+      at += size
+    }
+  } catch (error) {
+    if (!isModuleRefusal(error)) throw error // else a file still being written, say
+  }
+  return false
+}
+
+function exportsStart(r: WasmReader): boolean {
+  for (let n = r.u32(); n > 0; n--) {
+    const name = r.name(), kind = r.byte()
+    r.u32()
+    if (kind === 0 && name === '_start') return true
+  }
+  return false
+}
+
 
 /** `segmentsFit`; a segment whose place cannot be worked out fits nowhere. */
 function fits(bytes: Uint8Array, host: SegmentHost): boolean {

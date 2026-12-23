@@ -222,6 +222,18 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
   })
 })
 
+it('keeps a modification time a program set until the file is written again, and refuses one it cannot record', async () => {
+  const h = await vfsHarness()
+  await h.run('writeFile', { path: '/a', text: 'a' })
+  expect(await h.run('utimes', { times: { '/a': '5000000007' } })).toMatchObject({ ok: true })
+  expect(await h.query('stat', { path: '/a' })).toMatchObject({ mtimeNs: '5000000007', size: 1 })
+  expect(await h.run('utimes', { times: { '/a': '1', '/none': '1' } })).toMatchObject({ code: 'vfs:not_found' })
+  expect(await h.query('stat', { path: '/a' })).toMatchObject({ mtimeNs: '5000000007' })
+  expect(await h.run('utimes', { times: { '/a': '-1' } })).toMatchObject({ code: 'vfs:invalid_time' })
+  await h.run('writeFile', { path: '/a', text: 'b' })
+  expect(await h.query('stat', { path: '/a' })).not.toHaveProperty('mtimeNs')
+})
+
 const vfsPolicy = {
   accountsTopic: 'accounts', homePrefix: '/home', adminPaths: ['/system', '/public/protected'],
   lockedPaths: [{ prefix: '/demo', topic: 'wm', flag: 'demoLock' }], maxFileBytes: 4,
