@@ -14,6 +14,7 @@
  * SHA-256 of the payload and the `signature` field, so a fact's id names its proof too.
  */
 import { createSha256, utf8 } from '@chronolog/canonical'
+import { throwHostFault } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 
 export const MAX_FACT_BATCH = 1024
@@ -100,7 +101,10 @@ export function encodeFactBatchProof(proof: FactBatchProof): Uint8Array {
 export function decodeFactBatchProof(bytes: Uint8Array): FactBatchProof | null {
   if (!(bytes instanceof Uint8Array) || bytes.length === MLDSA65_SIGNATURE_BYTES || bytes.length > MLDSA65_SIGNATURE_BYTES + 32 + (HASH_BYTES + 2) * MAX_PATH) return null
   let value: unknown
-  try { value = decodeKernelCbor(bytes) } catch { return null }
+  try { value = decodeKernelCbor(bytes) } catch (error) {
+    throwHostFault(error)
+    return null
+  }
   if (!Array.isArray(value) || value.length !== 5 || value[0] !== 1) return null
   const [, count, index, path, signature] = value as [unknown, unknown, unknown, unknown, unknown]
   if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 2 || count > MAX_FACT_BATCH) return null

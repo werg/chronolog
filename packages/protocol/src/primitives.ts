@@ -3,7 +3,7 @@ import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign,
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
-import { ProtocolError, protocolInvariant } from './errors.js'
+import { ProtocolError, protocolInvariant, throwHostFault } from './errors.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
 export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
 
@@ -137,7 +137,10 @@ export async function signMLDSA65(privateKey: SigningPrivateKey, message: Uint8A
   assertPrivateKey(privateKey)
   const start = perfNow()
   try { return privateKey.sign(message) }
-  catch { throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key') }
+  catch (error) {
+    throwHostFault(error)
+    throw new ProtocolError('INVALID_KEY', 'Unable to sign with ML-DSA-65 key')
+  }
   finally { countMLDSA65('sign', message, start) }
 }
 const perfNow: () => number = typeof globalThis.performance?.now === 'function' ? () => globalThis.performance.now() : () => Date.now()
