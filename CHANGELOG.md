@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The key that orders a domain signs nothing else.** Breaking for a domain on the `settled-sequence` lane. `LogSession` and `LogApplicationSession.open` take an `orderingKey` beside `identity`: it signs the batches or committee votes, `identity` everything else. Until now it was the device's own key, so whoever stole it could also write as that device. A sequence policy that names a device of the log, a key with a role, a trusted issuer or a signer of anchor statements is refused (`ORDERING_KEY_IN_USE`), and so is letting in a key that orders or has ordered. `joinCommittee` needs a session with an `orderingKey` (`ORDERING_KEY_MISSING`). `LogSession.certifies` is gone. See [the key that orders](docs/SOVEREIGN_DOMAINS.md#the-key-that-orders).
+
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
   - *Requests* carry `?protocol=4`. A service answers any other with 409 before it reads the request. A signal stream is accepted and closed with 4009 (`PROTOCOL_MISMATCH_CLOSE`), since a browser shows a page no reason for a refused one.
   - *A session* says so in `status.syncError`, opens no stream to that service again, and goes on by itself once a sync goes through.

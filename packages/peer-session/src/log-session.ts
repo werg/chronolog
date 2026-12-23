@@ -26,7 +26,11 @@ import { programRef } from './program-bodies.js'
 
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
 /** A peer link as committee drivers use it (`LogSession.attachCommittee`). */
-interface CommitteeLink { sendCommitteeFrame(domain: string, frame: Uint8Array): void }
+interface CommitteeLink {
+  sendCommitteeFrame(domain: string, frame: Uint8Array): void
+  /** Tell the peer the domains whose committee frames this device takes. */
+  sendSeats(domains: readonly string[]): void
+}
 
 interface BodyPeer {
   fetchBody(ref: string, options?: { readonly signal?: AbortSignal }): Promise<Uint8Array | null>
@@ -166,6 +170,7 @@ import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, type FoldWrite, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
+  type OrderingKey,
   type GroupLockbox,
   sealGroupLockbox,
   openGroupLockbox,
@@ -391,6 +396,7 @@ export {
 } from './log-session-types.js'
 export {
   type LogPrincipalIdentity,
+  type OrderingKey,
   createLogIdentity,
   deriveLogPrincipal,
   generateEpochKey,
@@ -514,7 +520,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -639,6 +645,8 @@ const AUTHORITY_HISTORY_PAGES = 4_096
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
+  /** The key this session signs batches and committee votes with (`LogSessionOptions.orderingKey`); null when it orders nothing. */
+  readonly orderingKey: OrderingKey | null
   /** The service this session syncs with. */
   get host(): LogServiceApi | null {
     return this.#host
@@ -1388,6 +1396,8 @@ export class LogSession {
     assertLogSessionOptions(options)
     this.logId = options.logId
     this.identity = options.identity
+    this.orderingKey = options.orderingKey ?? null
+    if (this.orderingKey?.publicKeyHex === this.identity.publicKeyHex) throw new Error('ORDERING_KEY_IN_USE: the session orders with a key of its own, not with its identity')
     this.interests = new TopicAffinityController(options.topicAffinity)
     this.interests.onChange(() => {
       if (this.#closing !== null) return
@@ -8169,7 +8179,7 @@ export class LogSession {
       seat: () => {
         const lane = this.#laneRecord(domain)
         const policy = lane?.policy ?? null, epoch = lane?.epoch ?? null
-        return policy !== null && epoch !== null && sequenceMembers(policy).some(m => m.key === this.identity.publicKeyHex) ? { policy, epoch } : null
+        return policy !== null && epoch !== null && this.#seatIn(policy) >= 0 ? { policy, epoch } : null
       },
       dueAt: () => this.#batchDueAt(domain),
       chain: () => this.#lanes.runtime.position(domain).chain,
@@ -8307,7 +8317,7 @@ export class LogSession {
   /** Why `domain` stands still here when it is only because this device, which certifies it, does not know the application's state; else null. */
   #lacksAppState(domain: string, lane: LaneRecord): SequenceWait | null {
     if (!awaitsBatch(lane.waiting) || lane.policy?.stateBefore === undefined || this.#appStateAt(domain, lane.chain.head, lane.policy.stateBefore) !== null) return null
-    if (!sequenceMembers(lane.policy).some(m => m.key === this.identity.publicKeyHex)) return null
+    if (this.#seatIn(lane.policy) < 0) return null
     const error = this.#appStates.get(domain)?.error ?? null
     return { kind: 'app-state', ...(error !== null ? { error } : {}) }
   }
@@ -8330,16 +8340,26 @@ export class LogSession {
     this.#assertOpen()
     if (this.#committees.has(domain)) throw new Error(`COMMITTEE_ATTACHED: ${domain}`)
     this.#committees.set(domain, receive)
+    this.#sendSeats()
     return {
       send: (frame, to) => { for (const link of this.#committeeLinks) if (to === undefined || to === link) link.sendCommitteeFrame(domain, frame) },
-      detach: () => { if (this.#committees.get(domain) === receive) this.#committees.delete(domain) },
+      detach: () => {
+        if (this.#committees.get(domain) !== receive) return
+        this.#committees.delete(domain)
+        this.#sendSeats()
+      },
     }
   }
 
   /** A peer link that carries committee frames; the returned function detaches it. */
   attachCommitteeLink(link: CommitteeLink): () => void {
     this.#committeeLinks.add(link)
+    if (this.#committees.size > 0) link.sendSeats([...this.#committees.keys()])
     return () => { this.#committeeLinks.delete(link) }
+  }
+
+  #sendSeats(): void {
+    for (const link of this.#committeeLinks) link.sendSeats([...this.#committees.keys()])
   }
 
   /** A committee frame a link brought; dropped where this device runs no driver of the domain. */
@@ -8347,12 +8367,17 @@ export class LogSession {
     this.#committees.get(domain)?.(frame, from)
   }
 
+  /** This session's place among the members of `policy`; -1 without one. */
+  #seatIn(policy: SequencePolicy): number {
+    return this.orderingKey === null ? -1 : sequenceMembers(policy).findIndex(m => m.key === this.orderingKey!.publicKeyHex)
+  }
+
   /**
-   * Whether `key` certifies batches of `domain`, alone or with others: the next one, or those after
-   * a rotation the chain has not passed yet (whose last batch the old members still certify).
+   * Whether this session certifies batches of `domain`, alone or with others: the next one, or those
+   * after a rotation the chain has not passed yet (whose last batch the old members still certify).
    */
-  certifies(domain: string, key: string): boolean {
-    return [this.#laneRecord(domain)?.policy, this.#sequencePolicy(domain)].some(policy => policy != null && sequenceMembers(policy).some(m => m.key === key))
+  #certifies(domain: string): boolean {
+    return [this.#laneRecord(domain)?.policy, this.#sequencePolicy(domain)].some(policy => policy != null && this.#seatIn(policy) >= 0)
   }
 
   /**
@@ -8362,13 +8387,13 @@ export class LogSession {
    */
   #certifiesBlind(domain: string): boolean {
     const label = domainLabel(this.#domainSpecs.get(domain))
-    return label !== undefined && label !== 'public' && this.getGroupKey(label) === null && this.certifies(domain, this.identity.publicKeyHex)
+    return label !== undefined && label !== 'public' && this.getGroupKey(label) === null && this.#certifies(domain)
   }
 
   /** Whether this device is the sequencer of `domain`'s next batch, by the binding in force at its height. */
   #sequences(domain: string): SequencePolicy | null {
     const policy = this.#laneRecord(domain)?.policy
-    return policy?.kind === 'sequencer' && policy.members[0] === this.identity.publicKeyHex ? policy : null
+    return policy?.kind === 'sequencer' && this.#seatIn(policy) === 0 ? policy : null
   }
 
   /** Domains whose certificates the service was asked for since this session opened. */
@@ -8395,7 +8420,7 @@ export class LogSession {
         if (batch === null || batch === 'app-state') continue
         // Never a second batch at a height this device signed, whatever its chain says
         if (this.#signedBatches.has(`${domain}\0${batch.height}`) || this.sequenceCertificates(domain).some(c => c.batch.height === batch.height)) continue
-        const certificate = signSequencerCertificate(this.identity, this.logId, domain, batch)
+        const certificate = signSequencerCertificate(this.orderingKey!, this.logId, domain, batch)
         this.#signedBatches.add(`${domain}\0${batch.height}`)
         this.#store?.putCertificate({ certificate, digest: sequenceBatchDigest(this.logId, domain, batch), by: [] })
         await this.#store?.flush()
@@ -8475,7 +8500,7 @@ export class LogSession {
   owedCertificate(domain: string): { readonly height: number; readonly member: number } | null {
     const served = this.#serviceHeights.get(domain), lane = this.#laneRecord(domain)
     if (served === undefined || lane?.policy == null || lane.chain.height <= served) return null
-    const member = sequenceMembers(lane.policy).findIndex(m => m.key === this.identity.publicKeyHex)
+    const member = this.#seatIn(lane.policy)
     return member < 0 ? null : { height: lane.chain.height, member }
   }
 

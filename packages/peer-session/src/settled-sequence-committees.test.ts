@@ -14,6 +14,7 @@ import { buildLogGenesis, createLogIdentity, encodeCheckpointBundle, groupEpoch,
 import { generateEpochKey } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { signCheckpointClaim } from './log-signatures.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import {
@@ -63,7 +64,7 @@ class Clock {
 
 function open(genesis: DomainLogGenesis, identity: Identity, clock: Clock): LogSession {
   return new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
+    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, programs: [LIST],
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })), now: clock.now,
   })
 }
@@ -148,7 +149,7 @@ async function committeeLog(count: number, domains: (keys: readonly string[]) =>
   const clock = new Clock()
   const ids = Array.from({ length: count }, () => createLogIdentity())
   const { genesis, facts } = buildLogGenesis({
-    creator: ids[0]!, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => i.publicKeyHex)),
+    creator: ids[0]!, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: domains(ids.map(i => orderingKeyOf(i).publicKeyHex)),
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')), ...(groups !== undefined ? { initialGroups: groups } : {}),
   })
   const sessions = ids.map(i => open(genesis, i, clock))
@@ -175,7 +176,7 @@ describe('a crash-quorum domain in a log session', () => {
     await mesh.settle()
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['one', 'two', 'three'])
     clock.t += 10
-    const next = bftPolicy([ids[0]!.publicKeyHex, ids[2]!.publicKeyHex, ids[3]!.publicKeyHex], TIMING)
+    const next = bftPolicy([0, 2, 3].map(i => orderingKeyOf(ids[i]!).publicKeyHex), TIMING)
     // The log was founded with the Raft verifier alone: it names the other as the domain turns to it
     expect(await sessions[0]!.submitAuthority([
       { relation: 'registry_entry', name: 'bft-qc', ...SEQUENCE_REGISTRY.get('bft-qc')! },
@@ -248,7 +249,7 @@ describe('a bft-qc domain in a log session', () => {
     await mesh.settle()
     for (const s of sessions) expect(finalTexts(s, 'pay')).toEqual(['old members'])
     clock.t += 10
-    const next = bftPolicy([{ key: ids[2]!.publicKeyHex, weight: 2 }, ids[3]!.publicKeyHex, ids[4]!.publicKeyHex], TIMING)
+    const next = bftPolicy([{ key: orderingKeyOf(ids[2]!).publicKeyHex, weight: 2 }, orderingKeyOf(ids[3]!).publicKeyHex, orderingKeyOf(ids[4]!).publicKeyHex], TIMING)
     expect(await sessions[0]!.submitAuthority([{ relation: 'domain_finality', domain: 'pay', verifier: finalityBinding(next) }])).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
     expect(mesh.members.map(m => m.status().committee === null)).toEqual([true, true, false, false, false])
@@ -540,7 +541,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     // Neither domain's evidence stands in the other, even signed by the right key for the wrong domain
     const secret = owner!.sequenceCertificates('secret')[0]!, open_ = owner!.sequenceCertificates('open')[0]!
     expect((await owner!.ingestCertificates([{ ...secret, domain: 'open' }, { ...open_, domain: 'secret' }])).accepted).toEqual([])
-    expect((await owner!.ingestCertificates([signSequencerCertificate(ids[1]!, genesis.logId, 'open', { ...open_.batch, ids: [] })])).accepted).toEqual([])
+    expect((await owner!.ingestCertificates([signSequencerCertificate(orderingKeyOf(ids[1]!), genesis.logId, 'open', { ...open_.batch, ids: [] })])).accepted).toEqual([])
     expect(owner!.finality('secret').sequence!.conflicts).toEqual([])
 
     // The same sequencer key on a device that holds no group key
@@ -549,7 +550,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
     // Not even the empty batch that would take the chain past a rotation
     clock.t += 10
-    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(ids[2]!.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[2]!).publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
     clock.t += SLACK + 10
     await owner!.publishAnchors()
     await reconcilePeerSessions(owner!, blind)
