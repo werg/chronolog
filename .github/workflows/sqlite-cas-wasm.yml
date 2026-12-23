@@ -42,10 +42,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Toolchain pin
@@ -54,7 +54,7 @@ jobs:
           echo "key=emscripten-$(node --input-type=module -e 'import { EMSCRIPTEN_TOOLCHAIN as t } from "./tools/lib/emscripten-toolchain.mjs"; console.log(`${t.emscripten}-${t.archiveSha256}`)')" >> "$GITHUB_OUTPUT"
       # The default toolchain cache: the extracted release, stamped with the archive digest that
       # the install checked
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.cache/chronolog/emscripten
           key: ${{ steps.pin.outputs.key }}

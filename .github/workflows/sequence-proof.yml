@@ -48,13 +48,13 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       RAYON_NUM_THREADS: '2'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           path: ${{ matrix.layout }}
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: ${{ matrix.layout }}/package.json
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -75,7 +75,7 @@ jobs:
           npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/sequence-workerd" workerd@1.20261110.1
           export CHRONOLOG_WORKERD="$(node -p "require('$RUNNER_TEMP/sequence-workerd/node_modules/workerd').default")"
           node tools/test-sequence-proof.mjs
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: sequence-verification-${{ matrix.layout }}
           path: ${{ matrix.layout }}/artifacts/sequence-proof/report.json

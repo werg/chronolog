@@ -25,7 +25,7 @@ jobs:
     outputs:
       publish: ${{ steps.version.outputs.changed }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           fetch-depth: 0
@@ -75,11 +75,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -105,11 +105,11 @@ jobs:
     runs-on: ${{ matrix.os.runner }}
     timeout-minutes: 40
     steps: &portable-steps
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -148,11 +148,11 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: pnpm
@@ -190,14 +190,14 @@ jobs:
           test "${#archives[@]}" -eq 1
           node tools/test-peer-session-package.mjs --artifact "${archives[0]}" --output "$RUNNER_TEMP/peer-session-check"
           node tools/test-external-dx.mjs --standalone-dir artifacts/standalone --session-dir artifacts/peer-session --pack-dir artifacts/pack
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
             artifacts/pack/*.tgz
             artifacts/standalone/*/*.tgz
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: release-evidence-${{ github.sha }}
           path: |
@@ -224,11 +224,11 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: release-evidence-${{ github.sha }}
           path: evidence
@@ -324,7 +324,7 @@ jobs:
       DATALOG_VERSION: ${{ needs.publish-packages.outputs.datalog_version }}
       DB_VERSION: ${{ needs.publish-packages.outputs.db_version }}
     steps:
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
@@ -388,14 +388,14 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: release-evidence-${{ github.sha }}
           path: evidence
