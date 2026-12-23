@@ -157,7 +157,7 @@
       "superseded": []
     },
     "chronolog/proc-tree": {
-      "current": "cas:sha256-fd06640edae0c2529831c43ec4491f1ef2f0e519896301a0e25137dcba0c3922",
+      "current": "cas:sha256-be1ca555b4a32d9af26041248f032436932da3a0e16c70cc2e60bdd11ee8339c",
       "superseded": [
         "cas:sha256-887bd9a2b1d4c4cbe1acac3e7e474018dfed45be4e9a4f171b99ed8c5637fffd",
         "cas:sha256-a3ad57f04eb2f41a7c46029ee1353df2771ea7498f9d7df3e90485dd81970bd4",
@@ -187,7 +187,8 @@
         "cas:sha256-afbd1bb55e518bc3375bfa6a7e748bf36cb968dd6a25bf9d1c7ea575683072bd",
         "cas:sha256-d8283c4b8abea698f7626835ff2c3d5e6304733e6cbea9b165c7bcbbbc099fb8",
         "cas:sha256-929f94bb44dbaf1aa3641899859c42bdb02bfcf456a32311eeeb6f7c6c70901d",
-        "cas:sha256-409a4eb0686489cce4be36683bbca1afa22466ffc4b6ceead6b85c89b8cd411e"
+        "cas:sha256-409a4eb0686489cce4be36683bbca1afa22466ffc4b6ceead6b85c89b8cd411e",
+        "cas:sha256-fd06640edae0c2529831c43ec4491f1ef2f0e519896301a0e25137dcba0c3922"
       ]
     },
     "chronolog/publications": {

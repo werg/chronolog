@@ -127,7 +127,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
       const fnNode = await options.cas.get(fnHash, readPartition)
       if (fnNode !== null) {
         try {
-          const fnPkg = decodePackageNode(fnNode.bytes)
+          const fnPkg = decodePackageNode(fnNode.bytes, fnNode.links)
           for (const [depSpec, depRef] of Object.entries(fnPkg.dependencies)) {
             if (depSpec.startsWith('chronolog/')) fnPinnedStdImports[depSpec] = depRef
           }

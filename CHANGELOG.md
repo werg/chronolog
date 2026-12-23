@@ -19,13 +19,19 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: a program in a private domain no longer asks `$content` itself.** `/src` reads and writes sealed source.
 - **A reducer that asks for a refused run's reads gets them** (`reads: true`).
 - **Files with holes.** `truncate -s 10G disk.img`, writing a few MB inside it and copying it work on every device: what was never written takes no room, and only what a run writes counts toward its memory. A file over 16 MiB is recorded as `writeFile { pageRoot }`, so the drive must be bound to a `chronolog/vfs` that takes it (any since 0.2.2). A resident process can also use `pwrite` and `posix_fallocate`. [WASI_PROCESSES.md](docs/WASI_PROCESSES.md#drive-files-in-wasi-proc-v3) has the limits.
-- **Breaking: file calls of a resident process cost fuel,** as in a one-shot run: that of a call, and one unit for every 32 KiB read or written. Making a file larger costs what writing the added bytes would, in both.
+- **Breaking: file calls of a resident process cost fuel,** as in a one-shot run: that of a call, and one unit for every 32 KiB read or written. Making a file larger costs what writing the added bytes would, in both. So do standard input and output, paths, random bytes and hashes.
+- **Breaking: calls are paid for before they do anything,** and long lists cost more, in both kinds of run: 100 units for each buffer, descriptor to wait for or block of 32 random bytes past the first 16 of a call.
+- **Calls of a resident process answer wrong arguments and contradictory content with an errno,** as in a one-shot run: `FAULT` for a buffer outside memory, `EIO` for a file that contradicts itself, where the step was refused.
+- **A node that names content it does not link is invalid content,** for blobs, page trees, packages, file trees, drives and checkpoints, and is answered as such instead of waited for. `decodeProllyNodeCached` takes the node with its links.
+- **A control file (`/db/<topic>/exec`, `/sys/topics/<topic>/ctl`) sends each command once,** at the next sync or close or at the end, also in a process that goes on from a checkpoint. `fd_sync` sends in a one-shot run too, and commands that are not text get `INVAL` in both.
 - **Breaking: checkpoints link the content of open files and of `/tmp`** (`chronolog-proc-tmp/v2`) and no longer copy it into their state. A process cannot be resumed from a checkpoint of an older version.
 - **A file over 16 KiB that a one-shot run writes, then renames something on the drive, and writes again without opening it anew, is stored as it was at each point.** The bytes of the first write were missing from the store, though the output named them.
 
 ### On-log modules
 
 - **Breaking: directories of a source repository and the file lists of `writeTree` are content lists,** nodes that link all they name. A write that names one is taken only once everything in it is stored. The pushing side has to be updated: `treeRef` is the root node of the root directory, a commit in another form is refused (`source:tree_not_a_list`), and sources pushed in another form have to be pushed again. The form is in [WASI_PROCESSES.md](docs/WASI_PROCESSES.md#content-lists).
+- **`chronolog/proc-tree`: a process in quanta whose spawn sets no `halt.maxFuel` has 1,000,000,000 fuel** instead of 1,000,000, which ended it after 20 steps of the default size. Pages that step processes automatically should [set a limit of their own](docs/WASI_PROCESSES.md#stopping-a-runaway-program).
+- **`chronolog/proc-tree`: `step` checks `expectedProcess`** as `deliver`, `signal` and `resize` do (`proc:state_moved`), beside its `fence`.
 
 ## [0.3.6] - 2026-12-23
 

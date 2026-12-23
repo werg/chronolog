@@ -304,7 +304,7 @@ it('a file has the bytes of one written whole, and what stores it is theirs: a b
         const large = file.snapshot(), padded = new Uint8Array(17 * MiB)
         large.truncate(padded.byteLength)
         padded.set(model)
-        expect([file.staged(), large.staged()]).toMatchObject([{ ref: casRef(computeBlobDagHash(model)), pages: false }, { ref: wholeRoot(padded, pageSize), pages: true }])
+        expect([file.staged(), large.staged()]).toMatchObject([{ ref: casRef(computeBlobDagHash(model)), pages: false }, { ref: wholeRoot(padded, 65536), pages: true }])
         await putStagedContent(cas, large.staged().content, 'public')
       }
       const out = new Uint8Array(file.byteLength)
@@ -317,4 +317,11 @@ it('a file has the bytes of one written whole, and what stores it is theirs: a b
       expect(Buffer.compare(out, bytes)).toBe(0)
     }
   }
+  // A large file already in pages is changed in place, in pages of its size
+  const large = new Uint8Array(17 * MiB)
+  large.fill(3, 5, 9)
+  const inPages = PagedFile.over(new MerklePageFile({ dbRoot: parseCasRef(wholeRoot(large, 4096)), cas, partition: 'public', onMissingCas: missing }), store)
+  large.fill(4, 9 * MiB, 9 * MiB + 3)
+  inPages.write(9 * MiB, new Uint8Array(3).fill(4))
+  expect(inPages.staged()).toMatchObject({ ref: wholeRoot(large, 4096), pages: true })
 })

@@ -27,8 +27,8 @@ import {
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
-  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
+  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
@@ -37,7 +37,7 @@ import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, SIGXC
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
@@ -45,8 +45,8 @@ import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
-import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
-import { ChronologFs } from './wasi-chronolog-fs.js'
+import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
+import { ChronologFs, type ControlFile } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   FuelExhaustedError,
@@ -186,7 +186,6 @@ const ERRNO_ACCES = 2
 const ERRNO_BADF = 8
 const ERRNO_DEADLK = 16
 const ERRNO_EXIST = 20
-const ERRNO_FAULT = 21
 const ERRNO_FBIG = 22
 const ERRNO_ILSEQ = 25
 const ERRNO_INVAL = 28
@@ -597,7 +596,7 @@ async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3
     if (builds === undefined) {
       const node = await cas.get(hash, partition)
       if (node === null) { whole = false; continue }
-      builds = isWasmMagic(node.bytes) ? {} : tryDecodePackageNode(node.bytes)?.tool?.builds ?? {}
+      builds = isWasmMagic(node.bytes) ? {} : tryDecodePackageNode(node.bytes, node.links)?.tool?.builds ?? {}
       if (packagePins.size >= 4096) packagePins.clear()
       packagePins.set(hash, builds)
     }
@@ -765,7 +764,7 @@ function executableEntry(
   const node = cas.getSyncView(hash, partition)
   if (node === null) return missingInTree(hash)(hash)
   if (isWasmMagic(node.bytes)) return { root: hash, wasmHash: hash, packaged: false, bytes: node.bytes }
-  const pkg = tryDecodePackageNode(node.bytes)
+  const pkg = tryDecodePackageNode(node.bytes, node.links)
   if (pkg === null) return { root: hash, wasmHash: hash, packaged: false }
   const bin = pkg.tool?.bin
   const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
@@ -793,7 +792,7 @@ export function resolveCommandBuild(
   if (!HEX64_RE.test(hash)) return undefined
   const node = cas.getSyncView(hash, partition)
   if (node === null) return missingInTree(hash)(hash)
-  const pkg = isWasmMagic(node.bytes) ? null : tryDecodePackageNode(node.bytes)
+  const pkg = isWasmMagic(node.bytes) ? null : tryDecodePackageNode(node.bytes, node.links)
   const builds = pkg?.tool?.continuation
   if (pkg === null || builds === undefined) return undefined
   const bin = pkg.tool?.bin ?? {}
@@ -907,18 +906,16 @@ export class DemandVfs {
   #prollyChildren(vfsDir: string): string[] {
     const at = committedPathOf(this.#moves, vfsDir)
     if (at === null) return []
-    const names = this.#treeRoot === null ? [] : getCommittedVfsChildren(this.#cas, this.#treeRoot, at, this.#partition, this.#onMissing)
-    if (!this.readDirs.has(at)) this.readDirs.set(at, listingDigest(names))
-    return names
+    const read = (): string[] => this.#treeRoot === null ? [] : getCommittedVfsChildren(this.#cas, this.#treeRoot, at, this.#partition, this.#onMissing)
+    return this.readDirs.has(at) ? read() : recordedRead<string[], string>(read, listingDigest, digest => { this.readDirs.set(at, digest) })
   }
 
   /** The committed entry the run sees at `vfsPath`, looked up and recorded where it stood before the run's moves. */
   #recordMntRead(vfsPath: string): VfsEntry | null {
     const at = committedPathOf(this.#moves, vfsPath)
     if (at === null) return null
-    const entry = this.#prollyGet(at)
-    if (!this.readEntries.has(at)) this.readEntries.set(at, vfsEntryDigest(entry))
-    return entry
+    const read = (): VfsEntry | null => this.#prollyGet(at)
+    return this.readEntries.has(at) ? read() : recordedRead(read, vfsEntryDigest, digest => { this.readEntries.set(at, digest) })
   }
 
   /** Whether the drive holds `sub` as the current phase begins: the committed tree, moved, and what sealed phases put there or took away. */
@@ -1092,6 +1089,10 @@ export class DemandVfs {
       this.#phaseDeleted.delete(s.sub)
     }
     return ERRNO_SUCCESS
+  }
+
+  sendControl(control: ControlFile, bytes: Uint8Array): number {
+    return this.#chronologFs?.sendControl(control, bytes) ?? ERRNO_ROFS
   }
 
   mkdir(rawPath: string, mode = 0o755): number {
@@ -1330,12 +1331,10 @@ export async function validateWasiProcV3Reads(
     const checkSync = (): boolean => {
       const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
       for (const [vfsPath, expected] of need) {
-        const entry = getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing)
-        if (vfsEntryDigest(entry) !== expected) return false
+        if (readDigest(() => getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing), vfsEntryDigest) !== expected) return false
       }
       for (const [vfsDir, expected] of dirs) {
-        const names = getCommittedVfsChildren(cas, treeRoot, vfsDir, partition, onMissing)
-        if (listingDigest(names) !== expected) return false
+        if (readDigest(() => getCommittedVfsChildren(cas, treeRoot, vfsDir, partition, onMissing), listingDigest) !== expected) return false
       }
       return true
     }
@@ -1384,7 +1383,8 @@ export function deriveReadEntry(e: VfsEntry | null): DeriveReadEntry | null {
  * The read set `derive({ ..., reads: true })` reports for a WASI run (`DeriveReadSet`): each path of
  * `reads.entries` looked up in the request's drive. The replica checked those entries against the
  * same drive (`validateWasiProcV3Reads`, or by running), so this depends only on the answer and the
- * request, never on how the replica came to know it. Null for a read set of another shape.
+ * request, never on how the replica came to know it. An entry the drive's tree contradicts itself
+ * about is none here. Null for a read set of another shape.
  */
 export async function describeWasiProcV3Reads(
   cas: ContentAddressedStore,
@@ -1404,7 +1404,7 @@ export async function describeWasiProcV3Reads(
     for (const vfsPath of paths) {
       out[vfsPath] = treeRoot === null
         ? (vfsPath === '/' ? { kind: 'dir', contentRef: null, size: 0 } : null)
-        : deriveReadEntry(getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing))
+        : r.entries![vfsPath] === INVALID_READ ? null : deriveReadEntry(getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing))
     }
     return out
   }
@@ -1466,9 +1466,8 @@ interface OpenFd {
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
   request?: Uint8Array
-  /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): buffered until close/exit. */
-  control?: boolean
-  controlFlushed?: boolean
+  /** For a control file, what it commands: sent on sync, on close and when the program ends. */
+  readonly control?: ControlFile
 }
 
 function fdSize(entry: OpenFd): number {
@@ -1748,11 +1747,13 @@ function runSingleWasmInstance(
     }
     shared.fuel.charge(units)
   }
-  const chargeHost = (bytes = 0): void => {
+  const pay = (units: number): void => {
+    if (units === 0) return
     syncFuelFromWasm()
-    chargeUnits(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+    chargeUnits(units)
     syncFuelToWasm()
   }
+  const chargeHost = (bytes = 0, items = 0): void => { pay(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0) + listFuel(items)) }
 
   const guest = new GuestMemory()
   const dv = (): DataView => guest.view()
@@ -1814,37 +1815,33 @@ function runSingleWasmInstance(
   // with no execute bit (a WASI program cannot set one). The bytes are the file's now: on the
   // drive the read set binds them by content, so a replay runs the same program. Reading them
   // costs what reading the file costs.
-  /** Read committed content. What contradicts itself costs the read too, however far it came; the host call then answers EIO. */
-  const charged = <T>(bytes: number, read: () => T): T => {
-    try { return read() } catch (error) {
-      if (error instanceof CasContentInvalidError) chargeHost(bytes)
-      throw error
-    }
-  }
   /**
-   * `change` the file of `entry`, which then has `size` bytes, `added` pages of them new. A run holds no
-   * more of one file than its memory ceiling, whatever the file's size: FBIG past that. A virtual
-   * file is written whole, so there the size counts.
+   * `change` the file of `entry`, which then has `size` bytes, `added` pages of them new: `bytes` of
+   * content written, paid here, before anything is read or changed. The first change of a file kept as a
+   * blob reads what stays of it and pays for that too. A run holds no more of one file than its memory
+   * ceiling, whatever the file's size: FBIG past that. A virtual file is written whole, so there the size counts.
    */
-  const changeFile = (entry: OpenFd, size: number, added: number, change: (file: PagedFile) => void): number => {
-    const file = entry.content!
-    const held = ChronologFs.split(entry.path) === null ? file.held(size, added) : size
-    if (size > Number.MAX_SAFE_INTEGER || held > shared.descriptor.maxMemoryBytes) return ERRNO_FBIG
+  const changeFile = (entry: OpenFd, size: number, added: number, bytes: number, change: (file: PagedFile) => void): number => {
+    const file = entry.content!, whole = !entry.control && ChronologFs.split(entry.path) !== null
+    const held = whole || entry.control ? size : file.held(size, added)
+    if (size > Number.MAX_SAFE_INTEGER || held > shared.descriptor.maxMemoryBytes) {
+      chargeHost()
+      return ERRNO_FBIG
+    }
+    chargeHost(whole ? Math.max(bytes, size) : bytes + file.reads(size))
     change(file)
     return entry.control ? ERRNO_SUCCESS : shared.vfs.writeFile(entry.path, file)
   }
   /** Resize a file: what it gains costs what writing it would, though it takes no room. */
-  const resize = (entry: OpenFd, size: number): number => {
-    chargeHost(Math.max(0, size - fdSize(entry)))
-    return changeFile(entry, size, 0, file => { file.truncate(size) })
-  }
+  const resize = (entry: OpenFd, size: number): number =>
+    changeFile(entry, size, 0, Math.max(0, size - fdSize(entry)), file => { file.truncate(size) })
   const fileProgram = (path: string): ResolvedProgram | number => {
     const st = shared.vfs.stat(path)
     if (st === null) return ERRNO_NOENT
     if (st.kind !== 'file') return ERRNO_ACCES
     if (st.size > WASM_ENGINE_LIMITS.module_size) return ERRNO_NOEXEC
-    const bytes = charged(st.size, () => shared.vfs.open(path).bytes())
-    chargeHost(bytes.byteLength)
+    chargeHost(st.size)
+    const bytes = shared.vfs.open(path).bytes()
     if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return {
@@ -1865,7 +1862,7 @@ function runSingleWasmInstance(
   const ext = new WasiExt(table, {
     memory: u8, dataView: dv, charge: chargeHost,
     write(file, offset, bytes) {
-      return changeFile(file, Math.max(fdSize(file), offset + bytes.length), file.content!.added(offset, bytes.length), content => { content.write(offset, bytes) })
+      return changeFile(file, Math.max(fdSize(file), offset + bytes.length), file.content!.added(offset, bytes.length), bytes.length, content => { content.write(offset, bytes) })
     },
     spawn(path, args, inherited, options) {
       if (depth >= MAX_SPAWN_DEPTH || shared.spawnCount >= MAX_SPAWN_COUNT) return 6
@@ -1915,13 +1912,8 @@ function runSingleWasmInstance(
     return ERRNO_SUCCESS
   }
   const posixStat = posixStatImports(u8, fdStat, pathStat)
-  const flushControl = (entry: OpenFd | undefined): number => {
-    try { return flushChronologControlFd(entry, (p, d) => shared.vfs.writeFile(p, shared.vfs.file(d))) } catch (error) {
-      // Commands written to a control file are text
-      if (error instanceof CanonicalError) return ERRNO_INVAL
-      throw error
-    }
-  }
+  const flushControl = (entry: OpenFd | undefined): number => entry === undefined ? ERRNO_SUCCESS
+    : flushChronologControlFd(entry, (control, bytes) => shared.vfs.sendControl(control, bytes))
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       chargeHost()
@@ -1976,7 +1968,7 @@ function runSingleWasmInstance(
     random_get: (bufPtr: number, bufLen: number) => {
       const n = bufLen >>> 0
       guest.range(bufPtr, n)
-      chargeHost(n)
+      chargeHost(n, Math.ceil(n / 32))
       const bytes = deterministicRandomBytes(shared.intentId, rngCounter++, n)
       u8().set(bytes, bufPtr >>> 0)
       return ERRNO_SUCCESS
@@ -2043,33 +2035,16 @@ function runSingleWasmInstance(
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nreadPtr, false)
       const entry = fds.get(fd)
       if (entry === undefined || (entry.kind !== 'stdin' && entry.kind !== 'file' && entry.kind !== 'device')) return ERRNO_BADF
-      const view = dv()
-      const mem = u8()
-      let total = 0
-      for (let i = 0; i < (iovsLen >>> 0); i++) {
-        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
-        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        if (entry.path === CHRONOLOG_DEVICE && entry.kind === 'device') {
-          if (base + len > mem.byteLength) return ERRNO_FAULT
-          total += chronologDeviceRead(entry, mem.subarray(base, base + len))
-          continue
-        }
-        const avail = entry.kind === 'device' && entry.path !== '/dev/null' ? len : Math.max(0, fdSize(entry) - entry.offset)
-        const take = Math.min(len, avail)
-        if (take > 0) {
-          if (base + take > mem.byteLength) return ERRNO_FAULT
-          if (entry.kind === 'device') mem.fill(0, base, base + take)
-          else if (entry.content !== undefined) {
-            const { content, offset } = entry
-            charged(total + take, () => content.readInto(offset, mem.subarray(base, base + take)))
-          }
-          else mem.set(entry.data.subarray(entry.offset, entry.offset + take), base)
-          entry.offset += take
-          total += take
-        }
-      }
+      const zeros = entry.kind === 'device' && entry.path !== '/dev/null' && entry.path !== CHRONOLOG_DEVICE
+      const { parts, total } = guest.pieces(iovsPtr, iovsLen, zeros ? Infinity : Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeHost(total)
-      view.setUint32(nreadPtr >>> 0, total, true)
+      for (const part of parts) {
+        if (zeros) part.fill(0)
+        else if (entry.content !== undefined) entry.content.readInto(entry.offset, part)
+        else part.set(entry.data.subarray(entry.offset, entry.offset + part.byteLength))
+        entry.offset += part.byteLength
+      }
+      dv().setUint32(nreadPtr >>> 0, total, true)
       return ERRNO_SUCCESS
     },
     fd_pread: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nreadPtr: number) => {
@@ -2086,49 +2061,27 @@ function runSingleWasmInstance(
       if (table.handles.has(fd)) return ext.transfer(fd, iovsPtr, iovsLen, nwrittenPtr, true)
       const entry = fds.get(fd)
       if (entry === undefined || !entry.writable) return ERRNO_BADF
-      const view = dv()
-      const mem = u8()
-      if (entry.kind === 'file') {
-        let want = 0
-        for (let i = 0; i < (iovsLen >>> 0); i++) {
-          const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-          if (view.getUint32((iovsPtr >>> 0) + i * 8, true) + len > mem.byteLength) return ERRNO_FAULT
-          want += len
-        }
-        const start = entry.append ? fdSize(entry) : entry.offset, end = start + want
-        const rc = want === 0 ? ERRNO_SUCCESS : charged(want, () => changeFile(entry, Math.max(fdSize(entry), end), entry.content!.added(start, want), file => {
-          for (let i = 0, at = start; i < (iovsLen >>> 0); i++) {
-            const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
-            const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-            file.write(at, mem.subarray(base, base + len))
-            at += len
+      const { parts, total } = guest.pieces(iovsPtr, iovsLen, Infinity, pay)
+      if (entry.kind === 'file' && total > 0) {
+        const start = entry.append ? fdSize(entry) : entry.offset, end = start + total
+        const rc = changeFile(entry, Math.max(fdSize(entry), end), entry.content!.added(start, total), total, file => {
+          let at = start
+          for (const part of parts) {
+            file.write(at, part)
+            at += part.byteLength
           }
           entry.offset = end
-        }))
-        chargeHost(rc === ERRNO_SUCCESS ? want : 0)
-        if (rc === ERRNO_SUCCESS) view.setUint32(nwrittenPtr >>> 0, want, true)
-        return rc
-      }
-      let total = 0
-      for (let i = 0; i < (iovsLen >>> 0); i++) {
-        const base = view.getUint32((iovsPtr >>> 0) + i * 8, true)
-        const len = view.getUint32((iovsPtr >>> 0) + i * 8 + 4, true)
-        if (base + len > mem.byteLength) return ERRNO_FAULT
-        if (len === 0) continue
-        if (entry.kind === 'device' && entry.path === '/dev/full') {
-          chargeHost()
-          return ERRNO_NOSPC
+        })
+        if (rc !== ERRNO_SUCCESS) return rc
+      } else {
+        chargeHost(total)
+        if (entry.path === '/dev/full' && total > 0) return ERRNO_NOSPC
+        for (const part of parts) {
+          if (entry.kind === 'stdout' || entry.kind === 'stderr') output(entry.kind, part)
+          else if (entry.path === CHRONOLOG_DEVICE) chronologDeviceWrite(entry, part, deviceAnswer)
         }
-        const chunk = mem.subarray(base, base + len)
-        if (entry.kind === 'stdout' || entry.kind === 'stderr') {
-          output(entry.kind, chunk)
-        } else if (entry.kind === 'device' && entry.path === CHRONOLOG_DEVICE) {
-          chronologDeviceWrite(entry, chunk, deviceAnswer)
-        }
-        total += len
       }
-      chargeHost(total)
-      view.setUint32(nwrittenPtr >>> 0, total, true)
+      dv().setUint32(nwrittenPtr >>> 0, total, true)
       return ERRNO_SUCCESS
     },
     fd_pwrite: (fd: number, iovsPtr: number, iovsLen: number, offset: bigint, nwrittenPtr: number) => {
@@ -2206,8 +2159,8 @@ function runSingleWasmInstance(
       const closeRc = table.close(fd)
       return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
-    fd_sync: () => ERRNO_SUCCESS,
-    fd_datasync: () => ERRNO_SUCCESS,
+    fd_sync: (fd: number) => flushControl(fds.get(fd)),
+    fd_datasync: (fd: number) => flushControl(fds.get(fd)),
     fd_advise: () => ERRNO_SUCCESS,
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rightsBase: bigint, _rightsInh: bigint, fdflags: number, outFdPtr: number) => {
       chargeHost(pathLen >>> 0)
@@ -2228,7 +2181,7 @@ function runSingleWasmInstance(
         fds.set(fd, {
           kind: opened.kind, path: full, writable: opened.writable, append, offset: 0, data: new Uint8Array(0),
           ...(opened.kind === 'file' ? { content: shared.vfs.file(opened.content) } : {}),
-          ...(opened.control ? { control: true } : {}),
+          ...(opened.control ? { control: opened.control } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return ERRNO_SUCCESS
@@ -2587,7 +2540,8 @@ function runSingleWasmInstance(
         const st = shared.vfs.stat(path)
         if (st === null || st.kind !== 'file') return null
         if (st.size > WASM_ENGINE_LIMITS.module_size) throw new DynamicLinkError(`${path}: file too large`)
-        const bytes = readable(() => charged(st.size, () => shared.vfs.open(path).bytes()))
+        chargeHost(st.size)
+        const bytes = readable(() => shared.vfs.open(path).bytes())
         if (typeof bytes === 'number') throw new DynamicLinkError(`${path}: input/output error`)
         return bytes
       },

@@ -353,11 +353,14 @@ A later package format therefore needs a new execution profile, since this one r
 program.
 
 Content can be held and still contradict itself: a chunk that is not as long as its file says, a page
-tree with a node that is none, a drive entry that gives its file another size or names no blob. As a
-program it is none, as above. A one-shot program that opens, reads, writes or starts such a file gets
-`EIO` from that call, pays for the bytes as if it had read them, and goes on; `dlopen` fails. A
-resident process ends its step as `wasi:run_failed`. Every device reads the same parts in the same
-order, so a part that is missing before the contradiction is met is waited for.
+tree with a node that is none, a drive entry that gives its file another size or names no blob. So
+does a node that names a child it does not link, since the child would not come with it; that holds
+for blobs, page trees, packages, file trees, drives and checkpoints. As a program such content is
+none, as above. A program that opens, reads, changes or starts such a file gets `EIO` from that call,
+in a one-shot run and in a resident process, pays for the bytes as if it had read them, and goes on;
+`dlopen` fails. Renaming the file does not read it. Every device reads the same parts in the same
+order, so a part that is missing before the contradiction is met is waited for. A process is not
+resumed from such a checkpoint (`wasi:invalid_checkpoint`).
 
 ## Results, failures and retention
 
@@ -420,7 +423,8 @@ const input = {
 ```
 
 The optional `expectedProcess` argument also applies to message deliveries,
-signals and resizes. Both fields must match the addressed process before
+signals, resizes and steps, a step's `fence` as well where it names one. Of two
+devices that send the same step, one is accepted. Both fields must match the addressed process before
 forwarding input, changing its inbox or executing a step. Malformed values
 give `proc:invalid_process_expectation`. A changed version gives
 `proc:state_moved`. Show the current prompt and let the user decide again.
@@ -484,7 +488,7 @@ A process can also load shared libraries with `dlopen`; see [dynamic linking](WA
 What a run records must be the same on every device, so what a program does wrongly has an outcome
 of its own:
 
-- **A call with wrong arguments fails, and the run goes on.** In a one-shot run a pointer, length or
+- **A call with wrong arguments fails, and the run goes on.** A pointer, length or
   list of buffers outside the program's memory answers `FAULT` (21), a path or name that is no UTF-8
   `ILSEQ` (25). A `chronolog_proc` call answers -2 for either, and for a request that is no JSON, no
   base64, or that no log can record. The call costs what a call costs, with the bytes it read.
@@ -575,15 +579,26 @@ in its checkpoint until then: each step sees what the earlier ones wrote, on any
 branch has none of it before the process has ended. The commit's parent is the head the first change was made
 on. When the branch has moved since, the commit is kept under `refs/conflicts/<branch>/`, as for any push.
 
+**A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
+`/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties
+it: what is written afterwards is sent next. A resident process that waits in between keeps what it
+has not sent yet, and nothing it has. Commands that are not text get `INVAL` and are not sent.
+
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
-the page size (64 KiB; a file already in pages keeps its own). The drive must be bound to a
+the page size (64 KiB; a file over 16 MiB that is in pages already keeps its own). The drive must be bound to a
 `chronolog/vfs` that takes `pageRoot` (any since Chronolog 0.2.2); an older one writes an empty file.
 A file moved or written again unchanged keeps the content it is recorded by.
 
 Beside what a call costs, a read and a write cost one unit for every 32 KiB, a hole the same as any
 other content, in a one-shot run and in a resident process alike. Making a file larger (`fd_filestat_set_size`,
-`fd_allocate`) costs what writing the added bytes would, so 10 GiB cost 327,680 units.
+`fd_allocate`) costs what writing the added bytes would, so 10 GiB cost 327,680 units. Writing to a
+file of `/src` costs its whole size. The first change of a file costs what reading all that stays of it
+would, unless that is more than 16 MiB and in pages. The first 16 buffers of a read or write,
+descriptors of a `poll_oneoff` or blocks of 32 random bytes are part of the call's own cost; each one
+after them costs 100 units, about what computing for as long costs. A call is paid for before it does anything, from what the program passed. Of a resident
+process a call may cost more than is left of its step (`quantumFuel`): it is carried out and counted in
+full, and the step ends after it.
 
 A file's size is only what its author says, and nothing makes room for it on that word. A program or
 library larger than an engine's module may be is refused without being read: starting it fails with
@@ -885,6 +900,12 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   well below its `maxFuel` (`halt.quantumFuel`, for instance 500 M fuel with `fuelPolicy:
   'per-transition'`). Resuming slice after slice gives the same output, fuel and memory as one
   long step. The stop is a fuel count, never a clock, so every replica stops at the same point.
+- **Budgets a spawn does not set.** Without `halt.maxFuel` a process in quanta has 1,000,000,000 fuel
+  for its life, 50,000 of it in each step unless `halt.quantumFuel` says otherwise; with
+  `mode: 'runToCompletion'` it has 1,000,000. An endless loop can therefore take 20,000 steps, each a
+  fact with a checkpoint in the log's history. Whoever steps processes automatically sets a limit of
+  their own: how many steps in a row without output or a wait. `capabilities.fuelBudget` sets a firm
+  ceiling for a process.
 - **Signals land at the next boundary.** A boundary is where a step resumes the program and where
   it stops. A queued signal (a proc-tree `signal`, or Ctrl-C at the terminal) takes effect at the
   next one: a program that exports `raise` runs its handler there (CPython raises
