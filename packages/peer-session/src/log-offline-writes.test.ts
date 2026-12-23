@@ -237,7 +237,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
 })
 
 describe('history the service itself dropped', () => {
-  for (const privacy of ['public'] as const) it(`a device behind it starts from the newest checkpoint, with what it wrote offline and what others did (${privacy})`, async () => {
+  for (const privacy of ['public', 'sealed'] as const) it(`a device behind it starts from the newest checkpoint, with what it wrote offline and what others did (${privacy})`, async () => {
     const p = await smallPage(privacy, 'one')
     await p.owned.setHistoryRetention({ keep: 'auto', minEntries: 1_000, minAgeMs: DAY })
     for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `before ${i}` })

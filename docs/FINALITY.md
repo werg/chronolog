@@ -592,6 +592,9 @@ entries it had not read (`prunedBehind`). First it settles what it wrote itself 
   the checkpoint. The write stays in the store, outside the fold, and reads as refused with the code
   `undetermined`. It is not written again by itself, since the checkpoint may hold it.
 
+An entry whose body the service dropped shows the time the service indexed it by. A hidden author time
+would show as 0, which a device takes for one behind its base, and it would go on without the entry.
+
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements
 dated after it, per signer. A forked signer, one that signed nothing by the cut, or a domain whose
