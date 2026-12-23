@@ -128,7 +128,7 @@ describe('no normal flow waits for finality', () => {
       // The operation handle answers at once, as provisional
       results['operation status is provisional, not waited for'] = op.id.length > 0 ? 0 : null
       // History of the own write
-      results['history lists the own write'] = await waitFor(() => (await a.history()).commands.length > 0, 2_000)
+      results['history lists the own write'] = await waitFor(async () => (await a.history()).commands.length > 0, 2_000)
       // Reopen: what was folded provisionally is there after reopening
       await c.close()
       const t1 = performance.now()

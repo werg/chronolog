@@ -5885,7 +5885,7 @@ export class LogApplicationSession {
       for (const t of child.session.getEngine(domain).topics) setOwn(states, t, child.topic(t))
       return states
     }
-    const collectSharedEntries = (): readonly LogBranchEntry[] => {
+    const collectSharedEntries = async (): Promise<readonly LogBranchEntry[]> => {
       const out: LogBranchEntry[] = []
       const seen = new Set<string>()
       let cursor: string | undefined
@@ -5972,8 +5972,8 @@ export class LogApplicationSession {
         await child.sync()
         const allEntries = pubOpts.indices !== undefined
           ? pending
-          : (() => {
-              const fromHistory = collectSharedEntries()
+          : await (async () => {
+              const fromHistory = await collectSharedEntries()
               const seen = new Set(fromHistory.map(e => e.factId))
               const merged = [...fromHistory]
               for (const local of pending) {

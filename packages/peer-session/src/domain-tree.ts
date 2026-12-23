@@ -336,14 +336,15 @@ export class DomainTree {
     const { tree } = this.#point(rows), parts = this.#parts.write(tree)
     if ('found' in parts) throw damaged('a part of a state that changed was not loaded')
     const made: StatePart[] = [], nodes: StateNode[] = []
-    for (const { digest, bytes, links, level, near } of parts) {
+    for (const { digest, bytes, links, near } of parts) {
       const at = links.map((link: PartLink): StatePart => {
         const part = 'made' in link ? made[link.made] : 'node' in link ? this.#links.get(bytesToHex(link.node))?.links[link.at] : this.#tops.get(bytesToHex(link.digest))
         if (part === undefined) throw damaged('a part that nobody named')
         return part
       })
       const { bytes: content, links: names, prepared: { hash } } = encodeStateNode(this.#key === undefined ? bytes : aes256GcmSealSync(partKey(this.#key, digest), NONCE, new Uint8Array(), bytes), at)
-      made.push({ hash, level, near })
+      // The tree counts no value that lies apart in a topic; whoever loads parts below this one does
+      made.push({ hash, level: at.reduce((most, part) => Math.max(most, part.level + 1), 0), near })
       nodes.push({ hash, bytes: content, links: names })
       this.#links.set(bytesToHex(digest), { hash, links: at })
     }

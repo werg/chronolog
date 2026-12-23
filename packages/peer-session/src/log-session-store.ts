@@ -133,7 +133,7 @@ export interface EarlierRows {
   readonly entries: readonly { readonly id: string; readonly t: number; readonly entry: StoredLogEntry }[]
   readonly statements: readonly AnchorStatement[]
 }
-/** A time and a height a domain is read after.
+/** A time and a height a domain is read after. */
 export interface LoadAfter { readonly throughMs: number; readonly height?: number }
 export interface LoadedSessionState {
   readonly domains: ReadonlyMap<string, LoadedDomain>
