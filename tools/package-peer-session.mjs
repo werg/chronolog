@@ -3,6 +3,7 @@ import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
 import { cargoNotices } from './lib/cargo-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
+import { bundlePortableEntries, entriesLoadedTooEarly, portableEntries, pureExternals } from './lib/session-entries.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -34,72 +35,14 @@ const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse',
 const sessionDir = join(root, 'packages/peer-session');
 const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'utf8'));
 // Keep the public name and its actual implementation together, including renamed log modules.
-// Build browser main-thread entries (`./browser`, `./live-view`, `./passkey`) each as one file, so
-// browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
-// `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
-const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
-  .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
-  .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
-// `./live-view` is for pages that show a session of their own and need nothing else of `./browser`,
-// `./passkey` for any page, also one without a log.
-const browserThreadNames = new Set(['browser', 'live-view', 'passkey']);
-const splitPortableEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => !browserThreadNames.has(name)));
-const browserThreadEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => browserThreadNames.has(name)));
+const portable = portableEntries(root);
 
 const entries = {
-  ...portableEntries,
+  ...portable,
   ...(nativeRtc ? { 'webrtc-native': join(root, 'packages/peer-session/src/webrtc-native.ts') } : {}),
 };
 
-const pureExternals = [
-  'node:*',
-  'module',
-  'quickjs-emscripten-core',
-  '@jitl/quickjs-ng-wasmfile-release-sync',
-  // The resumable compiler loads it on first use.
-  'binaryen',
-];
-
-const [bundled, browserBundled] = await Promise.all([
-  build({
-    entryPoints: splitPortableEntries,
-    outdir: packageRoot,
-    write: false,
-    bundle: true,
-    splitting: true,
-    platform: 'neutral',
-    conditions: ['import', 'default'],
-    mainFields: ['module', 'main'],
-    format: 'esm',
-    target: 'es2022',
-    legalComments: 'inline',
-    metafile: true,
-    absWorkingDir: root,
-    external: pureExternals,
-    outExtension: { '.js': '.mjs' },
-    chunkNames: 'chunks/[name]-[hash]',
-  }),
-  Object.keys(browserThreadEntries).length > 0
-    ? build({
-        entryPoints: browserThreadEntries,
-        outdir: packageRoot,
-        write: false,
-        bundle: true,
-        splitting: false,
-        platform: 'neutral',
-        conditions: ['import', 'default'],
-        mainFields: ['module', 'main'],
-        format: 'esm',
-        target: 'es2022',
-        legalComments: 'inline',
-        metafile: true,
-        absWorkingDir: root,
-        external: pureExternals,
-        outExtension: { '.js': '.mjs' },
-        chunkNames: 'chunks/browser-[name]-[hash]',
-      })
-    : null,
-]);
+const { bundled, browserBundled } = await bundlePortableEntries(root, packageRoot);
 
 /** @type {import('esbuild').BuildResult<{ write: false, metafile: true }> | null} */
 let nativeRtcBundled = null;
@@ -138,17 +81,17 @@ if (nativeRtc) {
 
 const allOutputs = {
   ...bundled.metafile.outputs,
-  ...(browserBundled ? browserBundled.metafile.outputs : {}),
+  ...browserBundled.metafile.outputs,
   ...(nativeRtcBundled ? nativeRtcBundled.metafile.outputs : {}),
 };
 const allOutputFiles = [
   ...bundled.outputFiles,
-  ...(browserBundled ? browserBundled.outputFiles : []),
+  ...browserBundled.outputFiles,
   ...(nativeRtcBundled ? nativeRtcBundled.outputFiles : []),
 ];
 const runtimeInputs = [...new Set([
   ...Object.keys(bundled.metafile.inputs),
-  ...(browserBundled ? Object.keys(browserBundled.metafile.inputs) : []),
+  ...Object.keys(browserBundled.metafile.inputs),
   ...(nativeRtcBundled ? Object.keys(nativeRtcBundled.metafile.inputs) : []),
 ])].sort();
 assert(
@@ -164,7 +107,7 @@ assert(
 );
 
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
-for (const entry of Object.keys(portableEntries)) {
+for (const entry of Object.keys(portable)) {
   if (entry === 'native' || entry === 'workerd-plugin') continue;
   const entryOut = Object.entries(allOutputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
@@ -189,65 +132,18 @@ for (const entry of Object.keys(portableEntries)) {
   inspect(entryOut[0]);
 }
 
-// Verify passive browser/worker/index entrypoints do not eagerly load durable storage, QuickJS,
-// SQLite-CAS or the machine bridge, and that no entry loads SQLite-CAS eagerly: heavy builtins
-// come from a provider (`builtin-providers.ts`) when a program first needs them.
 const outputName = path => relative(packageRoot, resolve(root, path)).replaceAll('\\', '/');
 const runtimeModules = Object.fromEntries(Object.entries(allOutputs).map(([path, value]) => [outputName(path), {
   inputs: Object.entries(value.inputs).filter(([, input]) => input.bytesInOutput > 0).map(([src]) => src).sort(),
   imports: value.imports.map(input => ({ path: input.external ? input.path : outputName(input.path), kind: input.kind, external: input.external === true })),
 }]));
 
-const eagerHeavyImpl = path =>
-  /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u.test(path);
-
-for (const entry of ['index', 'browser', 'worker']) {
-  const entryOut = Object.entries(allOutputs).find(([, value]) =>
-    value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
-  assert(entryOut, `Missing protocol entry: ${entry}`);
-  const visited = new Set();
-  const inspect = path => {
-    if (visited.has(path)) return;
-    visited.add(path);
-    const mod = runtimeModules[path];
-    assert(mod, `Missing emitted module: ${path}`);
-    for (const input of mod.inputs) {
-      assert(!eagerHeavyImpl(input), `Passive ${entry} entry eagerly loads heavy implementation: ${input}`);
-      if (entry === 'browser') {
-        assert(!/^packages\/peer-session\/src\/(?:browser-device|log-service-runtime|log-application)\.ts$/u.test(input),
-          `Page ${entry} entry loads participant ownership: ${input}`);
-      }
-    }
-    for (const dependency of mod.imports) {
-      if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
-    }
-  };
-  inspect(outputName(entryOut[0]));
-}
-
-// The entries a page and its worker load (`log-service` opens the page's session) reach SQLite-CAS
-// only through a dynamic import: the `chronolog:sqlite` provider's load.
-for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
-  const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
-    value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
-  if (!entryOut) continue;
-  const visited = new Set();
-  const inspect = path => {
-    if (visited.has(path)) return;
-    visited.add(path);
-    const mod = runtimeModules[path];
-    assert(mod, `Missing emitted module: ${path}`);
-    for (const input of mod.inputs) assert(!input.startsWith('packages/sqlite-cas/'), `Entry ${entry} eagerly loads SQLite-CAS: ${input}`);
-    for (const dependency of mod.imports) {
-      if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
-    }
-  };
-  inspect(outputName(entryOut[0]));
-}
+// What an entry needs later comes with a dynamic import, on first use
+assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.metafile]), []);
 
 // The tab's entry is one file, so a page's bundler drops only single statements from it. What is left when
 // a page uses nothing of it is what runs by itself, and every tab pays for that.
-if (browserBundled !== null) {
+{
   const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs'))?.text;
   assert(whole, 'The browser entry was not bundled');
   const left = await build({
@@ -255,27 +151,6 @@ if (browserBundled !== null) {
   });
   const bytes = left.outputFiles[0].contents.length;
   assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`);
-}
-
-// What runs processes and the standard programs' texts load with their first use, and who only reads a
-// log's rules gets no session (docs/PERFORMANCE.md, "What a page loads").
-const processes = /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u;
-for (const [entry, later] of Object.entries({
-  index: processes, worker: processes, 'log-service': processes, effects: processes,
-  rules: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
-})) {
-  const visited = new Set();
-  const inspect = path => {
-    if (visited.has(path)) return;
-    visited.add(path);
-    const mod = runtimeModules[path];
-    assert(mod, `Missing emitted module: ${path}`);
-    for (const input of mod.inputs) assert(!later.test(input), `Entry ${entry} loads at once what it needs later: ${input}`);
-    for (const dependency of mod.imports) if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
-  };
-  const output = Object.entries(allOutputs).find(([, value]) => value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
-  assert(output, `No output for entry ${entry}`);
-  inspect(outputName(output[0]));
 }
 
 // One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
@@ -301,7 +176,7 @@ const inputs = [...new Set([
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
   'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
   'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier.wasm', 'packages/materializer/assets/receipt-verifier-metered.wasm',
-  'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
+  'tools/package-peer-session.mjs', 'tools/lib/session-entries.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
 

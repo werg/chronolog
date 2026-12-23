@@ -5,7 +5,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync, contentListText } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, putWasiImage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, type ExecuteWasiProcV3Options } from './wasi-proc-v3.js'
+import { executeWasiProcV3, putWasiImage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type ExecuteWasiProcV3Options } from './wasi-proc-v3.js'
 import { MissingContentNodesError } from './sandbox-errors.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 
@@ -45,7 +45,7 @@ const SPAWN = program(`(drop (call $spawn (i32.const 64) (i32.const 15) (i32.con
 const POSIX = program(`(call $exit (if (result i32) (call $posix (i32.const 64) (i32.const 6) (i32.const 71) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024))
   (then (i32.const 99)) (else (drop (call $wait (i32.load (i32.const 1024)) (i32.const 1028) (i32.const 0))) (i32.shr_u (i32.load (i32.const 1028)) (i32.const 8)))))`, '/pkg/p\\00p\\00')
 
-interface Way { readonly exceptions?: boolean; readonly resident?: boolean; readonly child?: boolean }
+interface Way { readonly resident?: boolean; readonly child?: boolean }
 interface Output { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly commands?: { command: string; arguments: Record<string, JsonValue> }[] }
 
 async function run(bytes: Uint8Array, way: Way = {}, options: Partial<ExecuteWasiProcV3Options> & { readonly maxFuel?: number } = {}) {
@@ -58,7 +58,6 @@ async function run(bytes: Uint8Array, way: Way = {}, options: Partial<ExecuteWas
     cas, partition: 'public', context: {}, inputs: way.resident === true ? { quantum: { entry: '_start' } } : {}, queryTopic: () => Promise.resolve({ value: null }),
     descriptor: {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: limits.maxMemoryBytes, maxFuel: maxFuel ?? 100_000_000, queriesLog: true, packages: { p },
-      ...(way.exceptions === true ? { exceptions: WASI_PROC_V3_EXCEPTIONS_V1 } : {}),
       program: way.resident === true ? await putWasmContinuationProgram(cas, await compileWasmContinuation(root, { ...limits, allowWasi: true }), 'public') : root === bytes ? p : await put(root),
     }, ...given,
   })
@@ -102,9 +101,7 @@ describe('what a program passes wrongly', () => {
 
   it('refuses a program with a start section, which would run before it is metered', async () => {
     const bytes = wat('(module (func $s) (start $s) (memory (export "memory") 1 1) (func (export "_start")))')
-    for (const way of [{}, { exceptions: true }]) {
-      expect([await ended(bytes, way), await ended(bytes, { ...way, child: true })]).toEqual(['wasi:module_rejected', 'wasi:module_rejected'])
-    }
+    expect([await ended(bytes, {}), await ended(bytes, { child: true })]).toEqual(['wasi:module_rejected', 'wasi:module_rejected'])
   })
 
   it('refuses inputs that have no bytes', async () => {

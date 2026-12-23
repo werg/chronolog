@@ -47,7 +47,7 @@ async function putCommandMigration(cas: ContentAddressedStore): Promise<string> 
       (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 25))
       (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
   return parseCasRef(await putWasiProcV3Descriptor(cas, {
-    format: 'chronolog-wasi-process-descriptor/v3', profile: 'wasi-proc-v3', program: casRef((await putBlobDag(cas, program, 'public')).hash),
+    format: 'chronolog-wasi-process-descriptor/v4', profile: 'wasi-proc-v3', program: casRef((await putBlobDag(cas, program, 'public')).hash),
     maxMemoryBytes: 65_536, maxFuel: 1_000_000,
   }))
 }

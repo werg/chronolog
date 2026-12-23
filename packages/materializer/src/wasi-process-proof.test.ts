@@ -2,19 +2,20 @@ import { readFileSync } from 'node:fs'
 import { HostFaultError } from './sandbox-errors.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { CAS_BLOB_CHUNK_BYTES, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, wasiProcV3Build } from './wasi-proc-v3.js'
+import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
+import { describe, expect, it, vi } from 'vitest'
+import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
 import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
+import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import {
-  parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
-  type WasiProcessJetBuild, type WasiProcessProof,
+  adoptWasiProcessProof, checkProvedPrograms, parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
+  type WasiProcessJetBuild, type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
 
 /**
@@ -66,6 +67,60 @@ describe('wasi-proc-v3 process proof statements', () => {
     const run = (descriptor: typeof st.descriptor) => runWasiProcessForProof({ cas: st.cas, descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
     await expect(run(st.descriptor)).resolves.toBeDefined()
     await expect(run({ ...st.descriptor, processes: 'posix-processes-v1' })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:processes')
+  })
+
+  it('names a program that throws or catches by the plain module this runtime makes of it, as the command or as a child', async () => {
+    const st = await scenarioStore(scenario('pipe-no-package'))
+    const source = new Uint8Array(readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url)))
+    const cxx = casRef((await putBlobDag(st.cas, source, 'public')).hash)
+    const lowered = lowerWasmExceptions(source), module = casRef(computeBlobDagHash(lowered))
+    // What `WASM_EXCEPTION_LOWERING` makes, to the byte: proofs name it
+    expect([WASM_EXCEPTION_LOWERING, module]).toEqual(['chronolog-wasm-exception-lowering/v1', 'cas:sha256-f7be60dc558cf25e4e8307bcb7e3295ed21263bb9ad8ae0fae75027bff407d81'])
+    const descriptor = { ...st.descriptor, program: cxx }
+    const run = (d: typeof st.descriptor, args: string[]) =>
+      runWasiProcessForProof({ cas: st.cas, descriptor: d, inputs: { ...st.inputs, args, stdin: 'abc' }, context: st.context, partition: 'public' })
+    const command = await run(descriptor, ['cxx'])
+    expect(command.statement).toMatchObject({ outcome: 'exit', module, metered: bytesToHex(sha256Sync(wasiProcV3Build(source, { maxMemoryBytes: descriptor.maxMemoryBytes, lowering: 'static' }))) })
+    expect(command.input.module).toBe(`base64:${bytesToBase64(lowered)}`)
+    expect(command.invocation.executables).toEqual([{ package: cxx, bin: 'cxx', module, lowering: WASM_EXCEPTION_LOWERING, env: {} }])
+    const child = await run({ ...st.descriptor, packages: { tool: cxx } }, ['tool', 'pipe', 'x'])
+    expect(child.input.executables.find(e => e.package === cxx)?.module).toBe(`base64:${bytesToBase64(lowered)}`)
+    expect(child.statement.module).toBe(st.descriptor.program)
+    expect(child.invocation.executables.filter(e => e.lowering !== undefined).map(e => e.package)).toEqual([cxx])
+  }, 60_000)
+
+  it('proves that a cut-off program is refused, with exceptions or without', async () => {
+    const st = await scenarioStore(scenario('pipe-no-package'))
+    for (const file of ['./fixtures/cxx-exceptions/main.wasm', '../../../proofs/wasi/fixtures/tool.wasm']) {
+      const whole = new Uint8Array(readFileSync(new URL(file, import.meta.url)))
+      const run = async (bytes: Uint8Array, args: string[], asChild = false) => {
+        const ref = casRef((await putBlobDag(st.cas, bytes, 'public')).hash)
+        const descriptor = { ...st.descriptor, ...(asChild ? { packages: { tool: ref } } : { program: ref }) }
+        return { ref, ...await runWasiProcessForProof({ cas: st.cas, descriptor, inputs: { ...st.inputs, args, stdin: 'abc' }, context: st.context, partition: 'public' }) }
+      }
+      // In the header of a section, within its size, and within the code
+      for (const length of [9, 40, whole.length >> 1]) {
+        const cut = whole.subarray(0, length)
+        const root = await run(cut, ['x'])
+        expect(root.statement).toMatchObject({ outcome: 'module_rejected', module: root.ref, metered: null, fuel: { used: 0 } })
+        expect(root.input.module).toBe(`base64:${bytesToBase64(cut)}`)
+        // As a child, it is a program that does not start
+        const child = await run(cut, ['tool', 'pipe', 'x'], true)
+        expect(child.invocation.executables.find(e => e.package === child.ref)).toMatchObject({ module: child.ref })
+      }
+    }
+  }, 60_000)
+
+  it('proves no run of a program whose exceptions cannot be lowered, or that loads modules', async () => {
+    const st = await scenarioStore(scenario('pipe-no-package'))
+    const run = async (source: string) => {
+      const program = casRef((await putBlobDag(st.cas, wat(source), 'public')).hash)
+      return runWasiProcessForProof({ cas: st.cas, descriptor: { ...st.descriptor, program }, inputs: { ...st.inputs, args: ['x'] }, context: st.context, partition: 'public' })
+    }
+    await expect(run('(module (import "env" "t" (tag $t)) (memory (export "memory") 1) (func (export "_start") (throw $t)))'))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:exceptions')
+    await expect(run('(module (import "env" "dlopen" (func (param i32 i32) (result i32))) (memory (export "memory") 1) (table (export "__indirect_function_table") 1 funcref) (func (export "_start")))'))
+      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:dynamic_linking')
   })
 
   it('charges the exact fuel the runtime meter consumed, across query restarts', async () => {
@@ -204,6 +259,43 @@ const proved = new URL('../../../proofs/wasi/fixtures/proofs/pipeline/', import.
 const read = (name: string) => new Uint8Array(readFileSync(new URL(name, proved)))
 const verifierWasm = new Uint8Array(readFileSync(new URL('../assets/receipt-verifier.wasm', import.meta.url)))
 
+describe('a proof of a program that throws or catches', () => {
+  it('stands for the program only with the module this runtime makes of it', async () => {
+    const st = await scenarioStore(scenario('pipe-no-package'))
+    const source = new Uint8Array(readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url)))
+    const cxx = casRef((await putBlobDag(st.cas, source, 'public')).hash)
+    const lowered = lowerWasmExceptions(source), descriptor = { ...st.descriptor, program: cxx }
+    const inputs = { ...st.inputs, args: ['cxx'], stdin: 'abc' }
+    const run = (program: string) => runWasiProcessForProof({ cas: st.cas, descriptor: { ...descriptor, program }, inputs, context: st.context, partition: 'public' })
+    const command = await run(cxx), named = command.invocation.executables
+    const adopt = async (of: WasiProcessRun, executables: WasiProcessRun['invocation']['executables']) =>
+      adoptWasiProcessProof(st.cas, 'public', descriptor, inputs, await putWasiProcessProof(st.cas, {
+        engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1]), journal: of.journal, executables, output: of.output, reads: of.observed,
+      }), { verifierWasm })
+    // Bound to the run: the receipt, which is none, is refused before any program is loaded
+    const get = vi.spyOn(st.cas, 'get')
+    await expect(adopt(command, named)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    expect(get.mock.calls.map(([hash]) => casRef(hash))).not.toContain(cxx)
+    const check = (executables: typeof named) => checkProvedPrograms(st.cas, 'public', executables)
+    await expect(check(named)).resolves.toBeUndefined()
+    expect(get.mock.calls.map(([hash]) => casRef(hash))).toContain(cxx)
+    get.mockRestore()
+    // A run of another module, given as what the lowering made: one text of the program is changed
+    const at = Buffer.from(lowered).indexOf('caught:'), other = lowered.slice()
+    other.set(utf8('CAUGHT:'), at)
+    const otherRef = casRef((await putBlobDag(st.cas, other, 'public')).hash)
+    const forged = await run(otherRef)
+    expect(forged.output).toMatchObject({ exitCode: 0, stdout: expect.stringContaining('CAUGHT:') as string })
+    await expect(check(named.map(e => ({ ...e, module: otherRef })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    await expect(adopt(forged, named)).rejects.toThrow('WASI_PROCESS_MODULE_MISMATCH')
+    // The program said to be proved as it is: only the bytes show that it throws and catches
+    await expect(check(named.map(({ lowering: _, ...e }) => ({ ...e, module: cxx })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+    // Another lowering, or the lowered module without the name of one
+    await expect(adopt(command, named.map(e => ({ ...e, lowering: 'chronolog-wasm-exception-lowering/v0' })))).rejects.toThrow('WASI_PROCESS_LOWERING_UNKNOWN')
+    await expect(adopt(command, named.map(({ lowering: _, ...e }) => e))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
+  }, 60_000)
+})
+
 async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin')): Promise<WasiProcessProof> {
   const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
   expect(new TextDecoder().decode(read('journal.json'))).toBe(run.journal)
@@ -214,6 +306,16 @@ async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin'
 }
 
 describe('a proved drive, pipe and child-process run', () => {
+  it('is not adopted, though its receipt holds, by a device that cannot load the program', async () => {
+    const st = await scenarioStore(scenario('pipeline')), proof = await provedCertificate(st)
+    const adopt = () => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof, { verifierWasm })
+    await expect(adopt()).resolves.toMatchObject({ output: { exitCode: 0 } })
+    const program = resolveExecutableIdentity(st.cas, st.descriptor.program, 'public', undefined).wasmHash, get = st.cas.get.bind(st.cas)
+    const without = vi.spyOn(st.cas, 'get').mockImplementation((hash, ...rest) => hash === program ? Promise.resolve(null) : get(hash, ...rest))
+    await expect(adopt()).rejects.toThrow('WASI_PROCESS_PROGRAM_MISSING')
+    without.mockRestore()
+  })
+
   it('verifies with the pinned verifier and rejects a changed receipt', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const proof = await provedCertificate(st)
@@ -288,9 +390,9 @@ describe('a proved drive, pipe and child-process run', () => {
     }
   }, 120_000)
 
-  it('names a program\'s module from its package node alone, and reads at most a raw module\'s first chunk', async () => {
+  it('names a program\'s module hash from its package node alone, and reads at most a raw module\'s first chunk', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    // The package names a module this replica does not hold: binding a proof needs only its name
+    // The package names a module this replica does not hold
     const absent = 'ab'.repeat(32)
     const pkg = await putPackageDag(cas, { runtime: 'wasi-proc-v3', fileRefs: { 'bin/tool.wasm': casRef(absent) }, tool: { bin: { tool: 'bin/tool.wasm' }, env: { MODE: 'x' } } }, 'public')
     expect(() => resolveExecutableIdentity(cas, pkg.ref, 'public', 'tool')).not.toThrow()

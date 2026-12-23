@@ -29,8 +29,18 @@ interface ProcessRow {
   readonly stateRoot: string
 }
 
-function spin(raise: 'none' | 'ignore'): Uint8Array {
-  const module = binaryen.parseText(`(module
+type Program = 'none' | 'ignore' | 'deep' | 'bottomless'
+
+/** `deep` counts in the 3,000th nested call and exits with 7 if every call returned to its caller; `bottomless` nests for ever. */
+const nesting = (program: 'deep' | 'bottomless'): string => `(module
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)
+  (func $down (param $n i32) (result i32) (local $i i32)
+    (if (i32.eqz (local.get $n)) (then (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 400000)))) (return (i32.const 0))))
+    (i32.add (i32.const 1) (call $down ${program === 'deep' ? '(i32.sub (local.get $n) (i32.const 1))' : '(local.get $n)'})))
+  (func (export "_start") (if (i32.eq (call $down (i32.const 3000)) (i32.const 3000)) (then (call $exit (i32.const 7))))))`
+
+function spin(raise: Program): Uint8Array {
+  const module = binaryen.parseText(raise === 'deep' || raise === 'bottomless' ? nesting(raise) : `(module
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (memory (export "memory") 1)
     ${raise === 'ignore' ? '(func (export "raise") (param $sig i32) (result i32) (i32.const 0))' : ''}
@@ -57,7 +67,7 @@ async function fixture(context: TestContext) {
   await app.sync()
   const std = await seedStandardModules(app.cas)
   const descriptors: Record<string, string> = {}
-  for (const raise of ['none', 'ignore'] as const) {
+  for (const raise of ['none', 'ignore', 'deep', 'bottomless'] as const) {
     const program = await compileWasmContinuation(spin(raise), { ...memory, allowWasi: true, polls: 'io+fuel' })
     descriptors[raise] = await putWasiProcV3Descriptor(app.cas, {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
@@ -76,11 +86,11 @@ async function fixture(context: TestContext) {
     await app.sync()
     return op.materialized()
   }
-  const spawnArgs = (pid: string, raise: 'none' | 'ignore'): Record<string, JsonValue> => ({
+  const spawnArgs = (pid: string, raise: Program): Record<string, JsonValue> => ({
     pid, descriptorRef: descriptors[raise]!, argv: [pid],
     halt: { mode: 'quantum', fuelPolicy: 'per-transition', maxFuel: 1_000_000_000, quantumFuel: QUANTUM },
   })
-  const spawn = (pid: string, raise: 'none' | 'ignore') => send('spawn', spawnArgs(pid, raise))
+  const spawn = (pid: string, raise: Program) => send('spawn', spawnArgs(pid, raise))
   async function reopen(mode: 'execute' | 'trust') {
     const replica = await LogApplicationSession.open({
       genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -169,6 +179,35 @@ describe('stopping a runaway job', () => {
     // A replica that executes every step and one that trusts the signed claims, both from their own stores.
     for (const mode of ['execute', 'trust'] as const) expect(await tree(await reopen(mode))).toEqual(final)
   })
+
+  it('goes on 3,000 calls deep in a job and its fork, alike on every replica, and ends a job that nests for ever', async context => {
+    const { tree, row, send, spawn, reopen } = await fixture(context)
+    expect(await spawn('deep', 'deep')).toMatchObject({ outcome: 'accepted' })
+    // In the loop of the deepest call by now
+    for (let i = 0; i < 5; i++) expect(await send('step', { pid: 'deep' })).toMatchObject({ outcome: 'accepted' })
+    expect(await row('deep')).toMatchObject({ status: 'yielded' })
+    expect(await send('fork', { pid: 'deep', childPid: 'fork' })).toMatchObject({ outcome: 'accepted' })
+    for (const pid of ['deep', 'fork']) {
+      for (let i = 0; i < 40 && (await row(pid))!.status === 'yielded'; i++) expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
+      expect(await row(pid)).toMatchObject({ status: 'exited', exitCode: 7 })
+    }
+    expect((await row('fork'))!.fuelUsed).toBe((await row('deep'))!.fuelUsed)
+    // The nearest refusal: the step in which the frames outgrow their memory is refused, and the job stays before it
+    expect(await spawn('bottomless', 'bottomless')).toMatchObject({ outcome: 'accepted' })
+    let before = await row('bottomless'), step = await send('step', { pid: 'bottomless' })
+    for (let i = 0; i < 100 && step.outcome === 'accepted'; i++) {
+      before = await row('bottomless')
+      step = await send('step', { pid: 'bottomless' })
+    }
+    expect(step).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:wasi:wasm_continuation_depth_exhausted' })
+    expect(await row('bottomless')).toEqual(before)
+    const final = await tree()
+    for (const mode of ['execute', 'trust'] as const) {
+      const replica = await reopen(mode)
+      expect(await tree(replica)).toEqual(final)
+      if (mode === 'trust') expect(replica.costs().trustedSteps).toBeGreaterThan(0)
+    }
+  }, 60_000)
 
   it('aborts a write while this device runs it: no fact and no claim, and an unaborted write is unchanged', async context => {
     const { app, tree, row, spawnArgs, reopen } = await fixture(context)

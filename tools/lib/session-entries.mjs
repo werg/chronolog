@@ -1,0 +1,162 @@
+// How the peer-session package's entries are bundled, and what each may load at once: one rule for
+// packing (tools/package-peer-session.mjs) and for the test beside it
+// (packages/peer-session/src/entry-loads.test.ts).
+import { readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+import { build } from 'esbuild';
+
+export const pureExternals = [
+  'node:*',
+  'module',
+  'quickjs-emscripten-core',
+  '@jitl/quickjs-ng-wasmfile-release-sync',
+  // The resumable compiler loads it on first use.
+  'binaryen',
+];
+
+// `./live-view` is for pages that show a session of their own and need nothing else of `./browser`,
+// `./passkey` for any page, also one without a log.
+const browserThreadNames = new Set(['browser', 'live-view', 'passkey']);
+
+/**
+ * The entries that run anywhere, by name, as absolute paths.
+ * @param {string} root
+ * @returns {Record<string, string>}
+ */
+export function portableEntries(root) {
+  const sessionDir = join(root, 'packages/peer-session');
+  const manifest = JSON.parse(readFileSync(join(sessionDir, 'package.json'), 'utf8'));
+  return Object.fromEntries(Object.entries(manifest.exports)
+    .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
+    .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
+}
+
+/**
+ * Bundles them in memory. Browser main-thread entries (`./browser`, `./live-view`, `./passkey`) are each one file, so
+ * browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
+ * `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
+ * @param {string} root
+ * @param {string} outdir
+ */
+export async function bundlePortableEntries(root, outdir) {
+  const entries = Object.entries(portableEntries(root));
+  /** @param {boolean} browserThread */
+  const bundle = browserThread => build({
+    entryPoints: Object.fromEntries(entries.filter(([name]) => browserThreadNames.has(name) === browserThread)),
+    outdir,
+    write: false,
+    bundle: true,
+    splitting: !browserThread,
+    platform: 'neutral',
+    conditions: ['import', 'default'],
+    mainFields: ['module', 'main'],
+    format: 'esm',
+    target: 'es2022',
+    legalComments: 'inline',
+    metafile: true,
+    absWorkingDir: root,
+    external: pureExternals,
+    outExtension: { '.js': '.mjs' },
+    chunkNames: browserThread ? 'chunks/browser-[name]-[hash]' : 'chunks/[name]-[hash]',
+  });
+  const [bundled, browserBundled] = await Promise.all([bundle(false), bundle(true)]);
+  return { bundled, browserBundled };
+}
+
+/**
+ * What may not load at once with an entry (docs/PERFORMANCE.md, "What a page loads"). It may come with a
+ * dynamic import, on first use.
+ */
+const later = [
+  {
+    // Durable storage, QuickJS, SQLite-CAS and the machine bridge
+    entries: ['index', 'browser', 'worker'],
+    inputs: /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u,
+  },
+  {
+    // A page's tab takes no part in the log by itself
+    entries: ['browser'],
+    inputs: /^packages\/peer-session\/src\/(?:browser-device|log-service-runtime|log-application)\.ts$/u,
+  },
+  {
+    // `log-service` opens the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
+    entries: ['log-service', 'webrtc'],
+    inputs: /^packages\/sqlite-cas\//u,
+  },
+  {
+    // What runs processes, and the standard programs' texts
+    entries: ['index', 'worker', 'log-service', 'effects'],
+    inputs: /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u,
+  },
+  {
+    // Who only reads a log's rules gets no session
+    entries: ['rules'],
+    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
+  },
+];
+
+/**
+ * The source files whose code runs or is parsed as soon as `entryPoint` (a path in `metafile`) is loaded.
+ * @param {import('esbuild').Metafile} metafile
+ * @param {string} entryPoint
+ */
+export function loadedAtOnce(metafile, entryPoint) {
+  const start = Object.entries(metafile.outputs).find(([, output]) => output.entryPoint === entryPoint)?.[0];
+  if (start === undefined) throw new Error(`No output for entry ${entryPoint}`);
+  const visited = new Set([start]), sources = new Set();
+  for (const path of visited) {
+    const output = metafile.outputs[path];
+    if (output === undefined) throw new Error(`Missing emitted module: ${path}`);
+    for (const [source, input] of Object.entries(output.inputs)) if (input.bytesInOutput > 0) sources.add(source);
+    for (const { path: next, external, kind } of output.imports) if (!external && kind !== 'dynamic-import') visited.add(next);
+  }
+  return sources;
+}
+
+/**
+ * The shortest way of static imports from one source file to another.
+ * @param {import('esbuild').Metafile} metafile
+ * @param {string} from
+ * @param {string} to
+ */
+function importChain(metafile, from, to) {
+  /** @type {Map<string, string | null>} */
+  const cameFrom = new Map([[from, null]]);
+  for (const path of cameFrom.keys()) {
+    if (path === to) break;
+    for (const next of metafile.inputs[path]?.imports ?? []) {
+      if (!next.external && next.kind !== 'dynamic-import' && !cameFrom.has(next.path)) cameFrom.set(next.path, path);
+    }
+  }
+  const chain = [];
+  for (let at = cameFrom.has(to) ? to : null; at !== null; at = cameFrom.get(at) ?? null) chain.unshift(at);
+  return chain;
+}
+
+/**
+ * Each source file an entry loads at once although it may only come later, with the imports that lead to it.
+ * @param {import('esbuild').Metafile} metafile
+ * @param {Record<string, string>} entryPoints  entry name => its path in `metafile`
+ * @returns {string[]}
+ */
+export function loadedTooEarly(metafile, entryPoints) {
+  return later.flatMap(rule => rule.entries.flatMap(entry => {
+    const entryPoint = entryPoints[entry];
+    if (entryPoint === undefined) return [];
+    return [...loadedAtOnce(metafile, entryPoint)].filter(source => rule.inputs.test(source)).sort()
+      .map(source => `${entry} loads at once what it needs later: ${importChain(metafile, entryPoint, source).join(' -> ') || source}`);
+  }));
+}
+
+/**
+ * Every rule for the real entries, each of which has to be there.
+ * @param {string} root
+ * @param {readonly import('esbuild').Metafile[]} metafiles
+ */
+export function entriesLoadedTooEarly(root, metafiles) {
+  const metafile = { inputs: Object.assign({}, ...metafiles.map(m => m.inputs)), outputs: Object.assign({}, ...metafiles.map(m => m.outputs)) };
+  const entryPoints = Object.fromEntries(Object.entries(portableEntries(root)).map(([name, path]) => [name, relative(root, path).replaceAll('\\', '/')]));
+  for (const { entries } of later) for (const entry of entries) if (entryPoints[entry] === undefined) throw new Error(`Missing entry: ${entry}`);
+  return loadedTooEarly(metafile, entryPoints);
+}
