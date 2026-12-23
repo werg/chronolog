@@ -22,6 +22,7 @@ import type { BytesStore } from '@chronolog/records'
 import type { GenesisSigners } from './authority-signers.js'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
+import type { StateRef } from './domain-tree.js'
 import type { ResultNode } from './log-result-nodes.js'
 import type { LogProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
@@ -508,14 +509,23 @@ export type AuthorityFactResult =
   | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
 
 /**
- * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no
- * fact), else the `rebind` fact it submitted. `programHash` is the program's `bindingProgramHash`.
- */
-/**
  * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
  * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
  */
 export type BindTopicResult = AuthorityFactResult | RebindTopicResult
+
+/** What a command of a batch program may do, by its bytes alone (`LogSession.boundOf`). */
+export interface BatchPayloadBound {
+  readonly fuel: number
+  readonly topics: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
+}
+
+export interface BatchFinalState {
+  readonly state: StateRef
+  readonly topicsRoot: Uint8Array
+  readonly cut: FinalCut
+  readonly binding: BindRegister
+}
 
 /**
  * What the device that binds a batch program finds before it writes anything: the program can't take over what the topics hold now, or it doesn't take what it is
@@ -523,6 +533,10 @@ export type BindTopicResult = AuthorityFactResult | RebindTopicResult
  */
 export interface BatchBindRefused { readonly ok: false; readonly code: 'BATCH_PROGRAM_NOT_FOLLOWED' | 'BATCH_GENESIS_REFUSED'; readonly reason: string }
 
+/**
+ * What `LogSession.rebindTopic` did: `submitted: false` when the topic already ran the program (no
+ * fact), else the `rebind` fact it submitted. `programHash` is the program's `bindingProgramHash`.
+ */
 export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }

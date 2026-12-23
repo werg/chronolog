@@ -24,6 +24,8 @@ export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array
 export interface BatchAccess {
   /** The public key that made the log. */
   creator(): Promise<Uint8Array>
+  /** Who reads the domain: `public`, or its group. */
+  label(domain: string): FactLabel
   topics(domain: string): TopicNodes
   /** The epoch whose key a private state is written with at this place of the log; null for a public domain. */
   epoch(domain: string, atMs: number): number | null

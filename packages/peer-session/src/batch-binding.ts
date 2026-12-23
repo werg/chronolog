@@ -262,6 +262,8 @@ export class BatchBinding implements BatchDomainProgram {
 
   // ---- as the fold runs it ----
 
+  get approves(): boolean { return this.#now()?.program.about.approves === true }
+
   bound(inputs: readonly Uint8Array[]): readonly (BatchCommandBound | null)[] { return this.#boundsOf(inputs) }
 
   #boundsOf(inputs: readonly Uint8Array[]): readonly (BatchBound | null)[] {
@@ -288,7 +290,7 @@ export class BatchBinding implements BatchDomainProgram {
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
     const { program, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
     const bounds = this.#boundsOf(commands.map(c => c.input)), now = new Map<string, TreeState | null>(topics)
-    const facts = await Promise.all(commands.map(async ({ fact, factId, input, atMs, placeMs }): Promise<BatchFact> => ({ id: hexToBytes(factId), request: hexToBytes(requestHash(this.#logId, fact)), author: fact.author, atMs, payload: input, seal: NOTHING, content: await this.#declared(fact, placeMs) })))
+    const facts = await Promise.all(commands.map(async ({ entry, input, placeMs }): Promise<BatchFact> => ({ id: hexToBytes(entry.id), request: hexToBytes(requestHash(this.#logId, this.#access.label(this.#domain), entry)), author: hexToBytes(entry.by), atMs: entry.head.at!, payload: input, seal: NOTHING, content: await this.#declared(entry, placeMs) })))
     const call = this.#newCall(ready)
     for (let at = 0; at < facts.length;) {
       // One call writes with one key
@@ -323,10 +325,10 @@ export class BatchBinding implements BatchDomainProgram {
     }
   }
 
-  /** The contents that `fact` lets the program know of. */
-  async #declared(fact: BatchCommand['fact'], placeMs: number): Promise<readonly string[]> {
-    const ids = declaredContent(fact)
-    if (fact.label === 'public' || ids.length === 0) return ids
+  /** The contents that `entry` lets the program know of. */
+  async #declared(entry: BatchCommand['entry'], placeMs: number): Promise<readonly string[]> {
+    const label = this.#access.label(this.#domain), ids = declaredContent(entry, label)
+    if (label === 'public' || ids.length === 0) return ids
     try { return await this.#access.declared(this.#domain, ids, placeMs) } catch (cause) {
       throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: ids, detail: `BATCH_CONTENT_MISSING:${this.#domain}`, cause })
     }

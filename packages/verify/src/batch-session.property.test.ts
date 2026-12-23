@@ -482,7 +482,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (const s of [a, cold]) await s.close()
   })
 
-  it.runIf(sealed)('stops where it lacks a key, and goes on when it has it', async () => {
+  if (sealed) it('stops where it lacks a key, and goes on when it has it', async () => {
     const { a, clock, open, module } = await setUp(sealed)
     clock.t += 10
     await send(a, pay('p1', 'p2', 30))
