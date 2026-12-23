@@ -196,6 +196,11 @@ const MAX_VERIFIER_BODY_BYTES = 16 << 20
 const NO_CONTENT: ContentMark = [ContentState.NONE, 0, 0]
 /** How long an upload may take until a root takes its nodes in. */
 const LOOSE_CONTENT_MS = 24 * 60 * 60 * 1000
+/** Nodes a log notes as lost at most: the rest it notes as it finds these again. */
+const MAX_LOST_CONTENT = 4096
+/** Whether a log has the node and everything under it. While some node is `lost`, only a leaf shows that by itself. */
+const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): boolean =>
+  state >= (lost.size === 0 ? ContentState.WHOLE : ContentState.LEAF) && !lost.has(hash)
 /** Nodes read together while content is dropped. */
 const CONTENT_DROP_PARALLEL = 32
 
@@ -3535,6 +3540,7 @@ export class LogService {
    */
   async #dropContent(logId: string, hashes: readonly string[], loose = false): Promise<number> {
     let deleted = 0
+    const dropped: string[] = []
     for (let level = hashes; level.length > 0;) {
       const taken = new Map<string, number>()
       for (const hash of level) taken.set(hash, (taken.get(hash) ?? 0) + 1)
@@ -3561,13 +3567,43 @@ export class LogService {
           const [encoded, elsewhere] = read[i]!
           if (encoded !== null) next.push(...decodeCasNode(encoded).links)
           this.#del(LogStoreKeys.content(logId, hash))
+          dropped.push(hash)
           if (!elsewhere) { this.#del(`cas/pub/${hash}`); deleted++ }
         }
       }
       level = next
     }
     if (deleted > 0) this.#contentGone()
+    await this.#foundContent(logId, dropped)
     return deleted
+  }
+
+  /**
+   * A read found these nodes missing, though the log holds them. Until they are back no `WHOLE` counts as held
+   * (`heldWhole`), so a device that has them finds its way down to them and sends them again. The marks stay: they
+   * say who names what.
+   */
+  async #loseContent(logId: string, hashes: readonly string[]): Promise<void> {
+    const marks = await this.#getMany<ContentMark>(hashes.map(hash => LogStoreKeys.content(logId, hash)))
+    const before = await this.#lost(logId), lost = new Set(before)
+    for (const [i, hash] of hashes.entries()) {
+      if ((marks[i]?.[0] ?? ContentState.NONE) !== ContentState.NONE && lost.size < MAX_LOST_CONTENT && (await this.#cas.getRaw(hash, 'public')) === null) lost.add(hash)
+    }
+    if (lost.size > before.size) this.#put(LogStoreKeys.lostContent(logId), [...lost])
+  }
+
+  async #lost(logId: string): Promise<Set<string>> {
+    return new Set(await this.#get<readonly string[]>(LogStoreKeys.lostContent(logId)) ?? [])
+  }
+
+  /** These nodes are stored again, or the log's no longer. */
+  async #foundContent(logId: string, hashes: readonly string[]): Promise<void> {
+    const lost = hashes.length === 0 ? null : await this.#lost(logId)
+    if (lost === null || !hashes.some(hash => lost.has(hash))) return
+    for (const hash of hashes) lost.delete(hash)
+    const left = [...lost]
+    if (left.length > 0) this.#put(LogStoreKeys.lostContent(logId), left)
+    else this.#del(LogStoreKeys.lostContent(logId))
   }
 
   async #heldElsewhere(logId: string, hash: string): Promise<boolean> {
@@ -3715,6 +3751,7 @@ export class LogService {
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
     if (nodes.length > 0) await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+    await this.#foundContent(request.logId, nodes.map(n => n.hash))
     // A leaf is whole at once; an internal node once its graph is checked, under a root.
     const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
     const marks = await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))
@@ -3764,6 +3801,7 @@ export class LogService {
     for (const r of roots) {
       if (!rootSeen.has(r)) { rootSeen.add(r); uniqueRoots.push(r) }
     }
+    const lost = await this.#lost(logId)
     const nonUploaded = uniqueRoots.filter(r => !uploadedLinks?.has(r))
     const completeRoots = new Set<string>()
     if (nonUploaded.length > 0) {
@@ -3776,7 +3814,7 @@ export class LogService {
       if (checkLocal.length > 0) {
         const marks = await this.#getMany<ContentMark>(checkLocal.map(h => LogStoreKeys.content(logId, h)))
         for (let i = 0; i < checkLocal.length; i++) {
-          if ((marks[i]?.[0] ?? 0) >= ContentState.WHOLE) completeRoots.add(checkLocal[i]!)
+          if (heldWhole(marks[i]?.[0] ?? ContentState.NONE, checkLocal[i]!, lost)) completeRoots.add(checkLocal[i]!)
         }
       }
     }
@@ -3814,10 +3852,10 @@ export class LogService {
             return { hash, status: 'complete' as const }
           }
           const held = stateByHash.get(hash) ?? ContentState.NONE
-          if (held >= ContentState.WHOLE) {
+          if (heldWhole(held, hash, lost)) {
             return { hash, status: 'complete' as const }
           }
-          if (held === ContentState.NONE) {
+          if (held === ContentState.NONE || lost.has(hash)) {
             return { hash, status: 'missing' as const }
           }
           const encoded = await this.#cas.getRaw(hash, 'public')
@@ -3881,10 +3919,11 @@ export class LogService {
       }
       if (remainingIndices.length > 0) {
         const keys = remainingIndices.map(i => LogStoreKeys.content(logId, unique[i]!))
-        const rawStates = await readBytesMany(this.store, keys)
+        const [gone = null, ...rawStates] = await readBytesMany(this.store, [LogStoreKeys.lostContent(logId), ...keys])
+        const lost = new Set(gone === null ? [] : decodeRecord<readonly string[]>(gone))
         for (let j = 0; j < remainingIndices.length; j++) {
           const raw = rawStates[j] ?? null
-          if (raw !== null && decodeRecord<ContentMark>(raw)[0] >= ContentState.WHOLE) isHeld[remainingIndices[j]!] = true
+          if (raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], unique[remainingIndices[j]!]!, lost)) isHeld[remainingIndices[j]!] = true
         }
       }
       const held: string[] = []
@@ -3996,6 +4035,8 @@ export class LogService {
             if (owned.length > 0) {
               const mine = await readTransfer(this.#cas, owned)
               owned.forEach((hash, i) => own.set(hash, mine[i]!))
+              const gone = owned.filter((_, i) => { const item = mine[i]!; return item.ok && item.value === null })
+              if (gone.length > 0) await this.#run(() => this.#loseContent(logId, gone)).catch(() => undefined)
             }
           }
           return { sharedOut, own }
