@@ -5,7 +5,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
+import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -18,7 +18,6 @@ import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializ
 import type {
   LogPrincipalIdentity,
   GroupLockbox,
-  NotificationViewSpec,
 } from './log-session-identity.js'
 import type { GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -162,7 +161,6 @@ export interface DomainLogGenesis {
   readonly domains: readonly DomainRecord[]
   /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
   readonly signals: string
-  readonly badNoticeThreshold: number
   readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
   readonly maxAttestationSkewMs: number
@@ -188,7 +186,6 @@ export interface CreateDomainLogOptions {
   readonly domains?: readonly DomainOptions[]
   /** The domain whose readers get the log's live signals (default: the default domain, else the first). */
   readonly signals?: string
-  readonly badNoticeThreshold?: number
   readonly trustedIssuers?: readonly string[]
   /**
    * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
@@ -301,43 +298,6 @@ export interface BootResponse {
   readonly prefetch?: readonly string[]
 }
 
-export interface NoticeSubscription {
-  readonly subscriptionId: string
-  readonly logId: string
-  readonly subscriberHex: string
-  readonly group: string
-  readonly opaqueTags: readonly string[]
-  readonly layer1Wakeups: boolean
-}
-
-export type DeliveredNotice =
-  | {
-      readonly layer: 1
-      readonly kind: 'receipt' | 'epoch_rotation'
-      readonly logId: string
-      readonly group: string
-      /** The service's clock when it took the fact: an unsigned wake-up hint. */
-      readonly atMs: number
-      readonly newEpoch?: number
-      /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
-      readonly id?: string
-    }
-  | {
-      readonly layer: 2
-      readonly kind: 'opaque_tag'
-      readonly logId: string
-      readonly group: string
-      readonly epoch: number
-      readonly factHash: string
-      readonly viewHash: string
-      readonly senderHex: string
-      readonly matchedTags: readonly string[]
-      /** The service's clock when it took the fact: an unsigned wake-up hint. */
-      readonly atMs: number
-      /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
-      readonly id?: string
-    }
-
 export interface PublishedExportView {
   readonly logId: string
   readonly domain: string
@@ -370,7 +330,6 @@ export type SubmitEntryResult =
       readonly code: 'INGRESS_RATE_LIMITED'
       readonly principalHex: string
       readonly bucket: bigint
-      readonly expiredTuples: number
     }
   | {
       readonly ok: false
@@ -435,8 +394,6 @@ export interface PendingEntry {
   readonly factId: string
   readonly label: FactLabel
   readonly authorTime: number
-  readonly senderHex: string
-  readonly outerNoticeHeader: OuterNoticeHeader | undefined
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
@@ -492,7 +449,7 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
@@ -867,35 +824,6 @@ export interface SessionSyncResult {
   readonly rejected: readonly { readonly factId: string; readonly code: string; readonly reason?: string }[]
 }
 
-export interface ProcessedNoticeReport {
-  readonly epochRotationsHandled: number
-  readonly acceptedNotices: readonly { readonly factHash: string; readonly viewHash: string; readonly matchedTags: readonly string[] }[]
-  readonly flaggedBadNotices: readonly { readonly factHash: string; readonly senderHex: string; readonly viewHash: string }[]
-  readonly layer1ReceiptTimes: readonly number[]
-  /** Notices whose processing failed: they stay queued on the service and come again next poll. */
-  readonly failedNotices: readonly { readonly id: string | null; readonly reason: string }[]
-}
-
-export interface ForeignExportSubscription {
-  readonly sourceHost: LogServiceApi
-  readonly sourceLogId: string
-  readonly sourceDomain: string
-  readonly viewName: string
-  readonly localAlias: string
-  readonly trustedClaimers?: ReadonlySet<string>
-  readonly subscriptionId: string
-  /** The source genesis, checked against the source log id. */
-  readonly sourceGenesis: DomainLogGenesis
-}
-
-export interface ForeignImportActivationResult {
-  readonly localAlias: string
-  readonly sourceCutTimeMs: number
-  readonly sourceViewRoot: string
-  readonly keyIncluded: boolean
-  readonly targetAuthorityTimeMs: number
-}
-
 /**
  * How long a fork lives: `in-memory` in the returned engine only, `ephemeral` and `persistent` as a
  * log of its own on the session's service.
@@ -948,10 +876,6 @@ export interface PendingOutboxItem {
   readonly factId: string
   /** Optional explicit epoch override (used to simulate offline authoring before a rotation). */
   readonly authoredEpoch?: number
-  /** Optional explicit notice view used at authoring time (preserves older viewHash offline!). */
-  readonly authoredView?: NotificationViewSpec
-  /** Optional override tags (for testing forged/bad notice detection). */
-  readonly overrideNoticeTags?: readonly string[]
   /** Its key in the session's store, when it has one. */
   readonly seq?: number
   /**

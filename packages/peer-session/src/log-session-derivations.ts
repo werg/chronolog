@@ -19,7 +19,6 @@ import type {
 } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
-import type { NotificationViewSpec } from './log-session-identity.js'
 import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
@@ -67,8 +66,6 @@ export interface LogSessionDerivationsAccess {
     readonly nowMs: number
     readonly attest: boolean | 'deferred'
     readonly currentEpoch?: number
-    readonly authoredView?: NotificationViewSpec
-    readonly overrideNoticeTags?: readonly string[]
     /** Content ids declared beyond what the parts carry (`#declarations`). */
     readonly content?: readonly string[]
   }): Promise<{

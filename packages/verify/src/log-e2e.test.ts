@@ -1,8 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { verifyProllyProof } from '@chronolog/prolly'
 import { createSqliteCasDriver } from 'chronolog-db'
 import {
-  createNotificationView,
   createLogIdentity,
   generateEpochKey,
   LogService,
@@ -574,248 +574,9 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   })
 
   // =========================================================================
-  // 4. Notifications: Layer-2 opaque tags, Layer-1 epoch-rotation fallback,
-  //    honest older-view protection, and bad_notice K-confirmation revocation
+  // 5. Cross-log export and import at exact committed cuts
   // =========================================================================
-  it('4. Notifications: Layer-2 opaque tags, Layer-1 epoch-rotation wakeup, older-view protection, and bad_notice K-confirmation revocation', async () => {
-    const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity()
-    const reviewPilot = createLogIdentity()
-    const releaseCaptain = createLogIdentity()
-    const spammer = createLogIdentity()
-    const groupId = bytesToHex(sha256Sync(utf8('group:hub-chat')))
-    const epoch1Key = generateEpochKey()
-    const epoch2Key = generateEpochKey()
-    const notesProg = createNotesProgram()
-
-    // Pinned notification view v1 and upgraded v2
-    const viewV1 = createNotificationView('mentions-v1', fact => {
-      const mentions: string[] = []
-      for (const p of fact.parts) {
-        if (p.kind === 'command') {
-          const rawText = (p.input as Record<string, unknown>)['text']
-          const text = typeof rawText === 'string' ? rawText : ''
-          for (const m of text.matchAll(/@([a-z0-9_-]+)/gu)) mentions.push(`@${m[1]!}`)
-        }
-      }
-      return mentions
-    })
-    const viewV2 = createNotificationView('mentions-v2', fact => {
-      // v2 adds a synthetic `#all` tag that v1 did NOT emit!
-      return [...viewV1.extractSelectors(fact), '#all']
-    })
-
-    const genesis = await createLog(host, {
-      creator: alice, creatorAccountId: 'acct:alice',
-      badNoticeThreshold: 2, // K = 2 confirmed bad notices revokes `notify`
-      domains: [{ domain: 'chat', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['messages'] }],
-      initialGroups: [groupEpoch(groupId, epoch1Key)],
-    })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
-    // Confirming a bad notice is moderation (`moderate`, which only owners hold by default): the
-    // captain moderates as well as writes
-    const moderator = createAuthorityFact({
-      logId: genesis.logId, author: alice, authorTimeMs: clock.now(),
-      assertions: [{ relation: 'role', name: 'moderator', label: 'Moderator', caps: ['read', 'write', 'decide', 'moderate'] }],
-    })
-    expect((await host.submitAuthorityFact(genesis.logId, moderator)).ok).toBe(true)
-    // Authored after the role it names: authority facts fold in authored order, and facts of one
-    // time in fact-id order, so an admit dated with the role could fold first and name no role
-    // (sessions author after the newest authority fact; this clock stands still)
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: releaseCaptain.publicKeyHex, role: 'moderator', authorTimeMs: clock.now() + 1 })
-    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: spammer.publicKeyHex, role: 'writer' })
-
-    const makeChatPeer = (id: ReturnType<typeof createLogIdentity>) => {
-      const s = new LogSession({
-        now: clock.now,
-        logId: genesis.logId,
-        identity: id,
-        host,
-        domains: genesis.domains,
-        programs: [notesProg],
-        initialBindings: [{ domain: 'chat', topic: 'messages', programHash: notesProg.hash, initialState: [] }],
-      })
-      s.setGroupKey(groupId, 1, epoch1Key)
-      s.registerNotificationView(viewV1, { active: true })
-      s.registerNotificationView(viewV2, { active: false })
-      return s
-    }
-
-    const aliceS = makeChatPeer(alice)
-    const pilotS = makeChatPeer(reviewPilot)
-    const captainS = makeChatPeer(releaseCaptain)
-    const spammerS = makeChatPeer(spammer)
-
-    // Selective @handle subscriptions: pilot subscribes to @review-pilot, captain to @release-captain
-    await pilotS.subscribeNotices({ group: groupId, selectors: ['@review-pilot'], layer1Wakeups: false })
-    await captainS.subscribeNotices({ group: groupId, selectors: ['@release-captain'], layer1Wakeups: false })
-
-    // Part A: Layer-2 opaque tag matching via signed OuterNoticeHeader wakes ONLY @review-pilot
-    await aliceS.authorCommand({ domain: 'chat', topic: 'messages', command: 'add', input: { text: 'hey @review-pilot please check PR' }, authorTimeMs: 1000 })
-    clock.set(1000)
-    await aliceS.syncWithHost()
-
-    const pilotReport1 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    const captainReport1 = await captainS.pollAndVerifyNotices({ domain: 'chat' })
-    expect(pilotReport1.acceptedNotices).toHaveLength(1)
-    expect(pilotReport1.flaggedBadNotices).toHaveLength(0)
-    expect(captainReport1.acceptedNotices).toHaveLength(0) // sibling NOT woken!
-
-    // Part B: Layer-1 epoch-rotation wakeup fallback prevents sleeping-subscriber deadlock
-    const aliceLb2 = await sealGroupLockbox({
-      logId: genesis.logId,
-      group: groupId,
-      epoch: 2,
-      epochKey: epoch2Key,
-      recipientPublicKeyHex: alice.publicKeyHex,
-      recipientWrapPublicKey: alice.wrapPublicKey,
-    })
-    const pilotLb2 = await sealGroupLockbox({
-      logId: genesis.logId,
-      group: groupId,
-      epoch: 2,
-      epochKey: epoch2Key,
-      recipientPublicKeyHex: reviewPilot.publicKeyHex,
-      recipientWrapPublicKey: reviewPilot.wrapPublicKey,
-    })
-    const captainLb2 = await sealGroupLockbox({
-      logId: genesis.logId,
-      group: groupId,
-      epoch: 2,
-      epochKey: epoch2Key,
-      recipientPublicKeyHex: releaseCaptain.publicKeyHex,
-      recipientWrapPublicKey: releaseCaptain.wrapPublicKey,
-    })
-    const spammerLb2 = await sealGroupLockbox({
-      logId: genesis.logId,
-      group: groupId,
-      epoch: 2,
-      epochKey: epoch2Key,
-      recipientPublicKeyHex: spammer.publicKeyHex,
-      recipientWrapPublicKey: spammer.wrapPublicKey,
-    })
-    clock.set(2000)
-    const rot = await rotateGroupEpoch(host, genesis.logId, {
-      rotator: alice,
-      next: groupEpoch(groupId, epoch2Key, 2),
-      newLockboxes: [aliceLb2, pilotLb2, captainLb2, spammerLb2],
-    })
-    expect(rot.layer1WakeupsEmitted).toBe(2) // both pilot & captain got automatic Layer-1 wakeup!
-
-    // Sleeping pilot wakes up on Layer-1 epoch_rotation, syncs epoch 2 key & re-registers new opaque tags!
-    const wakeReport = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    expect(wakeReport.epochRotationsHandled).toBe(1)
-    expect(pilotS.getGroupKey(groupId)?.epoch).toBe(2)
-    await captainS.pollAndVerifyNotices({ domain: 'chat' })
-
-    // Part C: Honest older-view-version protection!
-    // Recipient upgrades active view to v2, while honest offline Alice still authors using pinned v1!
-    pilotS.registerNotificationView(viewV2, { active: true })
-    aliceS.setGroupKey(groupId, 2, epoch2Key)
-    await aliceS.authorCommand({
-      domain: 'chat',
-      topic: 'messages',
-      command: 'add',
-      input: { text: 'epoch2 ping @review-pilot' },
-      authorTimeMs: 2500,
-      authoredView: viewV1, // older pinned viewHash!
-    })
-    clock.set(2500)
-    await aliceS.syncWithHost()
-
-    const olderViewReport = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    expect(olderViewReport.acceptedNotices).toHaveLength(1)
-    expect(olderViewReport.acceptedNotices[0]?.viewHash).toBe(viewV1.viewHash)
-    expect(olderViewReport.flaggedBadNotices).toHaveLength(0) // NEVER falsely flagged!
-
-    // Part D: `bad_notice` K-confirmation revocation (K = 2)!
-    // Spammer sends 2 facts with forged OuterNoticeHeader tags targeting both pilot and captain
-    // even though the decrypted message text mentions nobody!
-    spammerS.setGroupKey(groupId, 2, epoch2Key)
-    const pilotSub = await pilotS.subscribeNotices({ group: groupId, selectors: ['@review-pilot'], layer1Wakeups: false })
-    const captainSub = await captainS.subscribeNotices({ group: groupId, selectors: ['@release-captain'], layer1Wakeups: false })
-    const forgedTags = [...pilotSub.opaqueTags, ...captainSub.opaqueTags]
-
-    // Forged bad notice #1
-    await spammerS.authorCommand({
-      domain: 'chat',
-      topic: 'messages',
-      command: 'add',
-      input: { text: 'innocent text with zero mentions #1' },
-      authorTimeMs: 3000,
-      authoredView: viewV1,
-      overrideNoticeTags: forgedTags,
-    })
-    clock.set(3000)
-    await spammerS.syncWithHost()
-
-    const pilotBad1 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    clock.ms++ // Confirmation must follow the report in authored order.
-    const captainBad1 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
-    expect(pilotBad1.flaggedBadNotices).toHaveLength(1)
-    expect(captainBad1.flaggedBadNotices).toHaveLength(1)
-    // After 1 confirmed bad notice (< K=2), spammer's notify capability is NOT yet revoked
-    clock.set(3000)
-    expect(await host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(true)
-
-    // Forged bad notice #2 -> second independent confirmation reaches K = 2 -> REVOKED!
-    await spammerS.authorCommand({
-      domain: 'chat',
-      topic: 'messages',
-      command: 'add',
-      input: { text: 'innocent text with zero mentions #2' },
-      authorTimeMs: 3100,
-      authoredView: viewV1,
-      overrideNoticeTags: forgedTags,
-    })
-    clock.set(3100)
-    await spammerS.syncWithHost()
-
-    const pilotBad2 = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    clock.ms++
-    const captainBad2 = await captainS.pollAndVerifyNotices({ domain: 'chat', confirmExisting: true })
-    expect(pilotBad2.flaggedBadNotices).toHaveLength(1)
-    expect(captainBad2.flaggedBadNotices).toHaveLength(1)
-    clock.set(3100)
-    expect(await host.canNotify(genesis.logId, groupId, spammer.publicKeyHex)).toBe(false)
-
-    // Spammer's 3rd attempt is silently dropped from Layer-2 delivery by the host!
-    await spammerS.authorCommand({
-      domain: 'chat',
-      topic: 'messages',
-      command: 'add',
-      input: { text: 'spam #3 after revocation' },
-      authorTimeMs: 3200,
-      authoredView: viewV1,
-      overrideNoticeTags: forgedTags,
-    })
-    clock.set(3200)
-    await spammerS.syncWithHost()
-    const afterRevoke = await pilotS.pollAndVerifyNotices({ domain: 'chat' })
-    expect(afterRevoke.acceptedNotices).toHaveLength(0)
-    expect(afterRevoke.flaggedBadNotices).toHaveLength(0)
-
-    // Hardened Metadata (Paranoid) disables Layer-2 opaque tags completely (Layer-1 wakeups only)
-    const paranoidGenesis = await createLog(host, {
-      creator: alice, creatorAccountId: 'acct:alice',
-      domains: [{ domain: 'chat', privacy: { content: { group: groupId }, authorTime: 'sealed', author: 'pseudonym', hostView: 'opaque' }, isDefaultDomain: true, topics: ['messages'] }],
-      initialGroups: [groupEpoch(groupId, epoch1Key)],
-    })
-    await admitPrincipal(host, paranoidGenesis.logId, { admitter: alice, principalHex: reviewPilot.publicKeyHex, role: 'writer' })
-    const pSub = await host.registerSubscription(
-      signed(reviewPilot, 'subscribe', paranoidGenesis.logId, {
-        group: groupId,
-        opaqueTags: ['should-be-stripped'],
-        layer1Wakeups: true,
-      }),
-    )
-    expect(pSub.opaqueTags).toHaveLength(0)
-  })
-
-  // =========================================================================
-  // 5. Cross-log export/import push delivery with exact committed dependency cuts
-  // =========================================================================
-  it('5. Cross-log export/import push delivery: a later source revocation is seen from its cut on and rewrites nothing before it', async () => {
+  it('5. Cross-log export and import: a later source revocation is seen from its cut on and rewrites nothing before it', async () => {
     // The service signs the project's anchors: it finalizes the commands once their window closes
     const host = new LogService({ now: clock.now, autoAnchor: false })
     const orgAdmin = createLogIdentity()
@@ -846,17 +607,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       initialBindings: [{ domain: 'app', topic: 'notes', programHash: guardedNotesProg.hash, initialState: [] }],
     })
 
-    // Subscribe ProjectLog to TeamHome's `members` export via push delivery
-    await projectSession.subscribeToForeignExport({
-      sourceHost: host,
-      sourceLogId: teamHomeGenesis.logId,
-      sourceDomain: 'directory',
-      viewName: 'members',
-      localAlias: 'team',
-      trustedClaimers: new Set([orgAdmin.publicKeyHex]),
-    })
+    // Whether the view says at `cutTimeMs` that Alice is a member, by the source's proof against the root the cut names
+    const included = async (cut: { readonly cutTimeMs: number; readonly root: string }) => {
+      const { proof } = await host.proveExportedViewLookup(teamHomeGenesis.logId, 'members', utf8(alice.publicKeyHex), cut.cutTimeMs)
+      expect(verifyProllyProof(cut.root, proof, { expectedKey: utf8(alice.publicKeyHex), expectedDomain: 'export:members' }).valid).toBe(true)
+      return proof.kind === 'inclusion'
+    }
 
-    // Cut #1: TeamHome includes Alice -> push wakes ProjectLog -> verified inclusion proof activated!
+    // Cut #1: TeamHome includes Alice
     clock.set(1000)
     const exportCut1 = await publishExportedView(host, teamHomeGenesis.logId, orgAdmin, {
       domain: 'directory',
@@ -876,28 +634,23 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       held: null,
       cut: exportCut1.cut,
     })
-    const act1 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
-    expect(act1.sourceCutTimeMs).toBe(exportCut1.cutTimeMs)
-    expect(act1.keyIncluded).toBe(true)
-
     await projectSession.syncWithHost()
 
-    // Cut #2: TeamHome REVOKES Alice (only orgAdmin remains) -> push wakes ProjectLog -> absence proof activated!
+    // Cut #2: TeamHome takes Alice out (only orgAdmin remains), and Alice's own device passes that on
     clock.set(2000)
     const exportCut2 = await publishExportedView(host, teamHomeGenesis.logId, orgAdmin, {
       domain: 'directory',
       viewName: 'members',
       entries: [[orgAdmin.publicKeyHex, utf8('role:admin')]] as const,
     })
-    const act2 = await projectSession.processForeignExportPush('team', utf8(alice.publicKeyHex))
-    expect(act2.sourceCutTimeMs).toBe(exportCut2.cutTimeMs)
-    expect(act2.keyIncluded).toBe(false)
+    expect((await projectSession.importExportedView({ sourceHost: host, alias: 'team' })).cutTimeMs).toBe(exportCut2.cutTimeMs)
 
     // Each time of the log has the cut it named then: the earlier one still includes Alice
     await projectSession.syncWithHost()
-    const includedAt = (timeMs: number) => projectSession.isForeignKeyIncludedAtCut(
-      'team', Object.fromEntries(projectSession.authority!.atTime(timeMs).registers.imports), utf8(alice.publicKeyHex))
-    expect([includedAt(999), includedAt(1100), includedAt(2100)]).toEqual([false, true, false])
+    const cutAt = (timeMs: number) => projectSession.authority!.atTime(timeMs).registers.imports.get('team')
+    expect(cutAt(999)).toBeUndefined()
+    expect(await included(cutAt(1100)!)).toBe(true)
+    expect(await included(cutAt(2100)!)).toBe(false)
   })
 
   // =========================================================================
@@ -1025,13 +778,13 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
   // =========================================================================
   // 7. The standard `chronolog/quotas` token bucket rejects bursts in the fold
-  //    alongside the Datalog tumbling ingress rate window.
+  //    alongside the service's tumbling ingress rate window.
   // =========================================================================
-  it('7. chronolog/quotas continuous token-bucket burst rejection works alongside Datalog tumbling ingress rate windows', async () => {
+  it('7. chronolog/quotas continuous token-bucket burst rejection works alongside the ingress rate windows of the service', async () => {
     const host = new LogService({ now: clock.now })
     const alice = createLogIdentity()
 
-    // Authority ingress: coarse O(1) Datalog tumbling window (5 facts per 60,000 ms bucket)
+    // Authority ingress: coarse tumbling window (5 facts per 60,000 ms bucket)
     const genesis = await createLog(host, {
       creator: alice, creatorAccountId: 'acct:alice',
       ingressRateLimit: { maxPerWindow: 5 },
@@ -1072,7 +825,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(s2.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c2.factId, 0)?.status).toBe('accepted')
 
-    // Burst 3 passes Datalog ingress (3 <= 5) but the token bucket rejects it
+    // Burst 3 passes the service (3 <= 5) but the token bucket rejects it
     const c3 = await consume(1, 61_002)
     clock.set(61_002)
     const s3 = await session.syncWithHost()
@@ -1095,7 +848,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(s5.pushedCount).toBe(1)
     expect(session.getEngine('app').getOutcome(c5.factId, 0)?.status).toBe('rejected')
 
-    // The 6th fact in tumbling bucket 1 is refused at ingress by the Datalog window
+    // The 6th fact in tumbling bucket 1 is refused at ingress by the service's window
     await consume(1, 62_102)
     clock.set(62_102)
     const s6 = await session.syncWithHost()

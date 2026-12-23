@@ -32,8 +32,6 @@ import { buildClaimPart } from '@chronolog/derivations'
 import { claimContext, commandTopics } from './log-session-derivations.js'
 import { encodeLogWire } from './log-wire.js'
 import {
-  type NotificationViewSpec,
-  buildSignedOuterNoticeHeader,
   encryptFactForGroup,
 } from './log-session-identity.js'
 import type { DomainRecord, FoldedCut, PendingOutboxItem } from './log-session-types.js'
@@ -89,7 +87,6 @@ export interface LogSessionAuthoringAccess {
   makeAuthorityOracle(): AuthorityOracle
   setInterruption(domain: string, err: FoldInterruptedError | null): void
   readonly liveFold: Map<string, Omit<FoldedCut, 'engine'>>
-  readonly activeNotificationView: NotificationViewSpec | null
   readonly store: LogSessionStore | null
   rebuildDomainEngine(domain: string): Promise<void>
   /** Refold a domain from what it holds; under its lock. */
@@ -131,8 +128,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   readonly gasLimit?: number
   readonly target?: FactTarget
   readonly authoredEpoch?: number
-  readonly authoredView?: NotificationViewSpec
-  readonly overrideNoticeTags?: readonly string[]
   /** More commands of the same domain in the same fact (one atomic write). */
   readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   /** The write's final fact id, before it is folded or shown (`commitAuthored`'s `onFactId`). */
@@ -234,8 +229,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
     attest: params.attest ?? false,
     ...(currentEpoch !== undefined ? { currentEpoch } : {}),
-    ...(params.authoredView !== undefined ? { authoredView: params.authoredView } : {}),
-    ...(params.overrideNoticeTags !== undefined ? { overrideNoticeTags: params.overrideNoticeTags } : {}),
     ...(params.content !== undefined ? { content: params.content } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
     ...(companionPreviews !== undefined ? { previews: companionPreviews } : {}),
@@ -310,8 +303,6 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly nowMs: number
   readonly attest: boolean | 'deferred'
   readonly currentEpoch?: number
-  readonly authoredView?: NotificationViewSpec
-  readonly overrideNoticeTags?: readonly string[]
   /** Content ids declared beyond what the parts carry (`#declarations`). */
   readonly content?: readonly string[]
   /** Abort before the fact is stored (`authorCommand`'s `signal`). */
@@ -527,14 +518,11 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     outcomes = held()
   }
 
-  const viewToUse = options.authoredView ?? session.activeNotificationView ?? undefined
   group.push({
     domain: domain,
     fact,
     factId,
     ...(options.currentEpoch !== undefined ? { authoredEpoch: options.currentEpoch } : {}),
-    ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
-    ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
   })
 
   if (companion !== null && signedCompanion !== null) {
@@ -583,18 +571,6 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
   epochKey: Uint8Array,
 ): Promise<EncryptedFactEnvelope> {
   const sealMetadata = metadataHiddenAt(session, item.domain, item.fact.authorTime ?? 0)
-  const header =
-    !sealMetadata && item.authoredView !== undefined
-      ? buildSignedOuterNoticeHeader({
-          fact: item.fact,
-          group,
-          epoch,
-          epochKey,
-          view: item.authoredView,
-          signer: session.identity,
-          ...(item.overrideNoticeTags !== undefined ? { overrideTags: item.overrideNoticeTags } : {}),
-        })
-      : undefined
   return encryptFactForGroup({
     fact: item.fact,
     authorSigningSeed: session.identity.signingSeed,
@@ -602,7 +578,6 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
     epoch,
     sealMetadata,
     ...(sealMetadata ? { pseudonymSeed: session.pseudonymFor(group, epoch) } : {}),
-    ...(header !== undefined ? { outerNoticeHeader: header } : {}),
   })
 }
 

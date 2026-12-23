@@ -198,7 +198,6 @@ export * from './datalog-authority.js'
 export * from './program-registry.js'
 export { PAGE_PROOF_VERIFIER, proofVerifierAt } from './page-observation-registry.js'
 export * from './delegation-import.js'
-export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 

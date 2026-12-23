@@ -3,10 +3,10 @@ import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogE
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
-import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC } from './log-signals.js'
-import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
+import type { ReferenceResult } from '@chronolog/datalog'
+import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
@@ -25,7 +25,6 @@ import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNew
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
-import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
@@ -36,7 +35,7 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertifica
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -66,7 +65,6 @@ interface HostLogState {
   authorityRoot: string
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
-  readonly subscriptions: Map<string, NoticeSubscription>
   deleted: boolean
 }
 
@@ -217,9 +215,6 @@ function anchorsFromOf(given: unknown): ReadonlyMap<string, number> | undefined 
   }
   return out
 }
-/** A device's own id for one log (`LogSessionStore.deviceId`): 128 random bits, hex. */
-const DEVICE_ID = /^[0-9a-f]{32}$/u
-
 /** Why `req` is not this `action` on this log, signed by who it names; null when it is. Whether it is fresh and its signer may, the log says. */
 function requestProblem(req: SignedHostRequest, action: HostRequestAction, logId: string): 'REQUEST_MISMATCH' | 'REQUEST_SIGNATURE_INVALID' | null {
   if (req.action !== action || req.logId !== logId) return 'REQUEST_MISMATCH'
@@ -426,7 +421,7 @@ export function composeSharedContentSources(sources: readonly SharedContentSourc
 const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
 
 /**
- * The service stores and relays signed facts and serves content, checkpoints, views and notices. It
+ * The service stores and relays signed facts and serves content, checkpoints and views. It
  * orders nothing and finalizes nothing: readers fold facts in authored order and decide finality from
  * the anchor statements of the log's settlement policy (docs/FINALITY.md). The service signs those
  * statements only when the policy names its key; its storage sequence is an unsigned paging cursor.
@@ -604,7 +599,7 @@ export class LogService {
       else puts.push({ key, value })
     }
     if (puts.length > 0 && dels.length > 0 && store.conditionalBatch && tx.size <= BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
-      // Single-transaction atomic commit across mixed puts and deletes (e.g. deliverNotices, nonce GC)
+      // Single-transaction atomic commit across mixed puts and deletes (e.g. nonce GC)
       const sentinelKey = '__log_service_tx_sentinel__'
       const expected = await store.get(sentinelKey)
       const changes = [...tx.entries()].map(([key, value]) => ({ key, value }))
@@ -833,21 +828,18 @@ export class LogService {
     let auth: StoredAuthority | null
     let ingress: HostLogState['ingressEvents'] | null
     let stored: StoredRegisters
-    let subscriptionRows: BytesStoreEntry[]
     let authorityEval: ReferenceResult
     let cachedFold: AuthorityFold | null = null
     if (this.#authorityCache !== null) {
-      const [loadedMeta, loadedAuth, loadedIngress, loadedSubs] = await readTogether(
+      const [loadedMeta, loadedAuth, loadedIngress] = await readTogether(
         this.#meta(logId),
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
-        this.#scan(LogStoreKeys.subscriptions(logId)),
       )
       meta = loadedMeta
       if (meta === null || meta.deleted) return null
       auth = loadedAuth
       ingress = loadedIngress
-      subscriptionRows = loadedSubs
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
       const cacheKey = `${logId}:${auth.root}`
       const hit = this.#authorityCache.entries.get(cacheKey)
@@ -868,25 +860,18 @@ export class LogService {
       meta = await this.#meta(logId)
       // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
       if (meta === null || meta.deleted) return null
-      const [loadedAuth, loadedIngress, loadedStored, loadedSubs] = await readTogether(
+      const [loadedAuth, loadedIngress, loadedStored] = await readTogether(
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
         this.#readRegisterRows(logId),
-        this.#scan(LogStoreKeys.subscriptions(logId)),
       )
       auth = loadedAuth
       ingress = loadedIngress
       stored = loadedStored
-      subscriptionRows = loadedSubs
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
       authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), stored.registers)
     }
     const genesis = meta.genesis
-    const subscriptions = new Map<string, NoticeSubscription>()
-    for (const e of subscriptionRows) {
-      const sub = decodeRecord<NoticeSubscription>(e.value)
-      subscriptions.set(sub.subscriptionId, sub)
-    }
     const authority = stored.registers
     const log: HostLogState = {
       genesis,
@@ -897,7 +882,6 @@ export class LogService {
       fold: cachedFold,
       authorityRoot: auth.root,
       ingressEvents: ingress ?? [],
-      subscriptions,
       deleted: meta.deleted,
     }
     this.#storedRegisters.set(log, stored)
@@ -990,7 +974,7 @@ export class LogService {
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
       genesis, authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
-      authorityRoot: '', subscriptions: new Map(), ingressEvents: [], deleted: false,
+      authorityRoot: '', ingressEvents: [], deleted: false,
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
@@ -1256,32 +1240,6 @@ export class LogService {
 
   getGroupEpochInfo(logId: string, group: string): Promise<{ readonly currentEpoch: number; readonly minWriteEpoch: number }> {
     return this.#run(async () => this.#groupEpochs(await this.#getLog(logId), group))
-  }
-
-  /**
-   * Evaluate Datalog `FUEL_AND_NOTIFICATIONS_RULES` (tumbling ingress rate windows, bad_notice
-   * revocation) for `subject` alone (`evaluateNotificationRules`): O(its events and reports).
-   */
-  #evaluateNotificationsAndRateDatalog(
-    log: HostLogState,
-    group: string,
-    nowMs: number,
-    subject: string,
-    /** Rate `subject` whether or not it holds the label (a hidden sender's pseudonym, which never does). */
-    rateAlone = false,
-  ): ReferenceResult {
-    const logId = log.genesis.logId
-    return evaluateNotificationRules({
-      group,
-      nowMs,
-      rateLimit: log.genesis.ingressRateLimit?.maxPerWindow ?? 10_000,
-      windowMs: log.genesis.ingressRateLimit?.windowMs ?? DEFAULT_INGRESS_WINDOW_MS,
-      badNoticeThreshold: log.genesis.badNoticeThreshold,
-      isActive: p => !log.authority.revoked.has(p) && this.#allows(log, p, 'read', logId),
-      events: log.ingressEvents,
-      badNotices: log.authority.badNotices.values(),
-      badNoticeConfirms: log.authority.badNoticeConfirms.values(),
-    }, subject, { rateAlone })
   }
 
   // --- Authority ---
@@ -1738,7 +1696,6 @@ export class LogService {
             ok: true,
             deduplicated: true,
             entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
-            epochWakeups: 0,
             authorityRoot: log.authorityRoot,
             factId,
           }
@@ -1750,7 +1707,6 @@ export class LogService {
             ok: true,
             deduplicated: true,
             entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
-            epochWakeups: 0,
             authorityRoot: log.authorityRoot,
             factId,
           }
@@ -1784,34 +1740,12 @@ export class LogService {
       await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))))
       await this.#forgetHidden(log, domain)
     }
-    let wakeups = 0
-    for (const [group, g] of log.authority.groups) {
-      const prior = before.groups.get(group)?.currentEpoch ?? 0
-      if (g.currentEpoch > prior && prior > 0) wakeups += await this.#emitEpochRotation(log, group, g.currentEpoch)
-    }
     try {
       this.authorityListener?.(logId, { before, after: log.authority, factId, authorTimeMs: authorTime })
     } catch {
       // The operator's listener never undoes a stored fact
     }
-    return { ok: true, entry, authorityRoot: log.authorityRoot, factId, epochWakeups: wakeups }
-  }
-
-  async #emitEpochRotation(log: HostLogState, group: string, newEpoch: number): Promise<number> {
-    let emitted = 0
-    for (const sub of log.subscriptions.values()) {
-      if (sub.group !== group) continue
-      await this.#enqueueNotice(sub.subscriberHex, {
-        layer: 1,
-        kind: 'epoch_rotation',
-        logId: log.genesis.logId,
-        group,
-        atMs: this.#now(),
-        newEpoch,
-      })
-      emitted += 1
-    }
-    return emitted
+    return { ok: true, entry, authorityRoot: log.authorityRoot, factId }
   }
 
   /**
@@ -1995,9 +1929,8 @@ export class LogService {
    * Sequence a public fact or encrypted fact envelope into a domain.
    * Enforces:
    *  - minWriteEpoch ingress gating (`EPOCH_ROTATION_REQUIRED`),
-   *  - Datalog tumbling ingress rate windows (`INGRESS_RATE_LIMITED`),
-   *  - ML-DSA-65 signature / OuterNoticeHeader verification,
-   *  - Layer-1 & Layer-2 notice delivery (respecting Hardened Metadata & bad_notice revocations).
+   *  - tumbling ingress rate windows (`INGRESS_RATE_LIMITED`),
+   *  - ML-DSA-65 signatures.
    */
   submitEntry(
     logId: string,
@@ -2096,7 +2029,6 @@ export class LogService {
     if (!spec || domain === AUTHORITY_DOMAIN) return items.map(() => ({ ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${domain} not found` }))
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
-    const nowMs = this.#now()
     if (log.authorityEvalFor !== log.authority) {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
@@ -2117,9 +2049,8 @@ export class LogService {
       entries.push(await this.#storeEntry(logId, { domain, label: p.label, factId: p.factId, authorTime: p.authorTime,
         ...(p.publicFact ? { publicFact: p.publicFact } : {}), ...(p.encryptedEnvelope ? { encryptedEnvelope: p.encryptedEnvelope } : {}) }, skew))
     }
-    for (const [i, entry] of entries.entries()) {
+    for (const entry of entries) {
       await this.#negentropy(logId, domain).insert({timestamp:entry.authorTime, id:entry.factId})
-      await this.#dispatchNoticesForEntry(log, entry, pending[i]!.outerNoticeHeader, pending[i]!.senderHex, nowMs)
     }
     return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
   }
@@ -2271,7 +2202,7 @@ export class LogService {
     if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
     for (const [who, max] of counted) {
       if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
-        return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket), expiredTuples: 0 }
+        return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket) }
       }
     }
     for (const [who] of counted) w.counts.set(who, (w.counts.get(who) ?? 0) + 1)
@@ -2296,7 +2227,6 @@ export class LogService {
     let authorTime: number
     let senderHex: string
     let label: FactLabel
-    let outerNoticeHeader: OuterNoticeHeader | undefined
     let hiddenPseudonym: string | null = null
 
     if (params.publicFact !== undefined) {
@@ -2309,7 +2239,6 @@ export class LogService {
       factId = computeFactId(params.publicFact)
       authorTime = params.publicFact.authorTime ?? 0
       senderHex = bytesToHex(params.publicFact.author)
-      outerNoticeHeader = params.publicFact.outerNoticeHeader
     } else if (params.encryptedEnvelope !== undefined) {
       const env = params.encryptedEnvelope
       if (!targetMatchesLog(env.target, log.genesis)) {
@@ -2325,10 +2254,8 @@ export class LogService {
       if (env.epoch < minWriteEpoch) {
         // Unless it is the very envelope this log stored before the rotation (its id is the hash of
         // these bytes): a retry whose first answer was lost settles, and is not sealed and stored again
-        if (env.outerNoticeHeader === undefined) {
-          const held = await this.#stored(logId, params.domain, bytesToHex(sha256Sync(encodeKernelCbor(env))))
-          if (held !== null) return { ok: true, entry: held }
-        }
+        const held = await this.#stored(logId, params.domain, bytesToHex(sha256Sync(encodeKernelCbor(env))))
+        if (held !== null) return { ok: true, entry: held }
         return {
           ok: false,
           code: 'EPOCH_ROTATION_REQUIRED',
@@ -2350,24 +2277,7 @@ export class LogService {
           return { ok: false, code: 'INVALID_SIGNATURE', reason: 'ENVELOPE_CONTENT_INVALID: content ids are 1 to MAX_FACT_CONTENT ascending 64-hex digests' }
         }
       }
-      if (env.outerNoticeHeader !== undefined) {
-        if (!verifyOuterNoticeHeader(env.outerNoticeHeader)) {
-          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader signature invalid' }
-        }
-        if (outer.author === null || !equalBytes(env.outerNoticeHeader.signer, outer.author)) {
-          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader is not signed by the envelope author' }
-        }
-        if (env.outerNoticeHeader.epoch !== env.epoch) {
-          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader epoch does not match envelope epoch' }
-        }
-        if (env.outerNoticeHeader.group !== env.label) {
-          return { ok: false, code: 'INVALID_SIGNATURE', reason: 'OuterNoticeHeader group does not match envelope label' }
-        }
-        outerNoticeHeader = env.outerNoticeHeader
-        factId = env.outerNoticeHeader.factHash
-      } else {
-        factId = bytesToHex(sha256Sync(encodeKernelCbor(env)))
-      }
+      factId = bytesToHex(sha256Sync(encodeKernelCbor(env)))
       authorTime = env.authorTime ?? 0
       senderHex = outer.author !== null ? bytesToHex(outer.author) : 'anonymous'
     } else {
@@ -2464,23 +2374,21 @@ export class LogService {
       if (refused !== null) return refused
     }
 
-    // Datalog tumbling ingress rate window (`FUEL_AND_NOTIFICATIONS_RULES`, §5.1). A hidden sender is
-    // rated as its epoch pseudonym, under the same per-member limit, without the service learning who it is.
+    // At most so many writes in each window. A hidden sender is counted by its epoch pseudonym, under
+    // the same limit, without the service learning who it is
     if (log.genesis.ingressRateLimit !== undefined) {
       const windowMs = log.genesis.ingressRateLimit.windowMs ?? DEFAULT_INGRESS_WINDOW_MS
       const bucket = Math.floor(nowMs / windowMs)
       // Only the current window counts; earlier events are dropped, so the record stays bounded
       log.ingressEvents = log.ingressEvents.filter(e => Math.floor(e.time / windowMs) === bucket)
       const rated = hiddenPseudonym !== null ? `pseudonym:${hiddenPseudonym}` : senderHex
-      const rateEval = this.#evaluateNotificationsAndRateDatalog(log, label, nowMs, rated, hiddenPseudonym !== null)
-      if (!rateEval.contains('rate_allowed', [vString(rated), vInt(BigInt(bucket))])) {
+      if (log.ingressEvents.filter(e => e.principal === rated).length >= log.genesis.ingressRateLimit.maxPerWindow) {
         this.#put(LogStoreKeys.ingress(logId), log.ingressEvents)
         return {
           ok: false,
           code: 'INGRESS_RATE_LIMITED',
           principalHex: rated,
           bucket: BigInt(bucket),
-          expiredTuples: rateEval.gcStats.expiredTuples,
         }
       }
       log.ingressEvents.push({ principal: rated, eventId: factId, time: nowMs })
@@ -2492,8 +2400,6 @@ export class LogService {
       factId,
       label,
       authorTime,
-      senderHex,
-      outerNoticeHeader,
       ...(params.publicFact !== undefined ? { publicFact: params.publicFact } : {}),
       ...(params.encryptedEnvelope !== undefined ? { encryptedEnvelope: params.encryptedEnvelope } : {}),
     }
@@ -3177,223 +3083,7 @@ export class LogService {
     })
   }
 
-  // --- Notifications & Subscriptions (§9) ---
-
-  /**
-   * Subscribe the request's signer to notices of one group. A reader of the log may subscribe to
-   * its groups; anyone may follow a published export (`export:<view>`), which is public.
-   *
-   * With `device` (a device's own id for this log, `deviceSubscriptionId`), the subscription is
-   * that device's for the group: subscribing again (a reopen) replaces it instead of adding one,
-   * and keeps what is queued for it. Without one, each request makes a new subscription.
-   */
-  registerSubscription(
-    request: SignedHostRequest<{
-      readonly group: string
-      readonly opaqueTags: readonly string[]
-      readonly layer1Wakeups?: boolean
-      readonly device?: string
-    }>,
-  ): Promise<NoticeSubscription> {
-    return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      const isExport = request.body.group.startsWith('export:')
-      if (isExport) {
-        const viewName = request.body.group.slice('export:'.length)
-        if (viewName.length === 0 || viewName.length > 128 || !/^[a-zA-Z0-9._:-]+$/u.test(viewName)) {
-          throw new Error('SUBSCRIPTION_EXPORT_INVALID')
-        }
-      }
-      const device = (request.body as { readonly device?: unknown }).device
-      if (device !== undefined && (typeof device !== 'string' || !DEVICE_ID.test(device))) throw new Error('SUBSCRIPTION_DEVICE_INVALID')
-      const checked = await this.#checkRequest(log, request, 'subscribe', isExport ? null : 'read')
-      if (!checked.ok) throw new Error(checked.reason)
-      // From the single-use request, so it stays unique when the log moves to another service; a
-      // device's own is a function of who, which log, which group and which device
-      const subscriptionId = device === undefined
-        ? `sub-${bytesToHex(sha256Sync(utf8(`${checked.signerHex}:${request.nonce}`))).slice(0, 32)}`
-        : deviceSubscriptionId(checked.signerHex, request.logId, request.body.group, device)
-      let existingForSubscriber = 0
-      for (const s of log.subscriptions.values()) {
-        if (s.subscriberHex === checked.signerHex && s.subscriptionId !== subscriptionId) existingForSubscriber += 1
-      }
-      if (existingForSubscriber >= 64) {
-        throw new Error('SUBSCRIPTION_LIMIT_EXCEEDED')
-      }
-      const hardened = this.#hidesMetadata(log, request.body.group)
-      const sub: NoticeSubscription = {
-        subscriptionId,
-        logId: request.logId,
-        subscriberHex: checked.signerHex,
-        group: request.body.group,
-        opaqueTags: hardened || isExport ? [] : [...new Set(request.body.opaqueTags)].sort(),
-        layer1Wakeups: request.body.layer1Wakeups ?? true,
-      }
-      log.subscriptions.set(sub.subscriptionId, sub)
-      this.#put(LogStoreKeys.subscription(request.logId, sub.subscriptionId), sub)
-      return sub
-    })
-  }
-
-  /** Replace a subscription's tags; only its subscriber may. */
-  updateSubscriptionTags(
-    request: SignedHostRequest<{ readonly subscriptionId: string; readonly opaqueTags: readonly string[] }>,
-  ): Promise<void> {
-    return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      const checked = await this.#checkRequest(log, request, 'update_subscription', null)
-      if (!checked.ok) throw new Error(checked.reason)
-      const { subscriptionId, opaqueTags } = request.body
-      const existing = log.subscriptions.get(subscriptionId)
-      if (!existing) throw new Error(`SUBSCRIPTION_NOT_FOUND:${subscriptionId}`)
-      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')
-      const hardened = this.#hidesMetadata(log, existing.group)
-      const updated = { ...existing, opaqueTags: hardened ? [] : [...new Set(opaqueTags)].sort() }
-      log.subscriptions.set(subscriptionId, updated)
-      this.#put(LogStoreKeys.subscription(request.logId, subscriptionId), updated)
-    })
-  }
-
-  /**
-   * End a subscription; only its subscriber may. No later notice is queued for it, and it no longer
-   * counts toward the subscriber's limit. Notices queued before stay until delivered. An id the log
-   * does not hold (never registered, or already ended) is no change: `removed: false`, so a retried
-   * request answers alike.
-   */
-  unregisterSubscription(request: SignedHostRequest<{ readonly subscriptionId: string }>): Promise<{ readonly removed: boolean }> {
-    return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      const checked = await this.#checkRequest(log, request, 'unsubscribe', null)
-      if (!checked.ok) throw new Error(checked.reason)
-      const subscriptionId = (request.body as { subscriptionId?: unknown } | null)?.subscriptionId
-      if (typeof subscriptionId !== 'string') throw new Error('REQUEST_MISMATCH')
-      const existing = log.subscriptions.get(subscriptionId)
-      if (!existing) return { removed: false }
-      if (existing.subscriberHex !== checked.signerHex) throw new Error('SUBSCRIPTION_NOT_YOURS')
-      log.subscriptions.delete(subscriptionId)
-      this.#del(LogStoreKeys.subscription(request.logId, subscriptionId))
-      return { removed: true }
-    })
-  }
-
-  async #enqueueNotice(subscriberHex: string, notice: DeliveredNotice): Promise<void> {
-    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq()), notice)
-  }
-
-  async #dispatchNoticesForEntry(
-    log: HostLogState,
-    entry: StoredLogEntry,
-    outerNoticeHeader: OuterNoticeHeader | undefined,
-    senderHex: string,
-    nowMs: number,
-  ): Promise<void> {
-    const hardened = domainPrivacyAt(log.authority, entry.domain, entry.authorTime)?.authorTime === 'sealed'
-    const notifyAllowed =
-      !hardened &&
-      outerNoticeHeader !== undefined &&
-      this.#canNotifyAt(log, entry.label, senderHex, nowMs)
-
-    const headerTagSet = notifyAllowed && outerNoticeHeader !== undefined ? new Set(outerNoticeHeader.tags) : null
-
-    for (const sub of log.subscriptions.values()) {
-      if (sub.group !== entry.label) continue
-      if (sub.subscriberHex === senderHex) continue
-
-      let deliveredLayer2 = false
-      if (headerTagSet !== null && outerNoticeHeader !== undefined && sub.opaqueTags.length > 0) {
-        const matched = sub.opaqueTags.filter(t => headerTagSet.has(t))
-        if (matched.length > 0) {
-          await this.#enqueueNotice(sub.subscriberHex, {
-            layer: 2,
-            kind: 'opaque_tag',
-            logId: log.genesis.logId,
-            group: entry.label,
-            epoch: outerNoticeHeader.epoch,
-            factHash: outerNoticeHeader.factHash,
-            viewHash: outerNoticeHeader.viewHash,
-            senderHex: bytesToHex(outerNoticeHeader.signer),
-            matchedTags: matched,
-            atMs: nowMs,
-          })
-          deliveredLayer2 = true
-        }
-      }
-
-      if (sub.layer1Wakeups && (!deliveredLayer2 || hardened)) {
-        await this.#enqueueNotice(sub.subscriberHex, {
-          layer: 1,
-          kind: 'receipt',
-          logId: log.genesis.logId,
-          group: entry.label,
-          atMs: nowMs,
-        })
-      }
-    }
-  }
-
-  /**
-   * Hand the request's signer the notices queued for it from one log, each with its `id`. With
-   * `consume: false` they stay queued until the signer acknowledges them (`ackNotices`), so a
-   * reader that fails part-way loses none; by default they are dropped as they are read.
-   */
-  deliverNotices(request: SignedHostRequest<{ readonly consume?: boolean }>): Promise<readonly DeliveredNotice[]> {
-    return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      // An acknowledgement is not a read: it never drains the queue
-      if (typeof request.body !== 'object' || request.body === null || 'ids' in request.body) throw new Error('REQUEST_MISMATCH')
-      const checked = await this.#checkRequest(log, request, 'deliver_notices', null)
-      if (!checked.ok) throw new Error(checked.reason)
-      const prefix = LogStoreKeys.notices(checked.signerHex, request.logId)
-      const queued = await this.#scan(prefix)
-      if (request.body.consume !== false) for (const e of queued) this.#del(e.key)
-      return queued.map(e => ({ ...decodeRecord<DeliveredNotice>(e.value), id: e.key.slice(prefix.length) }))
-    })
-  }
-
-  /** Drop the signer's queued notices of one log with these ids (from `deliverNotices`); returns how many it dropped. */
-  ackNotices(request: SignedHostRequest<{ readonly ids: readonly string[] }>): Promise<number> {
-    return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      const ids = (request.body as { ids?: unknown } | null)?.ids
-      if (!Array.isArray(ids) || ids.length > 4096 || ids.some(id => typeof id !== 'string' || !/^\d{15}$/u.test(id))) throw new Error('NOTICE_ACK_MALFORMED')
-      const checked = await this.#checkRequest(log, request, 'deliver_notices', null)
-      if (!checked.ok) throw new Error(checked.reason)
-      const keys = (ids as string[]).map(id => `${LogStoreKeys.notices(checked.signerHex, request.logId)}${id}`)
-      let dropped = 0
-      for (const [i, held] of (await this.#getMany<unknown>(keys)).entries()) {
-        if (held === null) continue
-        this.#del(keys[i]!)
-        dropped += 1
-      }
-      return dropped
-    })
-  }
-
-  canNotify(logId: string, group: string, senderHex: string): Promise<boolean> {
-    return this.#run(async () => {
-      const log = await this.#getLog(logId)
-      return this.#canNotifyAt(log, group, senderHex, this.#now())
-    })
-  }
-
-  #canNotifyAt(log: HostLogState, group: string, senderHex: string, nowMs: number): boolean {
-    const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, nowMs, senderHex)
-    return evalRes.contains('can', [vString(senderHex), vString('notify'), vString(group)])
-  }
-
-  /** How many members confirmed a bad notice from `senderHex` in `group`, and whether its notices are revoked. */
-  badNoticeStatus(logId: string, group: string, senderHex: string): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-    return this.#run(async () => {
-      const log = await this.#getLog(logId)
-      const evalRes = this.#evaluateNotificationsAndRateDatalog(log, group, this.#now(), senderHex)
-      const confirmed = evalRes
-        .query('confirmed_bad_notice')
-        .filter(t => t[0]?.kind === 'string' && t[0].value === group && t[1]?.kind === 'string' && t[1].value === senderHex)
-      return { confirmedCount: confirmed.length, notifyRevoked: evalRes.contains('notify_revoked', [vString(group), vString(senderHex)]) }
-    })
-  }
-
-  // --- Cross-Log Exported Lookup Views & Push Delivery (§8.2) ---
+  // --- Cross-Log Exported Lookup Views (§8.2) ---
 
   /** The root of the view a `publish_export` body describes (the whole view, or changes to its latest cut). */
   async #exportedViewRoot(logId: string, body: ExportedViewBody, keyMode: ProllyKeyMode): Promise<string> {
@@ -3514,13 +3204,6 @@ export class LogService {
       }
       this.#put(key, published)
       this.#put(LogStoreKeys.latestView(logId, viewName), cutTimeMs)
-      // Push-deliver notice to all target subscribers listening on `export:<viewName>`
-      const exportGroup = `export:${viewName}`
-      for (const sub of log.subscriptions.values()) {
-        if (sub.group === exportGroup) {
-          await this.#enqueueNotice(sub.subscriberHex, { layer: 1, kind: 'receipt', logId, group: exportGroup, atMs: cutTimeMs })
-        }
-      }
       return published
     })
   }
@@ -3860,9 +3543,6 @@ export class LogService {
       }
       log.deleted = true
       this.#saveMeta(log)
-      for (const e of await this.#scan('notice/')) {
-        if (e.key.split('/')[2] === logId) this.#del(e.key)
-      }
       const { releasedRoots, stillReferencedRoots } = await this.#releaseLogRetention(logId)
       const { sweptNodes } = await this.#sweepUnretainedRoots()
       return { deletedLogId: logId, releasedRoots, preservedSharedRoots: stillReferencedRoots, sweptNodes }
@@ -4610,14 +4290,6 @@ export const SIGNAL_TTL_MS = 120_000
  * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
  * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
  */
-/**
- * The id of the notice subscription a device holds for `group` (`registerSubscription` with
- * `device`): the same on every reopen of that device, different for another device of the signer.
- */
-export function deviceSubscriptionId(subscriberHex: string, logId: string, group: string, device: string): string {
-  return `sub-${bytesToHex(sha256Sync(utf8(`device-subscription:${subscriberHex}:${logId}:${group}:${device}`))).slice(0, 32)}`
-}
-
 export const LOG_SERVICE_METHODS = [
   'info',
   'openLog',
@@ -4640,13 +4312,6 @@ export const LOG_SERVICE_METHODS = [
   'submitEntries',
   'reconcileUnsequenced',
   'getEntriesByFactIds',
-  'registerSubscription',
-  'updateSubscriptionTags',
-  'unregisterSubscription',
-  'deliverNotices',
-  'ackNotices',
-  'canNotify',
-  'badNoticeStatus',
   'publishExportedView',
   'draftExportedView',
   'proveExportedViewLookup',

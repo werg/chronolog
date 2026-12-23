@@ -402,22 +402,17 @@ The `can(principal, action, resource)` query returns:
 
 ## 9. Standard Rule Sets
 
-Two programs run in production, and both are validated against this specification, pass
-stratification and pass strict `enforceIngressProfile: true` classification:
-
-1. The standard authority rule set, `STANDARD_AUTHORITY_RULES` (`packages/datalog/src/standard-authority.ts`,
-   ref `STANDARD_AUTHORITY_RULES_REF`). It derives `subject_cap(Subject, Cap, Target, Until)` from
-   grants, roles, group membership and accounts; the evaluator in `@chronolog/authority` answers
-   `can`, `holders` and dominance over it. A page may bind its own rule set (`authority_rules`),
-   analyzed by the same stratifier with the boundedness check (`UNBOUNDED_RECURSION`). The
-   authority model, with every capability and guard, is `docs/AUTHORITY_MODEL.md`.
-2. The service's intake program, `FUEL_AND_NOTIFICATIONS_RULES` (`packages/datalog/src/fuel-notifications.ts`):
-   `fuel_budget` defaults, the `unmetered` allowlist, tumbling fuel quotas, the prepaid gas check,
-   tumbling ingress rate windows with bucket GC, and the `notify` capability with `bad_notice`
-   K-confirmation revocation. It is host intake data, not authority.
+One program runs in production. It is validated against this specification, passes
+stratification and passes strict `enforceIngressProfile: true` classification: the standard
+authority rule set, `STANDARD_AUTHORITY_RULES` (`packages/datalog/src/standard-authority.ts`, ref
+`STANDARD_AUTHORITY_RULES_REF`). It derives `subject_cap(Subject, Cap, Target, Until)` from
+grants, roles, group membership and accounts; the evaluator in `@chronolog/authority` answers
+`can`, `holders` and dominance over it. A page may bind its own rule set (`authority_rules`),
+analyzed by the same stratifier with the boundedness check (`UNBOUNDED_RECURSION`). The
+authority model, with every capability and guard, is `docs/AUTHORITY_MODEL.md`.
 
 The engine tests and benches also run richer workload programs
-(`packages/datalog/src/engine-workloads.ts`: ranked invites, M-of-N approval, releases and routes,
+(`packages/datalog/src/engine-workloads.ts`: fuel budgets and rate windows, ranked invites, M-of-N approval, releases and routes,
 three-axis configuration with `reject` checks) so the Reference interpreter and SQL/DBSP stay
 compared on rank, windows, `min_val` and checks. These are the rule sets authority used before the
 capability model; nothing at runtime loads them and the package does not export them.
