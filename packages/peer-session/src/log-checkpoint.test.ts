@@ -634,7 +634,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(states).toEqual([expected, expected, expected, expected])
     expect(new Set([there, writer, later, replaying].map(app => app.session.getEngine('app').computeStateRoot())).size).toBe(1)
     for (const app of [there, writer, later, replaying]) await app.close()
-    setup.dispose?.()
+    await setup.close()
   }, 120_000)
 
   it('read evidence: a reader started from a checkpoint reads checkpoint-trusted computation and checkpoint availability, one that trusts none replays the whole history, and all count the same final facts, across reopen', async () => {
