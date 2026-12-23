@@ -16,6 +16,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
   - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
 
+- **The form of a signed entry for 0.4.0, with vectors.** `docs/ENTRY_FORMAT.md` describes it, `packages/kernel/src/entry.ts` computes its hashes, ids, seals and bytes, `vote.ts` reads what a vote says, and `packages/kernel/vectors/entry-v2.json` has vectors for other implementations. No log writes or reads it yet, so nothing changes for an application.
+
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
   - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.
   - *A standard program carries a release number* in its first line, covered by its hash. `standardProgramStanding` says whether a bound program is older or newer than this build's. It replaces `STANDARD_MODULE_SUPERSEDED` and `supersededStandardModule`, a list of all earlier hashes.
