@@ -1721,7 +1721,7 @@ export class LogSession {
       if (bound !== undefined && this.#domainSpecs.has(bound.domain)) return bound.domain
     }
     for (const listed of names) for (const [name, spec] of this.#domainSpecs) if (spec.topics.includes(listed)) return name
-    for (const [name, engine] of this.#engines) if (engine.topics.has(topic)) return name
+    for (const [name, engine] of this.#engines) if (engine.hasTopic(topic)) return name
     for (const [name, engine] of this.#engines) if (engine.instanceTemplate(topic)) return name
     return undefined
   }
@@ -6613,7 +6613,7 @@ export class LogSession {
   async #startFrom(engine: DomainFoldEngine, domain: string, ref: StateRef): Promise<void> {
     await perfTimeAsync('checkpoint.import', async () => { engine.start(await this.#states.open(domain, ref)) })
     if (this.#residentTopics === undefined) await this.#states.loadHere(domain, ref, engine.rows())
-    else await engine.hydrateTopics([...this.#residentTopics].filter(topic => engine.topics.has(topic)))
+    else await engine.hydrateTopics([...this.#residentTopics].filter(topic => engine.hasTopic(topic)))
   }
 
   /**
@@ -10622,7 +10622,7 @@ export class LogSession {
     const engine = this.getEngine(hint.domain)
     const targets = new Set<string>()
     for (const { topic } of hint.commands) {
-      const template = templateOf(topic), there = engine.topics.has(topic)
+      const template = templateOf(topic), there = engine.hasTopic(topic)
       if ((!there && engine.instanceTemplate(topic) === undefined) || this.domainOfTopic(topic) !== hint.domain) return
       targets.add(topic)
       if (template !== undefined) targets.add(template)

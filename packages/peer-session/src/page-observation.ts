@@ -489,7 +489,7 @@ export async function foldPageDomain(input: {
 export async function projectFolded(folded: Folded, projection: PageObservationProjection): Promise<{ readonly present: boolean; readonly value: JsonValue }> {
   const p = normalizePageProjection(projection)
   const { engine, view } = folded
-  if (!engine.topics.has(p.topic)) return { present: false, value: null }
+  if (!engine.hasTopic(p.topic)) return { present: false, value: null }
   if (p.kind === 'json-path') {
     const state = engine.getTopicState(p.topic)
     if (state === undefined) return { present: false, value: null }

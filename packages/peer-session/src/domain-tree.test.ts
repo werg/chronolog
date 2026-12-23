@@ -145,8 +145,8 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const tree = new DomainTree(key), topics = topicsOf(4)
     const before = rowsOf(topics), { ref: old, nodes } = tree.save(before)
     parts.put(nodes)
-    const after = { ...before, topics: before.topics.snapshot() }
-    after.topics.set('big-1', { n: 1 })
+    const after = { ...before, states: before.states.snapshot() }
+    after.states.set('big-1', { n: 1 })
     const saved = tree.save(after)
     parts.put(saved.nodes)
     expect(parts.size.since).toBeGreaterThan(0)
@@ -154,8 +154,8 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     parts.keep([saved.ref.hash], async () => [], stayed)
     const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map(node => { if (node === null) throw new Error('gone'); return node })
     const opened = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(saved.ref)
-    await Promise.all([...opened.topics.keys()].map(topic => (opened.states.raw(topic) as TopicPage).hydrate()))
-    expect(Object.fromEntries(opened.topics)).toEqual(Object.fromEntries(after.topics))
+    await Promise.all([...opened.states.keys()].map(topic => (opened.states.raw(topic) as TopicPage).hydrate()))
+    expect(Object.fromEntries(opened.states)).toEqual(Object.fromEntries(after.states))
     expect(await parts.read([old.hash])).toEqual([null])
     expect(parts.size).toEqual({ needed: expect.any(Number) as number, since: 0 })
     // Back to the state before: its parts come once more

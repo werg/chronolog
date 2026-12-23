@@ -242,12 +242,14 @@ function applyTo(cut: DomainRows, change: FactChange): void {
     cut.results.set(topic, { first: first + gone, kept: all.slice(gone) })
   }
 }
+/** Whether there is a topic of this name. Everything that asks goes through here, so a name can be loaded when it is asked for. */
+const isTopic = (rows: DomainRows, topic: string): boolean => rows.topics.has(topic)
 /** Tables read as a whole: the same while they hold the same. */
 class WholeRead { constructor(readonly tables: readonly (SharedMap<unknown> | SharedSet)[]) {} }
 /** What `key` reads as at `cut`: `sameValue` compares it. A topic's state is compared as the object it is, so nobody goes through one. */
 function valueIn(cut: DomainRows, key: string): unknown {
   const at = key.indexOf('\0')
-  if (at < 0) return cut.states.has(key) ? cut.states.raw(key) : cut.topics.has(key) ? undefined : ABSENT
+  if (at < 0) return cut.states.has(key) ? cut.states.raw(key) : isTopic(cut, key) ? undefined : ABSENT
   const name = key.slice(0, at)
   switch (key.slice(at)) {
     case '\0head': return cut.writes.get(name) ?? null
@@ -859,6 +861,7 @@ export class DomainFoldEngine {
 
   /** The topics whose programs run once for each command (`batchTopics` has the others). */
   get topics(): ReadonlySet<string> { return this.#at.topics }
+  hasTopic(topic: string): boolean { return isTopic(this.#at, topic) }
 
   registerProgram(program: DomainProgram | BatchDomainProgram): void {
     // It stands in the state's root as bytes
@@ -909,7 +912,7 @@ export class DomainFoldEngine {
   bindInitial(topic: string, programHash: string, initialState: unknown = NO_STATE): void {
     this.#at.results.delete(topic)
     this.#left.clear()
-    if (!this.topics.has(topic)) this.#at.topics.add(topic)
+    if (!this.hasTopic(topic)) this.#at.topics.add(topic)
     this.#at.programs.set(topic, programHash)
     this.#at.states.set(topic, firstState(initialState))
   }
@@ -937,7 +940,7 @@ export class DomainFoldEngine {
 
   /** The bound template that makes `topic`, which isn't there yet. */
   instanceTemplate(topic: string): string | undefined {
-    const template = this.topics.has(topic) ? undefined : templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+    const template = this.hasTopic(topic) ? undefined : templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
     return hash !== undefined && this.#programs.get(hash)?.instanceCommands?.length ? template : undefined
   }
 
@@ -947,7 +950,7 @@ export class DomainFoldEngine {
    */
   rebind(topic: string, programHash: string, initialState: unknown = {}): void {
     if (this.#at.programs.get(topic) !== programHash) this.#left.clear()
-    if (!this.topics.has(topic)) this.#at.topics.add(topic)
+    if (!this.hasTopic(topic)) this.#at.topics.add(topic)
     this.#at.programs.set(topic, programHash)
     if (!this.#at.states.has(topic)) this.#at.states.set(topic, firstState(initialState))
   }
@@ -1117,7 +1120,7 @@ export class DomainFoldEngine {
       this.#at.authors.set(principal, { opId, authorTimestampMs })
     }
     for (const [topic, binding, value] of state.topics) {
-      if (!this.topics.has(topic)) this.#at.topics.add(topic)
+      if (!this.hasTopic(topic)) this.#at.topics.add(topic)
       // A topic nothing was bound to has no state yet: its first binding brings the initial one
       if (binding === null && value === null) continue
       if (binding !== null) this.#at.programs.set(topic, binding)
@@ -1529,7 +1532,7 @@ export class DomainFoldEngine {
       // A claim or another assertion changes no state
       if (part.kind === 'assertion') continue
       if (part.kind !== 'command') return null
-      const made = !this.topics.has(part.topic), name = made ? templateOf(part.topic) : part.topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
+      const made = !this.hasTopic(part.topic), name = made ? templateOf(part.topic) : part.topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
       // No topic, and none that this command could make: it is refused, or an earlier fact makes it
       if (made && hash === undefined) { own.push({ topic: part.topic, command: '' }); continue }
       const program = this.#programs.get(hash ?? '')
@@ -1555,9 +1558,9 @@ export class DomainFoldEngine {
       note(headKey(a.topic))
       note(programKey(a.topic))
       // One that a command could still make has no last write
-      const known = this.topics.has(a.topic) ? a.topic : templateOf(a.topic)
+      const known = this.hasTopic(a.topic) ? a.topic : templateOf(a.topic)
       if (known !== undefined && known !== a.topic) note(programKey(known))
-      if (known === undefined || !(this.topics.has(known) || this.#at.programs.has(known)) || (this.#at.writes.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
+      if (known === undefined || !(this.hasTopic(known) || this.#at.programs.has(known)) || (this.#at.writes.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
     }
     return null
   }
@@ -1675,7 +1678,7 @@ export class DomainFoldEngine {
           return { res, next, commit: () => { if (res.keep === true) kept.add(topic); else stagedState.set(topic, next) } }
         }
 
-        const there = (topic: string): boolean => this.topics.has(topic) || stagedDynamicTopics.has(topic)
+        const there = (topic: string): boolean => this.hasTopic(topic) || stagedDynamicTopics.has(topic)
         /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
         const openTopic = (topic: string, command: string): string | null => {
           if (there(topic)) return null
@@ -1822,8 +1825,8 @@ export class DomainFoldEngine {
             readableTopics: () => {
               const cut = copyRows(this.#at)
               return topicView({
-                has: t => stagedDynamicTopics.has(t) || cut.topics.has(t),
-                get size() { note(NAMES, cut); let n = cut.topics.size; for (const t of stagedDynamicTopics) if (!cut.topics.has(t)) n++; return n },
+                has: t => stagedDynamicTopics.has(t) || isTopic(cut, t),
+                get size() { note(NAMES, cut); let n = cut.topics.size; for (const t of stagedDynamicTopics) if (!isTopic(cut, t)) n++; return n },
                 names: () => { note(NAMES, cut); const all = cut.topics.copy(); for (const t of stagedDynamicTopics) all.add(t); return all },
                 raw: t => stagedState.has(t) ? stagedState.get(t) : cut.states.raw(t),
                 note: t => { note(t, cut) },
@@ -1835,7 +1838,7 @@ export class DomainFoldEngine {
             ...(account !== undefined ? { account } : {}),
             readTopic: targetTopic => {
               note(targetTopic)
-              if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
+              if (this.hasTopic(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
             },

@@ -79,7 +79,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | Key | What stands there |
 |---|---|
 | `topic` | By topic, the root of its state's own tree stands here, so a path goes right on into it. A topic without a state has no entry |
-| `program` | By topic: hash of the program that runs |
+| `program` | By topic: hash of the program that runs. Also under a name that binds many topics (`account/*`), for those not made yet |
 | `write` | By topic, 72 bytes: id of the last accepted write, the running digest over the topic's places, and their number |
 | `results` | By topic: the results it keeps, by their numbers |
 | `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
