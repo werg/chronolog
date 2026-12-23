@@ -9,6 +9,8 @@ interface FunctionType { readonly params: Uint8Array; readonly results: Uint8Arr
 export interface DeclaredCalls {
   readonly imports: readonly (FunctionType & { readonly module: string; readonly name: string })[]
   readonly start?: FunctionType
+  /** The memories and tables it exports, as `memory name` and `table name`. */
+  readonly holds: ReadonlySet<string>
 }
 
 /** Reads `DeclaredCalls` from a valid module: engines tell the names, not the types. */
@@ -16,6 +18,7 @@ export function declaredCalls(bytes: Uint8Array, start: string): DeclaredCalls {
   const r = new WasmReader(bytes)
   const types: FunctionType[] = [], functions: number[] = []
   const imports: (FunctionType & { module: string; name: string })[] = []
+  const holds = new Set<string>()
   let exported: number | undefined
   const vector = (): Uint8Array => {
     // A type of several bytes is a reference: its first byte says so
@@ -56,11 +59,12 @@ export function declaredCalls(bytes: Uint8Array, start: string): DeclaredCalls {
       for (let n = r.u32(); n > 0; n--) {
         const name = r.name(), kind = r.byte(), index = r.u32()
         if (kind === 0 && name === start) exported = index
+        else if (kind === 1 || kind === 2) holds.add(`${kind === 1 ? 'table' : 'memory'} ${name}`)
       }
     }
     r.pos = end
   }
-  return { imports, ...(exported === undefined ? {} : { start: type(functions[exported]) }) }
+  return { imports, holds, ...(exported === undefined ? {} : { start: type(functions[exported]) }) }
 }
 
 /** How a program runs, and with that which calls it is offered. */
@@ -120,9 +124,11 @@ export function offeredCalls(host: CallHost): readonly { readonly module: string
  * Refuses the calls a program imports that `host` does not have, or has with another type. The answer
  * is the module's: an engine would refuse the one in its own words and take the other as it is.
  * A `dynamic` main links all of libc, so a WASI function no host has answers ENOSYS there
- * (`completeWasiImports`); its `env` calls the instrumentation has checked.
+ * (`completeWasiImports`); its `env` calls the instrumentation has checked. It has to export the memory
+ * and the table it shares with its libraries.
  */
-export function assertCallsOffered(calls: Pick<DeclaredCalls, 'imports'>, host: CallHost, dynamic: boolean): void {
+export function assertCallsOffered(calls: Pick<DeclaredCalls, 'imports' | 'holds'>, host: CallHost, dynamic: boolean): void {
+  if (dynamic && !(calls.holds.has('memory memory') && calls.holds.has('table __indirect_function_table'))) throw new WasmModuleRejectedError('dynamic_exports')
   const others = ONLY[host === 'one-shot' ? 'resident' : 'one-shot']
   for (const { module, name, params, results } of calls.imports) {
     if (dynamic && module === 'env') continue

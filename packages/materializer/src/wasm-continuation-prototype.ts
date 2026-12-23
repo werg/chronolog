@@ -890,7 +890,7 @@ function assertContinuationAdmitted(bytes: Uint8Array): void {
     throw error
   }
   // What another module name offers is the caller's (`extraImports`): see `assertImportsGiven`.
-  assertCallsOffered({ imports: calls.imports.filter(call => offersModule(call.module)) }, 'resident', isDynamicMain(bytes))
+  assertCallsOffered({ ...calls, imports: calls.imports.filter(call => offersModule(call.module)) }, 'resident', isDynamicMain(bytes))
   if (!segmentsFit(bytes)) fail('GUEST_TRAP')
 }
 

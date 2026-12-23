@@ -6,9 +6,10 @@
  * Both hosts use the linker below. It keeps the loaded set as plain data (`DynamicLinkState`), so a
  * resumed, forked or replayed process re-instantiates the same modules at the same addresses.
  */
-import { bytesToHex, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
-import { programErrorText } from './sandbox-errors.js'
+import { bytesToHex, CanonicalError, compileWasmSync, instantiateWasm, sha256Sync } from '@chronolog/canonical'
+import { HostFaultError, programErrorText } from './sandbox-errors.js'
 import { encodeU32, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { segmentsFit, type SegmentHost } from './wasm-segments.js'
 
 /** The functions a dynamic main imports from `env`, with their (params, results) arity in i32s. */
 export const DYNAMIC_LINK_FUNCTIONS: Readonly<Record<string, readonly [number, number]>> = {
@@ -88,12 +89,13 @@ export interface SideModule {
 export const APPLY_GLOBAL_RELOCS = '__wasm_apply_global_relocs'
 
 /**
- * Whether a side module's compiler refused the module itself, as it does on every device, so the
- * `dlopen` fails. Any other error while building (a store not loaded yet, memory the host could not
- * allocate, the compiler missing) is the device's and must never be recorded as the outcome.
+ * Whether a side module was refused for what it holds, as it is on every device, so the `dlopen`
+ * fails: its structure, a name in it that is not UTF-8, an instruction. Any other error while building
+ * (a store not loaded yet, memory the host could not allocate, the compiler missing, an engine that
+ * does not compile what was admitted) is the device's and must never be recorded as the outcome.
  */
 export function isModuleRefusal(error: unknown): boolean {
-  return error instanceof WasmModuleRejectedError || error instanceof WebAssembly.CompileError ||
+  return error instanceof WasmModuleRejectedError || error instanceof CanonicalError ||
     (error instanceof Error && /^WASM_CONTINUATION_(?:UNSUPPORTED|LIMIT_INVALID|NO_CHECKPOINT_SITES|TRANSFORM_INVALID)\b/u.test(error.message))
 }
 
@@ -112,6 +114,14 @@ export function isDynamicMain(bytes: Uint8Array): boolean {
     }
   }
   return false
+}
+
+/** `segmentsFit`; a segment whose place cannot be worked out fits nowhere. */
+function fits(bytes: Uint8Array, host: SegmentHost): boolean {
+  try { return segmentsFit(bytes, host) } catch (error) {
+    if (error instanceof WasmModuleRejectedError) return false
+    throw error
+  }
 }
 
 interface Section { readonly id: number; readonly body: Uint8Array; readonly start: number; readonly end: number }
@@ -689,6 +699,7 @@ export class DynamicLinker {
         side = parseSideModule(file.bytes)
       } catch (error) {
         if (error instanceof DynamicLinkError) throw new DynamicLinkError(`${file.path}: ${error.message}`)
+        if (isModuleRefusal(error)) throw new DynamicLinkError(`${file.path}: malformed module`)
         throw error
       }
       const dir = file.path.slice(0, file.path.lastIndexOf('/')) || '/'
@@ -784,7 +795,7 @@ export class DynamicLinker {
         memoryBase: bases[k]!.memoryBase, tableBase: bases[k]!.tableBase, needed: p.needed, bindings: [],
       }
       const got = new Map<string, WebAssembly.Global>()
-      this.#instances.push(this.#instantiate(p.module!, record, bindings, got, p.side.imports))
+      this.#instances.push(this.#instantiate(p.module!, record, bindings, got, p.side))
       this.state.modules.push(record)
       for (const [key, g] of got) gots.push({ index, k: p.side.imports.findIndex(i => `${i.module}.${i.name}` === key), global: g })
     })
@@ -812,7 +823,7 @@ export class DynamicLinker {
   }
 
   #instantiate(module: WebAssembly.Module, record: LinkedModule, bindings: ReadonlyMap<string, number>,
-    got?: Map<string, WebAssembly.Global>, declared?: readonly SideImport[]): WebAssembly.Instance {
+    got?: Map<string, WebAssembly.Global>, side?: SideModule): WebAssembly.Instance {
     const env: Record<string, unknown> = {
       memory: this.#memory,
       __indirect_function_table: this.#table,
@@ -841,11 +852,21 @@ export class DynamicLinker {
     const imports: WebAssembly.Imports = { ...(this.#host.extraImports ?? {}), env: env as WebAssembly.ModuleImports }
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
+    // Asked of the module, never of the engine: what traps below is this device's
+    if (side !== undefined && !fits(side.prepared, {
+      memoryBytes: this.#memory.buffer.byteLength, tableLength: this.#table.length,
+      global: (from, name) => {
+        const global = from === 'GOT.mem' ? gotMem[name] : from === 'GOT.func' ? gotFunc[name] : env[name]
+        return global instanceof WebAssembly.Global && typeof global.value === 'number' ? global.value : undefined
+      },
+    })) throw new DynamicLinkError(`${record.path}: a segment is out of bounds`)
     try {
       return instantiateWasm(module, imports)
     } catch (error) {
+      // Nothing of the library runs here: the host ran out of something
+      if (error instanceof WebAssembly.RuntimeError || error instanceof RangeError) throw new HostFaultError('wasi: the engine could not instantiate a library', { cause: error })
       if (error instanceof WebAssembly.LinkError) {
-        const name = declared === undefined ? undefined : wrongTypeImport(declared, env)
+        const name = side === undefined ? undefined : wrongTypeImport(side.imports, env)
         throw new DynamicLinkError(`${record.path}: ${name === undefined ? 'an import has the wrong type' : `symbol of another type: ${name}`}`)
       }
       throw error

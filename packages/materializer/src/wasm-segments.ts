@@ -45,6 +45,7 @@ export function segmentsFit(bytes: Uint8Array, host: SegmentHost = {}): boolean 
         else if (kind === 1) { skipValType(r); limitsMin(); tables.push(host.tableLength ?? 0) }
         else if (kind === 2) { limitsMin(); memories.push(host.memoryBytes ?? 0) }
         else if (kind === 3) { skipValType(r); r.byte(); globals.push(host.global?.(module, name)) }
+        else if (kind === 4) { r.byte(); r.u32() } // an exception's tag
         else throw new WasmModuleRejectedError('import_kind')
       }
     } else if (id === 4) {
