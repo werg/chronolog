@@ -41,7 +41,7 @@ import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
-import { ChronologFs, type ControlFile, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
+import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
@@ -238,7 +238,7 @@ interface StoredWasiHostState {
 
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
-  return [...Object.values(state.overlayFiles), ...(state.src?.files ?? []).flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
+  return [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every(fd => fd.builtin !== undefined || fd.directory === true || (fd.content !== undefined ? isStoredContent(fd.content, links)
       : !fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
 }
@@ -1635,6 +1635,8 @@ function buildQuantumWasiHost(init: {
   readonly topicWrites: readonly string[]
   /** The first step of a fork: the checkpoint is the process's it was forked from. */
   readonly forked: boolean
+  /** What was forked of this process since its last step. */
+  readonly forks: SourceForks | undefined
   readonly queries: StepQueries
   /** Optional ChronologFS mount hints (`sourceTopic`, `dbTopic`, `wwwRoot`). */
   readonly chronologFsHints?: { readonly sourceTopic?: string; readonly dbTopic?: string; readonly wwwRoot?: string }
@@ -2039,7 +2041,7 @@ function buildQuantumWasiHost(init: {
     content,
     charge: bytes => { if (fuel !== restoring) chargeCall(bytes) },
     // Like its pending writes: a fork without the right to the topic does not take them over
-    ...(init.state.src !== undefined && init.topicWrites.includes(init.state.src.base.topic) ? { work: init.state.src, forked: init.forked } : {}),
+    ...(init.state.src !== undefined && init.topicWrites.includes(init.state.src.base.topic) ? { work: init.state.src, forked: init.forked, forks: init.forks } : {}),
     timeMs: init.timeMs,
     queriesLog: true,
     askTopic,
@@ -3985,6 +3987,7 @@ async function runQuantum(
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
       forked: quantum.forked === true,
+      forks: quantum.forks as SourceForks | undefined,
       queries,
       ...(quantum.chronologFs && typeof quantum.chronologFs === 'object' && !Array.isArray(quantum.chronologFs)
         ? {

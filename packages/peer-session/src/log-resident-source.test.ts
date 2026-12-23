@@ -2,7 +2,7 @@
 // repository, which it reads on in the next step and which lands when it ends.
 import { afterEach, expect, it } from 'vitest'
 import { compileWasmContinuation, putWasiProcV3Descriptor, putWasmContinuationProgram, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
-import { bytesToBase64, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
 import { casRef, contentListNodes, contentListText, encodeGitCommitPayload, MemoryBytesStore, parseCasRef, putBlobDag, sha1Hex } from '@chronolog/records'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import type { BlobReference } from './content-bytes.js'
@@ -14,7 +14,7 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 /**
  * Reads a character at a time. `0` to `9` write the file of that name in `/src/lib`, `x` writes itself to
- * `/src/lib/1` and `d` deletes that, `s` inserts a row into the topic `db`, `q` ends the program, and any other prints whether `/src/lib/1` is there (`+` or `-`).
+ * `/src/lib/1`, `d` deletes that and `r` moves `/src/old/a` there, `s` inserts a row into the topic `db`, `q` ends the program, and any other prints whether `/src/lib/1` is there (`+` or `-`).
  */
 const EDITOR = wat(`(module
   (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
@@ -24,7 +24,8 @@ const EDITOR = wat(`(module
   (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
-  (memory (export "memory") 1 64) (data (i32.const 64) "/src/lib/?") (data (i32.const 80) "/src/lib/1")
+  (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1 64) (data (i32.const 96) "/src/old/a") (data (i32.const 64) "/src/lib/?") (data (i32.const 80) "/src/lib/1")
   (data (i32.const 256) "/db/db/exec") (data (i32.const 272) "INSERT INTO t VALUES (1);")
   (func $must (param i32) (if (local.get 0) (then (unreachable))))
   (func (export "_start")
@@ -36,6 +37,8 @@ const EDITOR = wat(`(module
       (if (i32.eq (i32.load8_u (i32.const 73)) (i32.const 113)) (then (return)))
       (if (i32.eq (i32.load8_u (i32.const 73)) (i32.const 100))
         (then (call $must (call $unlink (i32.const 3) (i32.const 80) (i32.const 10))) (br $next)))
+      (if (i32.eq (i32.load8_u (i32.const 73)) (i32.const 114))
+        (then (call $must (call $rename (i32.const 3) (i32.const 96) (i32.const 10) (i32.const 3) (i32.const 80) (i32.const 10))) (br $next)))
       (if (i32.eq (i32.load8_u (i32.const 73)) (i32.const 120))
         (then
           (call $must (call $open (i32.const 3) (i32.const 0) (i32.const 80) (i32.const 10) (i32.const 9) (i64.const 66) (i64.const 0) (i32.const 0) (i32.const 8)))
@@ -59,7 +62,7 @@ const EDITOR = wat(`(module
           (call $must (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))
       (br $next))))`)
 
-interface Commit { readonly sha: string; readonly parents: readonly string[]; readonly treeRef: string; readonly files: number }
+interface Commit { readonly sha: string; readonly raw: string; readonly parents: readonly string[]; readonly treeRef: string; readonly files: number }
 
 async function page(sealed = false) {
   const group = 'a1'.repeat(32), key = generateEpochKey()
@@ -133,16 +136,20 @@ async function page(sealed = false) {
     if (await at.cas.get(node) === null) await at.session.fetchContent([node], undefined, { links: false })
     return contentListText((await at.cas.get(node))!) as BlobReference
   }
-  const files = async (commit: Commit, at = app): Promise<string[]> => {
-    const list = async (ref: string, prefix: string): Promise<string[]> => {
-      const { entries } = JSON.parse(new TextDecoder().decode((await at.content.get(await textOf(ref, at)))!)) as { entries: [string, string, string, string][] }
-      return (await Promise.all(entries.map(async ([name, mode, , child]) => mode === '40000' ? list(child, `${prefix}${name}/`) : [prefix + name]))).flat()
+  const textAt = async (ref: BlobReference, at: LogApplicationSession) => new TextDecoder().decode((await at.content.get(ref))!)
+  /** The text of each file of a commit, the path of an executable one ending in `*`. */
+  const texts = async (commit: Commit, at = app): Promise<Record<string, string>> => {
+    const list = async (ref: string, prefix: string): Promise<[string, string][]> => {
+      const { entries } = JSON.parse(await textAt(await textOf(ref, at), at)) as { entries: [string, string, string, string | BlobReference][] }
+      return (await Promise.all(entries.map(async ([name, mode, , child]): Promise<[string, string][]> => mode === '40000' ? list(child as string, `${prefix}${name}/`)
+        : [[prefix + name + (mode === '100755' ? '*' : ''), await textAt(child as BlobReference, at)]]))).flat()
     }
-    return list(commit.treeRef, '')
+    return Object.fromEntries(await list(commit.treeRef, ''))
   }
+  const files = async (commit: Commit, at = app): Promise<string[]> => Object.keys(await texts(commit, at)).map(path => path.replace('*', ''))
   const refs = async () => (await app.query<{ refs: { name: string }[] }>('source', { kind: 'refs' })).refs.map(ref => ref.name)
-  const process = (at = app) => at.query<{ stdout: string; checkpointRoot: string }>('proc', { query: 'get', arguments: { pid: 'editor' } })
-  return { app, open, base, push, step, rows, start, type, commits, files, refs, process }
+  const process = (at = app, pid = 'editor') => at.query<{ stdout: string; checkpointRoot: string }>('proc', { query: 'get', arguments: { pid } })
+  return { app, open, base, push, step, rows, start, type, commits, files, texts, refs, process }
 }
 
 it.each([['public', false], ['private', true]])('commits what every step wrote, and reads in one what an earlier one wrote (%s)', async (_what, sealed) => {
@@ -238,16 +245,18 @@ it.each([
   else expect([last!.parents, await p.files(last!)]).toEqual([[head], files])
 }, 20_000)
 
-/** The process writes 1 and forks, then each types its own. */
-async function forked(its: string, own: string) {
-  const p = await page()
+/** The process types `both` and forks, then each types its own. */
+async function forked(its: string, own: string, { both = '1', before, sealed = false }: { both?: string; before?: Readonly<Record<string, string>>; sealed?: boolean } = {}) {
+  const p = await page(sealed), base = before === undefined ? p.base : await p.push(before, p.base)
   await p.start()
-  await p.type('1')
+  await p.type(both)
   await p.step('fork', { childPid: 'fork' })
   await p.step('deliver', { pid: 'fork', data: its, step: true })
   await p.type(own)
-  return { ...p, end: (who: 'fork' | 'editor') => p.step('deliver', { pid: who, data: 'q', step: true }) }
+  return { ...p, base, end: (pid: string, at = p.app) => p.step('deliver', { pid, data: 'q', step: true }, at) }
 }
+const messageOf = (commit: Commit) => new TextDecoder().decode(base64ToBytes(commit.raw)).split('\n\n').slice(1).join('\n\n').trimEnd()
+const AT_FORK = 'Files as they were when this process was forked'
 
 it.each([['fork', 'editor', 'lib/2'], ['editor', 'fork', 'lib/3']] as const)('commits what a process and its fork changed, once each: %s ends before %s', async (first, second, its) => {
   const p = await forked('2', '3')
@@ -262,14 +271,98 @@ it.each([['fork', 'editor', 'lib/2'], ['editor', 'fork', 'lib/3']] as const)('co
   expect(await p.commits(await p.open())).toEqual(commits)
 }, 20_000)
 
-it('shows a conflict between a process and its fork', async () => {
+const OLD = { 'old/a': 'a', 'old/b': 'b' }, ORDERS = [['fork', 'editor'], ['editor', 'fork']] as const
+it.each(([
+  ['the fork wrote it', 'x', '3', {}, { 'lib/1': 'x', 'lib/3': '3', ...OLD }],
+  ['the process wrote it', '2', 'x', {}, { 'lib/1': 'x', 'lib/2': '2', ...OLD }],
+  ['the fork deleted it', 'd', '3', {}, { 'lib/3': '3', ...OLD }],
+  ['the process deleted it', '2', 'd', {}, { 'lib/2': '2', ...OLD }],
+  ['both deleted it', 'd', 'd', {}, OLD],
+  ['the fork gave it another mode', 'r', '3', { before: { 'old/a*': '1', 'old/b': 'b' } }, { 'lib/1*': '1', 'lib/3': '3', 'old/b': 'b' }],
+  ['the fork put back what the branch had', '1', '3', { both: 'x', before: { 'lib/1': '1', ...OLD } }, { 'lib/1': '1', 'lib/3': '3', ...OLD }],
+  ['the fork wrote what the process had deleted', '1', '3', { both: 'd', before: { 'lib/1': 'y', ...OLD } }, { 'lib/1': '1', 'lib/3': '3', ...OLD }],
+  ['in a private domain', 'd', '3', { sealed: true }, { 'lib/3': '3', ...OLD }],
+] as const).flatMap(row => ORDERS.map(order => [row[0], order, ...row.slice(1)] as unknown as readonly [string, typeof ORDERS[number], string, string, object, Record<string, string>])))('takes the version of the side that changed a file after the fork: %s, %j', async (_what, [first, second], its, own, more, expected) => {
+  const p = await forked(its, own, more), late = await p.open()
+  await p.end(first)
+  await p.end(second)
+  const commits = await p.commits()
+  expect(await p.texts(commits[0]!)).toEqual(expected)
+  expect(await p.refs()).toEqual(['refs/heads/main'])
+  await p.app.sync()
+  await late.sync()
+  for (const at of [late, await p.open()]) expect(await p.commits(at)).toEqual(commits)
+}, 30_000)
+
+it('commits what a process was at the fork before what it changed since, and only once', async () => {
   const p = await forked('x', '3')
   await p.end('fork')
   await p.end('editor')
+  expect((await p.commits()).slice(0, -1).map(messageOf)).toEqual(['Update /src', 'Update /src', AT_FORK])
+}, 20_000)
+
+it.each([
+  ['both wrote it', 'x', 'r'],
+  ['one wrote it and the other deleted it', 'x', 'd'],
+].flatMap(row => ORDERS.map(order => [row[0]!, order, row[1]!, row[2]!] as const)))('keeps both commits of the second beside the branch if both sides changed the file after the fork: %s, %j', async (_what, [first, second], its, own) => {
+  const p = await forked(its, own)
+  await p.end(first)
+  const head = (await p.commits())[0]!
+  await p.end(second)
   const refs = await p.refs()
   expect(refs).toEqual([expect.stringMatching(/^refs\/conflicts\/main\//u), 'refs/heads/main'])
-  expect(await p.files((await p.commits())[0]!)).toEqual(['lib/1', 'old/a', 'old/b'])
-  expect(await p.files((await p.commits(p.app, refs[0]))[0]!)).toEqual(['lib/1', 'lib/3', 'old/a', 'old/b'])
+  expect((await p.commits())[0]).toEqual(head)
+  const beside = await p.commits(p.app, refs[0])
+  expect(beside.map(messageOf).slice(0, 2)).toEqual(['Update /src', AT_FORK])
+  expect(beside[1]!.parents).toEqual([p.base])
+  expect(await p.texts(beside[1]!)).toEqual({ 'lib/1': '1', ...OLD })
+  expect((await p.texts(beside[0]!))['lib/1']).toBe({ x: 'x', r: 'a', d: undefined }[second === 'fork' ? its : own])
+}, 20_000)
+
+it.each([['editor', 'fork', 'second'], ['editor', 'second', 'fork'], ['fork', 'editor', 'second'], ['fork', 'second', 'editor'], ['second', 'editor', 'fork'], ['second', 'fork', 'editor']])('knows the versions of a fork of a fork: %s, %s, %s', async (...order) => {
+  const p = await forked('x', '3')
+  await p.step('fork', { pid: 'fork', childPid: 'second' })
+  await p.step('deliver', { pid: 'second', data: 'd', step: true })
+  await p.step('deliver', { pid: 'fork', data: '4', step: true })
+  for (const pid of order) await p.end(pid)
+  expect(await p.refs()).toEqual(['refs/heads/main'])
+  expect(await p.texts((await p.commits())[0]!)).toEqual({ 'lib/3': '3', 'lib/4': '4', ...OLD })
+}, 30_000)
+
+it.each(ORDERS)('knows them on a device that goes on from the checkpoints: %s ends before %s', async (first, second) => {
+  const p = await forked('d', '3')
+  await p.app.session.publishContent([(await p.process()).checkpointRoot.slice(11), (await p.process(p.app, 'fork')).checkpointRoot.slice(11)])
+  await p.app.sync()
+  const other = await p.open()
+  await p.end(first, other)
+  await p.end(second, other)
+  expect(await p.texts((await p.commits(other))[0]!, other)).toEqual({ 'lib/3': '3', ...OLD })
+  for (const at of [other, p.app]) await at.sync()
+  expect(await p.commits()).toEqual(await p.commits(other))
+  expect(await p.refs()).toEqual(['refs/heads/main'])
+}, 20_000)
+
+it('commits what a fork changed of a killed process, and what it took over', async () => {
+  const p = await forked('x', '3')
+  await p.step('signal', { signal: 'SIGKILL' })
+  await p.end('fork')
+  expect(await p.texts((await p.commits())[0]!)).toEqual({ 'lib/1': 'x', ...OLD })
+  expect(await p.refs()).toEqual(['refs/heads/main'])
+}, 20_000)
+
+it('shows a conflict where a fork of an earlier step committed a file its process deleted since', async () => {
+  const p = await page()
+  await p.start()
+  await p.type('1')
+  const { checkpointRoot } = await p.process()
+  await p.type('3')
+  await p.step('fork', { childPid: 'fork', fromCheckpointRoot: checkpointRoot })
+  await p.step('deliver', { pid: 'fork', data: '2q', step: true })
+  await p.type('dq')
+  expect(await p.texts((await p.commits())[0]!)).toEqual({ 'lib/1': '1', 'lib/2': '2', ...OLD })
+  const refs = await p.refs()
+  expect(refs).toHaveLength(2)
+  expect(await p.texts((await p.commits(p.app, refs[0]))[0]!)).toEqual({ 'lib/3': '3', ...OLD })
 }, 20_000)
 
 it('keeps what a fork committed when the process it was forked from is killed', async () => {

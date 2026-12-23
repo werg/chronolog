@@ -64,6 +64,7 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     const writes = { db: [{ command: 'exec', arguments: { statements: [] } }] }
     const staged = () => (state() as unknown as { staged?: { topics: JsonValue } }).staged?.topics
     const forked = () => (request()!.inputs.quantum as { forked?: boolean }).forked
+    const forks = () => (request()!.inputs.quantum as { forks?: object }).forks
     next({ writes })
     expect(await run('spawn', { pid: 'a' })).toMatchObject({ ok: true })
     expect(staged()).toEqual(writes)
@@ -71,9 +72,10 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     next({ writes: { other: writes.db } })
     expect(await run('step', { pid: 'a' })).toMatchObject({ code: 'proc:topic_denied' })
     expect(await run('fork', { pid: 'a', childPid: 'b' })).toMatchObject({ ok: true })
-    for (const [pid, expected] of [['b', true], ['b', undefined], ['a', undefined]] as const) {
+    for (const [pid, expected, its] of [['b', true], ['b', undefined], ['a', undefined, { here: true }], ['a', undefined]] as const) {
       expect(await run('step', { pid })).toMatchObject({ ok: true })
       expect(forked()).toBe(expected)
+      expect(forks()).toEqual(its)
     }
     // A step given up is still to come
     expect(await run('fork', { pid: 'a', childPid: 'c' })).toMatchObject({ ok: true })

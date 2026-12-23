@@ -158,7 +158,7 @@
       "superseded": []
     },
     "chronolog/proc-tree": {
-      "current": "cas:sha256-0dd0898edf42d19a7509054d93573138814a1f4117d818f557cd2b446d852034",
+      "current": "cas:sha256-b74ea2999c6473df4d05ee93101f11297b3d976b71fdb1a3111fb5a31fd11e9e",
       "superseded": [
         "cas:sha256-887bd9a2b1d4c4cbe1acac3e7e474018dfed45be4e9a4f171b99ed8c5637fffd",
         "cas:sha256-a3ad57f04eb2f41a7c46029ee1353df2771ea7498f9d7df3e90485dd81970bd4",
@@ -275,7 +275,7 @@
       ]
     },
     "chronolog/source": {
-      "current": "cas:sha256-06b45af807383fcd987ef66c46f66a509a97ec5a69ed5dd47745a1310546ecd3",
+      "current": "cas:sha256-fbd8e904a068bc09da9fc8c5cf992896708158f1ca74aca1f68f8229ef7ac2fb",
       "superseded": [
         "cas:sha256-cd03f7e19207f9118641b4db4939c8dd8800a7900c496493048e8b208db2e02d",
         "cas:sha256-46d89df7253077e9a1e24b39286544e8140c13673f31a1c9f8955ca4124398e0",

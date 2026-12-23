@@ -1045,6 +1045,8 @@ function stepInputs(cur, proc, quantumFuel, tx) {
       ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),
       // What the process it is a fork of had written and not sent yet, that one sends.
       ...(proc.forked ? { forked: true } : {}),
+      // And one that was forked keeps what its files in /src were then.
+      ...(proc.forks ? { forks: proc.forks } : {}),
     },
     // The packages are inputs: a replay or a fork reads the same `/pkg` bytes.
     ...(proc.packages ? { packages: proc.packages } : {}),
@@ -1079,7 +1081,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
-  const { stdoutBytes, stderrBytes, forked, ...kept } = proc;
+  const { stdoutBytes, stderrBytes, forked, forks, ...kept } = proc;
   // A step given up leaves both streams as they were.
   const wholeStdout = typeof out.stdout === 'string' && out.rewound !== true ? wholeBytes(out.stdoutBytes) : stdoutBytes;
   const wholeStderr = typeof out.stderr === 'string' && out.rewound !== true ? wholeBytes(out.stderrBytes) : stderrBytes;
@@ -1099,6 +1101,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     ...(wholeStdout === undefined ? {} : { stdoutBytes: wholeStdout }),
     ...(wholeStderr === undefined ? {} : { stderrBytes: wholeStderr }),
     ...(forked && out.rewound === true ? { forked } : {}),
+    ...(forks && out.rewound === true ? { forks } : {}),
     frame: out.frame !== undefined ? out.frame : proc.frame,
     tty: withMode(proc.tty, out.tty),
   };
@@ -1580,7 +1583,9 @@ export const procTreeComponent = {
       };
       rememberStep(child, tx);
       child.stateRoot = computeProcRoot(child);
-      cur.procs[pid] = { ...existing, children: [...existing.children, childPid] };
+      const running = source.checkpointRoot !== null && existing.status !== 'exited' && existing.status !== 'killed';
+      cur.procs[pid] = { ...existing, children: [...existing.children, childPid],
+        ...(running ? { forks: { ...existing.forks, [source === existing ? 'here' : 'earlier']: true } } : {}) };
       if (guestPid !== undefined && cur.procs[leaderPid] !== undefined) cur.procs[leaderPid] = { ...cur.procs[leaderPid], nextGuestPid: guestPid + 1 };
       cur.procs[childPid] = child;
       cur.order.push(childPid);

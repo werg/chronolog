@@ -262,6 +262,7 @@ export interface ChronologFsHost {
   readonly work?: SourceWork
   /** The first step of a fork: `work` is the process's it was forked from. */
   readonly forked?: boolean
+  readonly forks?: SourceForks | undefined
   readonly sourceTopic?: string | undefined
   readonly dbTopic?: string | undefined
   readonly wwwRoot?: string | undefined
@@ -362,6 +363,15 @@ interface SrcBase {
   readonly bytes: number
 }
 
+/** What was forked of a process since its last step: a fork of it as it is now, or of an earlier step. */
+export interface SourceForks {
+  readonly here?: true
+  readonly earlier?: true
+}
+
+/** Files with their content, or the entry of the commit a rename took it from. */
+type KeptFiles = readonly { readonly path: string; readonly mode: number; readonly updatedAtMs: number; readonly content?: StoredContent; readonly entry?: SourceTreeEntry }[]
+
 /**
  * The changes of a resident process in `/src` between two steps, as its checkpoint keeps them: the
  * commit they are made on, which stays the one of the first change, and each path that is new,
@@ -369,13 +379,31 @@ interface SrcBase {
  */
 export interface SourceWork {
   readonly base: SrcBase
-  /** Files with their content, or the entry of the commit a rename took it from. */
-  readonly files: readonly { readonly path: string; readonly mode: number; readonly updatedAtMs: number; readonly content?: StoredContent; readonly entry?: SourceTreeEntry }[]
+  readonly files: KeptFiles
   readonly dirs: readonly string[]
   readonly deleted: readonly string[]
   /** All of it was changed before this process was forked: the process that changed it commits it. */
   readonly inherited?: true
+  /**
+   * The forks this process and its fork have in common, the oldest first: what each path changed
+   * since was then, a file, deleted, or as in `base`. A path that is not there has not changed since.
+   */
+  readonly forks?: readonly { readonly files: KeptFiles; readonly deleted: readonly string[]; readonly asBase: readonly string[] }[]
+  /** An earlier step of this process was forked: what that fork took over is not known here. */
+  readonly forkedEarlier?: true
 }
+
+/** What is changed in `/src`: files that are new or others, and paths that are gone. */
+interface SrcState {
+  readonly files: Map<string, SrcOverlayFile>
+  readonly deleted: Set<string>
+}
+
+/** How many commits of a branch the end of a forked process reads, 256 with each question. */
+const HISTORY_PAGE = 256
+const HISTORY_PAGES = 16
+/** As many commits as a repository takes in one push. */
+const COMMITS_AT_ONCE = 64
 
 export class ChronologFs {
   readonly #host: ChronologFsHost
@@ -400,29 +428,45 @@ export class ChronologFs {
   #srcBaseCommit: SrcBase | null = null
   /** Whether this process changed any of it, not only the one it was forked from. */
   #srcChanged = false
+  /** What each path changed since a fork was then (`SourceWork.forks`). */
+  readonly #srcForks: Map<string, SrcOverlayFile | 'deleted' | 'base'>[] = []
+  #srcForkedEarlier = false
 
   constructor(host: ChronologFsHost) {
     this.#host = host
     this.#store = { cas: host.cas, partition: host.partition, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }
     if (host.work === undefined) return
-    const { base, files, dirs, deleted, inherited } = host.work
+    const { base, files, dirs, deleted, inherited, forks = [], forkedEarlier } = host.work
     this.#srcBaseCommit = base
     this.#srcChanged = host.forked !== true && inherited !== true
-    for (const { path, mode, updatedAtMs, content, entry } of files) {
-      this.#srcOverlay.set(path, { content: entry ?? keptFile(content!, this.#store), mode, updatedAtMs })
-    }
+    const open = (kept: KeptFiles) => kept.map(({ path, mode, updatedAtMs, content, entry }) =>
+      [path, { content: entry ?? keptFile(content!, this.#store), mode, updatedAtMs }] as const)
+    for (const [path, file] of open(files)) this.#srcOverlay.set(path, file)
     for (const dir of dirs) this.#srcDirs.add(dir)
     for (const path of deleted) this.#srcDeleted.add(path)
+    for (const fork of forks) {
+      this.#srcForks.push(new Map<string, SrcOverlayFile | 'deleted' | 'base'>([...open(fork.files), ...fork.deleted.map(path => [path, 'deleted'] as const), ...fork.asBase.map(path => [path, 'base'] as const)]))
+    }
+    // Two forks with no change between them are one
+    if ((host.forked === true || host.forks?.here === true) && this.#srcForks.at(-1)?.size !== 0) this.#srcForks.push(new Map())
+    this.#srcForkedEarlier = forkedEarlier === true || host.forks?.earlier === true
   }
 
   /** What is changed in `/src` and not committed, for a checkpoint, which keeps each file with `save`. */
   work(save: (file: PagedFile) => StoredContent): SourceWork | undefined {
     const base = this.#srcBaseCommit
     if (base === null || this.#srcOverlay.size + this.#srcDirs.size + this.#srcDeleted.size === 0) return undefined
+    const keep = (files: Iterable<readonly [string, SrcOverlayFile]>): KeptFiles => [...files].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, { content, mode, updatedAtMs }]) =>
+      ({ path, mode, updatedAtMs, ...(content instanceof PagedFile ? { content: save(content) } : { entry: content }) }))
     return {
       base, dirs: [...this.#srcDirs].sort(), deleted: [...this.#srcDeleted].sort(), ...(this.#srcChanged ? {} : { inherited: true as const }),
-      files: [...this.#srcOverlay].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, { content, mode, updatedAtMs }]) =>
-        ({ path, mode, updatedAtMs, ...(content instanceof PagedFile ? { content: save(content) } : { entry: content }) })),
+      files: keep(this.#srcOverlay),
+      ...(this.#srcForks.length === 0 ? {} : { forks: this.#srcForks.map(fork => ({
+        files: keep([...fork].flatMap(([path, was]) => typeof was === 'string' ? [] : [[path, was] as const])),
+        deleted: [...fork].filter(([, was]) => was === 'deleted').map(([path]) => path).sort(),
+        asBase: [...fork].filter(([, was]) => was === 'base').map(([path]) => path).sort(),
+      })) }),
+      ...(this.#srcForkedEarlier ? { forkedEarlier: true as const } : {}),
     }
   }
 
@@ -576,9 +620,16 @@ export class ChronologFs {
     return { kind: 'dir', treeRef: dir }
   }
 
-  #srcDeletedAnc(sub: string): boolean {
-    for (let cur = sub; cur !== '/'; cur = parentPath(cur)) if (this.#srcDeleted.has(cur)) return true
+  #srcDeletedAnc(sub: string, deleted: ReadonlySet<string> = this.#srcDeleted): boolean {
+    for (let cur = sub; cur !== '/'; cur = parentPath(cur)) if (deleted.has(cur)) return true
     return false
+  }
+
+  /** `path` is about to change: what it was at the last fork is kept. */
+  #srcChanges(path: string): void {
+    this.#srcChanged = true
+    const fork = this.#srcForks.at(-1)
+    if (fork !== undefined && !fork.has(path)) fork.set(path, this.#srcOverlay.get(path) ?? (this.#srcDeletedAnc(path) ? 'deleted' : 'base'))
   }
 
   #ensureSrcBase(): SrcBase | null {
@@ -1252,8 +1303,8 @@ export class ChronologFs {
     const parent = this.#srcKind(base, parentPath(sub))
     if (parent !== 'dir') return parent === null ? ERRNO_NOENT : ERRNO_NOTDIR
     if (this.#srcKind(base, sub) === 'dir') return ERRNO_ISDIR
+    this.#srcChanges(sub)
     this.#srcOverlay.set(sub, { content, mode: mode & 0o111 ? 0o755 : 0o644, updatedAtMs: this.#host.timeMs })
-    this.#srcChanged = true
     return ERRNO_SUCCESS
   }
 
@@ -1330,9 +1381,9 @@ export class ChronologFs {
     if (s.sub === '/' || s.sub === '/.meta.json' || s.sub === '/.branches' || s.sub.startsWith('/.branches/')) return ERRNO_ROFS
     const kind = this.#srcKind(base, s.sub)
     if (kind !== 'file') return kind === null ? ERRNO_NOENT : ERRNO_ISDIR
+    this.#srcChanges(s.sub)
     this.#srcOverlay.delete(s.sub)
     this.#srcDeleted.add(s.sub)
-    this.#srcChanged = true
     return ERRNO_SUCCESS
   }
 
@@ -1352,9 +1403,9 @@ export class ChronologFs {
       // One that cannot be read holds nothing: removing it is how such source is repaired
       if (!(error instanceof CasContentInvalidError)) throw error
     }
+    this.#srcChanges(s.sub)
     this.#srcDirs.delete(s.sub)
     this.#srcDeleted.add(s.sub)
-    this.#srcChanged = true
     return ERRNO_SUCCESS
   }
 
@@ -1377,16 +1428,58 @@ export class ChronologFs {
 
   /**
    * Flush any `/src` edits into a deterministic Git commit + `chronolog-source-tree/v1` tree staged
-   * as `source.push`, appending newly written files and directories to `blobs`. Only directories
-   * with a change below them are read and written again; every other entry stays as it is. In a
-   * private domain what is written is sealed: once for each file written and each directory that
-   * changed. The run has read each of those: a call that changes one that cannot be read fails.
+   * as `source.push`, appending newly written files and directories to `blobs`. A process that changed
+   * a file it had changed before a fork commits what it was at the fork first, so that the other side
+   * can tell which version its own goes on from: both commits land, or neither.
    */
   async flushWrites(blobs: StagedContent[]): Promise<void> {
     if (!this.#srcChanged || (this.#srcOverlay.size === 0 && this.#srcDeleted.size === 0)) return
     const from = this.#ensureSrcBase()
     if (from === null || !this.#host.canWrite(from.topic)) return
-    const base = this.#ontoBranch(from)
+    const { onto, states, untold } = this.#ontoBranch(from, this.#srcStates())
+    const last = states.length - 1
+    const own = states.flatMap((state, i) => i === last || [...this.#srcForks[i]!.values()].some(was => was !== 'base') ? [state] : []).slice(-COMMITS_AT_ONCE)
+    const commits: JsonValue[] = [], entries = new Map<SrcOverlayFile, SourceTreeEntry>()
+    let base = onto
+    for (const state of own) {
+      const message = state !== states[last] ? 'Files as they were when this process was forked' : untold === undefined ? 'Update /src' : `Update /src\n\n${untold}`
+      const next = await this.#commitState(base, state, message, blobs, entries)
+      if (next === null) continue
+      commits.push(next.commit)
+      base = next.base
+    }
+    this.#srcOverlay.clear()
+    this.#srcDirs.clear()
+    this.#srcDeleted.clear()
+    this.#srcForks.length = 0
+    if (commits.length === 0) return
+    this.#host.stageWrites(onto.topic, [{ command: 'push', arguments: { ref: `refs/heads/${onto.branch}`, expectedOldSha: onto.head, newSha: base.head, commits } }], true)
+  }
+
+  /** What was changed at each fork, the oldest first, and what is now. */
+  #srcStates(): SrcState[] {
+    const states: SrcState[] = [{ files: this.#srcOverlay, deleted: this.#srcDeleted }]
+    for (const fork of [...this.#srcForks].reverse()) {
+      const files = new Map(states[0]!.files), deleted = new Set(states[0]!.deleted)
+      for (const [path, was] of fork) {
+        files.delete(path)
+        deleted.delete(path)
+        if (was === 'deleted') deleted.add(path)
+        else if (was !== 'base') files.set(path, was)
+      }
+      states.unshift({ files, deleted })
+    }
+    return states
+  }
+
+  /**
+   * The commit that makes `state` of `base`, or null where it is that already. Only directories
+   * with a change below them are read and written again; every other entry stays as it is. In a
+   * private domain what is written is sealed: once for each file written (`entries` has those of the
+   * commits before) and each directory that changed. The run has read each of those: a call that
+   * changes one that cannot be read fails.
+   */
+  async #commitState(base: SrcBase, state: SrcState, message: string, blobs: StagedContent[], entries: Map<SrcOverlayFile, SourceTreeEntry>): Promise<{ readonly base: SrcBase; readonly commit: JsonValue } | null> {
     const written: StagedContent[] = []
     const { content } = this.#host
     const publicRef = (bytes: Uint8Array, mediaType: string): JsonValue => {
@@ -1408,12 +1501,18 @@ export class ChronologFs {
       for (let at = dir; !changed.has(at); at = parentPath(at)) changed.set(at, new Map())
       return changed.get(dir)!
     }
-    for (const path of this.#srcDeleted) changes(parentPath(path)).set(nameOf(path), null)
-    await atOnce([...this.#srcOverlay], async ([path, file]) => {
+    for (const path of state.deleted) changes(parentPath(path)).set(nameOf(path), null)
+    await atOnce([...state.files], async ([path, file]) => {
       const name = nameOf(path)
-      if (!(file.content instanceof PagedFile)) { changes(parentPath(path)).set(name, { ...file.content, name }); return }
-      const bytes = file.content.bytes()
-      changes(parentPath(path)).set(name, { name, ...gitFile(file.mode, bytes), ref: await store(bytes) })
+      let entry = entries.get(file)
+      if (entry === undefined) {
+        if (file.content instanceof PagedFile) {
+          const bytes = file.content.bytes()
+          entry = { name, ...gitFile(file.mode, bytes), ref: await store(bytes) }
+        } else entry = { ...file.content, name }
+        entries.set(file, entry)
+      }
+      changes(parentPath(path)).set(name, entry)
     })
 
     let { files, bytes } = base
@@ -1424,7 +1523,7 @@ export class ChronologFs {
     }
     let root: SourceTreeEntry | undefined
     const write = async (dir: string): Promise<void> => {
-      const before = this.#baseDir(base, dir), gone = this.#srcDeletedAnc(dir)
+      const before = this.#baseDir(base, dir, state.deleted), gone = this.#srcDeletedAnc(dir, state.deleted)
       const after = new Map(gone ? NO_ENTRIES : before)
       for (const [name, entry] of changed.get(dir)!) if (entry === null) after.delete(name); else after.set(name, entry)
       for (const entry of before.values()) if (after.get(entry.name) !== entry) count(entry, -1)
@@ -1433,8 +1532,11 @@ export class ChronologFs {
       const name = nameOf(dir)
       // Git has no empty directory, but for the root
       if (after.size === 0 && dir !== '/') { changes(parentPath(dir)).set(name, null); return }
-      const entries = inGitOrder(after.values())
-      const entry: SourceTreeEntry = { name, mode: TREE_MODE, sha: gitObjectSha('tree', encodeGitTree(entries)), ref: await storeTree({ format: SOURCE_TREE_FORMAT, entries: entries.map(e => [e.name, e.mode, e.sha, e.ref]) }) }
+      const inOrder = inGitOrder(after.values())
+      const ref = await storeTree({ format: SOURCE_TREE_FORMAT, entries: inOrder.map(e => [e.name, e.mode, e.sha, e.ref]) })
+      // The next commit of this run goes on from it
+      this.#sourceTrees.set(ref, after)
+      const entry: SourceTreeEntry = { name, mode: TREE_MODE, sha: gitObjectSha('tree', encodeGitTree(inOrder)), ref }
       if (dir === '/') root = entry
       else changes(parentPath(dir)).set(name, entry)
     }
@@ -1442,10 +1544,7 @@ export class ChronologFs {
     const levels: string[][] = []
     for (const dir of changed.keys()) (levels[dir === '/' ? 0 : dir.split('/').length - 1] ??= []).push(dir)
     for (const level of levels.reverse()) await atOnce(level, write)
-    this.#srcOverlay.clear()
-    this.#srcDirs.clear()
-    this.#srcDeleted.clear()
-    if (root === undefined) return
+    if (root === undefined) return null
 
     pushAll(blobs, written)
     const sec = Math.max(0, Math.floor(this.#host.timeMs / 1000))
@@ -1454,86 +1553,138 @@ export class ChronologFs {
     lines.push(`author Chronolog OS <os@chronolog.local> ${sec} +0000`)
     lines.push(`committer Chronolog OS <os@chronolog.local> ${sec} +0000`)
     lines.push('')
-    lines.push('Update /src')
-    const commitRaw = utf8(lines.join('\n') + '\n')
-    const commitSha = gitObjectSha('commit', commitRaw)
-    this.#host.stageWrites(base.topic, [{ command: 'push', arguments: {
-      ref: `refs/heads/${base.branch}`,
-      expectedOldSha: base.head,
-      newSha: commitSha,
-      commits: [{
-        sha: commitSha,
-        raw: bytesToBase64(commitRaw),
-        treeRef: root.ref,
-        files: Math.max(0, files),
-        bytes: Math.max(0, bytes),
-      }],
-    } }], true)
+    lines.push(message)
+    const raw = utf8(lines.join('\n') + '\n')
+    const sha = gitObjectSha('commit', raw), treeRef = root.ref as string
+    files = Math.max(0, files)
+    bytes = Math.max(0, bytes)
+    return { base: { ...base, head: sha, treeRef, files, bytes }, commit: { sha, raw: bytesToBase64(raw), treeRef, files, bytes } }
   }
 
   /**
-   * The commit these changes go on: the branch's, once it has moved, or `base` where both sides
-   * changed a file differently since: then the repository keeps the whole commit beside the branch.
-   * It reads the directories of what changed here, and takes out what the branch has already.
+   * The commit these changes go on, and what of each state is still to be changed there: the branch's,
+   * once it has moved, or `base` and all of it where both sides changed a file differently since: then
+   * the repository keeps the commits beside the branch. It reads the directories of what changed here.
+   *
+   * Both sides start at `base`. For a file this process had changed before a fork, they start at the
+   * last of its versions the branch has had, which the branch's commits since `base` tell: the other
+   * process commits what it took over before its own change of it.
    */
-  #ontoBranch(base: SrcBase): SrcBase {
+  #ontoBranch(base: SrcBase, states: readonly SrcState[]): { readonly onto: SrcBase; readonly states: readonly SrcState[]; readonly untold?: string } {
+    const beside = { onto: base, states }
     const summary = this.#sourceSummary(base.topic), head = summary?.head
-    if (typeof head !== 'string' || head === base.head || summary?.defaultBranch !== base.branch) return base
-    const deleted = new Set<string>(), there = new Set<string>()
-    const own = (path: string): Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined => {
-      const file = this.#srcOverlay.get(path)
-      return file && (file.content instanceof PagedFile ? gitFile(file.mode, file.content.bytes()) : file.content)
+    if (typeof head !== 'string' || head === base.head || summary?.defaultBranch !== base.branch) return beside
+    type GitObject = Pick<SourceTreeEntry, 'mode' | 'sha'> | undefined
+    const objects = new Map<SrcOverlayFile, GitObject>()
+    const objectOf = (file: SrcOverlayFile): GitObject => {
+      let object = objects.get(file)
+      if (object === undefined) objects.set(file, object = file.content instanceof PagedFile ? gitFile(file.mode, file.content.bytes()) : file.content)
+      return object
     }
     const at = (treeRef: string | null, path: string): SourceTreeEntry | undefined => {
       const dir = this.#lookupInSourceTree(treeRef, parentPath(path))
       return dir?.kind === 'dir' ? this.#readSourceTree(dir.treeRef).get(nameOf(path)) : undefined
     }
-    // Removes what the base had at `path`, and leaves what the branch has there since
-    const remove = (path: string, was: SourceTreeEntry | undefined, now: SourceTreeEntry | undefined): boolean => {
-      if (was === undefined || now === undefined) return true
-      if (sameObject(was, now)) { deleted.add(path); return true }
-      if (!isDirMode(was.mode) || !isDirMode(now.mode)) return this.#srcOverlay.has(path)
-      const entries = this.#readSourceTree(now.ref)
-      return [...this.#readSourceTree(was.ref)].every(([name, entry]) => remove(`${path}/${name}`, entry, entries.get(name)))
-    }
-    const removed = (path: string): boolean => {
-      for (let dir = path; dir !== '/'; dir = parentPath(dir)) if (deleted.has(dir)) return true
-      return false
-    }
     try {
       const commit = this.#commit(base.topic, head)
-      if (commit === null) return base
+      if (commit === null) return beside
       const onto: SrcBase = { ...base, head, ...commit }
-      for (const path of this.#srcDeleted) if (!remove(path, at(base.treeRef, path), at(onto.treeRef, path))) return base
-      for (const path of this.#srcOverlay.keys()) {
-        if (removed(path)) continue
-        const was = at(base.treeRef, path), now = at(onto.treeRef, path), file = own(path)
-        // Both made the same of it, or only the branch changed it
-        if (sameObject(file, now) || sameObject(file, was)) { there.add(path); continue }
-        if (!sameObject(was, now)) return base
+      const rest = states.map((): SrcState => ({ files: new Map(), deleted: new Set() })), last = rest.at(-1)!
+      const now = states.at(-1)!, paths = new Set([...now.files.keys(), ...now.deleted]), holders = new Set<string>()
+      for (const path of paths) for (let dir = parentPath(path); dir !== '/' && !holders.has(dir); dir = parentPath(dir)) holders.add(dir)
+      const overDirs: string[] = []
+      let line: readonly string[] | null | 'long' | undefined
+      for (const path of paths) {
+        const was = at(base.treeRef, path), there = at(onto.treeRef, path)
+        // A directory goes with what was removed from it, which is named; one that could not be read goes whole
+        const whole = was !== undefined && isDirMode(was.mode) && !holders.has(path)
+        const object = (entry: SourceTreeEntry | undefined): GitObject => entry !== undefined && isDirMode(entry.mode) && !whole ? undefined : entry
+        const versions = [object(was), ...states.map(({ files, deleted }) => {
+          const file = files.get(path)
+          return file !== undefined ? objectOf(file) : this.#srcDeletedAnc(path, deleted) ? undefined : object(was)
+        })]
+        const theirs = object(there), first = versions[0]
+        if (sameObject(versions.at(-1), theirs)) continue
+        let from = 0
+        if (this.#srcForkedEarlier || versions.slice(1, -1).some(version => !sameObject(version, first))) {
+          line ??= this.#treesSince(base, head)
+          if (line === 'long') return { ...beside, untold: `Whether the branch has these files already cannot be told: it has moved by more than ${HISTORY_PAGE * HISTORY_PAGES} commits since.` }
+          if (line === null) return beside
+          let unknown = false
+          for (const treeRef of line) {
+            const version = object(at(treeRef, path))
+            if (sameObject(version, versions[from])) continue
+            const next = versions.findIndex((own, i) => i > from && sameObject(own, version))
+            if (next > 0) from = next
+            else if (from === 0) unknown = true
+          }
+          if (unknown && this.#srcForkedEarlier) return beside
+        }
+        if (!sameObject(theirs, versions[from])) {
+          // Only the branch changed it
+          if (versions.slice(from).every(version => sameObject(version, versions[from]))) continue
+          return beside
+        }
+        if (now.files.has(path) && !whole && there !== undefined && isDirMode(there.mode)) overDirs.push(path)
+        states.forEach(({ files, deleted }, i) => {
+          if (i + 1 <= from) return
+          const file = files.get(path)
+          if (file !== undefined) rest[i]!.files.set(path, file)
+          else if (this.#srcDeletedAnc(path, deleted)) rest[i]!.deleted.add(path)
+        })
+      }
+      // A file does not take the place of a directory the branch has files in, nor a directory that of a file
+      const emptied = (dir: SourceTreeEntry, path: string): boolean => dir.mode === TREE_MODE &&
+        [...this.#readSourceTree(dir.ref).values()].every(entry => last.deleted.has(`${path}/${entry.name}`) || emptied(entry, `${path}/${entry.name}`))
+      if (!overDirs.every(path => emptied(at(onto.treeRef, path)!, path))) return beside
+      for (const path of last.files.keys()) {
         for (let dir = parentPath(path); dir !== '/'; dir = parentPath(dir)) {
           const entry = at(onto.treeRef, dir)
-          if (entry !== undefined && !isDirMode(entry.mode)) return base
+          if (entry !== undefined && !isDirMode(entry.mode) && !last.deleted.has(dir)) return beside
         }
       }
-      for (const path of there) this.#srcOverlay.delete(path)
-      this.#srcDeleted.clear()
-      for (const path of deleted) this.#srcDeleted.add(path)
-      return onto
+      return { onto, states: rest }
     } catch (error) {
       // A branch that cannot be read is left as it is
-      if (error instanceof CasContentInvalidError) return base
+      if (error instanceof CasContentInvalidError) return beside
       throw error
     }
   }
 
+  /**
+   * The root directories of the branch's commits after `base` up to `head`, the oldest first, by first
+   * parents: null where that does not lead to `base`, and `long` where it is too far.
+   */
+  #treesSince(base: SrcBase, head: string): readonly string[] | null | 'long' {
+    const trees: string[] = []
+    let next: JsonValue = head, cursor: JsonValue = null
+    for (let page = 0; page < HISTORY_PAGES; page++) {
+      const log = this.#askSource(base.topic, { kind: 'log', ref: head, limit: HISTORY_PAGE, ...(cursor === null ? {} : { cursor }) })
+      if (!isRecord(log) || !Array.isArray(log.commits)) throw new SourceTreeInvalidError('log')
+      // A commit comes before its parents
+      for (const commit of log.commits) {
+        if (!isRecord(commit) || commit.sha !== next) continue
+        if (!isListRef(commit.treeRef) || !Array.isArray(commit.parents)) throw new SourceTreeInvalidError('commit')
+        this.#sourceLists.add(parseCasRef(commit.treeRef))
+        this.#host.content?.namedList(commit.treeRef)
+        trees.push(commit.treeRef)
+        next = (commit.parents as readonly JsonValue[])[0] ?? null
+        if (next === base.head) return trees.reverse()
+        if (next === null) return null
+      }
+      cursor = log.cursor ?? null
+      if (cursor === null) return null
+    }
+    return 'long'
+  }
+
   /** The entries the base commit has in `dir`: none where it has no such directory, or a removed one that contradicts itself. */
-  #baseDir(base: SrcBase, dir: string): ReadonlyMap<string, SourceTreeEntry> {
+  #baseDir(base: SrcBase, dir: string, deleted: ReadonlySet<string>): ReadonlyMap<string, SourceTreeEntry> {
     try {
       const hit = this.#lookupInSourceTree(base.treeRef, dir)
       return hit?.kind === 'dir' ? this.#readSourceTree(hit.treeRef) : NO_ENTRIES
     } catch (error) {
-      if (error instanceof CasContentInvalidError && this.#srcDeletedAnc(dir)) return NO_ENTRIES
+      if (error instanceof CasContentInvalidError && this.#srcDeletedAnc(dir, deleted)) return NO_ENTRIES
       throw error
     }
   }

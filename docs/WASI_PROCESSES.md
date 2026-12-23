@@ -558,6 +558,20 @@ the process reads the branch where the log has it, so every device decides the s
 A fork sees what was changed before it. It makes a commit of all it sees only when it goes on changing
 `/src`; the process it is a fork of commits its own. A process that is killed commits nothing.
 
+**A process and its fork start from the files they had in common.** Whichever ends first, the version of the
+side that changed a file after the fork is the branch's; if both changed it, that is a conflict. A side
+that changed such a file makes two commits: the files as they were at the fork, then its own changes. Both
+land, or both are kept under `refs/conflicts/`. The other side finds in the branch's commits since its own
+start which version it goes on from, forks of forks alike. What cannot be told from them stays a conflict.
+That is so for a file the process changed or deleted between an earlier step and the fork of that step
+(`fromStep`), and where a branch has moved by more than 4,096 commits, which the commit's message then says.
+
+**A `git push` onto a branch that has moved is not refused.** Unlike the commit of a run, what a client or a
+program pushes itself is never compared file by file: its commits are kept under
+`refs/conflicts/<branch>/<start of the operation's ID>`, the branch stays as it is, and the push answers with
+`outcome: 'conflict'` and that name as `conflictRef`. To bring them in, fetch that name, merge it and push again.
+`non_fast_forward` is the answer only to commits that leave out some of a branch that has not moved.
+
 **A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
 `/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties
 it: what is written afterwards is sent next. The commands of one sync are sent all or none. Those
