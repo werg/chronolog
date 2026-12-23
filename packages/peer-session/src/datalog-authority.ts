@@ -4061,8 +4061,10 @@ export function applyAuthorityFact(
           const g = next.groups.get(a.group)
           // An entry signed earlier started this epoch: the key named here is none, and the rest of
           // this entry holds. Whoever it removes may hold the other key, so the group is marked for
-          // its next epoch below, as after any removal that starts none
-          if (g !== undefined && a.epoch <= g.currentEpoch && list.length > 1) break
+          // its next epoch below, as after any removal that starts none. Whoever starts a circle under the
+          // name of one that ended would be back at its old key: that entry falls
+          const founds = listed === true && !regs.circles.has(a.group)
+          if (g !== undefined && a.epoch <= g.currentEpoch && list.length > 1 && !founds) break
           rotated.add(a.group)
           // A group's first epoch may be any (a fork continues its parent's numbering); after
           // that, epochs advance one at a time.

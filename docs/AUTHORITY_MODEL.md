@@ -231,7 +231,8 @@ may (`group_epoch`'s healing rule). A queued write is wrapped again under the ne
 stalls and the expired reader receives nothing written after its `until`.
 Two devices may start the same epoch at once. The entry signed first starts it. The other entry's key
 is none, and the rest of that entry holds: a removal stays a removal, and marks the group for its next
-epoch, since the removed device may hold the key that counts.
+epoch, since the removed device may hold the key that counts. An entry that starts a circle falls as a
+whole if a circle of that name had this epoch before: nobody comes back to an ended circle's key.
 Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
 envelope under an epoch that a rotation closed before the fact was written. History written before
 the rotation still passes from peer to peer. The writer seals its unsettled write again under the
