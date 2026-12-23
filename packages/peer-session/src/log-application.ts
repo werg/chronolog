@@ -29,7 +29,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption, DomainRows } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, isTemplate } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
@@ -42,13 +42,14 @@ import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
+import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
 import type { FirstQuery } from './log-session-checkpoint-format.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { requestIdOf } from './log-session-derivations.js'
-import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
+import { ANYONE, PAGE, type RoleDefinition, type SignerChange } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -1144,6 +1145,15 @@ export interface LogContent {
 }
 
 const NO_ONE: ReadonlySet<string> = new Set()
+
+export interface RemovalOptions {
+  /** A passkey, a recovery code, or both: they say yes to the step that takes the removed keys off the lists. */
+  readonly proofs?: readonly LogPrincipalIdentity[]
+  readonly views?: readonly string[]
+}
+
+/** Whether something else stood in the way of a step that only comes along with another act: that act is done, and the step can be asked for again. */
+const notOnSigners = (error: unknown): void => { if (!String((error as { code?: unknown })?.code).startsWith('SIGNERS_')) throw error }
 
 export class LogApplicationSession {
   readonly session: LogSession
@@ -3553,6 +3563,80 @@ export class LogApplicationSession {
     const fixed = role === 'inherit' ? null : (role ?? this.#requestedRole(request))
     await this.#authority([{ relation: 'approve_join', principalHex, ...(fixed !== null ? { role: fixed } : {}) }])
     await this.#deliverKeys()
+    await this.#letSignToo(principalOf(principalHex))
+  }
+
+  // Who signs for the log (docs/AUTHORITY_MODEL.md §2.11)
+
+  readonly #signersDesk: SignersDesk = {
+    regs: () => {
+      const at = this.session.authority?.latest()
+      if (at === undefined) throw Object.assign(new Error('SESSION_NOT_SYNCED'), { code: 'SESSION_NOT_SYNCED' })
+      return at.registers
+    },
+    submitAs: (author, assertions) => this.session.submitAuthorityAs(author, assertions),
+  }
+
+  /** Who signs for the log now: its last step, the owner's devices and proofs, and the lists of who signs what. */
+  whoSigns(): WhoSigns {
+    const regs = this.#signersDesk.regs()
+    return { ...regs.signers, lists: regs.signerLists }
+  }
+
+  /** What somebody asked to change of who signs, the oldest first. The device or key that said nothing yet answers with `answerSigners`. */
+  signersWaiting(): readonly SignersWaiting[] { return signersWaiting(this.#signersDesk.regs()) }
+
+  /**
+   * Ask to change who signs for the log, with this device or with `with`: a passkey, a recovery code, several of them, this device among them
+   * where it says so. Two of the owner's three keys (passkey, code, more than half of the devices) do it at once. With one it holds from
+   * `dueMs` on, by itself, unless a device and a key say no before. `insteadOf` names a step it is to take the place of, because somebody else made it.
+   */
+  changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly LogPrincipalIdentity[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
+    return changeSigners(this.#signersDesk, changes, options.with ?? [this.identity], options.insteadOf)
+  }
+
+  /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
+  answerSigners(ask: string, options: { readonly no?: boolean; readonly with?: readonly LogPrincipalIdentity[] } = {}): Promise<SignersAnswer> {
+    return answerWith(this.#signersDesk, ask, options.with ?? [this.identity], options.no)
+  }
+
+  /**
+   * Ask that `device` (this one, if nothing is said) signs what the owner's devices sign. `proofs`: the passkey, the recovery code, or both, for
+   * a new device in the dialog that lets it in. With both it signs at once, with one after the days.
+   */
+  letSign(device: string = this.id, options: { readonly proofs?: readonly LogPrincipalIdentity[] } = {}): Promise<SignersAnswer> {
+    const change = letIn(this.#signersDesk.regs(), principalOf(device)), asked = askedFor(this.#signersDesk.regs(), [change]), by = this.#withProofs(options.proofs)
+    return asked === null ? this.changeSigners([change], { with: by }) : this.answerSigners(asked, { with: by })
+  }
+
+  /** This device where it is one of the owner's, and what proofs there are. Without either it asks for itself. */
+  #withProofs(proofs: readonly LogPrincipalIdentity[] = []): readonly LogPrincipalIdentity[] {
+    return this.id in this.#signersDesk.regs().signers.devices || proofs.length === 0 ? [this.identity, ...proofs] : proofs
+  }
+
+  /** Whoever lets an owner's device in asks along that it signs too. What doesn't come of it, that device asks for itself. */
+  async #letSignToo(id: PrincipalId): Promise<void> {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined || !(this.id in regs.signers.devices) || !this.#shouldSign(id)) return
+    await this.letSign(id).catch(notOnSigners)
+  }
+
+  /** The step after which this device last asked for itself: once is enough, whatever came of it. */
+  #askedAfter: string | null = null
+
+  /** A device that governs and signs nothing asks to sign too, with its own key alone: somebody else has to say yes. */
+  async #askToSign(): Promise<void> {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined || this.#askedAfter === regs.signers.step.hash || !this.#shouldSign(this.id) || askedFor(regs, [letIn(regs, this.id)]) !== null) return
+    this.#askedAfter = regs.signers.step.hash
+    await this.letSign().catch(notOnSigners)
+  }
+
+  /** Whether a device governs the log and is not one of those that sign. A group says itself who its devices are. */
+  #shouldSign(id: PrincipalId): boolean {
+    const at = this.session.authority!.latest(), regs = at.registers
+    return regs.signers.need === null && !(id in regs.signers.devices) && !(id in regs.signers.proofs) && !regs.keyringScopes.has(id) &&
+      capable(this.#authorityGenesis, regs, id, 'govern', PAGE, this.#keyTime(at))
   }
 
   /**
@@ -4181,6 +4265,7 @@ export class LogApplicationSession {
       ...(params.wrapKeyHex !== undefined ? [{ relation: 'member_wrap_key' as const, principalHex: params.principalHex, wrapKeyHex: params.wrapKeyHex }] : []),
     ])
     await this.#deliverKeys()
+    await this.#letSignToo(principalOf(params.principalHex))
   }
 
   /**
@@ -4190,33 +4275,55 @@ export class LogApplicationSession {
    * device (`LogMember.returned`) goes only by that keyring, or by a device that came in through it as late
    * (`AUTHORITY_DEVICE_RETURNED`). A keyring is taken back (`revokeKeyring`).
    *
+   * The service refuses what the device signs from now on. Other pages, and devices that were away, refuse it from
+   * `refusedFromMs` on, once a step has taken it off the lists. This device and `proofs` ask for that: with passkey and code it is now,
+   * and with one of them after the days, by itself. Null: these keys are not enough, and somebody else has to say yes (`signersWaiting`).
+   * Asked again for a device that is gone already, it does what is left.
+   *
    * `views` names the views this log publishes (a Home's list): their signing is taken from the device first
    * (`updateViewSigners`), so that nothing it signs later counts, and again after, since another device may
    * have published in between and taken it in once more. Where this device is no signer, nothing is removed.
    */
-  async removeDevice(principalHex: string, options: { readonly views?: readonly string[] } = {}): Promise<void> {
-    for (const view of options.views ?? []) await this.updateViewSigners(view, { without: principalHex })
-    await this.#removeDevice(principalHex)
-    for (const view of options.views ?? []) await this.updateViewSigners(view)
+  async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
+    const id = principalOf(principalHex)
+    if (this.session.authority?.latest().registers.revoked.has(id) !== true) {
+      for (const view of options.views ?? []) await this.updateViewSigners(view, { without: id })
+      await this.#removeDevice(id)
+      for (const view of options.views ?? []) await this.updateViewSigners(view)
+    }
+    return this.#signsNoMore([id], options.proofs)
   }
 
   /**
    * Take a person off the page: all their devices and keyrings, what they were granted and their groups
    * (`removeDevice` takes one device and leaves them the rest). No sign-in, list or older invitation
    * brings them back, only a new grant to the account or a new invitation. An administrator does it who
-   * holds everything they hold, or they do it themselves from a device the page approved. `views` as there.
+   * holds everything they hold, or they do it themselves from a device the page approved. `proofs`, `views` and the answer as there.
    */
-  async removePerson(accountId: string, options: { readonly views?: readonly string[] } = {}): Promise<void> {
+  async removePerson(accountId: string, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) throw new Error('SESSION_NOT_SYNCED')
-    const keys = new Set([...regs.accounts].flatMap(([hex, account]) => (account === accountId && !regs.revoked.has(hex) ? [hex] : [])))
-    for (const [hex, owner] of regs.keyringOwners) if (owner.accountId === accountId) keys.add(hex)
-    for (const view of options.views ?? []) for (const hex of keys) await this.updateViewSigners(view, { without: hex })
+    const all = new Set([...regs.accounts].flatMap(([hex, account]) => (account === accountId ? [hex] : [])))
+    for (const [hex, owner] of regs.keyringOwners) if (owner.accountId === accountId) all.add(hex)
+    const keys = new Set([...all].filter(hex => !regs.revoked.has(hex)))
     const removal: AuthorityAssertion = { relation: 'remove_person', accountId }
+    for (const view of options.views ?? []) for (const hex of keys) await this.updateViewSigners(view, { without: hex })
     // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
     if (keys.has(this.id)) await this.#authority([removal])
-    else await this.#remove(keys, removal)
+    else if (keys.size > 0 || !regs.removedPeople.has(accountId)) await this.#remove(keys, removal)
     if (!keys.has(this.id)) for (const view of options.views ?? []) await this.updateViewSigners(view)
+    return this.#signsNoMore([...all], options.proofs)
+  }
+
+  /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
+  async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<{ readonly refusedFromMs: number | null }> {
+    const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id))
+    if (listed.length === 0) return { refusedFromMs: this.session.nowMs() }
+    if (!(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
+    const own = this.#shouldSign(this.id) && !ids.includes(this.id) ? [letIn(regs, this.id)] : [], changes = [...own, { remove: listed }], by = this.#withProofs(proofs)
+    const asked = askedFor(regs, changes)
+    const answer = await (asked === null ? this.changeSigners(changes, { with: by }) : this.answerSigners(asked, { with: by })).catch((error: unknown) => { notOnSigners(error); return null })
+    return { refusedFromMs: answer?.dueMs ?? null }
   }
 
   /**
@@ -4519,6 +4626,7 @@ export class LogApplicationSession {
 
   async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
     await this.#tendSeat()
+    await this.#askToSign()
     let at = this.session.authority?.latest()
     if (at === undefined || this.#groupsToDeliver(at).length === 0) return
     await this.#keysToProvisional()

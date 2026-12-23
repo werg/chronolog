@@ -158,8 +158,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A genesis says who signs the roots, and a log can belong to a group.** Breaking.
   - *`signers.roots: { keys, quorum }`*, the creator alone if nothing is said. The list counts for every domain, also for one with an order.
+  - *`signers.list: { keys, quorum }`* the same for what the log exports. With `keys: []` it exports nothing. One signature is enough for either unless a step or the genesis sets another number.
   - *`signers.need`*: a number of `signers.devices`, more than two thirds of them, that make a step at once. There are no proofs, helpers or days then. `null` is one owner.
   - *`quorum: { gated, approvers: 'signers' }`* has the same devices approve proposals, with no `threshold` of its own. `app.quorumThreshold` says how many it takes in either case.
+- **A person's devices get onto the signers' lists by themselves.** Breaking. A device that governs the log asks for it, `letSign(device, { proofs })` settles it in the dialog that adds the device, and `whoSigns()`, `signersWaiting()`, `changeSigners()` and `answerSigners()` are for everything else.
+  `removeDevice` and `removePerson` take `proofs` (a passkey, a recovery code) and make the removal and the step in one act. They return `{ refusedFromMs }`: from when on everybody refuses what the removed device signs, not only the service.
+- **A log goes back over a weaker step of its signers.** When two of the owner's three keys were behind a step and passkey and code are behind another after the same list, the second takes its place, within the days that one key alone waits.
+  Whoever asks for it names the step before. The lists and who orders are then what they would have been without the weaker one.
 - **Only a step of the log's signers changes who orders a domain.** Breaking.
   - *A step names the new orderer* (`{ orders: { <domain>: <its whole new finality> } }` in `signers_ask`). `domain_finality` changes the rest: times, formats, the verifier, and who closes a domain in authored order. If it names other keys that order, it is refused (`SIGNERS_BY_STEP`).
   - *Every step needs a first batch*, also one that keeps the orderer. That batch says by its `prev` where it goes on, and after the step nothing made under an earlier one settles but what leads to it. `start` of a sequence policy is gone. A device that settled more stops with `waiting: { kind: 'back', height }`.

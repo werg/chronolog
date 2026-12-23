@@ -50,7 +50,7 @@ const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readon
 ]
 
 function make(): Vectors {
-  const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map() }
+  const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (...keys: string[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(keys.map(k => [k, { weight: 1, until: NO_END, since: 0 }]))) as SignerList
   state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: service, waitMs: USUAL_WAIT_MS, need: null },
     [['roots', list(phone, laptop, service)], ['closings', list(phone, laptop)], ['closings:später', list(laptop)]], state)
@@ -63,7 +63,7 @@ function make(): Vectors {
     const before = { number: state.signers.step.number, hash: state.signers.step.hash }, ask = id(`ask ${i}`)
     const kindOf = (key: string) => key === orderer ? 'orders' as const : [phone, laptop, tablet, desk].includes(key) ? 'device' as const : null
     let out = askSigners(LOG, state, ask, first!, changes, before, 1000 + 10 * i, kindOf)
-    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, key, { yes: {} }, before, 1001 + 10 * i + j, kindOf)
+    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, id(`word ${i} ${j}`), key, { yes: {} }, before, 1001 + 10 * i + j, kindOf)
     if (typeof out === 'string' || 'code' in out) throw new Error(`step ${i + 1}: ${JSON.stringify(out)}`)
     const row = state.steps.get(String(i + 1))!
     const step = { changes: hashed('signer-changes', changes), ...now(), step: hashed('signers-step', { log: LOG, number: i + 1, before: before.hash, changes: row.changes, lists: row.lists }) }

@@ -11,7 +11,7 @@
  * The first signers, the domain and the path come from whoever asks.
  */
 import {
-  areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersState, type SignersWord,
+  areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersBefore, type SignersState, type SignersWord,
 } from '@chronolog/authority/signers'
 import { authorId, bytesToHex, compareBytes, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -49,6 +49,8 @@ export interface LogSigners {
   readonly log: string
   readonly signers: Signers
   readonly lists: ReadonlyMap<string, SignerList>
+  /** What the last steps changed: a step can still take the place of one of them (`goesOver`). */
+  readonly before: ReadonlyMap<string, SignersBefore>
 }
 
 export interface PathQuestion {
@@ -128,10 +130,10 @@ function readSaid(parts: readonly EntryPart[]): Said | null {
 }
 
 /** Who signs after one more step, by the log's own rule. */
-function after({ log, signers, lists }: LogSigners, { ask, words, kinds }: ShownStep): LogSigners {
+function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds }: ShownStep): LogSigners {
   const no = (reason: string) => new PathError('PATH_STEP', `step ${signers.step.number + 1}: ${reason}`)
   if (words.length > 2 * MAX_SIGNERS) throw no('too many words')
-  const state: SignersState = { signers, lists: new Map(lists), ended: new Map(), steps: new Map(), asks: new Map() }
+  const state: SignersState = { signers, lists: new Map(lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(before) }
   let asked = '', admitted: ReadonlySet<string> = new Set()
   const kindOf = (key: string) => (admitted.has(key) && Object.hasOwn(kinds, key) ? kinds[key]! : null)
   for (const [i, shown] of [ask, ...words].entries()) {
@@ -147,13 +149,13 @@ function after({ log, signers, lists }: LogSigners, { ask, words, kinds }: Shown
       out = askSigners(log, state, id, author, said.changes, said.step, at, kindOf)
     } else {
       if (said.ask !== asked) throw no('a word is about something else')
-      out = saySigners(log, state, asked, author, said.word, said.step, at, kindOf)
+      out = saySigners(log, state, asked, id, author, said.word, said.step, at, kindOf)
     }
     if (typeof out === 'object' && 'code' in out) throw no(`${out.code}, ${out.reason}`)
     if (out === 'stopped') throw no('it was stopped')
   }
   if (state.signers === signers) throw no('these words do not make it')
-  return { log, signers: state.signers, lists: state.lists }
+  return { log, signers: state.signers, lists: state.lists, before: state.before }
 }
 
 /**

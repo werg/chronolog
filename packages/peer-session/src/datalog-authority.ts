@@ -22,7 +22,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, type StepName } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -59,6 +59,7 @@ import {
   subjectsOf,
   sv,
   targetParent,
+  asksForItself,
   topicTarget,
   undominated,
   type AuthorityInputData,
@@ -67,7 +68,7 @@ import {
   type RoleDefinition,
   type SignerList,
   type Signers,
-  type SignersAsk,
+  type SignersAsk, type SignersBefore,
   type SignersRefusal,
   type StepRecord,
 } from '@chronolog/authority'
@@ -1729,6 +1730,7 @@ export interface AuthorityRegistersRecord {
   readonly signersEnded: ReadonlyMap<string, Readonly<Record<string, readonly string[]>>>
   readonly signerSteps: ReadonlyMap<string, StepRecord>
   readonly signersAsks: ReadonlyMap<string, SignersAsk>
+  readonly signersBefore: ReadonlyMap<string, SignersBefore>
   /** The page's governance quorum (`quorum`); none: holders act alone. */
   readonly quorum: QuorumConfig | null
   /** Pending governance proposals by id. */
@@ -2356,6 +2358,7 @@ export class AuthorityRegisters {
   readonly signersEnded: Map<string, Readonly<Record<string, readonly string[]>>>
   readonly signerSteps: Map<string, StepRecord>
   readonly signersAsks: Map<string, SignersAsk>
+  readonly signersBefore: Map<string, SignersBefore>
   /** The page's governance quorum (`quorum`); null: holders act alone. */
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
@@ -2430,6 +2433,7 @@ export class AuthorityRegisters {
       this.signersEnded = new LayeredMap()
       this.signerSteps = new LayeredMap()
       this.signersAsks = new LayeredMap()
+      this.signersBefore = new LayeredMap()
       this.proposals = new LayeredMap()
       this.delegations = new LayeredMap()
       this.tracks = new LayeredMap()
@@ -2494,6 +2498,7 @@ export class AuthorityRegisters {
     this.signersEnded = cloneMap(src.signersEnded)
     this.signerSteps = cloneMap(src.signerSteps)
     this.signersAsks = cloneMap(src.signersAsks)
+    this.signersBefore = cloneMap(src.signersBefore)
     this.quorum = src.quorum
     this.proposals = cloneMap(src.proposals)
     this.delegations = cloneMap(src.delegations)
@@ -2632,6 +2637,7 @@ export class AuthorityRegisters {
       signersEnded: this.signersEnded,
       signerSteps: this.signerSteps,
       signersAsks: this.signersAsks,
+      signersBefore: this.signersBefore,
       quorum: this.quorum,
       proposals: this.proposals,
       delegations: this.delegations,
@@ -2695,6 +2701,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.signersEnded) r.signersEnded.set(k, v)
     for (const [k, v] of record.signerSteps) r.signerSteps.set(k, v)
     for (const [k, v] of record.signersAsks) r.signersAsks.set(k, v)
+    for (const [k, v] of record.signersBefore) r.signersBefore.set(k, v)
     r.quorum = record.quorum
     for (const [k, v] of record.proposals) r.proposals.set(k, v)
     for (const [k, v] of record.delegations) r.delegations.set(k, v)
@@ -4781,9 +4788,18 @@ export function applyAuthorityFact(
         }
         case 'signers_ask':
         case 'signers_say': {
+          if (a.relation === 'signers_ask' && !(author in next.signers.devices) && asksForItself(a.changes, author)) {
+            const refused = need('govern', PAGE, 'signing for the log')
+            if (refused !== null) return refused
+          }
           const out = applySigners(genesis.logId, next, factId ?? computeFactId(fact), me.slice(4), a, nowMs)
           if (typeof out === 'string') break
           if ('code' in out) return reject(out.code, out.reason)
+          // Who orders goes back too, to what stood before the steps that are gone
+          if (out.gone.length > 0) for (const [domain, segments] of [...next.domainFinality]) {
+            const stands = segments.filter(({ step }) => !out.gone.some(gone => sameStep(gone, step)))
+            if (stands.length < segments.length) next.domainFinality.set(domain, stands)
+          }
           const finality = ordersAfter(next, out.orders, out.step, nowMs)
           if ('code' in finality) return reject(finality.code, finality.reason)
           for (const [domain, segments] of finality) {
@@ -4791,7 +4807,7 @@ export function applyAuthorityFact(
             if (refused !== null) return refused
             next.domainFinality.set(domain, segments)
           }
-          if (Object.keys(out.orders).length > 0) refinalized = true
+          if (Object.keys(out.orders).length > 0 || out.gone.length > 0) refinalized = true
           break
         }
         case 'refresh': {

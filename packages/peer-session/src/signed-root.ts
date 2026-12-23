@@ -39,7 +39,7 @@ export function rootNamed(votes: readonly ShownEntry[]): NamedRoot | null {
 }
 
 /** Who signs for the log by its authority. */
-export const signersOf = (log: string, { signers, signerLists }: Pick<AuthorityRegisters, 'signers' | 'signerLists'>): LogSigners => ({ log, signers, lists: signerLists })
+export const signersOf = (log: string, { signers, signerLists, signersBefore }: Pick<AuthorityRegisters, 'signers' | 'signerLists' | 'signersBefore'>): LogSigners => ({ log, signers, lists: signerLists, before: signersBefore })
 
 /** Of two, the one after more steps. Both go back to the log's genesis. */
 export const laterSigners = (a: LogSigners, b: LogSigners): LogSigners => (b.signers.step.number > a.signers.step.number ? b : a)
