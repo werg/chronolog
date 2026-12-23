@@ -10,7 +10,8 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): files inside `/pkg/<name>`, `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
+//! different program): files inside `/pkg/<name>`, the log as files (`/src` and the like, and
+//! `/dev/chronolog`), `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
 //! sockets, `mmap`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
 //! not safe integers.
 
@@ -1664,6 +1665,7 @@ impl Process {
                 "/dev/stdin" => Some(0),
                 "/dev/stdout" => Some(1),
                 "/dev/stderr" => Some(2),
+                "/dev/chronolog" => return unsupported("/dev/chronolog"),
                 _ => None,
             };
             match target {

@@ -73,6 +73,7 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         users: core::mem::take(&mut inv.users).into_iter().collect(),
         ..Default::default()
     };
+    sh.vfs.log_files = inv.queries_log;
     sh.set_limit(inv.max_fuel);
     // The run's first program runs within its package's fuel budget.
     sh.enter(inv.program_limits.max_fuel);

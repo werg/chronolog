@@ -360,6 +360,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   `inflate_raw`, sockets, `mmap`, `poll_oneoff`, `fd_stat` and `path_stat`, spawning a program by CAS
   reference, non-integer JSON numbers in topic answers, and exception handling. A program may import
   them: the guest refuses the run once one is called.
+- **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
+  ask the log, and an open of `/dev/chronolog` in any run.
 - **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
   some engines have (`wasm_features`), and one over the compile budget (`module_too_complex`). Any
   other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
