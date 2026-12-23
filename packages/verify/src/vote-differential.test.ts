@@ -71,7 +71,7 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
   times: fc.array(fc.integer({ min: 0, max: 60 }), { minLength: FACTS, maxLength: FACTS }),
   steps: fc.array(fc.oneof(
     { weight: 8, arbitrary: fc.record({
-      kind: fc.constant('vote' as const), honest: fc.boolean(), closes: fc.constantFrom(true, true, true, false), behind: fc.integer({ min: 0, max: 8 }), signer: fc.integer({ min: 0, max: 5 }), gap: fc.oneof(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 0, max: 30 })),
+      kind: fc.constant('vote' as const), honest: fc.boolean(), closes: fc.constantFrom(true, true, true, false), behind: fc.integer({ min: 0, max: 8 }), signer: fc.integer({ min: 0, max: 5 }), gap: fc.oneof(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 0, max: 30 }), fc.integer({ min: 20, max: 70 })),
       lists: fc.array(fc.tuple(fc.integer({ min: 0, max: FACTS + 2 }), fc.constantFrom('own' as const, 'own' as const, 'own' as const, 'null' as const, 'other' as const), fc.boolean()), { maxLength: 6 }),
     }) },
     { weight: 1, arbitrary: fc.record({ kind: fc.constant('fork' as const), signer: fc.integer({ min: 0, max: 4 }), back: fc.integer({ min: 0, max: 3 }) }) },
