@@ -1,6 +1,6 @@
 /** The batch program of the tests (rust/batch-fixture), what one can ask it, and a store that notices what is missing. Runs in Node and in browsers. */
-import { bytesToHex, encodeCanonicalCbor, sha256Sync, type CborValue } from '@chronolog/canonical'
-import type { CasNode } from '@chronolog/records'
+import { bytesToHex, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { computeCasHash, type CasNode } from '@chronolog/records'
 import {
   loadBatchProgram, type BatchBound, type BatchContext, type BatchFact, type BatchHost, type BatchKey, type BatchLimits, type BatchNode, type BatchProgram, type BatchRefused, type BatchResult,
   type BatchRun, type BatchState, type BatchTopic,
@@ -29,6 +29,9 @@ export const empty = of('empty')
 export const chase = (name: Uint8Array): Uint8Array => of('chase', name)
 export const signed = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Uint8Array => of('signed', publicKey, message, signature)
 /** `row`: one it names, for a log that takes only facts with a topic. */
+/** Ask `program`, or without `gives` by its hash alone. */
+export const asking = (program: Uint8Array, message: Uint8Array, instructions: number, gives = true, hash = computeCasHash(program)): Uint8Array =>
+  of('ask', hexToBytes(hash), message, BigInt(instructions), gives ? program : NONE)
 export const judged = (module: Uint8Array, message: Uint8Array, row?: string): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row)]))
 /** Accepted up to this time. */
 export const until = (ms: number): Uint8Array => of('until', BigInt(ms))
