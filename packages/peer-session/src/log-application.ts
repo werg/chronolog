@@ -901,8 +901,9 @@ export interface OpenLogApplicationOptions {
    * claimed by an owner or admin of the log and fetches only what came after it (`trust:
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
-   * facts settled past the last one (default 256; 0 never), or once many anchor statements did
-   * (`CHECKPOINT_STATEMENTS`). `minIntervalMs` also spaces
+   * facts settled past the last one (default 256; 0 never), once many anchor statements did
+   * (`CHECKPOINT_STATEMENTS`), or once any did and nothing more for `quietMs` (default 15 s), so a small
+   * page has one too. An invitation, and a key sealed to a new device, wait for no quiet. `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
    * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
    * fold more than that after its last checkpoint, however long the interval. What the interval
@@ -912,7 +913,7 @@ export interface OpenLogApplicationOptions {
    * linked peers for the checkpoints they offer and installs one through the same checks; once the
    * wait is over and its linked peers were asked, it reads the domain from them whatever they offer.
    */
-  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
+  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly quietMs?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
   /**
    * Run the peer mesh: link online readers directly (WebRTC) and carry facts and signals over the
    * links (`log-peer-mesh.ts`). `ice` is the page's ICE input (an `RTCConfiguration`, or a function
@@ -990,6 +991,13 @@ export const CHECKPOINT_TAIL_BOUND = 8
 export const CHECKPOINT_STATEMENTS = 64, AUTHORITY_CHECKPOINT_STATEMENTS = 8
 /** Why a checkpoint is owed: `facts` or `statements` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
 interface CheckpointOwed { readonly by: 'facts' | 'statements'; readonly atOnce: boolean }
+/**
+ * How long a domain settles nothing new before what it settled since its last checkpoint is published, however little
+ * (`checkpoints.quietMs`): a new device reads one small checkpoint in place of the entries with their signatures.
+ */
+export const DEFAULT_CHECKPOINT_QUIET_MS = 15_000
+/** Administrators' devices take turns at that, one more quiet time apart, up to this many. */
+const CHECKPOINT_TURNS = 4
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
 /** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
@@ -1160,6 +1168,7 @@ export class LogApplicationSession {
   readonly #checkpointTrust: 'admins' | 'none'
   readonly #checkpointEvery: number
   readonly #checkpointMinIntervalMs: number
+  readonly #checkpointQuietMs: number
   readonly #checkpointServiceWaitMs: number
   readonly #checkpointTime = new Map<string, number>()
   /** Each domain's settled entry count at the last checkpoint this device published or started from. */
@@ -1170,6 +1179,10 @@ export class LogApplicationSession {
   readonly #checkpointThrough = new Map<string, number>()
   /** Each domain's cut when this device last tried to publish one, whatever came of it. */
   readonly #checkpointTried = new Map<string, number>()
+  /** Each domain's settled entry count, and since when it has been that (`#quietIn`). */
+  readonly #settledSince = new Map<string, { readonly count: number; readonly atMs: number }>()
+  /** Whether somebody new is about to read the log: what settled is published without waiting for quiet. */
+  #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
 
@@ -1371,6 +1384,7 @@ export class LogApplicationSession {
     this.#checkpointTrust = options.checkpoints?.trust ?? 'admins'
     this.#checkpointEvery = Math.max(0, Math.floor(options.checkpoints?.publishEvery ?? DEFAULT_CHECKPOINT_EVERY))
     this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
+    this.#checkpointQuietMs = Math.max(0, options.checkpoints?.quietMs ?? DEFAULT_CHECKPOINT_QUIET_MS)
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
     this.#store = options.store
     this.#clock = options.now ?? Date.now
@@ -4174,6 +4188,7 @@ export class LogApplicationSession {
       relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs,
       ...(params.accountId !== undefined ? { accountDigest: inviteAccountDigest(this.logId, params.accountId) } : {}),
     }])
+    this.#expectReader()
     return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
   }
 
@@ -4353,6 +4368,7 @@ export class LogApplicationSession {
       await this.session.storeLockboxes(lockboxes)
       this.#mesh?.pushLockboxes(lockboxes)
     }
+    if (lockboxes.length > 0) this.#expectReader()
     // Keys sealed to a member whose admission is not final yet are followed until it is
     await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) this.#delivered.add(t.id)
@@ -4741,19 +4757,18 @@ export class LogApplicationSession {
   #checkpointTimerAt = Number.POSITIVE_INFINITY
 
   /**
-   * A checkpoint this owner or admin device owes but `minIntervalMs` held back falls due with time
-   * alone, and a device that syncs on the service's notices hears of no such thing: after a burst
-   * of writes it would publish nothing until the next one, and every new device would fold the
-   * burst. One timer syncs when the interval of the earliest such domain ends.
+   * A checkpoint this owner or admin device owes but `minIntervalMs` held back, or that waits for the domain to
+   * be quiet, falls due with time alone, and a device that syncs on the service's notices hears of no such
+   * thing: after a burst of writes it would publish nothing until the next one, and every new device would
+   * fold the burst. One timer syncs when the earliest such domain's falls due.
    */
   #scheduleCheckpointDue(): void {
     let delay = Number.POSITIVE_INFINITY
-    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.#checkpointMinIntervalMs > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
+    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
-        const lastTime = this.#checkpointTime.get(domain)
-        if (lastTime === undefined || this.#checkpointOwed(domain) === null) continue
-        const wait = lastTime + this.#checkpointMinIntervalMs - nowMs
+        const lastTime = this.#checkpointTime.get(domain), spaced = lastTime === undefined ? 0 : lastTime + this.#checkpointMinIntervalMs - nowMs
+        const wait = this.#checkpointOwed(domain) !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
     }
@@ -5244,12 +5259,50 @@ export class LogApplicationSession {
     }
     // And after content was hidden: a new reader goes on from one past it
     if (this.session.hiddenPast(domain, this.#checkpointedHeight.get(domain) ?? 0, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
-    const tail = tip.finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+    const tail = this.#settledPast(domain)
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
+    if (this.#quietIn(domain) === 0) return { by: 'facts', atOnce: this.#newReader }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_STATEMENTS : CHECKPOINT_STATEMENTS
     const cut = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs
     const from = Math.max(this.#checkpointCut(domain), this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY)
     return this.session.statementsBehindCut(domain, from, cut, limit) >= limit ? { by: 'statements', atOnce: false } : null
+  }
+
+  /** How many entries of `domain` settled past its last checkpoint, as far as this device knows. */
+  #settledPast(domain: string): number {
+    return this.session.finality(domain).finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+  }
+
+  /** How long until what settled past `domain`'s last checkpoint waits for nothing more to settle (`quietMs`); null when nothing did. */
+  #quietIn(domain: string): number | null {
+    if (this.#settledPast(domain) <= 0) return null
+    const { finalCount: count } = this.session.finality(domain), now = this.#clock()
+    let since = this.#settledSince.get(domain)
+    if (since?.count !== count) this.#settledSince.set(domain, since = { count, atMs: now })
+    if (this.#newReader) return 0
+    // The others only when those before them did not
+    const turn = this.members().filter(m => m.capabilities.includes('admin')).map(m => m.principalHex).sort().indexOf(this.publicKeyHex)
+    return Math.max(0, since.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
+  }
+
+  /** Somebody new will read the log: they start from what is published by then. */
+  #expectReader(): void {
+    if (this.#checkpointEvery === 0 || !this.isAdministrator()) return
+    this.#newReader = true
+    if (this.#intervalMs > 0) this.#kick(0)
+  }
+
+  /** Whether another administrator's device published what settled in `domain` already. */
+  async #publishedElsewhere(domain: string): Promise<boolean> {
+    if (this.members().filter(m => m.capabilities.includes('admin')).length < 2) return false
+    const latest = await this.session.host!.getLatestCheckpoint(this.logId, domain)
+    const from = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : this.session.finality(domain).finalThroughMs!
+    if (latest?.bundle === undefined || latest.claim.throughMs <= this.#checkpointCut(domain)) return false
+    const first = domain === AUTHORITY_DOMAIN ? null : this.session.firstFactAfter(domain, latest.claim.throughMs)
+    if (domain === AUTHORITY_DOMAIN ? latest.claim.throughMs < from : first !== null && first <= from) return false
+    this.#checkpointThrough.set(domain, latest.claim.throughMs)
+    this.#checkpointedAt.set(domain, this.session.finality(domain).finalCount)
+    return true
   }
 
   #withdrawn(domain: string): number {
@@ -5282,7 +5335,7 @@ export class LogApplicationSession {
     // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all.
     // Last, since the domains' own say how far it may reach
     const owed = this.#checkpointDueNow(AUTHORITY_DOMAIN)
-    if (owed === null) return
+    if (owed === null) { this.#newReader = false; return }
     // Enough authority facts to be worth a checkpoint of each domain that holds it back
     for (const _ of owed.by === 'facts' ? this.session.domains : []) {
       const { domain } = this.#authorityCut()
@@ -5290,6 +5343,7 @@ export class LogApplicationSession {
       await this.#tryCheckpoint(domain)
     }
     if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
+    this.#newReader = false
   }
 
   #checkpointDueNow(domain: string): CheckpointOwed | null {
@@ -5303,7 +5357,9 @@ export class LogApplicationSession {
     if (tip.finalThroughMs === null) return
     this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
     try {
-      await this.publishCheckpoint(domain)
+      if (this.#withdrawn(domain) <= (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0) && await this.#publishedElsewhere(domain)) return
+      // Nothing to publish yet: asked again after as long a quiet
+      if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince.set(domain, { count: tip.finalCount, atMs: this.#clock() })
       this.#checkpointedWithdrawn.set(domain, withdrawn)
       this.checkpointNotes.delete(domain)
     } catch (err) {

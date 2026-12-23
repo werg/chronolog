@@ -1,0 +1,103 @@
+import { perfCounters, utf8 } from '@chronolog/canonical'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { expect, it, vi } from 'vitest'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { notaryPolicy } from './log-anchors.js'
+import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+
+/** A page has something small to start from as soon as it is quiet, however little is on it. */
+
+const SLACK = 1_000
+const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
+const reduces = () => perfCounters()['vm.reduce'] ?? 0
+
+async function page() {
+  const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  await setup.bootFromHost()
+  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
+  const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
+  const settle = async (...apps: LogApplicationSession[]) => {
+    for (const app of apps) await app.sync()
+    clock.t += SLACK + 1
+    await host.anchor()
+    for (const app of apps) await app.sync()
+  }
+  const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.claim))
+  return { clock, host, owner, second, writer, open, settle, published }
+}
+
+it('a few entries are published once nothing more settles, and a new device folds and checks none of them', async () => {
+  const { clock, open, owner, writer, settle, published } = await page()
+  const a = await open(owner), w = await open(writer)
+  for (let i = 0; i < 3; i++) await w.write('notes', 'add', i)
+  await settle(w, a)
+  expect(await published()).toEqual([undefined, undefined])
+  // Something settles before it was quiet: it waits anew
+  clock.t += DEFAULT_CHECKPOINT_QUIET_MS - 2 * SLACK
+  await w.write('notes', 'add', 3)
+  await settle(w, a)
+  clock.t += SLACK
+  await a.sync()
+  expect(await published()).toEqual([undefined, undefined])
+  clock.t += 2 * DEFAULT_CHECKPOINT_QUIET_MS
+  await w.sync()
+  expect(await published()).toEqual([undefined, undefined])
+  await a.sync()
+  const first = await published()
+  expect(first.every(claim => claim !== undefined)).toBe(true)
+
+  const reduced = reduces(), n = await open()
+  await n.sync()
+  expect(await n.query('notes', null)).toEqual([0, 1, 2, 3])
+  expect(reduces() - reduced).toBe(0)
+  expect(n.session.checkpointBaseOf('app')?.entryCount).toBe(4)
+  expect(n.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+  // Quiet stays quiet
+  for (let i = 0; i < 4; i++) { clock.t += DEFAULT_CHECKPOINT_QUIET_MS; await a.sync() }
+  expect((await published()).map(claim => claim!.throughMs)).toEqual(first.map(claim => claim!.throughMs))
+  for (const app of [a, w, n]) await app.close()
+}, 120_000)
+
+it('administrators take turns: one publishes, and another when that one does not', async () => {
+  const { clock, open, owner, second, settle, host, published } = await page()
+  const publish = vi.spyOn(host, 'publishCheckpoint'), [early, late] = [owner, second].sort((x, y) => x.publicKeyHex < y.publicKeyHex ? -1 : 1) as [typeof owner, typeof owner]
+  const a = await open(early), b = await open(late)
+  await a.write('notes', 'add', 0)
+  await settle(a, b)
+  clock.t += DEFAULT_CHECKPOINT_QUIET_MS
+  await b.sync()
+  expect(publish).not.toHaveBeenCalled()
+  await a.sync()
+  expect(publish).toHaveBeenCalledTimes(2)
+  clock.t += 3 * DEFAULT_CHECKPOINT_QUIET_MS
+  await b.sync()
+  expect(publish).toHaveBeenCalledTimes(2)
+  await a.write('notes', 'add', 1)
+  await settle(a, b)
+  await a.close()
+  clock.t += 2 * DEFAULT_CHECKPOINT_QUIET_MS
+  await b.sync()
+  expect((await published())[1]!.signer).toEqual(b.identity.publicKey)
+  await b.close()
+}, 120_000)
+
+it('an invitation waits for no quiet', async () => {
+  const { open, owner, settle, published } = await page()
+  const a = await open(owner)
+  await a.write('notes', 'add', 0)
+  await settle(a)
+  await a.sync()
+  expect((await published())[1]).toBeUndefined()
+  await a.createInvite({ role: 'writer' })
+  await a.sync()
+  expect((await published())[1]).toBeDefined()
+  await a.close()
+}, 120_000)

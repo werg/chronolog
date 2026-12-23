@@ -12,6 +12,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *Breaking:* `LogApplicationSession.history()` and `LogSession.ownFactOfCommand()` return promises. `heldFacts()` is `null` until `holdEarlier(domain)` has read the earlier entries.
   - *The device store* has another layout: the log stands under `le/`, in the order of its times.
 
+- **A small page has a checkpoint too.** An administrator's device published one after 256 settled entries, so a new device read a page with ten entries as a chain of signed entries, together with everything about its rights. Now it also publishes once nothing more has settled for 15 s (`checkpoints.quietMs`), and at once when somebody is invited or gets a key. Several administrators' devices take turns, so one of them does it.
+
 - **An ordered domain has a final state before anything is ordered.** A domain on the `settled-sequence` lane answered `queryFinal` with `prefix-incomplete` until somebody wrote. Now the state its programs start with is final once their bindings are, at `cut.sequence.height` 0, and `finality(domain).sequence.atMs` names that moment. A device that knows of a batch it cannot settle yet still says `prefix-incomplete`. See docs/SOVEREIGN_DOMAINS.md §2.
 
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
