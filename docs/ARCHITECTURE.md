@@ -361,7 +361,7 @@ pnpm package:pack        # @chronolog/pack
 
 ## Documentation
 
-- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, partitioned state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
+- [Chronolog CRDT Contract](CRDT_CONTRACT.md): formal invariants for ordering, state roots, the public/encrypted partition, reducers, SQLite-CAS, key groups, admission, seals, builders, signals and snapshot verification.
 - [Chronolog Datalog Formal Specification](DATALOG_SPEC.md): normative semantics, canonical encoding, prolly-tree proof keys and multi-evaluator parity law for `@chronolog/datalog`.
 - [Unified CAS, Packages, Derivations & Registry](PACKAGES_AND_DERIVATIONS.md): CAS formats, fuel and WASM instrumentation, mirrors, `$builders`, `@chronolog/pack` and the registry log.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
