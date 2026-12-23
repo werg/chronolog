@@ -272,12 +272,26 @@ describe('history the service itself dropped', () => {
 
 it('a write that came too late counts as pending until it is written again and sent', async () => {
   const p = await smallPage('public', 'one')
-  const app = await p.open(p.writer)
+  // The signers' statements reach the device late: it sends what they refused already, and hears of it after
+  let heard = true
+  const late = new Proxy(p.host, { get(target, name) {
+    const value = Reflect.get(target, name) as unknown
+    if (typeof value !== 'function') return value
+    return async (...args: unknown[]) => {
+      const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
+      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, anchors: [], nextAnchors: (args[3] as { anchorsAfter?: string }).anchorsAfter ?? '' } : answer
+    }
+  } })
+  const app = await p.open(p.writer, new MemoryBytesStore(), late)
   goOffline(app)
   for (let i = 0; i < 3; i++) await app.write('count', 'add', { id: `mine ${i}` })
   expect(app.status.pendingOperations).toBe(3)
   for (let i = 0; i < 2; i++) await p.settle()
+  heard = false
   app.session.setOnline(true)
+  await app.sync()
+  expect(app.session.pendingCount).toBe(0)
+  heard = true
   let gaps = 0
   for (let i = 0; i < 40; i++) {
     await app.sync()

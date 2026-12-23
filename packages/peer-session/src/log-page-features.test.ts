@@ -120,7 +120,7 @@ describe('read views list the writes their revision folded', () => {
       [pending.id, 'notes', 'three', 'accepted', true],
     ])
     expect(all.events[0]).toMatchObject({ id: `${one.id}:0`, operationId: 'note-one', author: a.publicKeyHex, command: 'add', partIndex: 0 })
-    expect(all.events[1]).toMatchObject({ operationId: two.id, author: b.publicKeyHex })
+    expect(all.events[1]).toMatchObject({ operationId: two.operationId, author: b.publicKeyHex })
 
     // A page at a time, and by topic
     const page1 = await view.readEvents({ limit: 1, topics: ['notes'] })

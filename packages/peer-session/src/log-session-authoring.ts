@@ -102,6 +102,10 @@ export interface LogSessionAuthoringAccess {
   /** Tell the peer fabric of this device's new write. */
   hintOperation(domain: string, fact: SignedFact): void
   notifyAuthored(domain: string, factIds: readonly string[]): void
+  /** Whether nobody is given the write just signed for now, so it can still be moved (`StoredOutboxItem.unsent`). */
+  writesUnsent(domain: string, factId: string, fact: SignedFact): boolean
+  /** Facts held and not stored yet: links are not given them. */
+  readonly storing: Set<string>
   readonly privacyAt: LogSession['privacyAt']
   pseudonymFor(group: string, epoch: number): Uint8Array
   readonly modulePrograms: ModulePrograms | null
@@ -322,7 +326,6 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly onFactId?: (factId: string, fact: SignedFact) => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
-  readonly originalTime?: number
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -341,18 +344,20 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     let result: Awaited<ReturnType<typeof stageAuthored>>
     let seqs: number[] | undefined
     try {
-      const origin = options.backdated ? null : options.originalTime ?? unsigned.authorTime ?? options.nowMs
+      const origin = options.backdated ? null : unsigned.authorTime ?? options.nowMs
       result = await stageAuthored(session, domain, unsigned, { ...options, origin }, group)
-      seqs = session.store?.putAuthored(group, origin)
+      // Decided before it is stored: a mark missing there can never be given it later
+      seqs = session.store?.putAuthored(group.map(item => session.writesUnsent(domain, item.factId, item.fact) ? { ...item, unsent: true } : item), origin)
       await session.store?.flush()
     } catch (error) {
       if (group.length > 0) {
-        for (const item of group) session.knownFacts.get(domain)!.delete(item.factId)
+        for (const item of group) { session.knownFacts.get(domain)!.delete(item.factId); session.storing.delete(item.factId) }
         await session.rebuildDomainEngine(domain)
       }
       throw error
     }
     session.pendingOutbox.push(...group.map((item, i) => seqs ? { ...item, seq: seqs[i]! } : item))
+    for (const item of group) session.storing.delete(item.factId)
     session.notifyAuthored(domain, group.map(item => item.factId))
     session.notifyChange([domain])
     return result
@@ -389,16 +394,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // The companion is made from the write as signed (its nonce and declared content are in the
   // intent id) and queued for signing in the same turn, so one batch signature covers both
   const writeIntent = options.signed !== undefined || options.previews === undefined || options.previews.length === 0 ? null : computeIntentId(candidate)
-  const companion = writeIntent === null ? null : declare({
-    v: 1,
-    author: candidate.author,
-    authorTime: candidate.authorTime,
-    target: { kind: 'log', logId: session.logId },
-    label: candidate.label,
-    ...(candidate.epoch !== undefined ? { epoch: candidate.epoch } : {}),
-    parts: options.previews!.map(p => previewOfPart(writeIntent, p)),
-    nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-  })
+  const companion = writeIntent === null ? null : declare(companionOf(session, candidate, writeIntent, options.previews!))
   const [signedWrite, signedCompanion] = await Promise.all([
     options.signed ?? signAuthored(session, candidate),
     companion === null ? null : signAuthored(session, companion),
@@ -491,6 +487,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       // A write of commands: a fact of claims or previews alone answers to the write it serves
       options.onFactId?.(factId, fact)
       if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
+      session.storing.add(factId)
       session.knownFacts.get(domain)!.set(factId, fact)
       session.ingestClaims(domain, fact)
       // Others moved the fold since it ran: where that is what its programs read, it claims what they
@@ -562,6 +559,33 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   }
 
   return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
+}
+
+/** The log-targeted fact that carries the previews of a write for the fork family. */
+function companionOf(session: LogSessionAuthoringAccess, write: UnsignedFact, intentId: string, previews: readonly PreviewAttachment[]): UnsignedFact {
+  return {
+    v: 1,
+    author: write.author,
+    authorTime: write.authorTime,
+    target: { kind: 'log', logId: session.logId },
+    label: write.label,
+    ...(write.epoch !== undefined ? { epoch: write.epoch } : {}),
+    parts: previews.map(p => previewOfPart(intentId, p)),
+    nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+  }
+}
+
+/** Sign a write of this device again (`LogSession.#writeAgain`): its new outbox items, the write first, then its previews' companion. */
+export function signAgain(session: LogSessionAuthoringAccess, domain: string, write: UnsignedFact, previews: readonly PreviewAttachment[]): PendingOutboxItem[] {
+  const sign = (unsigned: UnsignedFact, extra: readonly string[]): PendingOutboxItem => {
+    const content = declarations(session, unsigned, extra)
+    // As every replica reads it: decoded from its canonical bytes
+    const fact = decodeSignedFact(encodeSignedFact(signFact(content.length > 0 ? { ...unsigned, content } : unsigned, session.identity.signingSeed)))
+    return { domain, fact, factId: computeFactId(fact), ...(write.epoch !== undefined ? { authoredEpoch: write.epoch } : {}) }
+  }
+  const { content, ...bare } = write
+  const signed = sign(bare, content ?? [])
+  return previews.length === 0 ? [signed] : [signed, sign(companionOf(session, write, computeIntentId(signed.fact), previews), [])]
 }
 
 export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,

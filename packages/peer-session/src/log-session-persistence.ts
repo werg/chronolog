@@ -4,11 +4,12 @@ import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { LogSessionStore, StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
+import type { LoadedSessionState, LogSessionStore, StoredCertificate, StoredOutboxItem, StoredQuotaRefusal } from './log-session-store.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
+import { entryFactId } from './log-entries.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
@@ -50,6 +51,12 @@ export interface LogSessionPersistenceAccess {
   /** A fact read back from this device's store: one this device wrote is looked at once its signers decide it. */
   restoreOwnWrite(domain: string, factId: string, fact: SignedFact, origin: number | null): void
   rebuildDomainEngine(domain: string): Promise<void>
+  /** This device's stored writes nobody was given yet (`StoredOutboxItem.unsent`), whichever session wrote them. */
+  noteUnsent(outbox: readonly StoredOutboxItem[]): void
+  /** A sibling session wrote `moved.factId` again (`LogSessionStore.moveAuthored`): the new facts stand for it here too. Whether this session's state changed. */
+  takeMoved(moved: StoredQuotaRefusal, loaded: LoadedSessionState): boolean
+  /** Note an id a sealed write of this device is known by. */
+  noteEntryId(domain: string, factId: string, entryId: string): void
   /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
   dropFolds(domain: string): void
   readonly setGroupKey: LogSession['setGroupKey']
@@ -151,7 +158,10 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
       ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
     })
+    // A signer that got it (its answer was lost) lists it by this id
+    if (item.envelope !== undefined) session.noteEntryId(item.domain, item.factId, entryFactId({ encryptedEnvelope: item.envelope })!)
   }
+  session.noteUnsent(loaded.outbox)
   for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
@@ -199,6 +209,9 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       session.disproved.add(d.disproof)
       disproved.add(d.domain)
     }
+    session.noteUnsent(loaded.outbox)
+    const moved = new Set<string>()
+    for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
       const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
@@ -209,7 +222,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
         session.ingestClaims(domain, f)
         added++
       }
-      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain)) {
+      if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain) || moved.has(domain)) {
         if (disproved.has(domain)) session.dropFolds(domain)
         await session.rebuildDomainEngine(domain)
         changed.push(domain)
