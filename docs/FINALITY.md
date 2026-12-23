@@ -417,6 +417,8 @@ and a log creator who wants it puts that key in the policy.
   other writes from then on turns final, and removing the one who is gone doesn't help, because the
   removal needs both too. One who works against the other can refuse their own removal, by a
   statement that leaves it out. What was final stays final, and writes go on, marked as not final.
+  The same goes for a sole signer whose device is lost: the one that takes its place can't close its
+  time. [A proposal](SIGNER_REMOVAL.md) covers both.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
   authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.

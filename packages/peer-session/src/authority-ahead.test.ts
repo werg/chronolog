@@ -172,6 +172,31 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(offline.session.finality('app').lacking).toBeUndefined()
     expect(await count(offline)).toBe(writes)
   }, 60_000)
+
+  it.each((['open', 'closed'] as const).flatMap(app => (['in time', 'too late'] as const).flatMap(back =>
+    (['before', 'after'] as const).map(published => ({ app, back, published })))))('keeps what a device wrote offline on an old checkpoint: $app meanwhile, back $back, a new one published $published its return', async ({ app, back, published }) => {
+    const p = await pair('none', true), store = new MemoryBytesStore()
+    let device = await p.open(p.admin, { publishEvery: 0 }, store)
+    expect(await p.count(device)).toBe(p.writes)
+    device.setOnline(false)
+    for (let i = 0; i < 3; i++) { p.clock.t += 5; await device.write('counter', 'inc', { offline: i }) }
+    if (app === 'closed') await device.close()
+    await p.app.write('counter', 'inc', { other: true })
+    if (back === 'too late') { await p.settle(p.app); await p.settle(p.app) }
+    const publish = async () => { expect(await p.app.publishCheckpoint('app')).toHaveLength(1) }
+    if (published === 'before') await publish()
+    if (app === 'closed') device = await p.open(p.admin, { publishEvery: 0 }, store)
+    else device.setOnline(true)
+    await device.sync()
+    if (published === 'after') await publish()
+    // A write that came too late is written again after a fold, in its own time
+    await vi.waitFor(async () => { p.clock.t += 61_000; await p.settle(p.app, device); expect([await p.count(device), device.session.pendingCount]).toEqual([p.writes + 4, 0]) }, { timeout: 20_000, interval: 20 })
+    await device.close()
+    device = await p.open(p.admin, { publishEvery: 0 }, store)
+    for (let i = 0; i < 2; i++) { p.clock.t += 61_000; await p.settle(p.app, device) }
+    const whole = await p.open(undefined, { trust: 'none' })
+    expect([await p.count(whole), await p.count(device), device.session.pendingCount]).toEqual([p.writes + 4, p.writes + 4, 0])
+  }, 60_000)
 })
 
 describe('publishing the authority\'s checkpoint', () => {
