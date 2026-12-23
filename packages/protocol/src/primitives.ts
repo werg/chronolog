@@ -38,19 +38,6 @@ export function isSignatureHex(value: unknown): value is string {
   return typeof value === 'string' && isLowerHexExact(value, SIGNATURE_HEX_LEN)
 }
 
-export const DOMAINS = {
-  transaction: 'chronolog/transaction-core/v1',
-  materializedLog: 'chronolog/materialized-log/v1',
-  publication: 'chronolog/publication/v1',
-  snapshotBundle: 'chronolog/snapshot-bundle/v6',
-} as const
-export type ProtocolDomain = (typeof DOMAINS)[keyof typeof DOMAINS]
-
-/** What a protocol signature covers: the domain name, a zero byte, the payload (not `@chronolog/canonical`'s length-prefixed hash framing). */
-export function signingDomainBytes(domain: ProtocolDomain, payload: Uint8Array): Uint8Array {
-  return concatBytes(utf8(domain), Uint8Array.of(0), payload)
-}
-
 /**
  * Opaque signing capability. Methods execute in the owning module, so separately bundled
  * authority, signals and session packages can use one handle without sharing private bytes.
@@ -201,9 +188,6 @@ export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   perfCount('mldsa65.keygen')
   return mldsa65PublicKey(seed)
 }
-export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, privateKey: SigningPrivateKey): Promise<Uint8Array> {
-  return signMLDSA65(privateKey, signingDomainBytes(domain, payload))
-}
 
 const VERIFY_MEMO_ENTRIES = 4096
 /** How many signature verdicts the memo keeps, and how many receipts: those taken beyond this many are forgotten again. */
@@ -341,7 +325,4 @@ export function verifyMLDSA65MuSync(publicKey: Uint8Array, mu: Uint8Array, signa
 }
 export async function verifyMLDSA65(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Promise<boolean> {
   return verifyMLDSA65Sync(publicKey, message, signature)
-}
-export function verifyDomain(domain: ProtocolDomain, payload: Uint8Array, signature: Uint8Array, publicKey: Uint8Array): boolean {
-  return verifyMLDSA65Sync(publicKey, signingDomainBytes(domain, payload), signature)
 }

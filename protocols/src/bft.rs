@@ -714,6 +714,11 @@ impl<C: Context + Debug> BftHost<C> {
         let mut record = event.clone();
         let recorded = match &event {
             BftEvent::ReceivedProposal(_, validity) if replay => Some(*validity),
+            BftEvent::Proposal(_) if replay => {
+                return Err(BftError::Invalid(
+                    "recorded proposal without its verdict".into(),
+                ));
+            }
             BftEvent::ReceivedProposal(..) => {
                 return Err(BftError::Invalid(
                     "recorded proposal verdicts are journal-only".into(),

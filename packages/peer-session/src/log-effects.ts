@@ -1,9 +1,8 @@
 import { normalizeEffectProgram, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
 import { EFFECTS_PROGRAM_REF } from '@chronolog/protocol'
-import { EFFECTS_PROGRAM_SOURCE } from '@chronolog/materializer'
-import { utf8 } from '@chronolog/canonical'
+import { seedStandardModules } from '@chronolog/materializer/std-modules'
 import type { LogApplicationSession } from './log-application.js'
-export { EFFECTS_PROGRAM_SOURCE }
+export { seedStandardModules }
 export * from '../../protocol/src/effect-values.js'
 export * from './effect-release.js'
 export * from './effect-delivery.js'
@@ -27,7 +26,7 @@ export async function bindLogEffects(app: LogApplicationSession, config: EffectP
   if (normalized.source.topic === topic) throw new Error('EFFECT_SOURCE_RECURSION')
   const source = app.session.authority?.latest().registers.bindings.get(normalized.source.topic)
   if (source === undefined) throw new Error('EFFECT_SOURCE_UNBOUND')
-  if ((await app.cas.put(utf8(EFFECTS_PROGRAM_SOURCE), [], 'public')) !== EFFECTS_PROGRAM_REF.slice('cas:sha256-'.length)) throw new Error('EFFECT_PROGRAM_REF_MISMATCH')
+  await seedStandardModules(app.cas, ['chronolog/effects'])
   const bound = await app.session.bindTopic({ domain: source.domain, topic, module: EFFECTS_PROGRAM_REF, exportName: 'effects',
     imports: source.imports, builtins: source.builtins, initialState: {}, config: normalized })
   if (!bound.ok) throw Object.assign(new Error(`EFFECT_BIND_REFUSED:${bound.code}`), { code: bound.code })

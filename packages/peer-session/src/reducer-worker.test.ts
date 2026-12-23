@@ -14,7 +14,7 @@ it('serves the same query before and after the deferred reducer workers start', 
     const query = () => sandbox.invoke({
       imports: { 'app/counter': ref }, builtins: {}, moduleSpecifier: 'app/counter', exportName: 'default',
       method: 'query', logId: 'aa'.repeat(32), state: { count: 3 }, payload: null, topics: {},
-      cas, casPartition: 'public', readOnly: true, publicOnly: true, executionState: null,
+      cas, casPartition: 'public', readOnly: true,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     expect(await query()).toMatchObject({ ok: true, value: 3 })

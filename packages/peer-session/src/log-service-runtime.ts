@@ -4,12 +4,11 @@ import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
-import { LOG_PRESENCE_TOPIC } from './log-signals.js'
+import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
-  BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
   ContentAddressedStore,
   MemoryBytesStore,
   contentResourceHashes,
@@ -17,6 +16,7 @@ import {
   plainCasTransferBody,
   parseCasRef,
   readBlobDag,
+  readBytesMany,
   type BytesStore,
   type BytesStoreEntry,
   type TransferOutcome,
@@ -35,7 +35,7 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertifica
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -43,9 +43,9 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
-import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
+import { ContentState, contentNamer, LogStoreKeys, type ContentMark, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
@@ -160,14 +160,8 @@ const EntryKeys = {
   owed: 'anchor-owed/',
   nextAnchor: (logId: string) => `anchor-owed/${logId}`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
-  /** The entries that keep their body and declare a piece of content, by its root: the content goes with the last of them. */
-  names: (logId: string, root: string) => `${LogStoreKeys.log(logId)}nm/${root}/`,
-  /** What the current checkpoint of a domain names (`PublishedCheckpoint.content`). */
-  checkpointContent: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpc/${encodeURIComponent(domain)}`,
-  /** The roots of a domain's earlier checkpoints, and of what they named, that its current one does not. */
-  pastCheckpoints: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpp/${encodeURIComponent(domain)}/`,
-  /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since. */
-  releases: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpr/${encodeURIComponent(domain)}`,
+  /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
+  outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
   /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
   guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
@@ -199,6 +193,12 @@ function entryContent(entry: StoredLogEntry): readonly string[] {
 const MAX_EVIDENCE_CERTIFICATES = 8
 /** Most bytes of a finality verifier's program. */
 const MAX_VERIFIER_BODY_BYTES = 16 << 20
+
+const NO_CONTENT: ContentMark = [ContentState.NONE, 0, 0]
+/** How long an upload may take until a root takes its nodes in. */
+const LOOSE_CONTENT_MS = 24 * 60 * 60 * 1000
+/** Nodes read together while content is dropped. */
+const CONTENT_DROP_PARALLEL = 32
 
 const SEQ_CURSOR = /^s(\d{15})$/u
 const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
@@ -243,8 +243,6 @@ interface SubmitWaiter {
 export interface LogServiceOptions {
   readonly identity?: LogPrincipalIdentity
   readonly store?: BytesStore
-  /** CAS bodies and per-log content markers; a separate store must support deletion for rollback. */
-  readonly casStore?: BytesStore
   readonly now?: () => number
   /**
    * Accounts this service no longer serves on a log (say, an agent whose grant was revoked):
@@ -268,7 +266,7 @@ export interface LogServiceOptions {
    * Public content held beyond any one log: an operator's store of admitted images, shared by every
    * log it hosts (docs/PERFORMANCE.md#shared-content-one-copy-per-host). `getContent` reads through to it,
    * `holdsContent` and the declared-content check take its whole graphs as held, and `putContent`
-   * accepts its roots. The service never writes or sweeps it.
+   * accepts its roots. The service never writes or deletes it.
    */
   readonly sharedContent?: SharedContentSource
   /**
@@ -316,28 +314,25 @@ export interface SharedContentSource {
 const readOnlySharedWrite = (): Promise<never> => Promise.reject(new Error('SHARED_CONTENT_READ_ONLY'))
 
 /**
- * Expose a public parent log's CAS store as a read-only `SharedContentSource` for its forked
- * child logs on the same host. Only reads `cas/pub/<hash>` nodes and complete-subgraph flags
- * (`state === 2`), so forked child logs inherit immutable public content (OS images, warm process
+ * Expose a public parent log's store as a read-only `SharedContentSource` for its forked
+ * child logs on the same host. Only reads `cas/pub/<hash>` nodes and what the parent holds whole,
+ * so forked child logs inherit immutable public content (OS images, warm process
  * templates, VFS trees) with zero browser download/re-upload.
  */
 export function parentLogSharedContentSource(params: {
   readonly logId: string
-  readonly casStore: BytesStore
+  readonly store: BytesStore
 }): SharedContentSource {
-  const { logId, casStore } = params
+  const { logId, store: parent } = params
   const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
   const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
     if (hashes.length === 0) return []
     const keys = hashes.map(h => LogStoreKeys.content(logId, h))
-    const raws = casStore.getMany
-      ? await casStore.getMany(keys)
-      : await Promise.all(keys.map(k => casStore.get(k)))
-    return raws.map(raw => raw !== null && decodeRecord<number>(raw) === 2)
+    return (await readBytesMany(parent, keys)).map(raw => raw !== null && decodeRecord<ContentMark>(raw)[0] >= ContentState.WHOLE)
   }
   return {
     store: {
-      get: key => (isPubCasKey(key) ? casStore.get(key) : Promise.resolve(null)),
+      get: key => (isPubCasKey(key) ? parent.get(key) : Promise.resolve(null)),
       getMany: async keys => {
         const pubIndices: number[] = []
         const pubKeys: string[] = []
@@ -347,9 +342,7 @@ export function parentLogSharedContentSource(params: {
         }
         const out = new Array<Uint8Array | null>(keys.length).fill(null)
         if (pubKeys.length === 0) return out
-        const got = casStore.getMany
-          ? await casStore.getMany(pubKeys)
-          : await Promise.all(pubKeys.map(k => casStore.get(k)))
+        const got = await readBytesMany(parent, pubKeys)
         for (let i = 0; i < pubIndices.length; i++) out[pubIndices[i]!] = got[i] ?? null
         return out
       },
@@ -423,7 +416,8 @@ export function composeSharedContentSources(sources: readonly SharedContentSourc
   }
 }
 
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
+const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints and views. It
@@ -447,6 +441,16 @@ function claimsDecided(log: HostLogState, fact: SignedFact): boolean {
   return canDecideDerivation(authorityGenesisOf(log.genesis), log.authority, bytesToHex(fact.author), { fact, timeMs: fact.authorTime ?? 0 })
 }
 
+/** Undoes a joint write (`submitTogether`): the entry refused, and why. */
+class JointRefusal extends Error {
+  constructor(readonly index: number, readonly refusal: Extract<SubmitTogetherResult, { readonly ok: false }>['refusal']) {
+    super(`${refusal.code}${'reason' in refusal ? `: ${refusal.reason}` : ''}`)
+  }
+}
+
+/** What a service needs of its store: a batch goes in one step, and keys are read in order. */
+type ServiceStore = BytesStore & Required<Pick<BytesStore, 'conditionalBatch' | 'iteratePrefix'>>
+
 export class LogService {
   /** Zero `blindHostMode`: the service is simply a participant holding only `'public'`! */
   readonly heldLabels: ReadonlySet<FactLabel> = new Set<FactLabel>(['public'])
@@ -457,9 +461,25 @@ export class LogService {
     deliver: true,
   })
   readonly identity: LogPrincipalIdentity
-  readonly store: BytesStore
-  readonly #casStore: BytesStore
-  readonly cas: ContentAddressedStore
+  readonly store: ServiceStore
+  /** The store's content, for the host to read. The service itself reads and writes it within a call (`#cas`). */
+  cas: ContentAddressedStore
+  #cas: ContentAddressedStore
+  /** The store as a call sees it: what it writes is committed with everything else it does. */
+  readonly #callStore: BytesStore = {
+    get: async key => this.#tx?.get(key) ?? this.store.get(key),
+    getMany: async keys => {
+      const own = keys.map(key => this.#tx?.get(key) ?? null)
+      const read = keys.filter((_, i) => own[i] === null)
+      const stored = read.length === 0 ? [] : await readBytesMany(this.store, read)
+      let at = 0
+      return own.map(value => value ?? stored[at++] ?? null)
+    },
+    put: async (key, value) => { this.#tx_().set(key, Uint8Array.from(value)) },
+    putMany: async entries => { for (const { key, value } of entries) this.#tx_().set(key, Uint8Array.from(value)) },
+  }
+  /** This call deleted content or failed: `#cas` starts anew, or it would take a node sent again as stored. */
+  #contentChanged = false
   /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
   readonly #shared: {
     readonly cas: ContentAddressedStore
@@ -472,7 +492,6 @@ export class LogService {
   readonly #logs = new Map<string, HostLogState>()
   /** The writes of the call in progress, committed together when it returns. */
   #tx: Map<string, Uint8Array | null> | null = null
-  readonly #casTx = new Map<string, Uint8Array | null>()
   readonly #readNonces = new Map<string, number>()
   #pendingReadNonce: readonly [string, number] | null = null
   #queue: Promise<unknown> = Promise.resolve()
@@ -499,12 +518,11 @@ export class LogService {
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
     this.identity = options?.identity ?? createLogIdentity()
-    this.store = options?.store ?? new MemoryBytesStore()
-    this.#casStore = options?.casStore ?? this.store
-    if (this.#casStore !== this.store && !this.#casStore.delete && !this.#casStore.deleteMany) {
-      throw new Error('LOG_SERVICE_CAS_STORE: a separate casStore must support delete or deleteMany for rollback')
-    }
-    this.cas = new ContentAddressedStore({ store: this.#casStore })
+    const store = options?.store ?? new MemoryBytesStore()
+    if (!store.conditionalBatch || !store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must write a batch in one step and iterate prefixes')
+    this.store = store as ServiceStore
+    this.cas = new ContentAddressedStore({ store: this.store })
+    this.#cas = new ContentAddressedStore({ store: this.#callStore })
     const shared = options?.sharedContent
     this.#shared = shared === undefined ? null : {
       cas: new ContentAddressedStore({ store: shared.store }),
@@ -517,15 +535,17 @@ export class LogService {
 
   // --- Store and calls ---
 
-  /**
-   * Run one call alone and commit its writes together. A call that throws writes nothing, and the
-   * logs it touched are loaded again from the store.
-   */
+  /** The authority changes of the call in progress: `authorityListener` hears of them once they are stored. */
+  readonly #authorityChanges: [logId: string, change: AuthorityChange][] = []
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
   /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
   readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
+  /**
+   * Run one call alone and commit its writes together. A call that throws writes nothing, and the
+   * logs it touched are loaded again from the store.
+   */
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
     const queued = performance.now()
     const next = this.#queue.then(async () => {
@@ -536,23 +556,34 @@ export class LogService {
         const out = await fn()
         const tx = this.#tx
         this.#tx = null
-        if (this.#casTx.size === 0) await this.#commit(tx, this.store)
-        else await this.#commitWithCas(tx)
+        // One step, whatever the size: the store has all of the call or nothing
+        if (tx.size > 0) await this.store.conditionalBatch(null, [...tx].map(([key, value]) => ({ key, value })))
         if (this.#pendingReadNonce !== null) this.#readNonces.set(...this.#pendingReadNonce)
-        this.#noticeAppended()
+        for (const change of this.#authorityChanges) {
+          // The operator's listener never undoes a stored fact
+          try { this.authorityListener?.(...change) } catch { /* its own fault */ }
+        }
+        // Nor does a notice that fails: whoever misses one syncs later
+        try { this.#noticeAppended() } catch { this.#announced.clear() }
         return out
       } catch (err) {
         // What this run changed in memory is not stored: drop the logs it read, so they load
         // again from the store. Every other log stays cached.
         this.#tx = null
+        this.#contentChanged = true
         for (const logId of this.#touched) this.#logs.delete(logId)
         this.#seq = null
         this.#appended.clear()
         this.#announced.clear()
         throw err
       } finally {
+        this.#authorityChanges.length = 0
         this.#pendingReadNonce = null
-        this.#casTx.clear()
+        if (this.#contentChanged) {
+          this.cas = new ContentAddressedStore({ store: this.store })
+          this.#cas = new ContentAddressedStore({ store: this.#callStore })
+        }
+        this.#contentChanged = false
         this.#touched.clear()
         // How long this run held the queue every other request waits behind (docs/PERFORMANCE.md)
         const held = performance.now() - started
@@ -565,99 +596,34 @@ export class LogService {
     return next
   }
 
-  // Odd while external grants may still roll back with their metadata transaction.
-  #grantRevision = 0
-
-  // Commit external markers and swept nodes only after validation. If either backing store
-  // rejects the commit, restore the CAS records (immutable uploaded bodies can be collected).
-  async #commitWithCas(tx: Map<string, Uint8Array | null>): Promise<void> {
-    if (tx.size === 0) {
-      // Pure casStore write (e.g. intermediate putContent batch): metadata store has nothing
-      // to commit and cannot fail, so skip rollback snapshot reads on casStore.
-      await this.#commit(this.#casTx, this.#casStore)
-      return
-    }
-    const before = new Map<string, Uint8Array | null>()
-    const keys = [...this.#casTx.keys()]
-    const existing = this.#casStore.getMany
-      ? await this.#casStore.getMany(keys)
-      : await Promise.all(keys.map(key => this.#casStore.get(key)))
-    for (let i = 0; i < keys.length; i++) before.set(keys[i]!, existing[i] ?? null)
-    this.#grantRevision++
-    try {
-      await this.#commit(this.#casTx, this.#casStore)
-      await this.#commit(tx, this.store)
-    } catch (error) {
-      await this.#commit(before, this.#casStore)
-      throw error
-    } finally {
-      this.#grantRevision++
-    }
-  }
-
-  async #commit(tx: Map<string, Uint8Array | null>, store: BytesStore): Promise<void> {
-    if (tx.size === 0) return
-    const puts: BytesStoreEntry[] = []
-    const dels: string[] = []
-    for (const [key, value] of tx) {
-      if (value === null) dels.push(key)
-      else puts.push({ key, value })
-    }
-    if (puts.length > 0 && dels.length > 0 && store.conditionalBatch && tx.size <= BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
-      // Single-transaction atomic commit across mixed puts and deletes (e.g. nonce GC)
-      const sentinelKey = '__log_service_tx_sentinel__'
-      const expected = await store.get(sentinelKey)
-      const changes = [...tx.entries()].map(([key, value]) => ({ key, value }))
-      const committed = await store.conditionalBatch({ key: sentinelKey, expected }, changes)
-      if (!committed) throw new Error('LOG_SERVICE_TX_CONFLICT')
-      return
-    }
-    // A call larger than one store batch (deleting or restoring a log) goes in batches, puts before
-    // deletes: a log is marked deleted before its records go, and new records land before old ones leave
-    for (let i = 0; i < puts.length; i += BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
-      const chunk = puts.slice(i, i + BYTES_STORE_CONDITIONAL_BATCH_LIMIT)
-      if (store.putMany) await store.putMany(chunk)
-      else for (const e of chunk) await store.put(e.key, e.value)
-    }
-    for (let i = 0; i < dels.length; i += BYTES_STORE_CONDITIONAL_BATCH_LIMIT) {
-      const chunk = dels.slice(i, i + BYTES_STORE_CONDITIONAL_BATCH_LIMIT)
-      if (store.deleteMany) await store.deleteMany(chunk)
-      else if (store.delete) for (const k of chunk) await store.delete(k)
-    }
-  }
-
-  #tx_(store: BytesStore = this.store): Map<string, Uint8Array | null> {
+  #tx_(): Map<string, Uint8Array | null> {
     if (this.#tx === null) throw new Error('LOG_SERVICE_NO_CALL: a write outside a service call')
-    return store === this.store ? this.#tx : this.#casTx
+    return this.#tx
   }
 
-  #put(key: string, value: unknown, store = this.store): void {
-    this.#tx_(store).set(key, encodeRecord(value))
+  #put(key: string, value: unknown): void {
+    this.#tx_().set(key, encodeRecord(value))
   }
 
-  #del(key: string, store = this.store): void {
-    this.#tx_(store).set(key, null)
+  #del(key: string): void {
+    this.#tx_().set(key, null)
   }
 
-  async #getBytes(key: string, store = this.store): Promise<Uint8Array | null> {
-    const pending = (store === this.store ? this.#tx : this.#casTx)?.get(key)
+  async #getBytes(key: string): Promise<Uint8Array | null> {
+    const pending = this.#tx?.get(key)
     if (pending !== undefined) return pending
-    return store.get(key)
+    return this.store.get(key)
   }
 
-  async #get<T>(key: string, store = this.store): Promise<T | null> {
-    const bytes = await this.#getBytes(key, store)
+  async #get<T>(key: string): Promise<T | null> {
+    const bytes = await this.#getBytes(key)
     return bytes === null ? null : decodeRecord<T>(bytes)
   }
 
-  async #getMany<T>(keys: readonly string[], store = this.store): Promise<(T | null)[]> {
-    const tx = store === this.store ? this.#tx : this.#casTx
+  async #getMany<T>(keys: readonly string[]): Promise<(T | null)[]> {
+    const tx = this.#tx
     const fromStore = keys.filter(k => !tx?.has(k))
-    const stored = fromStore.length === 0
-      ? []
-      : store.getMany
-        ? await store.getMany(fromStore)
-        : await Promise.all(fromStore.map(k => store.get(k)))
+    const stored = fromStore.length === 0 ? [] : await readBytesMany(this.store, fromStore)
     const byKey = new Map(fromStore.map((k, i) => [k, stored[i] ?? null]))
     return keys.map(k => {
       const bytes = tx?.has(k) ? tx.get(k)! : byKey.get(k)!
@@ -666,12 +632,10 @@ export class LogService {
   }
 
   /** The records under `prefix`, in key order, with the call's own writes applied. */
-  async #scan(prefix: string, target: BytesStore = this.store): Promise<BytesStoreEntry[]> {
+  async #scan(prefix: string): Promise<BytesStoreEntry[]> {
     const out = new Map<string, Uint8Array>()
-    if (!target.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
-    for await (const e of target.iteratePrefix(prefix)) out.set(e.key, e.value)
-    const tx = target === this.store ? this.#tx : this.#casTx
-    for (const [key, value] of tx ?? []) {
+    for await (const e of this.store.iteratePrefix(prefix)) out.set(e.key, e.value)
+    for (const [key, value] of this.#tx ?? []) {
       if (!key.startsWith(prefix)) continue
       if (value === null) out.delete(key)
       else out.set(key, value)
@@ -685,6 +649,18 @@ export class LogService {
     this.#seq += 1
     this.#put(LogStoreKeys.seq, this.#seq)
     return this.#seq
+  }
+
+  /** The keys under `prefix`, in order, with the call's own writes applied: no values are read where the store can list keys. */
+  async #keys(prefix: string): Promise<string[]> {
+    if (!this.store.keys) return (await this.#scan(prefix)).map(e => e.key)
+    const out = new Set(await this.store.keys(prefix))
+    for (const [key, value] of this.#tx ?? []) {
+      if (!key.startsWith(prefix)) continue
+      if (value === null) out.delete(key)
+      else out.add(key)
+    }
+    return [...out].sort()
   }
 
   /** What stands first of the log, or null when this service holds none; another build's is refused (`ofThisBuild`). */
@@ -788,7 +764,7 @@ export class LogService {
             results = packResultsFromNodes(batch.facts, announced.inlineNodes, remaining, NOTICE_RESULT_COUNT)
           }
           if (results.length === 0) {
-            results = packResults(this.cas, batch.facts, remaining, { maxNodes: NOTICE_RESULT_COUNT })
+            results = packResults(this.#cas, batch.facts, remaining, { maxNodes: NOTICE_RESULT_COUNT })
           }
         }
         liveBatch = { domain: batch.domain, facts: batch.facts, ...(results.length > 0 ? { results } : {}) }
@@ -927,10 +903,8 @@ export class LogService {
   /**
    * Open a log from a genesis the creator built (`createLog`): its id must hash the genesis, its
    * settlement policies must be well formed (any policy: the service need not be named in it), and
-   * it must not be dated ahead of the service clock. The creator's signed authority facts and
-   * their lockboxes settle with it, or the log is not opened. A fork may retain up to
-   * `MAX_FORK_RETAINED_ROOTS` roots (its parent's state, or a clean fork's rebuilt state), so they
-   * outlive the parent; naming a root that is not stored keeps nothing.
+   * it must not be dated ahead of the service clock. Its first entries are checked and stored with
+   * it as `submitTogether` does, or the log is not opened.
    */
   openLog(params: OpenLogParams): Promise<DomainLogGenesis> {
     return this.#run(() => this.#openLog(params))
@@ -966,13 +940,6 @@ export class LogService {
     if (new Set(names).size !== names.length || names.includes(AUTHORITY_DOMAIN)) {
       throw new Error('GENESIS_DOMAINS_INVALID')
     }
-    const retain = params.retain ?? []
-    if (retain.length > 0 && genesis.origin === undefined) {
-      throw new Error('RETAIN_NOT_A_FORK: only a fork retains roots when it opens')
-    }
-    if (retain.length > MAX_FORK_RETAINED_ROOTS || retain.some(h => !/^[0-9a-f]{64}$/u.test(h))) {
-      throw new Error(`RETAIN_INVALID: at most ${MAX_FORK_RETAINED_ROOTS} root hashes`)
-    }
     const logId = genesis.logId
 
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
@@ -985,17 +952,8 @@ export class LogService {
     this.#logs.set(logId, log)
     this.#saveMeta(log)
     this.#saveAuthorityRoot(log)
-    // The creator's facts (say, starting its key groups) settle with the log, or it is not opened
-    const facts = params.facts ?? []
-    for (let i = 0; i < facts.length; i++) {
-      const last = i === facts.length - 1
-      const res = await this.#submitAuthorityFact(logId, facts[i]!, last && params.lockboxes ? { lockboxes: params.lockboxes } : undefined)
-      if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
-    }
-    if (facts.length === 0 && params.lockboxes !== undefined && params.lockboxes.length > 0) {
-      throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the facts that start their epochs')
-    }
-    if (retain.length > 0) await this.#retain(logId, retain)
+    await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
+    await this.#submitTogether(logId, params)
     return genesis
   }
 
@@ -1089,7 +1047,6 @@ export class LogService {
       }
       return null
     }
-    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
     let removed = 0
     for await (const e of this.store.iteratePrefix('nonce-expiry/', { before: LogStoreKeys.nonceExpiry(now, ''), limit: 64 })) {
       const staleAt = Number(e.key.slice('nonce-expiry/'.length, 'nonce-expiry/'.length + 15))
@@ -1279,7 +1236,8 @@ export class LogService {
     const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
-    for (const root of entryContent(entry)) this.#put(EntryKeys.names(logId, root) + entry.factId, 1)
+    const content = entryContent(entry)
+    if (content.length > 0) await this.#nameContent(logId, contentNamer.entry(entry.factId), content)
     // A hidden author time is at most what this clock allows ahead: index it there, so a reader
     // starting after a checkpoint's cut still gets it
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
@@ -1326,44 +1284,66 @@ export class LogService {
   }
 
   /**
-   * Nobody gets the content of these entries of `domain` any more: their bodies go, and with them
-   * what only they declared and the domain's earlier checkpoints, whose state may hold it.
+   * Nobody gets the content of these entries of `domain` any more: their bodies go, and with them what
+   * only they named and the domain's checkpoints, whose state may hold it. The current one's bundle stays
+   * until the next is there. `withdrawn`: no device starts from the current one any more, so what these
+   * entries named goes though its state names it too; hidden content stays as long as a state names it.
+   * `again`: asked before, so what has nothing left to take is passed over.
    */
-  async #forgetEntries(log: HostLogState, domain: string, ids: readonly string[]): Promise<void> {
+  async #forgetEntries(log: HostLogState, domain: string, ids: readonly string[], options: { readonly withdrawn?: boolean; readonly again?: boolean } = {}): Promise<void> {
     const logId = log.genesis.logId
     const roots = new Set<string>()
-    let stripped = false
+    let forgot = false
     for (const id of ids) {
       const key = await this.#get<string>(LogStoreKeys.fact(logId, domain, id))
       const entry = key === null ? null : await this.#get<StoredLogEntry>(key)
-      if (key === null || entry === null || (entry.publicFact === undefined && entry.encryptedEnvelope === undefined)) continue
-      for (const root of entryContent(entry)) {
-        this.#del(EntryKeys.names(logId, root) + id)
-        roots.add(root)
-      }
-      this.#stripBody(key, entry)
-      stripped = true
+      if (key === null || entry === null) continue
+      const namer = contentNamer.entry(id), body = entry.publicFact !== undefined || entry.encryptedEnvelope !== undefined
+      const named = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer))
+      if (options.again === true && !body && named === null) continue
+      for (const root of named ?? []) roots.add(root)
+      if (body) this.#stripBody(key, entry)
+      await this.#nameContent(logId, namer, [])
+      forgot = true
     }
-    if (!stripped) return
-    this.#put(EntryKeys.releases(logId, domain), 1)
-    await this.#releaseContent(log, domain, roots)
+    if (!forgot) return
+    if (options.withdrawn === true && roots.size > 0) {
+      const state = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, contentNamer.state(domain)))
+      if (state !== null) await this.#nameContent(logId, contentNamer.state(domain), state.filter(root => !roots.has(root)))
+    }
+    const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+    if (current === null) return
+    this.#put(EntryKeys.outdatedCheckpoint(logId, domain), 1)
+    await this.#dropCheckpoints(logId, domain, current.throughMs)
   }
 
-  /** The entries of `domain` whose content the log hid, once a batch settled them (`height`; 0: a checkpoint of the time before the order covers them). */
-  async #forgetHidden(log: HostLogState, domain: string, height?: number): Promise<void> {
+  /** Drop the bundles of a domain's checkpoints but for the one through `current`. */
+  async #dropCheckpoints(logId: string, domain: string, current: number): Promise<void> {
+    const all = LogStoreKeys.contentNames(logId, contentNamer.checkpoints(domain))
+    for (const key of await this.#keys(all)) {
+      const through = Number(key.slice(all.length))
+      if (through !== current) await this.#nameContent(logId, contentNamer.checkpoint(domain, through), [])
+    }
+  }
+
+  /**
+   * The entries of `domain` whose content the log hid, once a batch settled them (at a height; 0: once a
+   * checkpoint of the time before the order covers them): those hidden since `before`, or at one height.
+   */
+  async #forgetHidden(log: HostLogState, domain: string, which: AuthorityRegisters | number): Promise<void> {
     const { hidden } = log.authority
     if (hidden.size === 0) return
     const byHeight = new Map<number, string[]>()
     for (const id of factsNamedIn(hidden.keys(), domain)) {
       const at = hidden.get(domainFactKey(domain, id))!
-      if (height === undefined || at === height) byHeight.set(at, [...byHeight.get(at) ?? [], id])
+      if (typeof which === 'number' ? at === which : !which.hidden.has(domainFactKey(domain, id))) byHeight.set(at, [...byHeight.get(at) ?? [], id])
     }
-    const logId = log.genesis.logId, spec = genesisRecordOf(log.genesis, domain)
+    const logId = log.genesis.logId, spec = genesisRecordOf(log.genesis, domain), again = typeof which === 'number'
     for (const [at, ids] of byHeight) {
       if (at === 0) {
         const from = log.authority.domainLane.get(domain)?.find(s => s.lane === 'settled-sequence')?.from ?? Number.POSITIVE_INFINITY
         const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
-        if (checkpoint !== null && checkpoint.throughMs >= from - 1) await this.#forgetEntries(log, domain, ids)
+        if (checkpoint !== null && checkpoint.throughMs >= from - 1) await this.#forgetEntries(log, domain, ids, { again })
         continue
       }
       const settled = new Set<string>()
@@ -1373,48 +1353,14 @@ export class LogService {
       }
       if (settled.size === 0) continue
       // A private batch may name the facts inside the sealed entries, which only members can match
-      await this.#forgetEntries(log, domain, spec !== undefined && domainLabel(spec) === 'public' ? ids.filter(id => settled.has(id)) : ids)
+      await this.#forgetEntries(log, domain, spec !== undefined && domainLabel(spec) === 'public' ? ids.filter(id => settled.has(id)) : ids, { again })
     }
-  }
-
-  /**
-   * Hand out no more of `roots` and of `domain`'s earlier checkpoints than something else of the log
-   * still names: an entry that keeps its body, the genesis, or a current checkpoint. Their bytes go
-   * with the next sweep (`sweepUnretainedRoots`), unless another log retains them.
-   */
-  async #releaseContent(log: HostLogState, domain: string, roots: Iterable<string>): Promise<void> {
-    const logId = log.genesis.logId, store = this.#retainStore()
-    const past = EntryKeys.pastCheckpoints(logId, domain)
-    const candidates = new Set([...roots, ...(await this.#scan(past)).map(row => row.key.slice(past.length))])
-    const named = new Set(contentResourceHashes([log.genesis]))
-    for (const { domain: d } of logRecordsOf(log.genesis)) {
-      const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, d))
-      if (checkpoint === null) continue
-      for (const root of [...checkpoint.bundle?.roots ?? [], ...(await this.#get<readonly string[]>(EntryKeys.checkpointContent(logId, d))) ?? []]) named.add(root)
-    }
-    const gone: string[] = []
-    for (const root of candidates) {
-      if (named.has(root) || (await this.#scan(EntryKeys.names(logId, root))).length > 0) continue
-      gone.push(root)
-    }
-    if (gone.length === 0) return
-    for (const root of gone) {
-      this.#del(past + root)
-      this.#del(LogStoreKeys.logRoot(logId, root), store)
-      this.#del(LogStoreKeys.rootHolder(root, logId), store)
-    }
-    const kept = LogStoreKeys.logRoots(logId)
-    const reached = await this.cas.reachable((await this.#scan(kept, store)).map(row => row.key.slice(kept.length)))
-    for (const hash of await this.cas.reachableExcept(gone, reached)) {
-      this.#del(LogStoreKeys.content(logId, hash), this.#casStore)
-      this.#del(LogStoreKeys.contentComplete(logId, hash), this.#casStore)
-    }
-    this.#invalidateTransfers()
   }
 
   /**
    * Drop replay bodies of a domain's entries dated at or before an earlier checkpoint's final cut
    * (every one of them is decided there) and older than the log's retention, a batch per call.
+   * The content they name stays: the state they made may show it.
    */
   async #pruneBehindCheckpoint(log: HostLogState, domain: string, previous: LogCheckpoint): Promise<void> {
     const retention = historyRetentionOf(log.authority)
@@ -1422,7 +1368,7 @@ export class LogService {
     const logId = log.genesis.logId
     const cutoff = Math.min(previous.throughMs, this.#now() - retention.minAgeMs)
     if (cutoff < 0) return
-    const scan = this.store.iteratePrefix!.bind(this.store)
+    const scan = this.store.iteratePrefix.bind(this.store)
     let count = 0
     for await (const _ of scan(EntryKeys.entries(logId, domain), {limit: retention.minEntries})) if (++count >= retention.minEntries) break
     if (count < retention.minEntries) return
@@ -1549,7 +1495,6 @@ export class LogService {
     this.#transferCache.clear()
     this.#transferCacheBytes = 0
   }
-  static readonly #TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
   #transferCacheGet(key: string): { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] } | undefined {
     const hit = this.#transferCache.get(key)
@@ -1561,13 +1506,13 @@ export class LogService {
 
   #transferCacheSet(key: string, entry: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] }): void {
     const size = entry.body.byteLength + 128 + entry.links.length * 64
-    if (size > LogService.#TRANSFER_CACHE_MAX_BYTES / 2) return
+    if (size > TRANSFER_CACHE_MAX_BYTES / 2) return
     const existing = this.#transferCache.get(key)
     if (existing !== undefined) {
       this.#transferCacheBytes -= existing.body.byteLength + 128 + existing.links.length * 64
       this.#transferCache.delete(key)
     }
-    while (this.#transferCacheBytes + size > LogService.#TRANSFER_CACHE_MAX_BYTES && this.#transferCache.size > 0) {
+    while (this.#transferCacheBytes + size > TRANSFER_CACHE_MAX_BYTES && this.#transferCache.size > 0) {
       const oldestKey = this.#transferCache.keys().next().value!
       const oldest = this.#transferCache.get(oldestKey)!
       this.#transferCacheBytes -= oldest.body.byteLength + 128 + oldest.links.length * 64
@@ -1597,16 +1542,25 @@ export class LogService {
       const prefix = EntryKeys.byTime(logId, domain)
       const after = prefix + time[2]!
       let last = time[2]!
-      for await (const row of this.store.iteratePrefix!(prefix, { after })) {
-        if (row.key <= after) continue
-        const key = decodeRecord<string>(row.value)
-        const entry = committedOnly ? await this.#getCommitted<StoredLogEntry>(key) : await this.#get<StoredLogEntry>(key)
-        if (entry === null) continue
-        const bytes = encodeRecord(entry).length
-        if (full(bytes)) return { entries, more: true, next: `t${time[1]}.${last}` }
-        entries.push(entry)
-        size += bytes
-        last = row.key.slice(prefix.length)
+      const rows: BytesStoreEntry[] = []
+      for await (const row of this.store.iteratePrefix(prefix, { after, limit: limit + 2 })) {
+        if (row.key > after) rows.push(row)
+        if (rows.length > limit) break
+      }
+      // Entries in the order of their times lie apart in the store: read together, more and more at a time
+      for (let i = 0, width = 8; i < rows.length; i += width, width = Math.min(2 * width, 128)) {
+        const read = await Promise.all(rows.slice(i, i + width).map(async row => {
+          const key = decodeRecord<string>(row.value)
+          return [row.key, committedOnly ? await this.#getCommitted<StoredLogEntry>(key) : await this.#get<StoredLogEntry>(key)] as const
+        }))
+        for (const [key, entry] of read) {
+          if (entry === null) continue
+          const bytes = encodeRecord(entry).length
+          if (full(bytes)) return { entries, more: true, next: `t${time[1]}.${last}` }
+          entries.push(entry)
+          size += bytes
+          last = key.slice(prefix.length)
+        }
       }
       seqCursor = `s${time[1]}`
     } else if (cursor !== '' && !SEQ_CURSOR.test(cursor)) {
@@ -1615,7 +1569,7 @@ export class LogService {
     const prefix = EntryKeys.entries(logId, domain)
     const after = prefix + seqCursor.slice(1)
     let next = seqCursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after, limit: limit - entries.length + 1 })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after, limit: limit - entries.length + 1 })) {
       if (row.key <= after) continue // A BytesStore may ignore the range hint.
       if (full(row.value.length)) return { entries, more: true, next }
       entries.push(decodeRecord<StoredLogEntry>(row.value))
@@ -1742,14 +1696,10 @@ export class LogService {
     await this.#negentropy(logId,AUTHORITY_DOMAIN).insert({timestamp:entry.authorTime,id:entry.factId})
     for (const lb of checked.fresh) this.#putLockbox(log, lb)
     if (log.authority.withdrawn.size > before.withdrawn.size || log.authority.hidden.size > before.hidden.size) for (const { domain } of log.genesis.domains) {
-      await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))))
-      await this.#forgetHidden(log, domain)
+      await this.#forgetEntries(log, domain, [...factsNamedIn(log.authority.withdrawn, domain)].filter(id => !before.withdrawn.has(domainFactKey(domain, id))), { withdrawn: true })
+      await this.#forgetHidden(log, domain, before)
     }
-    try {
-      this.authorityListener?.(logId, { before, after: log.authority, factId, authorTimeMs: authorTime })
-    } catch {
-      // The operator's listener never undoes a stored fact
-    }
+    this.#authorityChanges.push([logId, { before, after: log.authority, factId, authorTimeMs: authorTime }])
     return { ok: true, entry, authorityRoot: log.authorityRoot, factId }
   }
 
@@ -1864,8 +1814,7 @@ export class LogService {
       const anchorCursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
-      const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
-      const bootPages: Record<string, NonNullable<BootResponse['bootPages']>[string]> = {}
+      const firstPages: Record<string, BootResponse['firstPages'][string]> = {}
       const visibleSpecs = logRecordsOf(log.genesis).filter(spec => domainLabel(spec) === 'public' || authenticated)
       const [domainResults, lockboxes] = await readTogether(
         Promise.all(visibleSpecs.map(async spec => {
@@ -1905,17 +1854,12 @@ export class LogService {
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined) {
-          const more = page.more || statements.more
-          bootPages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length, more }
-          if (!more) {
-            completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
-          }
+          firstPages[domain] = { entries: page.entries.length, anchors: statements.anchors.length, more: page.more || statements.more }
         }
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        completePages, bootPages,
-        bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        firstPages, bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes,
       }
     })()
@@ -1927,7 +1871,6 @@ export class LogService {
 
   async #lockboxesForCommitted(log: HostLogState, principalHex: string): Promise<GroupLockbox[]> {
     const out: GroupLockbox[] = []
-    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
     for await (const e of this.store.iteratePrefix(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))) {
       out.push(decodeRecord<GroupLockbox>(e.value))
     }
@@ -1985,20 +1928,62 @@ export class LogService {
     })
   }
 
+  /**
+   * Store entries of several domains of a log, `authority` too, all or none. Each is checked in
+   * order, under what the ones before it leave: a member's admission with its first write, a key
+   * group's epoch with its lockboxes and what is sealed under it. An entry the log holds already
+   * counts as stored, so the call may be repeated when its answer was lost.
+   */
+  submitTogether(logId: string, params: { readonly entries: readonly JointEntry[]; readonly content?: PutContentRequest }): Promise<SubmitTogetherResult> {
+    return this.#run(async () => ({ ok: true as const, entries: await this.#submitTogether(logId, params) }))
+      .catch((err: unknown) => {
+        if (err instanceof JointRefusal) return { ok: false as const, index: err.index, refusal: err.refusal }
+        throw err
+      })
+  }
+
+  async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<StoredLogEntry[]> {
+    if (entries.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
+    if (content !== undefined && content.logId !== logId) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH')
+    const plainNodes = content === undefined ? undefined : (await this.#ingestContent(content)).plainNodes
+    const stored: StoredLogEntry[] = []
+    for (const [index, { domain, lockboxes, ...item }] of entries.entries()) {
+      const refuse = (refusal: JointRefusal['refusal']): never => { throw new JointRefusal(index, refusal) }
+      let result: SubmitEntryResult | AuthorityFactResult
+      if (domain === AUTHORITY_DOMAIN) {
+        if (item.publicFact === undefined) return refuse({ ok: false, code: 'INVALID_SIGNATURE', reason: 'An authority entry is a public fact' })
+        const held = await this.#stored(logId, domain, computeFactId(item.publicFact))
+        result = held !== null ? { ok: true, entry: held } : await this.#submitAuthorityFact(logId, item.publicFact, lockboxes === undefined ? undefined : { lockboxes })
+      } else {
+        if (lockboxes !== undefined) return refuse({ ok: false, code: 'LOCKBOX_REJECTED', reason: 'Lockboxes go with the authority fact that starts or lists their epoch' })
+        result = (await this.#submitEntries(logId, domain, [item], plainNodes))[0]!
+      }
+      if (!result.ok) return refuse(result)
+      stored.push(result.entry)
+    }
+    return stored
+  }
+
   #scheduleSubmits(key: string, logId: string, domain: string): void {
     const q = this.#submitQueues.get(key)!
     q.scheduled = true
     const wait = this.#batchWindowMs === 0 ? 0 : Math.max(0, (this.#lastBatchAt.get(key) ?? -Infinity) + this.#batchWindowMs - this.#now())
-    const flush = () => { void this.#run(() => this.#flushSubmits(key, logId, domain)).catch(() => undefined) }
+    const flush = () => {
+      // A waiter hears of its entries once they are stored, or that they are not
+      const taken: SubmitWaiter[] = []
+      this.#run(() => this.#flushSubmits(key, logId, domain, taken)).then(results => {
+        let at = 0
+        for (const w of taken) w.resolve(results.slice(at, at += w.items.length))
+      }, err => { for (const w of taken) w.reject(err) })
+    }
     if (wait > 0) setTimeout(flush, wait)
     else flush()
   }
 
-  /** Commit the waiting submits of one domain, up to a batch at a time. */
-  async #flushSubmits(key: string, logId: string, domain: string): Promise<void> {
+  /** Commit the waiting submits of one domain, up to a batch at a time; `taken` gets the waiters of this one. */
+  async #flushSubmits(key: string, logId: string, domain: string, taken: SubmitWaiter[]): Promise<SubmitEntryResult[]> {
     const q = this.#submitQueues.get(key)
-    if (q === undefined) return
-    const taken: SubmitWaiter[] = []
+    if (q === undefined) return []
     let count = 0
     while (q.waiters.length > 0 && count + q.waiters[0]!.items.length <= SUBMIT_BATCH_ENTRIES) {
       const w = q.waiters.shift()!
@@ -2012,18 +1997,9 @@ export class LogService {
       this.#lastBatchAt.delete(key)
       this.#scheduleSubmits(key, logId, domain)
     }
-    try {
-      const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items))
-      if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
-      let at = 0
-      for (const w of taken) {
-        w.resolve(results.slice(at, at + w.items.length))
-        at += w.items.length
-      }
-    } catch (err) {
-      for (const w of taken) w.reject(err)
-      throw err
-    }
+    const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items))
+    if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
+    return results
   }
 
   /** Check each item independently; a retry answers with the entry already stored. */
@@ -2165,7 +2141,7 @@ export class LogService {
   /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
   async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
     const out = new Map<string, Uint8Array>()
-    for await (const row of this.store.iteratePrefix!(prefix, { after: prefix + from, before: prefix + to })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after: prefix + from, before: prefix + to })) {
       const rest = row.key.slice(prefix.length)
       if (rest < from) continue
       if (rest >= to) break
@@ -2455,7 +2431,7 @@ export class LogService {
           throw new Error('CHECKPOINT_BUNDLE_INVALID')
         }
         for (const r of roots as string[]) {
-          if ((await this.#get<number>(LogStoreKeys.content(logId, r), this.#casStore)) === null) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
+          if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, r)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_BUNDLE_UNKNOWN: put the bundle as content first')
         }
       }
       const content: unknown = params.content
@@ -2476,21 +2452,18 @@ export class LogService {
       const cp: LogCheckpoint = { throughMs: claim.throughMs, stateRoot: claim.stateRoot, claim, ...(bundle ? { bundle } : {}) }
       const key = EntryKeys.checkpoint(logId, params.domain)
       const prev = await this.#get<LogCheckpoint>(key)
+      if (bundle !== undefined) await this.#nameContent(logId, contentNamer.checkpoint(params.domain, cp.throughMs), bundle.roots)
       if (!prev || cp.throughMs >= prev.throughMs) {
         this.#put(key, cp)
-        const names = EntryKeys.checkpointContent(logId, params.domain)
-        const now = new Set([...bundle?.roots ?? [], ...params.content])
-        for (const root of [...prev?.bundle?.roots ?? [], ...(await this.#get<readonly string[]>(names)) ?? []]) if (!now.has(root)) this.#put(EntryKeys.pastCheckpoints(logId, params.domain) + root, 1)
-        this.#put(names, params.content)
+        await this.#nameContent(logId, contentNamer.state(params.domain), params.content)
         await this.#forgetHidden(log, params.domain, 0)
-        const releases = EntryKeys.releases(logId, params.domain)
-        if ((await this.#get<number>(releases)) !== null) {
-          this.#del(releases)
-          await this.#releaseContent(log, params.domain, [])
+        const outdated = EntryKeys.outdatedCheckpoint(logId, params.domain)
+        if ((await this.#get<number>(outdated)) !== null) {
+          this.#del(outdated)
+          await this.#dropCheckpoints(logId, params.domain, cp.throughMs)
         }
         if (params.domain !== AUTHORITY_DOMAIN && prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
       }
-      await this.#retain(logId, [cp.stateRoot, ...(bundle?.roots ?? [])])
       return cp
     })
   }
@@ -2577,7 +2550,7 @@ export class LogService {
     const anchors: AnchorStatement[] = []
     const ids = new Map<string, string>()
     let size = 0, next = cursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after, ...(!from?.size ? { limit: limit + 1 } : {}) })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after, ...(!from?.size ? { limit: limit + 1 } : {}) })) {
       if (row.key <= after) continue
       if (anchors.length >= limit || (anchors.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) return { anchors, more: true, next }
       const s = decodeRecord<AnchorStatement>(row.value)
@@ -2731,7 +2704,7 @@ export class LogService {
   }
 
   async #verifierBody(ref: string): Promise<Uint8Array> {
-    const bytes = await readBlobDag(this.cas, parseCasRef(ref), 'public', { maxBytes: MAX_VERIFIER_BODY_BYTES }).catch(() => null)
+    const bytes = await readBlobDag(this.#cas, parseCasRef(ref), 'public', { maxBytes: MAX_VERIFIER_BODY_BYTES }).catch(() => null)
     if (bytes === null) throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`)
     return bytes
   }
@@ -2756,13 +2729,13 @@ export class LogService {
       const prefix = EntryKeys.certificates(logId, domain)
       const certificates: PackedCertificate[] = [], evidence: PackedCertificate[] = []
       let size = 0, more = false
-      for await (const row of this.store.iteratePrefix!(prefix, { after: `${prefix}${logTimeKey(height)}-~`, limit: PULL_PAGE_ENTRIES + 1 })) {
+      for await (const row of this.store.iteratePrefix(prefix, { after: `${prefix}${logTimeKey(height)}-~`, limit: PULL_PAGE_ENTRIES + 1 })) {
         if (certificates.length >= PULL_PAGE_ENTRIES || (certificates.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) { more = true; break }
         certificates.push(decodeRecord<PackedCertificate>(row.value))
         size += row.value.length
       }
       const contested = EntryKeys.contested(logId, domain)
-      for await (const row of this.store.iteratePrefix!(contested, { limit: MAX_EVIDENCE_CERTIFICATES })) {
+      for await (const row of this.store.iteratePrefix(contested, { limit: MAX_EVIDENCE_CERTIFICATES })) {
         const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
         if (held) evidence.push(held)
       }
@@ -2914,7 +2887,7 @@ export class LogService {
     duty.deferred.forEach(reach)
     // The first run on a log that others had written to for long takes it in parts, one per call
     let read = 0, more = false
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
       if (++read > WATCH_RUN_ENTRIES) { more = true; break }
       const entry = decodeRecord<StoredLogEntry>(row.value)
@@ -2994,7 +2967,7 @@ export class LogService {
     const prefix = EntryKeys.entries(logId, domain)
     const after = prefix + cursor.slice(1)
     let pendingNew = false
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
       if (now < nextFree) { pendingNew = true; break }
       const entry = decodeRecord<StoredLogEntry>(row.value)
@@ -3103,17 +3076,22 @@ export class LogService {
   // --- Cross-Log Exported Lookup Views (§8.2) ---
 
   /** The root of the view a `publish_export` body describes (the whole view, or changes to its latest cut). */
-  async #exportedViewRoot(logId: string, body: ExportedViewBody, keyMode: ProllyKeyMode): Promise<string> {
+  /** Where a log's exported views are kept. */
+  #views(logId: string): ContentAddressedStore {
+    return new ContentAddressedStore({ store: this.#callStore, prefix: LogStoreKeys.viewNodes(logId) })
+  }
+
+  async #exportedViewRoot(cas: ContentAddressedStore, logId: string, body: ExportedViewBody, keyMode: ProllyKeyMode): Promise<string> {
     const { domain, viewName, entries, changes } = body
     if ((entries === undefined) === (changes === undefined)) throw new Error('EXPORT_VIEW_BODY: publish entries or changes')
     if (entries !== undefined) {
       const prollyEntries = [...new Map(entries).entries()].map(([k, v]) => ({ key: utf8(k), value: v }))
-      return buildProllyTree(this.cas, prollyEntries, { keyMode, domain: `export:${viewName}` })
+      return buildProllyTree(cas, prollyEntries, { keyMode, domain: `export:${viewName}` })
     }
     const latest = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
     const base = latest === null ? null : await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, latest))
     if (!base || base.domain !== domain || base.keyMode !== keyMode) throw new Error(`EXPORT_VIEW_NO_BASE:${viewName} has no ${keyMode} cut in ${domain} to change`)
-    return mutateProllyTree(this.cas, base.viewRoot, [
+    return mutateProllyTree(cas, base.viewRoot, [
       ...changes!.removed.map(k => ({ type: 'delete' as const, key: utf8(k) })),
       ...changes!.set.map(([k, v]) => ({ type: 'set' as const, key: utf8(k), value: v })),
     ])
@@ -3131,7 +3109,7 @@ export class LogService {
       const { domain } = request.body
       if (domain === AUTHORITY_DOMAIN || !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
-      return { viewRoot: await this.#exportedViewRoot(logId, request.body, keyMode), keyMode }
+      return { viewRoot: await this.#exportedViewRoot(this.#views(logId).createOverlay(), logId, request.body, keyMode), keyMode }
     })
   }
 
@@ -3159,7 +3137,7 @@ export class LogService {
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'
       const signed = request.body.cut
 
-      const viewRoot = await this.#exportedViewRoot(logId, request.body, keyMode)
+      const viewRoot = await this.#exportedViewRoot(this.#views(logId), logId, request.body, keyMode)
       if (signed === null || typeof signed !== 'object' || signed.logId !== logId || signed.domain !== domain || signed.viewName !== viewName || signed.viewRoot !== viewRoot) {
         throw new Error('EXPORT_CUT_INVALID: cut header does not match exported view')
       }
@@ -3188,7 +3166,7 @@ export class LogService {
         }
       } else if (signed.v === 2 && signed.auth.kind === 'observation') {
         if (!isWellFormedObservationCut(signed)) throw new Error('EXPORT_CUT_INVALID: malformed observation cut')
-        const obs = await verifyReleaseObservation(this.cas, signed.auth.certificateRef, {
+        const obs = await verifyReleaseObservation(this.#cas, signed.auth.certificateRef, {
           expectedCut: signed,
           expectedSourceLogId: logId,
           expectedViewName: viewName,
@@ -3199,8 +3177,6 @@ export class LogService {
       }
       const cutTimeMs = signed.cutTimeMs
       if (cutTimeMs > this.#now() + REQUEST_FRESHNESS_MS) throw new Error('EXPORT_CUT_INVALID: dated ahead of the service clock')
-      await this.#retain(logId, [viewRoot])
-
       const key = LogStoreKeys.view(logId, viewName, cutTimeMs)
       const existing = await this.#get<PublishedExportView>(key)
       if (existing) {
@@ -3234,7 +3210,7 @@ export class LogService {
     return this.#run(async () => {
       await this.#getLog(logId)
       const view = await this.#exportedView(logId, viewName, cutTimeMs)
-      const proof = await proveProllyLookup(this.cas, view.viewRoot, key)
+      const proof = await proveProllyLookup(this.#views(logId), view.viewRoot, key)
       return { ...view, proof }
     })
   }
@@ -3253,7 +3229,7 @@ export class LogService {
       await this.#getLog(logId)
       const view = await this.#exportedView(logId, viewName, cutTimeMs)
       if (view.keyMode !== 'order-keyed') throw new Error(`EXPORT_VIEW_NOT_ENUMERABLE:${viewName} is hash-keyed`)
-      const proof = await proveProllyRange(this.cas, view.viewRoot, { ...query, partition: 'public' })
+      const proof = await proveProllyRange(this.#views(logId), view.viewRoot, { ...query, partition: 'public' })
       return { ...view, proof }
     })
   }
@@ -3274,21 +3250,22 @@ export class LogService {
       const view = await this.#exportedView(logId, viewName, options.cutTimeMs)
       if (options.limit === 0) return { ...view, entries: [], next: null }
       if (view.keyMode !== 'order-keyed') throw new Error(`EXPORT_VIEW_NOT_ENUMERABLE:${viewName} is hash-keyed`)
+      const cas = this.#views(logId)
       const limit = Math.max(1, Math.min(options.limit ?? MAX_EXPORTED_VIEW_READ, MAX_EXPORTED_VIEW_READ))
       const after = options.after
       let found: { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
       if (options.since === undefined) {
-        const range = await rangeProllyEntries(this.cas, view.viewRoot, { ...(after !== undefined ? { start: after, startInclusive: false } : {}), limit })
+        const range = await rangeProllyEntries(cas, view.viewRoot, { ...(after !== undefined ? { start: after, startInclusive: false } : {}), limit })
         found = range.map(e => ({ key: e.key, value: e.value }))
       } else {
         const from = await this.#exportedView(logId, viewName, options.since)
-        const diff = await diffProllyTreeHashes(this.cas, from.viewRoot, view.viewRoot)
+        const diff = await diffProllyTreeHashes(cas, from.viewRoot, view.viewRoot)
         const keys = [...diff.added, ...diff.changed.map(c => ({ key: c.key, valueHash: c.newValueHash })), ...diff.removed.map(r => ({ key: r.key, valueHash: null }))]
           .filter(e => after === undefined || compareBytes(e.key, after) > 0)
           .sort((a, b) => compareBytes(a.key, b.key))
           .slice(0, limit)
         found = []
-        for (const e of keys) found.push({ key: e.key, value: e.valueHash === null ? null : (await this.cas.get(e.valueHash))!.bytes })
+        for (const e of keys) found.push({ key: e.key, value: e.valueHash === null ? null : (await cas.get(e.valueHash))!.bytes })
       }
       // Within a page of bytes (at least one entry); the next page goes on after the last
       const entries: { readonly key: Uint8Array; readonly value: Uint8Array | null }[] = []
@@ -3357,7 +3334,6 @@ export class LogService {
       if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
         throw new Error('LOG_EXISTS: this service holds the log')
       }
-      if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE')
       for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
         if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
       }
@@ -3408,10 +3384,13 @@ export class LogService {
         for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
           const entry = decodeRecord<StoredLogEntry>(row.value)
           const at = domainFactKey(domain, entry.factId)
-          if (state.registers.withdrawn.has(at)) this.#stripBody(row.key,entry)
-          else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
+          if (state.registers.withdrawn.has(at)) {
+            this.#stripBody(row.key, entry)
+            await this.#nameContent(logId, contentNamer.entry(entry.factId), [])
+          } else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
         }
       }
+      await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
       this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis, deleted: false } satisfies StoredLogMeta)
       this.#put(LogStoreKeys.auth(logId),{root: bytesToHex(sha256Sync(utf8(encodeLogWire(state.registers.toRecord()))))} satisfies StoredAuthority)
       this.#putRegisterRows(logId,null,state.registers)
@@ -3460,110 +3439,172 @@ export class LogService {
           throw new Error('RESTORE_UNAUTHORIZED')
         }
       }
-      if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
       let removed = 0
       for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
         if (e.key === LogStoreKeys.restoring(logId) || e.key === LogStoreKeys.meta(logId)) continue
         this.#del(e.key)
         if (++removed >= 5_000) return { done: false }
       }
-      await this.#releaseLogRetention(logId)
+      await this.#deleteContent(logId)
       this.#del(LogStoreKeys.restoring(logId))
       return { done: true }
     })
   }
 
-  // --- Per-Log Reference-Counted CAS Retention (§8.4) ---
+  // --- The content a log holds, and who names it ---
 
-  #retainStore(): BytesStore {
-    return this.#casStore.iteratePrefix ? this.#casStore : this.store
-  }
-
-  async #retain(logId: string, roots: readonly string[]): Promise<void> {
-    const store = this.#retainStore()
-    for (const h of roots) {
-      this.#put(LogStoreKeys.logRoot(logId, h), 1, store)
-      this.#put(LogStoreKeys.rootHolder(h, logId), 1, store)
+  /** One more names each of `hashes`: a root is kept for its upload no longer, it goes with the last that names it. */
+  async #useContent(logId: string, hashes: readonly string[]): Promise<void> {
+    const keys = hashes.map(hash => LogStoreKeys.content(logId, hash))
+    for (const [i, mark] of (await this.#getMany<ContentMark>(keys)).entries()) {
+      const [state, uses] = mark ?? NO_CONTENT
+      this.#put(keys[i]!, [state, uses + 1, 0] satisfies ContentMark)
     }
   }
 
-  retainRoot(logId: string, rootHash: string, extraClosureHashes?: readonly string[]): Promise<void> {
-    return this.#run(() => this.#retain(logId, [rootHash, ...(extraClosureHashes ?? [])]))
-  }
-
-  getRootRefCount(rootHash: string): Promise<number> {
-    return this.#run(async () => (await this.#scan(LogStoreKeys.rootHolders(rootHash), this.#retainStore())).length)
-  }
-
-  async #releaseLogRetention(logId: string): Promise<{ readonly releasedRoots: readonly string[]; readonly stillReferencedRoots: readonly string[] }> {
-    const store = this.#retainStore()
-    const releasedRoots: string[] = []
-    const stillReferencedRoots: string[] = []
-    const prefix = LogStoreKeys.logRoots(logId)
-    for (const e of await this.#scan(prefix, store)) {
-      const root = e.key.slice(prefix.length)
-      this.#del(e.key, store)
-      this.#del(LogStoreKeys.rootHolder(root, logId), store)
-      if ((await this.#scan(LogStoreKeys.rootHolders(root), store)).length === 0) releasedRoots.push(root)
-      else stillReferencedRoots.push(root)
+  /** Mark nodes (with their links) whose whole graph the log holds: from here on each counts as naming what it links. */
+  async #markWhole(logId: string, nodes: ReadonlyMap<string, readonly string[]>): Promise<void> {
+    const hashes = [...nodes.keys()]
+    const marks = await this.#getMany<ContentMark>(hashes.map(hash => LogStoreKeys.content(logId, hash)))
+    const links = new Map<string, number>()
+    for (const [i, hash] of hashes.entries()) {
+      const [state, uses, kept] = marks[i] ?? NO_CONTENT
+      if (state >= ContentState.WHOLE) continue
+      this.#put(LogStoreKeys.content(logId, hash), [ContentState.WHOLE, uses, kept] satisfies ContentMark)
+      for (const link of nodes.get(hash)!) links.set(link, (links.get(link) ?? 0) + 1)
     }
-    return { releasedRoots, stillReferencedRoots }
-  }
-
-  releaseLogRetention(logId: string): Promise<{ readonly releasedRoots: readonly string[]; readonly stillReferencedRoots: readonly string[] }> {
-    return this.#run(() => this.#releaseLogRetention(logId))
-  }
-
-  /** Delete every CAS node no log retains (`retainRoot`); the call's own writes count. */
-  async #sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
-    const liveRoots = new Set<string>()
-    for (const e of await this.#scan('retain/root/', this.#retainStore())) liveRoots.add(e.key.slice('retain/root/'.length).split('/')[0]!)
-    const reachable = await this.cas.reachable(liveRoots)
-    const toDelete: string[] = []
-    let retainedNodes = 0
-    // Names only: reading the nodes' bytes to learn their keys would fetch every large one
-    if (!this.#casStore.keys) return { sweptNodes: 0, retainedNodes: reachable.size }
-    for (const key of await this.#casStore.keys('cas/')) {
-      const hash = key.slice(key.lastIndexOf('/') + 1)
-      if (reachable.has(hash)) retainedNodes += 1
-      else toDelete.push(key)
+    const linked = [...links]
+    for (const [i, mark] of (await this.#getMany<ContentMark>(linked.map(([hash]) => LogStoreKeys.content(logId, hash)))).entries()) {
+      const [state, uses, kept] = mark ?? NO_CONTENT
+      this.#put(LogStoreKeys.content(logId, linked[i]![0]), [state, uses + linked[i]![1], kept] satisfies ContentMark)
     }
-    if (toDelete.length) this.#invalidateTransfers()
-    for (const k of toDelete) this.#del(k, this.#casStore)
-    return { sweptNodes: toDelete.length, retainedNodes }
   }
 
-  sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
-    return this.#run(() => this.#sweepUnretainedRoots())
+  /** Roots put before anything names them stay until something has: then they go with the last that does. */
+  async #keepRoots(logId: string, roots: readonly string[]): Promise<void> {
+    const keys = [...new Set(roots)].map(root => LogStoreKeys.content(logId, root))
+    for (const [i, mark] of (await this.#getMany<ContentMark>(keys)).entries()) {
+      if (mark !== null && mark[1] === 0 && mark[2] === 0) this.#put(keys[i]!, [mark[0], 0, 1] satisfies ContentMark)
+    }
+  }
+
+  /** `namer` names these roots and no others: what nothing names any more is the log's no longer. */
+  async #nameContent(logId: string, namer: string, roots: readonly string[]): Promise<void> {
+    const key = LogStoreKeys.contentNames(logId, namer)
+    const before = new Set(await this.#get<readonly string[]>(key) ?? []), now = new Set(roots)
+    if (now.size > 0) this.#put(key, [...now])
+    else if (before.size > 0) this.#del(key)
+    await this.#useContent(logId, [...now].filter(root => !before.has(root)))
+    await this.#dropContent(logId, [...before].filter(root => !now.has(root)))
   }
 
   /**
-   * Delete a log (signed `delete_log` request by an admin): drop its records and only its own
-   * retention, so roots a fork retains under its own id stay readable (§8.4). Its id stays taken.
+   * Take one naming of each of `hashes` away. A node without any is the log's no longer, nor is what
+   * only it linked; its bytes go if no other log of the store holds it. Costs what goes, however much
+   * the log holds. `loose`: nothing named them, and those that something names by now stay.
+   */
+  async #dropContent(logId: string, hashes: readonly string[], loose = false): Promise<number> {
+    let deleted = 0
+    for (let level = hashes; level.length > 0;) {
+      const taken = new Map<string, number>()
+      for (const hash of level) taken.set(hash, (taken.get(hash) ?? 0) + 1)
+      const names = [...taken]
+      const marks = await this.#getMany<ContentMark>(names.map(([hash]) => LogStoreKeys.content(logId, hash)))
+      const gone: { readonly hash: string; readonly state: number }[] = []
+      for (const [i, [hash, times]] of names.entries()) {
+        const mark = marks[i]
+        if (mark == null) continue
+        const uses = mark[1] - (loose ? 0 : times)
+        if (uses > 0 || mark[2] === 1) {
+          if (!loose) this.#put(LogStoreKeys.content(logId, hash), [mark[0], uses, mark[2]] satisfies ContentMark)
+        } else gone.push({ hash, state: mark[0] })
+      }
+      loose = false
+      const next: string[] = []
+      for (let at = 0; at < gone.length; at += CONTENT_DROP_PARALLEL) {
+        const batch = gone.slice(at, at + CONTENT_DROP_PARALLEL)
+        const read = await Promise.all(batch.map(({ hash, state }) => Promise.all([
+          state === ContentState.WHOLE ? this.#cas.getRaw(hash, 'public') : null,
+          state === ContentState.NONE ? true : this.#heldElsewhere(logId, hash),
+        ])))
+        for (const [i, { hash }] of batch.entries()) {
+          const [encoded, elsewhere] = read[i]!
+          if (encoded !== null) next.push(...decodeCasNode(encoded).links)
+          this.#del(LogStoreKeys.content(logId, hash))
+          if (!elsewhere) { this.#del(`cas/pub/${hash}`); deleted++ }
+        }
+      }
+      level = next
+    }
+    if (deleted > 0) this.#contentGone()
+    return deleted
+  }
+
+  async #heldElsewhere(logId: string, hash: string): Promise<boolean> {
+    const own = LogStoreKeys.content(logId, hash)
+    return (await this.#scan(LogStoreKeys.contentHolders(hash))).some(e => e.key !== own && decodeRecord<ContentMark>(e.value)[0] !== ContentState.NONE)
+  }
+
+  #contentGone(): void {
+    this.#contentChanged = true
+    this.#invalidateTransfers()
+  }
+
+  /** Delete all content of a log, but for the nodes another log of the store holds: `shared` counts those. */
+  async #deleteContent(logId: string): Promise<{ readonly deleted: number; readonly shared: number }> {
+    let deleted = 0, shared = 0
+    const mine: string[] = [], others = new Set<string>()
+    for (const { key, value } of await this.#scan('content/')) {
+      const [, hash, holder] = key.split('/') as [string, string, string]
+      const held = decodeRecord<ContentMark>(value)[0] !== ContentState.NONE
+      if (holder === logId) this.#del(key)
+      if (held) { if (holder === logId) mine.push(hash); else others.add(hash) }
+    }
+    for (const hash of mine) {
+      if (others.has(hash)) shared++
+      else { this.#del(`cas/pub/${hash}`); deleted++ }
+    }
+    if (deleted > 0) this.#contentGone()
+    return { deleted, shared }
+  }
+
+  /**
+   * Delete nodes put more than a day ago that no root took in: uploads broken off. A host runs it now
+   * and then. What an entry named goes when the last entry naming it is withdrawn, without a sweep.
+   */
+  sweepContent(): Promise<{ readonly deleted: number }> {
+    return this.#run(async () => {
+      let deleted = 0
+      for (const { key, value } of await this.#scan('loose/')) {
+        const [, at, logId] = key.split('/') as [string, string, string]
+        if (Number(at) > this.#now() - LOOSE_CONTENT_MS) break
+        deleted += await this.#dropContent(logId, decodeRecord<readonly string[]>(value), true)
+        this.#del(key)
+      }
+      return { deleted }
+    })
+  }
+
+  /**
+   * Delete a log (signed `delete_log` request by an admin), its content with it, in one step. Nodes
+   * another log of the store holds stay with that log (`sharedNodes`). Its id stays taken.
    */
   deleteLog(request: SignedHostRequest<Record<string, never>>): Promise<{
     readonly deletedLogId: string
-    readonly releasedRoots: readonly string[]
-    readonly preservedSharedRoots: readonly string[]
-    readonly sweptNodes: number
+    readonly deletedNodes: number
+    readonly sharedNodes: number
   }> {
     return this.#run(async () => {
       const logId = request.logId
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'delete_log', 'govern')
       if (!checked.ok) throw new Error(checked.reason)
-      for (const e of await this.#scan(LogStoreKeys.log(logId))) this.#del(e.key)
+      for (const key of await this.#keys(LogStoreKeys.log(logId))) this.#del(key)
       this.#del(EntryKeys.nextAnchor(logId))
-      if (this.#casStore !== this.store && this.#casStore.keys) {
-        for (const prefix of [LogStoreKeys.content(logId, ''), LogStoreKeys.contentComplete(logId, '')]) {
-          for (const key of await this.#casStore.keys(prefix)) this.#del(key, this.#casStore)
-        }
-      }
       log.deleted = true
       this.#saveMeta(log)
-      const { releasedRoots, stillReferencedRoots } = await this.#releaseLogRetention(logId)
-      const { sweptNodes } = await this.#sweepUnretainedRoots()
-      return { deletedLogId: logId, releasedRoots, preservedSharedRoots: stillReferencedRoots, sweptNodes }
+      const { deleted, shared } = await this.#deleteContent(logId)
+      return { deletedLogId: logId, deletedNodes: deleted, sharedNodes: shared }
     })
   }
 
@@ -3609,14 +3650,14 @@ export class LogService {
       }
       if (n.partition !== 'public') throw new Error('CONTENT_NOT_PUBLIC: private content travels sealed')
       let encoded: Uint8Array
-      try { encoded = plainCasTransferBody(n.hash, n.encoded, this.cas.maxChunkBytes + 65_536, inflate) } catch { throw new Error('CONTENT_BATCH_TOO_LARGE') }
+      try { encoded = plainCasTransferBody(n.hash, n.encoded, this.#cas.maxChunkBytes + 65_536, inflate) } catch { throw new Error('CONTENT_BATCH_TOO_LARGE') }
       bytes += n.encoded.byteLength
       nodes.push({ hash: n.hash, encoded, partition: 'public' })
       plainNodes.set(n.hash, encoded)
     }
     const roots = rawRoots as unknown[]
     // Match publishContent and getContent: a valid node cannot be split across batches.
-    const limit = nodes.length === 1 ? this.cas.maxChunkBytes + 65_536 : LOG_SERVICE_CONTENT_BATCH_BYTES
+    const limit = nodes.length === 1 ? this.#cas.maxChunkBytes + 65_536 : LOG_SERVICE_CONTENT_BATCH_BYTES
     if (bytes > limit) throw new Error('CONTENT_BATCH_TOO_LARGE')
     const known = new Set(nodes.map(n => n.hash))
     const rootHashes: string[] = []
@@ -3633,8 +3674,8 @@ export class LogService {
         if (!sharedHits[i]) checkLocal.push(toVerify[i]!)
       }
       if (checkLocal.length > 0) {
-        const states = await this.#getMany<number>(checkLocal.map(r => LogStoreKeys.content(request.logId, r)), this.#casStore)
-        if (states.some(s => s === null)) throw new Error('CONTENT_ROOT_UNKNOWN')
+        const marks = await this.#getMany<ContentMark>(checkLocal.map(r => LogStoreKeys.content(request.logId, r)))
+        if (marks.some(m => (m?.[0] ?? 0) === ContentState.NONE)) throw new Error('CONTENT_ROOT_UNKNOWN')
       }
     }
     // A guest's upload counts against the log's guest limits like a guest's fact: without it,
@@ -3643,17 +3684,18 @@ export class LogService {
       const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
-    if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
-    // Record `content(logId, hash) = 2` directly for leaf nodes (0 links => graph is already complete)
-    // and `1` for internal nodes whose subgraph completeness is verified once reachable.
+    if (nodes.length > 0) await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+    // A leaf is whole at once; an internal node once its graph is checked, under a root.
     const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
-    for (const n of nodes) {
+    const marks = await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))
+    for (const [i, n] of nodes.entries()) {
       const links = decodeCasNode(n.encoded).links
       uploadedLinks!.set(n.hash, links)
-      this.#put(LogStoreKeys.content(request.logId, n.hash), links.length === 0 ? 2 : 1, this.#casStore)
+      const [state, uses, kept] = marks[i] ?? NO_CONTENT
+      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, n.hash), [links.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
     }
-    // Each root must have its full graph here, sent now or held before: its `content` is then
-    // upgraded to 2 so `holdsContent` and future CoW deltas recognize it in O(1). A root missing a
+    // Each root must have its full graph here, sent now or held before: it is then marked whole,
+    // so `holdsContent` and future CoW deltas recognize it in O(1). A root missing a
     // node is refused (`CONTENT_UNAVAILABLE:<hash>`) and nothing of the request is recorded: kept,
     // it would be retained and named held while a reader finds the node missing, and a writer that
     // skipped the node on a hint (`LogSession.#hostHolds`) would never learn to send it.
@@ -3670,14 +3712,17 @@ export class LogService {
         if (absent !== null) throw new Error(`CONTENT_UNAVAILABLE:${absent}`)
       }
     }
-    await this.#retain(request.logId, rootHashes)
+    await this.#keepRoots(request.logId, rootHashes)
+    // The rest is loose until a root takes it in
+    const loose = (await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))).flatMap((m, i) => (m !== null && m[1] === 0 && m[2] === 0 ? [nodes[i]!.hash] : []))
+    if (loose.length > 0) this.#put(LogStoreKeys.looseContent(this.#now(), request.logId, loose[0]!), loose)
     return { stored: nodes.length, plainNodes }
   }
 
   /**
    * The first node under `roots` the log does not hold as content (`putContent`), or null when it
-   * holds them all. Leaf nodes (0 links) are marked complete (`2`) on upload, and verified roots
-   * and their internal subtrees are upgraded to `2` in `LogStoreKeys.content`, so incremental CoW
+   * holds them all. Leaf nodes (0 links) are marked on upload, and verified roots
+   * and their internal subtrees are marked `WHOLE` in `LogStoreKeys.content`, so incremental CoW
    * updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read unchanged leaves or
    * already-complete subtrees. Shared content (`sharedContent`) is checked in batch before per-log
    * CAS storage so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
@@ -3699,9 +3744,9 @@ export class LogService {
         else checkLocal.push(nonUploaded[i]!)
       }
       if (checkLocal.length > 0) {
-        const localStates = await this.#getMany<number>(checkLocal.map(h => LogStoreKeys.content(logId, h)), this.#casStore)
+        const marks = await this.#getMany<ContentMark>(checkLocal.map(h => LogStoreKeys.content(logId, h)))
         for (let i = 0; i < checkLocal.length; i++) {
-          if (localStates[i] === 2) completeRoots.add(checkLocal[i]!)
+          if ((marks[i]?.[0] ?? 0) >= ContentState.WHOLE) completeRoots.add(checkLocal[i]!)
         }
       }
     }
@@ -3710,14 +3755,14 @@ export class LogService {
       if (completeRoots.has(root)) continue
       const seen = new Set<string>([root])
       const todo: string[] = [root]
-      const toMarkComplete: string[] = []
+      const whole = new Map<string, readonly string[]>()
       let at = 0
       while (at < todo.length) {
         const frontier = todo.slice(at, at + BATCH)
         at += frontier.length
         const toLookup = frontier.filter(hash => !uploadedLinks?.has(hash))
         const sharedComplete = new Set<string>()
-        const stateByHash = new Map<string, number | null>()
+        const stateByHash = new Map<string, number>()
         if (toLookup.length > 0) {
           const sharedFlags = await this.#sharedManyWhole(toLookup)
           const localLookup: string[] = []
@@ -3726,8 +3771,8 @@ export class LogService {
             else localLookup.push(toLookup[i]!)
           }
           if (localLookup.length > 0) {
-            const states = await this.#getMany<number>(localLookup.map(hash => LogStoreKeys.content(logId, hash)), this.#casStore)
-            for (let i = 0; i < localLookup.length; i++) stateByHash.set(localLookup[i]!, states[i] ?? null)
+            const marks = await this.#getMany<ContentMark>(localLookup.map(hash => LogStoreKeys.content(logId, hash)))
+            for (let i = 0; i < localLookup.length; i++) stateByHash.set(localLookup[i]!, marks[i]?.[0] ?? ContentState.NONE)
           }
         }
         const checks = await Promise.all(frontier.map(async hash => {
@@ -3738,14 +3783,14 @@ export class LogService {
           if (sharedComplete.has(hash)) {
             return { hash, status: 'complete' as const }
           }
-          const held = stateByHash.get(hash) ?? null
-          if (held === 2) {
+          const held = stateByHash.get(hash) ?? ContentState.NONE
+          if (held >= ContentState.WHOLE) {
             return { hash, status: 'complete' as const }
           }
-          if (held === null) {
+          if (held === ContentState.NONE) {
             return { hash, status: 'missing' as const }
           }
-          const encoded = await this.cas.getRaw(hash, 'public')
+          const encoded = await this.#cas.getRaw(hash, 'public')
           if (encoded === null) {
             return { hash, status: 'missing' as const }
           }
@@ -3754,11 +3799,11 @@ export class LogService {
         for (const item of checks) {
           if (item.status === 'missing') return item.hash
           if (item.status !== 'node') continue
-          if (!item.alreadyComplete) toMarkComplete.push(item.hash)
+          if (!item.alreadyComplete) whole.set(item.hash, item.links)
           for (const link of item.links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
         }
       }
-      for (const node of toMarkComplete) this.#put(LogStoreKeys.content(logId, node), 2, this.#casStore)
+      await this.#markWhole(logId, whole)
     }
     return null
   }
@@ -3806,13 +3851,10 @@ export class LogService {
       }
       if (remainingIndices.length > 0) {
         const keys = remainingIndices.map(i => LogStoreKeys.content(logId, unique[i]!))
-        const rawStates = this.#casStore.getMany
-          ? await this.#casStore.getMany(keys)
-          : await Promise.all(keys.map(k => this.#casStore.get(k)))
+        const rawStates = await readBytesMany(this.store, keys)
         for (let j = 0; j < remainingIndices.length; j++) {
           const raw = rawStates[j] ?? null
-          const state = raw === null ? null : decodeRecord<number>(raw)
-          if (state === 2) isHeld[remainingIndices[j]!] = true
+          if (raw !== null && decodeRecord<ContentMark>(raw)[0] >= ContentState.WHOLE) isHeld[remainingIndices[j]!] = true
         }
       }
       const held: string[] = []
@@ -3862,7 +3904,7 @@ export class LogService {
       // but never use a log's private grant as evidence that the image contains a hash.
       const readTransfer = async (cas: ContentAddressedStore, batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
         if (batch.length === 0) return []
-        const local = cas === this.cas
+        const local = cas === this.#cas
         if (local && (cas.readCacheIdentity !== this.#transferIdentity || cas.sweepEpoch !== this.#transferEpoch)) {
           this.#invalidateTransfers()
           this.#transferIdentity = cas.readCacheIdentity
@@ -3918,21 +3960,11 @@ export class LogService {
           const unshared = this.#shared === null ? batch : batch.filter(hash => !sharedOut.has(hash))
           const own = new Map<string, TransferOutcome>()
           if (unshared.length > 0) {
-            const grants = async (): Promise<readonly boolean[]> => {
-              const keys = unshared.map(hash => LogStoreKeys.content(logId, hash))
-              const raws = this.#casStore.getMany
-                ? await this.#casStore.getMany(keys)
-                : await Promise.all(keys.map(k => this.#casStore.get(k)))
-              return raws.map(raw => raw !== null)
-            }
-            const revision = this.#grantRevision
-            // Only a read overlapping a two-store commit must queue behind it.
-            const flags = revision % 2 ? await this.#run(grants) : await grants().then(found =>
-              revision === this.#grantRevision ? found : this.#run(grants))
+            const marks = await readBytesMany(this.store, unshared.map(hash => LogStoreKeys.content(logId, hash)))
             options?.signal?.throwIfAborted()
-            const owned = unshared.filter((_, i) => flags[i])
+            const owned = unshared.filter((_, i) => marks[i] !== null && decodeRecord<ContentMark>(marks[i]!)[0] !== ContentState.NONE)
             if (owned.length > 0) {
-              const mine = await readTransfer(this.cas, owned)
+              const mine = await readTransfer(this.#cas, owned)
               owned.forEach((hash, i) => own.set(hash, mine[i]!))
             }
           }
@@ -4009,7 +4041,7 @@ export class LogService {
   }
 
   hasCasNode(hash: string): Promise<boolean> {
-    return this.#run(async () => (await this.#casStore.get(`cas/pub/${hash}`)) !== null || (await this.#casStore.get(`cas/priv/${hash}`)) !== null)
+    return this.#run(async () => (await this.store.get(`cas/pub/${hash}`)) !== null)
   }
 
   // ── Live signals: ephemeral messages between a log's readers, relayed and never stored ──
@@ -4258,12 +4290,6 @@ export class LogService {
 
 }
 
-/** The record of the domain the genesis names for signals: who may listen, and which group they are sealed for. */
-export function logSignalDomain(genesis: Pick<DomainLogGenesis, 'domains' | 'signals'>): DomainRecord {
-  // `genesisRecordsProblem` refuses a genesis that names none of its domains
-  return genesis.domains.find(d => d.domain === genesis.signals)!
-}
-
 /** What a log's next change notice names (`LogService.#announced`). */
 interface Announced {
   publicBatch?: { domain: string; facts: SignedFact[]; bytes: number } | null
@@ -4328,6 +4354,7 @@ export const LOG_SERVICE_METHODS = [
   'certificatesAfter',
   'putCertificates',
   'submitEntries',
+  'submitTogether',
   'reconcileUnsequenced',
   'getEntriesByFactIds',
   'publishExportedView',
@@ -4389,8 +4416,4 @@ export type LogServiceApi = {
       readonly signal?: AbortSignal
     },
   ) => Promise<Response | null>
-}
-
-export async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
-  return authorTimeMs ?? (await service.info()).nowMs
 }

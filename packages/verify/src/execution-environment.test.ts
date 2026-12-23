@@ -12,7 +12,7 @@ describe('immutable on-log execution environment', () => {
     const query = (payload: JsonValue) => sandbox.invoke({
       imports: { canonical: ref }, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'canonical', exportName: 'default',
       method: 'query', logId: 'aa'.repeat(32), state: null, payload, topics: {}, cas, casPartition: 'public', readOnly: true,
-      publicOnly: true, executionState: null, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
+      maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
     })
     const value = { data: 'x'.repeat(80_000), '€': ['stable', -0] }
     const limits = { maxBytes: 2 * 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }

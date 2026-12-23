@@ -21,6 +21,7 @@
     "./canonical": "./src/canonical.ts",
     "./log-service": "./src/log-service.ts",
     "./signing": "./src/signing.ts",
+    "./rules": "./src/rules.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./reducer-env": "./reducer-env.d.ts"
   },

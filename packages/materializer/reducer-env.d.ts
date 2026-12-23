@@ -242,20 +242,14 @@ declare module 'chronolog/reducer' {
     readonly logId?: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updateIndex?: number
-    /** Set on a write imported from another log or replayed from history. */
-    readonly importedFrom?: unknown
-    readonly historyInclusion?: unknown
   }
   export interface ReducerContext<TConfig = unknown> {
     readonly logId: string | null
     readonly config: TConfig
-    readonly views: unknown
     topic<T = unknown>(name: string): T | undefined
     query<T = unknown>(topic: string, input?: unknown): T
     can(capability: string, actor?: string): boolean
     reject(code: string, detail?: string): never
-    /** A page log keeps no outcome per fact: there it throws `op_outcome:unavailable`. */
-    opOutcome(opId: string): 'accepted' | 'rejected' | null
     /** Inside a write, as before it. Page log: a fact id (compare with `tx.factId`). */
     topicLastOpId(topic: string): string | null
     authorLastOpId(author: string): string | null
@@ -271,8 +265,6 @@ declare module 'chronolog/reducer' {
      * null when it answered nothing, for this update, a later one, and in a query.
      */
     resultOf<T = unknown>(updateIndex: number): T | null
-    /** A view this device registered locally. Ephemeral topics only: a durable reduce that calls it is rejected. */
-    importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
   }
   /** One kept result: what the command returned, and the write that carried it. */
   export interface ReducerWriteResult<T = unknown> {
@@ -327,7 +319,6 @@ declare module 'chronolog/reducer' {
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
     /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. */
     describe(): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
-    onConflict?(state: unknown, tx: ReducerTx, ctx: ReducerContext, failure: unknown): unknown
   }): BuiltReducer
   export default defineReducer
 }

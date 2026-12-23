@@ -328,7 +328,7 @@ export function casNodeHashMatches(expected: string, encoded: Uint8Array): boole
 /**
  * The canonical bytes a transferred body stands for when it is a compressed frame
  * (`encodeCasBody`) that inflates, within `maxPlainBytes`, to a node hashing to `expectedHash`;
- * otherwise `body` itself (a canonical node or bare leaf, which the caller verifies as before).
+ * otherwise `body` itself (a canonical node or bare leaf, which the caller verifies).
  * `budget.inflated` totals the bytes inflated across one transfer, which throws
  * `CAS_TRANSFER_TOO_LARGE` past `budget.max` (default `CAS_TRANSFER_MAX_INFLATED_BYTES`).
  */
@@ -646,7 +646,7 @@ export class ContentAddressedStore {
     if (body === null) return null
     let plain: Uint8Array
     try { plain = decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
-    // A plain public body is the store's buffer: copy it, as before. Inflated and envelope bodies are fresh.
+    // A plain public body is the store's buffer: copy it. Inflated and envelope bodies are fresh.
     return plain === raw ? copyBytes(raw) : plain
   }
 

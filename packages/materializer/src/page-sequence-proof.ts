@@ -318,8 +318,3 @@ export function pageSnapshotCommitment(input: {
   return bytesToHex(sha256Sync(bytes))
 }
 const PAGE_SNAPSHOT_MAX_COVERAGE = 4096
-
-/** SHA-256 of a page author's key, as page programs name authors (`authors`, the rows' `author`). */
-export function pageAuthorId(publicKey: Uint8Array): string {
-  return bytesToHex(sha256Sync(publicKey))
-}

@@ -20,8 +20,7 @@ import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
-import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import { LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -1492,7 +1491,7 @@ export class LogApplicationSession {
     if (options.cas === undefined) cas.markPartial()
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
-      import('@chronolog/materializer'),
+      import('@chronolog/materializer/reducer-host-local'),
       Promise.all([preloadMLDSA65(), preloadStateTree()]),
       import('./content.js'),
       import('./content-mirror.js'),
@@ -1501,7 +1500,7 @@ export class LogApplicationSession {
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
     const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
-    // The materializer (loaded above) registers the in-process endpoint a worker host falls back to
+    // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
@@ -5059,7 +5058,7 @@ export class LogApplicationSession {
    * holds are, while the checkpoint's bundle is read and installed in the background. The domains
    * stay held until then, so their data still arrives checkpoint-first: what the answer carried
    * past the checkpoint, and the pull after it, follow the install (`LogSession.catchUpFromBoot`).
-   * A boot that reads no bundle starts and releases its domains at once, as before.
+   * A boot that reads no bundle starts and releases its domains at once.
    */
   async #startFromBootCheckpoints(response: BootResponse): Promise<void | { readonly installing: Promise<void> }> {
     if (this.#checkpointTrust === 'none') return

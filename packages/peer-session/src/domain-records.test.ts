@@ -24,7 +24,7 @@ import {
 import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { logSignalDomain } from './log-service-runtime.js'
+import { logSignalDomain } from './log-signals.js'
 import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, metadataHiddenAt } from './log-session.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'

@@ -165,11 +165,10 @@ it('the service refuses a root missing a node, and a publication sent on a wrong
     const under = await put('under mid')
     const mid = await put('mid', [under])
     const root = await put('root', [mid])
-    // Named as a root without `mid`, which the service never got: refused, nothing retained
+    // Named as a root without `mid`, which the service never got: refused, nothing kept
     const body = (await app.cas.getTransferBody(root))!.body
     await expect(service.putContent(signHostRequest({ action: 'put_content', logId: genesis.logId, signer: identity, issuedAtMs: Date.now(),
       body: { nodes: [{ hash: root, encoded: body, partition: 'public' }], roots: [root] } }))).rejects.toThrow(`CONTENT_UNAVAILABLE:${mid}`)
-    expect(await service.getRootRefCount(root)).toBe(0)
     expect((await service.holdsContent(genesis.logId, [root])).held).toEqual([])
     // A hint the service does not bear out skips `mid`: refused, the hints go, and it is sent again whole
     let puts = 0

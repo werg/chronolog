@@ -7,12 +7,10 @@ import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
 import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import {
-  computeCleanForkDerivationHash,
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
 } from '@chronolog/derivations'
 import {
-  computeDerivationHash,
   computeFactId,
   computeIntentId,
   decodeSignedFact,
@@ -22,7 +20,6 @@ import {
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
-  type DerivationRecord,
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
@@ -677,7 +674,6 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const parentThroughMs = base.finalThroughMs ?? 0
 
   let cleanForkResult: CleanForkReconstructionResult | undefined
-  let bootstrapDerivationHash: string
   // The fork goes on from the state this session folded from the base (never a root the service
   // names: a checkpoint can be stale, of another height, or wrong)
   await baseEngine.hydrateTopics()
@@ -696,21 +692,6 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         : {}),
     })
     sharedStateRoot = cleanForkResult.cleanDbRoot
-    bootstrapDerivationHash = computeCleanForkDerivationHash(
-      options.cleanForkSql.sourceDbRoot,
-      cleanForkResult.tablesReconstructed,
-    )
-  } else {
-    const drv: DerivationRecord = {
-      v: 1,
-      format: 'chronolog-drv/v1',
-      kind: 'fork-bootstrap',
-      fnHash: bytesToHex(sha256Sync(utf8('chronolog/fork-bootstrap/v3'))),
-      inputs: { parentLogId: session.logId, parentStateRoot: sharedStateRoot },
-      params: { parentThroughMs, forkMode, tail: base.tailDigest, tailCount: base.tailCount },
-      limits: { maxFuel: 5_000_000 },
-    }
-    bootstrapDerivationHash = computeDerivationHash(drv)
   }
 
   // Inherit parent epoch keys for O(1) full-history private forks (never for clean forks!)
@@ -751,14 +732,11 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),
         parentThroughMs,
-        bootstrapDerivationHash,
         forkMode,
         ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
         base,
       },
       ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
-      // Retention follows references, not logs (§8.4): the child retains the shared root too
-      retain: [sharedStateRoot, ...(cleanForkResult ? cleanForkResult.permittedClosureRoots : [])],
     })
   }
 

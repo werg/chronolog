@@ -600,8 +600,7 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   const { composeSharedContentSources, parentLogSharedContentSource } = await import('./log-service.js')
   const shared = await sharedImage()
   const parentStore = new MemoryBytesStore()
-  const parentCas = new MemoryBytesStore()
-  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore, casStore: parentCas })
+  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore })
   const owner = createLogIdentity()
   const parentGenesis = await page(parentHost, owner)
   const writer = await device(parentHost, parentGenesis, owner, traffic())
@@ -611,12 +610,11 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
 
   const childSource = composeSharedContentSources([
     shared.source,
-    parentLogSharedContentSource({ logId: parentGenesis.logId, casStore: parentCas }),
+    parentLogSharedContentSource({ logId: parentGenesis.logId, store: parentStore }),
   ])
   const childHost = new LogService({
     identity: createLogIdentity(),
     store: new MemoryBytesStore(),
-    casStore: new MemoryBytesStore(),
     sharedContent: childSource,
   })
   const childGenesis = await page(childHost, owner)
@@ -642,18 +640,14 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   })).resolves.toMatchObject({ ok: true })
 })
 
-it('holdsContent checks sharedContent before casStore to avoid per-key R2 miss I/O', async () => {
+it('holdsContent checks sharedContent before the log\'s own store to avoid per-key R2 miss I/O', async () => {
   const shared = await sharedImage()
   const { img } = shared
   const casReads: string[] = []
-  const baseCas = new MemoryBytesStore()
-  const spyCas: BytesStore = {
-    get: async k => { casReads.push(k); return baseCas.get(k) },
-    getMany: async ks => { casReads.push(...ks); return Promise.all(ks.map(k => baseCas.get(k))) },
-    put: (k, v) => baseCas.put(k, v),
-    delete: k => baseCas.delete(k),
-  }
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), casStore: spyCas, sharedContent: shared.source })
+  const store: BytesStore = new MemoryBytesStore(), get = store.get.bind(store)
+  store.get = async k => { casReads.push(k); return get(k) }
+  store.getMany = async ks => { casReads.push(...ks); return Promise.all(ks.map(k => get(k))) }
+  const host = new LogService({ identity: createLogIdentity(), store, sharedContent: shared.source })
   const owner = createLogIdentity()
   const genesis = await page(host, owner)
   casReads.length = 0

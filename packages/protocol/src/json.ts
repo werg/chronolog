@@ -62,8 +62,7 @@ export function canonicalEventPayload(payload: EventPayload): string {
 /**
  * Most values (containers and primitives) one JSON value may hold: an op's update input, a reducer
  * output, a topic state. Sized to the byte limits it sits under (16 MiB ops, 16 MiB states), not
- * below them: 16,384 used to cap a JSON state map at a few thousand entries and a SQL batch at
- * ~3,000 rows, far before any byte limit.
+ * below them: 16,384 would end a SQL batch at ~3,000 rows, far before any byte limit.
  */
 export { JSON_MAX_VALUES, JSON_VALUE_LIMITS } from '@chronolog/canonical'
 

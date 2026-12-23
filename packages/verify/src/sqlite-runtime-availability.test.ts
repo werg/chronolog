@@ -35,7 +35,7 @@ describe('SQLite runtime availability is not application meaning', () => {
       tx: { opId: 'cd'.repeat(32), author: 'ef'.repeat(1952), authorTimestampMs: 1, operationId: 'nested' },
       topics: { db: null },
       topicBindings: { db: { module: 'db' } },
-      executionState: null, publicOnly: false, cas, casPartition: 'public', readOnly: false,
+      cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200000,
     }
     try {
@@ -51,7 +51,7 @@ describe('SQLite runtime availability is not application meaning', () => {
     try {
       await expect(sandbox.invoke({ imports: { app: `cas:sha256-${app}` }, builtins: { 'chronolog:sqlite': 'sqlite-cas@different' },
         moduleSpecifier: 'app', exportName: 'default', method: 'query', logId: 'ab'.repeat(32), state: null, payload: null,
-        topics: {}, executionState: null, publicOnly: false, cas, casPartition: 'public', readOnly: true,
+        topics: {}, cas, casPartition: 'public', readOnly: true,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 200000 })).rejects.toBeInstanceOf(UnsupportedReducerRuntimeError)
     } finally { sandbox.dispose() }
   })

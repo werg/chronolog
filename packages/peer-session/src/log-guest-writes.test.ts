@@ -368,8 +368,8 @@ describe('guest writes: writing to a public log without joining it', () => {
     const att = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:attest-guest', issuedAtMs: now })
     const cred = credentialPart('acct:attest-guest', att)
     const cmd = { kind: 'command' as const, topic: 'book', command: 'sign', input: { ok: true } }
-    const execClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), `cas:sha256-${outHash}`, null, 'wasi-proc-v3', null, null, null] }
-    const ckptClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['checkpoint', 'a'.repeat(64), `cas:sha256-${outHash}`, 1, null, null, null, null] }
+    const execClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), `cas:sha256-${outHash}`, null, 'wasi-proc-v3', null, null] }
+    const ckptClaim = { kind: 'assertion' as const, relation: 'claim', tuple: ['checkpoint', 'a'.repeat(64), `cas:sha256-${outHash}`, 1, null, null, null] }
     const mk = (parts: Parameters<typeof signFact>[0]['parts']) =>
       signFact({ v: 1, author: visitor.publicKey, authorTime: now, target: { kind: 'log', logId: genesis.logId }, label: 'public', parts, nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
 
@@ -452,7 +452,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const hash = await first.cas.put(new TextEncoder().encode('after two facts'), [], 'public')
     await expect(first.session.publishContent([hash])).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     expect(await host.cas.get(hash, 'public')).toBeNull()
-    expect(await host.getRootRefCount(hash)).toBe(0)
+    expect(await host.holdsContent(genesis.logId, [hash])).toEqual({ held: [] })
 
     // Content first: two uploads use another key's upload budget, and leave its facts theirs (an
     // upload is no part of the log, so no replica could count it against a fact)
@@ -598,7 +598,7 @@ describe('a visitor\'s first write', () => {
     // Service ingress judges a fresh key the same way, from the grants: its command is taken (as a
     // member's, past the guest budget), and the role's limits hold: no decide, so no execution claim
     expect((await host.submitEntry(genesis.logId, { domain: 'app', publicFact: unjoinedFact(genesis, [sign]) })).ok).toBe(true)
-    const claim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), 'cas:sha256-' + 'b'.repeat(64), 'wasi-proc-v2', 'c'.repeat(64), 'd'.repeat(64)] }
+    const claim = { kind: 'assertion' as const, relation: 'claim', tuple: ['execution', 'a'.repeat(64), 'cas:sha256-' + 'b'.repeat(64), null, 'wasi-proc-v3', null, null] }
     expect(await host.submitEntry(genesis.logId, { domain: 'app', publicFact: unjoinedFact(genesis, [sign, claim]) })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     await Promise.all([visitor.close(), owned.close()])
   }, 120_000)

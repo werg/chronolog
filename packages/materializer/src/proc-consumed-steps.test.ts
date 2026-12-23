@@ -25,7 +25,7 @@ async function proc(context: { onTestFinished(fn: () => void): void }) {
     const { action, ...args } = payload
     const out = await sandbox.invoke({
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc', exportName: 'default',
-      method: 'reduce', state, logId: LOG, publicOnly: false, executionState: null, topics: {}, cas, casPartition: 'public', config: {},
+      method: 'reduce', state, logId: LOG, topics: {}, cas, casPartition: 'public', config: {},
       tx: { logId: LOG, author: AUTHOR, authorTimestampMs: time, opId: hex(time), operationId: hex(time) },
       authorityGrants: { [AUTHOR]: ['writer'] }, payload: { command: action, arguments: args },
       maxFuel: 5_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,

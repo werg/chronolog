@@ -94,9 +94,8 @@ export const DEFAULT_PROGRAM_BUILTINS: Readonly<Record<string, string>> = DEFAUL
  *   load, validate, or export the method (its content is present: a missing node interrupts instead).
  * - `content:undeclared`: the program opened (or returned a reference to) content its fact does not
  *   declare and its state does not reach (`ReducerInvocationInput.contentReads`), decided before any read.
- * Every other code (`vm:prelude_failed`: the runtime's own prelude did not start; codes this list
- * does not know) is a fault of this device, and so is anything the sandbox throws
- * (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
+ * Every other code (one this list does not know) is a fault of this device, and so is anything the
+ * sandbox throws (`MissingDependencyError` for a content node it lacks, `HostFaultError` for storage or memory
  * the device failed to provide, interrupts, timeouts, a crashed runtime):
  * the fold stops before the fact (`FoldInterruptedError`) and tries it again later.
  */
@@ -149,8 +148,8 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
     if (part.kind === 'command') named.push(part.input)
     // An import names what the command it carries names
     else if (part.kind === 'import') named.push(...namedValues(part.fact.parts))
-    // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context]
-    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[7])
+    // [kind, derivationHash, outputRoot, runtime, targetIntentId, context]
+    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[5])
     else if (part.kind === 'assertion' && part.relation === 'bind') {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)
@@ -271,13 +270,10 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
       logId: options.logId,
       topics: topics as Readonly<Record<string, JsonValue>>,
-      // The fold's own history is its heads: a page log keeps no execution state
-      executionState: null,
       foldHeads,
-      // The fold already hands a program only the topics its domain may read (`readableTopics`), so
-      // a public domain's programs read and query each other (`publicOnly` is the v2 private-log
-      // rule that public operations read `$*` topics alone)
-      publicOnly: false,
+      cas: options.cas,
+      casPartition: partitionOf(label),
+      maxMemoryBytes,
       reportUsage: true,
       ...(nested !== undefined ? { topicBindings: nested } : {}),
       ...(authorityGrants !== undefined ? { authorityGrants } : {}),
@@ -300,7 +296,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
-        localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(derive === undefined ? {} : { derive: {
           answer: (request, view, factId) => derive.answer(request, view, factId),

@@ -1,5 +1,4 @@
 export * from './std-modules.js'
-export { EFFECTS_PROGRAM_SOURCE } from './std-programs.generated.js'
 export * from './quickjs-sandbox.js'
 export { programOf, programStart, type ProgramStart } from './program-start.js'
 export * from './builtin-runtime.js'
@@ -46,7 +45,6 @@ export * from './derivation-salt.js'
 export * from './wasi-cas-runner.js'
 export * from './wasi-process-runner.js'
 
-export type { ExecutionStateView } from './execution-view.js'
 export * from './prop-verify.js'
 export * from './reducer-host.js'
 export * from './reducer-host-local.js'

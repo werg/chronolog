@@ -1,4 +1,4 @@
-import { TopicState, TopicPage, TopicPageMiss, registerTopicMirror, residentValue } from './topic-state.js'
+import { READ_WHEN_ASKED, TopicState, TopicPage, TopicPageMiss, registerTopicMirror, residentValue } from './topic-state.js'
 import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
@@ -277,7 +277,6 @@ export interface DomainFoldContext {
    * what it will read at its turn. Then every fact before it is to be finished first.
    */
   beforeWork(doubted?: boolean): void
-  importLocalView(domain: string, viewName: string, key: string): unknown
 }
 
 /** One fact to fold, and where it is judged: the authority as of its place in the log, and its time. */
@@ -1453,7 +1452,7 @@ export class DomainFoldEngine {
               const versionOf = (key: string) => this.#versions.get(key) ?? null
               for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
                 const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
-                if (!noted) registerTopicMirror(out, t, raw)
+                registerTopicMirror(out, t, noted ? READ_WHEN_ASKED : raw)
                 // Capture the immutable version now. Copy it once, only when
                 // accessed. Enumeration for serialization reads every value.
                 const version = versionOf(t)
@@ -1477,11 +1476,6 @@ export class DomainFoldEngine {
               if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
-            },
-            // Local views hold what this device registered: a durable fold reading them would give
-            // each replica its own state. Only ephemeral topics and queries may read them.
-            importLocalView: () => {
-              throw new ProgramRejectedError('LOCAL_VIEW_IN_DURABLE_REDUCE', 'ctx.importLocalView is for ephemeral topics only')
             },
           }
 
@@ -1589,7 +1583,6 @@ export class DomainFoldEngine {
                   ...(targetAccount !== undefined ? { account: targetAccount } : {}),
                   readTopic: topic => ctx.readTopic(topic),
                   beforeWork,
-                  importLocalView: (d, v, k) => ctx.importLocalView(d, v, k),
                 }
                 meter.charge('jsTicks', 5)
                 const { res: applied, next: appliedState, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx)

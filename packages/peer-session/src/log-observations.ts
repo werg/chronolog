@@ -16,9 +16,9 @@ import { isDisclosedAuthentication, readPageSequenceJournal, type PageDisclosedA
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { proofVerifierAt } from './page-observation-registry.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
-import type { LogSession } from './log-session.js'
+import { LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import type { LogPrincipalIdentity } from './log-session-identity.js'
+import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogServiceApi } from './log-service.js'
 import type { PageConsent, PageExportProjection, PageObservationPacket, PageObservationProjection, PageObservationVerdict, PageProofWitnesses } from './page-observation.js'
 import { pageConsentProjection, PAGE_OUTBOX_PROGRAM, PAGE_OUTBOX_TOPIC } from './page-outbox-program.js'
@@ -237,7 +237,7 @@ export class PageObservations {
    * key already attested the same statement, so a device may attest after every change.
    */
   async attest(name: string): Promise<string> {
-    const { attestationMessage } = await import('@chronolog/materializer')
+    const { attestationMessage } = await import('@chronolog/materializer/attest-quorum')
     const statement = await this.#statement(name)
     const digest = bytesToHex(sha256Sync(statement))
     this.#outboxDomain()
@@ -336,7 +336,7 @@ export class PageObservations {
       // certificate, so at the latest authority time) whose signature verifies, each once, and no more than the quorum asks. Short of
       // it, the verifier says so. The check is the verifier's rule: ML-DSA-65 over `ATTEST_DOMAIN || statement` in Chronolog's context
       // (`verifyMLDSA65Sync` has no batched form: each is checked once, in key order, memoized, and none past the quorum).
-      const { attestationMessage } = await import('@chronolog/materializer')
+      const { attestationMessage } = await import('@chronolog/materializer/attest-quorum')
       const message = attestationMessage(statement)
       const eligible = new Set(lib.attestersAt(this.#host.genesis, authority, entry.domain, Number.MAX_SAFE_INTEGER))
       const needed = (await this.consentOf(name))?.quorum ?? Number.POSITIVE_INFINITY
@@ -619,7 +619,6 @@ export class PageFollower {
 
   #open(): Promise<{ readonly session: LogSession; readonly cas: ContentAddressedStore }> {
     this.#reader ??= (async () => {
-      const [{ LogSession }, { createLogIdentity }] = await Promise.all([import('./log-session.js'), import('./log-session-identity.js')])
       const store = this.#store ?? new MemoryBytesStore()
       const cas = this.#cas ?? new ContentAddressedStore({ store })
       // A follower reads what any visitor reads: the source's public domains (its outbox among them).

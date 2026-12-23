@@ -1,19 +1,25 @@
 import { utf8 } from '@chronolog/canonical'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { seedStandardModules, STANDARD_MODULE_IMPORTS, STANDARD_MODULE_SOURCES, standardProgramStanding } from './std-modules.js'
+import { seedStandardModules, STANDARD_MODULE_IMPORTS, STANDARD_PROGRAMS, standardModulesIn, standardProgramSource, standardProgramStanding } from './std-modules.js'
 import { checkStandardReleases, releaseStandardProgram, standardProgramRelease } from './std-release.js'
 
 const TREE = 'chronolog/proc-tree'
-const own = STANDARD_MODULE_SOURCES[TREE]!
-const release = standardProgramRelease(TREE, utf8(own))!
+const own = await standardProgramSource(TREE)
+const release = STANDARD_PROGRAMS[TREE]!.release!
 const at = (number: number, body = 'export default {}\n') => releaseStandardProgram(TREE, number, body)
 
 describe('the release of a standard program', () => {
-  it('is part of the source every shipped program is pinned by', () => {
-    for (const [name, source] of Object.entries(STANDARD_MODULE_SOURCES)) {
-      expect(standardProgramRelease(name, utf8(source)), name).toBeGreaterThan(0)
+  it('is part of the source every shipped program is pinned by', async () => {
+    for (const [name, program] of Object.entries(STANDARD_PROGRAMS)) {
+      const source = await standardProgramSource(name)
+      expect(casRef(computeCasHash(utf8(source))), name).toBe(program.ref)
+      expect(standardProgramRelease(name, utf8(source)), name).toBe(program.release)
+      // What it imports is in the table, and nothing more
+      const imported = [...source.matchAll(/^\s*(?:import|export)\b[^'"]*from\s*['"](chronolog\/[^'"]+)['"]/gmu)].map(match => match[1]!)
+      expect([...new Set(imported)].sort(), name).toEqual([...program.imports].sort())
     }
+    await expect(standardProgramSource('chronolog/none')).rejects.toThrow('STANDARD_PROGRAM_UNKNOWN')
     expect(standardProgramRelease('chronolog/sql', utf8(own)), 'another program\'s').toBeNull()
     for (const text of ['', 'export default {}\n', at(3).split('\n')[0]!, '\n' + at(3), `// ${TREE} release 3\nexport default {}\n`]) {
       expect(standardProgramRelease(TREE, utf8(text)), JSON.stringify(text.slice(0, 40))).toBeNull()
@@ -47,7 +53,7 @@ describe('how a bound program stands to this build\'s', () => {
     expect(await standing(at(release + 1))).toBe('newer')
     expect(await standing(at(release)), 'two builds of ours with one number').toBe('differs')
     expect(await standing('export default {}\n'), 'a program of the log\'s own').toBe('foreign')
-    expect(await standing(STANDARD_MODULE_SOURCES['chronolog/sql']!), 'another standard program').toBe('foreign')
+    expect(await standing(await standardProgramSource('chronolog/sql')), 'another standard program').toBe('foreign')
     expect(await standardProgramStanding({ cas }, 'chronolog/none', await put(cas, at(1)))).toBe('foreign')
   })
 
@@ -94,10 +100,25 @@ it('seeds the public standard modules under one retention fence, including on re
     const reopened = new ContentAddressedStore({ store })
     for (const [name, ref] of Object.entries(STANDARD_MODULE_IMPORTS)) {
       const node = await reopened.get(ref.slice('cas:sha256-'.length), 'public')
-      expect(new TextDecoder().decode(node?.bytes)).toBe(STANDARD_MODULE_SOURCES[name])
+      expect(new TextDecoder().decode(node?.bytes)).toBe(await standardProgramSource(name))
     }
   }
   commit.mockRejectedValueOnce(new Error('storage interrupted'))
   await expect(seedStandardModules(cas)).rejects.toThrow('storage interrupted')
   expect(await seedStandardModules(cas)).toEqual(STANDARD_MODULE_IMPORTS)
+})
+
+it('seeds the named programs with all they import, and no others', async () => {
+  const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+  const others = Object.entries(STANDARD_PROGRAMS).filter(([name]) => !['chronolog/sql', 'chronolog/reducer', 'chronolog/rls', 'chronolog/schema'].includes(name))
+  const loads = others.map(([, program]) => vi.spyOn(program, 'load'))
+  const imports = await seedStandardModules(cas, standardModulesIn(`import { sql } from "chronolog/sql"; import x from 'app/x'; import 'chronolog/none'`))
+  expect(Object.keys(imports).sort()).toEqual(['chronolog/reducer', 'chronolog/rls', 'chronolog/schema', 'chronolog/sql'])
+  for (const [name, ref] of Object.entries(imports)) expect(ref).toBe(STANDARD_MODULE_IMPORTS[name])
+  for (const [name, { ref }] of others) expect(await cas.get(ref.slice('cas:sha256-'.length), 'public'), name).toBeNull()
+  for (const load of loads) expect(load).not.toHaveBeenCalled()
+  await expect(seedStandardModules(cas, ['chronolog/none'])).rejects.toThrow('STANDARD_PROGRAM_UNKNOWN')
+  // A pinned program no other one can import is seeded by its name, not with the modules
+  expect(STANDARD_MODULE_IMPORTS).not.toHaveProperty('chronolog/effects')
+  expect(await seedStandardModules(cas, ['chronolog/effects'])).toEqual({ 'chronolog/effects': STANDARD_PROGRAMS['chronolog/effects']!.ref })
 })

@@ -46,6 +46,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *`@chronolog/crypto`:* the TreeKEM codec (`keytree.ts`), the chain from one epoch key back to the last, and the recipient and mailbox keys derived from an epoch key. A new reader is sealed every epoch's key.
   - *`@chronolog/protocol`:* `$reducers` configs, and control content roots. *`@chronolog/records`:* `writeRange` (`writeFrom` does it), `computePackageHash`, `encodeVerifyEngineDescriptor`. *Drive:* the query `list` (`readdir` does it).
   - *The IndexedDB store* has one schema and refuses a database in another when it opens it.
+  - *What a program is handed:* `ctx.views`, `ctx.opOutcome`, `ctx.importLocalView`, the hook `onConflict`, and of `tx` `request`, `requestKey`, `importedFrom`, `historyInclusion` and `attestation`; in SQL `chronolog_op` and `chronolog_history`. No page log ever filled them. `tx_visibility()` in a row policy answers `public` or `private` again; it was always null.
+  - *`@chronolog/materializer`:* the sandbox options `executionState`, `publicOnly`, `interpretationContext` and `publicInterpretationContext`, `makeAnonymousAuthor` and `isAnonymousAuthor`.
+  - *Claims:* derivations by replayed steps (`chronolog-replay-v1`, `payload.steps`, `stepsRef`), the kinds `state`, `control`, `checkpoint` and `verify`, and a claim fact's `height`. A claim is `build`, `publication` or `execution`; a checkpoint has its own signed form.
+  - *`@chronolog/derivations`:* `CheckpointLadder` and `computeCleanForkDerivationHash`. *`@chronolog/kernel`:* the record `chronolog-drv/v1` (`DerivationRecordV2` is `DerivationRecord` now) and the types `InvocationIntent`, `AttenuatedCapability` and `EvidenceRecord`. A fork's genesis no longer carries `bootstrapDerivationHash`; `origin.base` says what it started from.
+  - *`@chronolog/protocol`:* `signDomain`, `verifyDomain`, `signingDomainBytes` and `DOMAINS`; what is signed carries its own prefix. *`@chronolog/canonical`:* the hash domains nothing hashes under.
+
+- **A boot says which pages it carries.** Breaking. `BootResponse.firstPages` replaces `completePages` and `bootPages`.
 
 - **Opening a log is a signed request like any other.** Breaking. `boot` takes `reader: signHostRequest({ action: 'boot', … })` in place of `authProof`. `createBootAuthProof` and `verifyBootAuthProof` are gone, and the refusals `BOOT_AUTH_PROOF_*` are `REQUEST_*` like everywhere else.
 
@@ -73,6 +80,20 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A withdrawal names its domain.** Breaking. The relation is `{ relation: 'withdraw', domain, factIds }`, and `app.withdraw(ids, { domain })` finds the domain itself for a write the device holds. A write that is not settled yet can't be hidden (`HIDE_NOT_SETTLED`).
 
 - **The service hands out nothing of a withdrawn or hidden write.** With the write go its sealed entries, the content only it named, and earlier checkpoints that may hold it. To hide something, an administrator's device publishes a new checkpoint first, so that new devices start past it. `publishCheckpoint` on the service needs `content`, the roots its state names. What somebody has already read or copied can't be recalled: [Bans and withdrawal](docs/FINALITY.md#bans-and-withdrawal).
+
+- **Content is deleted with the last that names it.** Breaking. The service counts what names each piece of content. When the last entry naming it is withdrawn or hidden, the service deletes it and everything only it linked, in the same commit. What another entry, the genesis, a current checkpoint or another log of the store names stays. `sweepContent()` replaces `sweepUnretainedRoots()` and deletes only uploads broken off for more than a day. `deleteLog` deletes the log's content and answers `{ deletedLogId, deletedNodes, sharedNodes }`. `retainRoot`, `getRootRefCount`, `releaseLogRetention` and `OpenLogParams.retain` are gone. What nobody can recall stands in [FINALITY.md](docs/FINALITY.md#bans-and-withdrawal).
+
+- **A log service has one store.** Breaking. `casStore` is gone from `LogServiceOptions` and `parentLogSharedContentSource` (`store` there). Everything a call changes is one batch: `BytesStore.conditionalBatch(null, changes)` writes any number of keys or none, and the service needs a store that has it.
+
+- **A log service stores bytes as they are.** Breaking for stored logs. Records and the nodes of an object store had their bytes in base64, some of them twice. They now stand behind the JSON (`encodeLogValue`), which takes about 40% less room for signed entries and reads faster. A bucket adapter needs only `arrayBuffer()` of an object, no longer `json()` and `text()`.
+
+- **What runs processes loads with the first process.** The WASI runtime, its compiler and what a run lane executes were part of every page's worker, and so was the server's side of a log. A page that shows a machine calls `preloadProcesses()` at its start, so its first run waits for nothing.
+
+- **A page loads the standard programs it runs.** Breaking. Their texts (417 KB) were part of every page. Each is now a module of its own, loaded on demand. `seedStandardModules(cas, names)` puts the named programs with all they import into the content store and returns the import map for them, so a binding names, and uploads, only what its program reaches. `standardModulesIn(source)` finds the names in a program's text. `STANDARD_MODULE_SOURCES`, `STANDARD_MODULE_BUILTINS` and `EFFECTS_PROGRAM_SOURCE` are gone: `standardProgramSource(name)` loads one text, `STANDARD_PROGRAMS` holds refs, releases, imports and builtins.
+
+- **Reading a log's rules needs no session.** `@chronolog/peer-session/rules` has what a checker or a service asks of a log's rules: its runtime manifest, who may read a domain and which programs it uses, and a batch's digest. It carries no session, no sandbox and no program text.
+
+- **Entries of several domains are written together.** `submitTogether(logId, { entries, content? })` takes up to one request's worth of entries, each with its key boxes. Each is checked after the ones before it, and all are stored or none. A refusal names the entry and why (`{ ok: false, index, refusal }`). `openLog` takes a log's first entries and content the same way: `{ genesis, entries?, content? }` instead of `facts` and `lockboxes` (breaking).
 
 - **A withdrawn write reads as refused.** `factStatus` says `refused` once the withdrawal is final, `refusalOf` gives the code `withdrawn`, and `finalCommands` and `finalCommand` no longer list it (the mark `withdrawn` is gone). A hidden one stays listed, with `hidden: true` and no `input`.
 

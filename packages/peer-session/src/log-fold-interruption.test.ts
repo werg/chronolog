@@ -152,6 +152,6 @@ describe('a fold interrupted by a fault of this device', () => {
     for (const code of ['reducer:crash', 'vm:stack_exhausted', 'vm:fuel_exhausted', 'vm:limit', 'vm:invalid_output', 'vm:module_load_error', 'vm:missing_method:reduce']) {
       expect(isDeterministicSandboxCode(code)).toBe(true)
     }
-    for (const code of ['vm:prelude_failed', 'MISSING_DEPENDENCY', 'vm:something_new']) expect(isDeterministicSandboxCode(code)).toBe(false)
+    for (const code of ['MISSING_DEPENDENCY', 'vm:something_new']) expect(isDeterministicSandboxCode(code)).toBe(false)
   })
 })

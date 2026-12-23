@@ -72,6 +72,17 @@ describe.each(['memory', 'native'] as const)('%s conditional batches', kind => {
       if (store instanceof NativeBytesStore) expect(store.usageBytes()).toBe(4)
     }, 4)
   })
+
+  it('without a condition applies any number of mutations, all or none', async () => {
+    await using(kind, async store => {
+      await store.put('old', Uint8Array.of(9))
+      const rows = Array.from({ length: 200 }, (_, i) => ({ key: 'row/' + String(i).padStart(3, '0'), value: Uint8Array.of(i) }))
+      await expect(store.conditionalBatch(null, [...rows, { key: 'big', value: new Uint8Array(100) }])).rejects.toThrow('BYTES_STORE_QUOTA_EXCEEDED')
+      expect(await store.keys()).toEqual(['old'])
+      expect(await store.conditionalBatch(null, [{ key: 'old', value: null }, ...rows])).toBe(true)
+      expect(await store.entries()).toEqual(rows)
+    })
+  })
 })
 
 it('seeks to a bounded tail, preserving snapshot order through splits, batches and deletes', async () => {

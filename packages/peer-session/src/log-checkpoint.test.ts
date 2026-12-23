@@ -386,10 +386,10 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await writer.caughtUp()
     for (const topic of ['counter', 'a', 'b']) await writer.write(topic, 'inc', {})
     await writer.caughtUp()
-    // 'a' has an exported view; 'b' has no delta.
+    // The answer lost the entries of 'a', which has an exported view, and of 'b'
     await publishExportedView(host, genesis.logId, owner, { domain: 'a', viewName: 'items', entries: [] }, { nowMs: now })
     const boot = await host.boot({ logId: genesis.logId })
-    vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...boot, deltaEntries: { ...boot.deltaEntries, b: [] }, cursors: { ...boot.cursors, b: '' } })
+    vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...boot, deltaEntries: { ...boot.deltaEntries, a: [], b: [] }, cursors: { ...boot.cursors, a: '', b: '' } })
     const pull = host.pullAfter.bind(host)
     const active = new Set<string>()
     let peak = 0
@@ -401,7 +401,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => reader.close())
     await reader.caughtUp()
-    expect(pulls.mock.calls.map(args => args[1])).toContain('b')
+    expect(new Set(pulls.mock.calls.map(args => args[1]))).toEqual(new Set(['a', 'b']))
     expect(peak).toBeGreaterThanOrEqual(2)
     for (const topic of ['counter', 'a', 'b']) expect(await reader.query(topic, null)).toMatchObject({ n: 1 })
     await writer.write('counter', 'inc', {})

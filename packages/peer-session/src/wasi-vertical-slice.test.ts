@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
-import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
-import { QuickJsSandbox, runWasiProcess, STANDARD_MODULE_SOURCES } from '@chronolog/materializer'
+import { computeDerivationHash, type DerivationRecord } from '@chronolog/kernel'
+import { QuickJsSandbox, runWasiProcess, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
@@ -121,15 +121,9 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     // Seed standard `chronolog/schema`, `chronolog/reducer`, `chronolog/vfs`, and `chronolog/proc` into CAS
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
-    const schemaRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/schema']!), [], 'public')}`
-    const reducerRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/reducer']!), [], 'public')}`
-    const vfsRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/vfs']!), [], 'public')}`
-    const procRef = `cas:sha256-${await setupCas.put(utf8(STANDARD_MODULE_SOURCES['chronolog/proc']!), [], 'public')}`
+    const std = await seedStandardModules(setupCas, ['chronolog/vfs', 'chronolog/proc'])
     const sharedImports = {
-      'chronolog/schema': schemaRef,
-      'chronolog/reducer': reducerRef,
-      'chronolog/vfs': vfsRef,
-      'chronolog/proc': procRef,
+      ...std,
     }
 
     const setup = new LogSession({
@@ -140,8 +134,8 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       modules: { cas: setupCas, sandbox },
     })
     await setup.bootFromHost()
-    expect((await setup.bindTopic({ domain: 'os', topic: 'vfs', module: vfsRef, imports: sharedImports })).ok).toBe(true)
-    expect((await setup.bindTopic({ domain: 'os', topic: 'proc/1', module: procRef, imports: sharedImports })).ok).toBe(true)
+    expect((await setup.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: sharedImports })).ok).toBe(true)
+    expect((await setup.bindTopic({ domain: 'os', topic: 'proc/1', module: std['chronolog/proc']!, imports: sharedImports })).ok).toBe(true)
 
     // Open live application session & sync bindings + CAS modules
     const app = await LogApplicationSession.open({
@@ -281,7 +275,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(staleRes.rejectionCode).toContain('vfs:stale_read')
 
     // 7. Unified `SignedFact` claim assertion for `chronolog-drv/v2` + stale claim != fraud!
-    const drvOld: DerivationRecordV2 = {
+    const drvOld: DerivationRecord = {
       format: 'chronolog-drv/v2',
       profile: 'wasi-proc-v2',
       fn: wasmRef,
@@ -289,7 +283,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       params: { intentId },
       limits: { maxMemoryBytes: 128 * 1024 * 1024, maxFuel: 10_000_000 },
     }
-    const drvCurrent: DerivationRecordV2 = {
+    const drvCurrent: DerivationRecord = {
       ...drvOld,
       inputs: [{ name: '/work/input.txt', ref: app.session.computeStateRoot() }],
     }
@@ -300,7 +294,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       authorPublicKey: peer.publicKey,
       signingSeed: peer.signingSeed,
       authorTime: 1_700_000_006_000,
-      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, runtime: 'wasi-proc-v2', intentId },
     })
     const staleEval = evaluateClaimFacts(drvCurrent, [staleClaimFact], { mode: 'replay' }, () => outputRoot)
     expect(staleEval.basis).toBe('replay')

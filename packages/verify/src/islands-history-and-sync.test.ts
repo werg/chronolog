@@ -279,8 +279,6 @@ describe('Verification Island 8 — Bridge Descriptors', () => {
           state,
           payload: { keys: probeKeys },
           tx: { opId: '1'.repeat(64), author: '2'.repeat(3904), authorTimestampMs: 1_000, operationId: 'gopd', visibility: 'public' },
-          executionState: null,
-          publicOnly: true,
           topics: { probe: state },
           cas,
           casPartition: 'public',

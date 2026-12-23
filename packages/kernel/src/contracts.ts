@@ -1,5 +1,4 @@
 import { perfCount } from '@chronolog/canonical'
-import type { FactLabel, FactPart, FactTarget } from './codec.js'
 import { USAGE_COUNTER_KINDS, type UsageVector } from './fuel.js'
 
 /**
@@ -46,20 +45,6 @@ export interface HostCapabilityProfile {
 }
 
 /**
- * Contract 1 — Semantic Intent.
- * Stable identity (`intentId`) independent of signatures, outer notice headers, and optional evidence.
- * Drives deterministic RNG seeds, logical effect IDs, continuations, retries, and memoization.
- */
-export interface InvocationIntent {
-  readonly intentId: string
-  readonly authorHex: string
-  readonly target: FactTarget
-  readonly label: FactLabel
-  readonly authorTime: number | null
-  readonly parts: readonly FactPart[]
-}
-
-/**
  * Durable continuation checkpoint returned by a yielding/preempted execution.
  * Carries fencing fields (`incarnation`, `branchId`, `expectedCheckpointRoot`, `consumedStepId`)
  * so delayed wakes or competing runners cannot double-resume obsolete work.
@@ -73,44 +58,6 @@ export interface DurableContinuation {
   readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter' | 'machine-snapshot'
   readonly wakeAtMs?: number
   readonly wakeAtVirtualTime?: bigint
-}
-
-/**
- * Contract 5 — Attenuated Capability boundary.
- * Distinguishes narrow capabilities (e.g. `key-courier`, `vfs:read`, `scope:spawn:*`)
- * from blanket administrative authority and records confidentiality label joins.
- */
-export interface AttenuatedCapability {
-  readonly principalHex: string
-  readonly action: string
-  readonly resource: string
-  readonly allowedLabels: readonly FactLabel[]
-  readonly maxFuel?: number
-  readonly maxMemoryBytes?: number
-  readonly expiresAtPosition?: number
-}
-
-/**
- * Contract 6 — Explicit Evidence taxonomy.
- * Keeps input authorship, execution claims, independent replay, quorum trust,
- * settlement certificates, and dispute challenges strictly distinguishable.
- */
-export type EvidenceKind =
-  | 'authorship'
-  | 'execution-claim'
-  | 'replay-verification'
-  | 'quorum-trust'
-  | 'settlement-certificate'
-  | 'dispute-challenge'
-
-export interface EvidenceRecord {
-  readonly kind: EvidenceKind
-  readonly intentId?: string
-  readonly derivationHash?: string
-  readonly outputRoot?: string
-  readonly signerHex: string
-  readonly height?: number
-  readonly stepIndex?: number
 }
 
 /**

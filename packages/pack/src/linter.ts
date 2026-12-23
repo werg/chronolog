@@ -56,8 +56,8 @@ const LINT_RULES: readonly LintRule[] = [
   },
   {
     code: 'forbidden:async-reducer',
-    pattern: /\basync\s+(?:function\s+)?(?:reduce|query|describe|onConflict)\s*\(/gu,
-    message: 'Chronolog reducer hooks (reduce, query, describe, onConflict) must be synchronous.',
+    pattern: /\basync\s+(?:function\s+)?(?:reduce|query|describe)\s*\(/gu,
+    message: 'Chronolog reducer hooks (reduce, query, describe) must be synchronous.',
     suggestion: 'Remove async/await from reducer methods.',
   },
 ]

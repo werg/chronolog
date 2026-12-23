@@ -2,16 +2,6 @@
 import { JSON_VALUE_LIMITS } from '@chronolog/canonical'
 import type { JsonValue } from './json.js'
 
-/**
- * Control topics: written by public operations only, read in the public context by nested queries.
- * Each is named by a std program: `$publications` (source), `$builders` (publications).
- */
-export const CONTROL_TOPICS = Object.freeze([
-  '$publications',
-  '$builders',
-] as const)
-
-const CONTROL_TOPIC_SET = new Set<string>(CONTROL_TOPICS)
 const HEX32 = /^[0-9a-f]{64}$/u
 
 export interface RuntimeManifest {
@@ -44,19 +34,14 @@ export interface TopicUpdate {
   readonly input: JsonValue
 }
 
-export function isControlTopic(topic: string): boolean {
-  return CONTROL_TOPIC_SET.has(topic)
-}
-
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
   // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
   js: 'quickjs-ng@0.32.0-chronolog.4',
   builtins: Object.freeze({
     'chronolog:crypto': 'crypto@5',
     'chronolog:cas': 'cas@1',
-    // `size` and `read`; the sandbox still serves `blob-stat@1` (`size` only) to bindings that pin it.
     'chronolog:blob': 'blob@2',
-    'chronolog:sqlite': 'sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63',
+    'chronolog:sqlite': 'sqlite-cas@1#sha256-3194a5d9adf2129344a250066c47924e67bd96d0f0a4499c81dbbcbefd9079b2',
     'chronolog:wasm': 'wasm@1',
     // Pinned like sqlite: the hash of the builtin's normative descriptor (shim, formats, transport,
     // fuel), `PAGES_BUILTIN_ID` / `PROLLY_BUILTIN_ID` in `@chronolog/materializer`'s `pages-bridge.ts`.

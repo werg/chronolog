@@ -64,7 +64,7 @@ signals and rendezvous for members no link reaches (one hibernating socket per p
 
 Per operation the kernel does O(changed state) work: copy-on-write topic record, per-topic content
 hashes (`stateRoot` over topic hashes), append-only idempotency/outcome logs truncated on rewind,
-lazy `ctx.topic()` / `ctx.opOutcome()` host calls instead of serializing all state into the VM,
+lazy `ctx.topic()` host calls instead of serializing all state into the VM,
 positional snapshots (shallow copies), and query/describe caches keyed by the exact state they
 observe. Session rematerialize reuses stable kernel inputs and diffs only the replayed suffix.
 
@@ -128,6 +128,14 @@ stores only its own nodes. Two pieces make that so:
   `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
   counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
   service never writes or sweeps it.
+- **Content goes with the last that names it.** The service counts for each node of a log what names it:
+  the genesis, entries, the current checkpoints and the nodes that link it. When the last one goes, so do
+  the node and what only it linked, in the same commit, at the cost of what goes, however much the log
+  holds. Old entries whose bodies the history let go still count. An upload without an entry stays if it
+  was put as a root; nodes that no root took in go after a day (`sweepContent`, which a host calls now and
+  then). `deleteLog` deletes the log's content. Another log in the same store keeps what it holds itself.
+- **One service at a time writes a store**, or each call runs in `ObjectLog.transact`, which repeats it if
+  another came first. Content sent again at the moment its last entry is withdrawn is there for the new entry.
 - **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
   its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
   the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it
@@ -154,6 +162,71 @@ does not give (`node-none`); a node it sends that does not hash to its name, or 
 for, closes the link. Without a peer or source, a read fails as before
 (`CAS_NODE_HASH_MISMATCH`, `CONTENT_MISSING` or the host's error). A read that succeeds at the host
 costs nothing more: the hash check is the one the store makes anyway (its memo of verified bytes).
+
+## A log in a bucket
+
+`ObjectLog` (`object-bytes-store.ts`) keeps a log's records and content in one bucket: R2, S3, GCS,
+MinIO or a disk behind the same calls. Whoever runs their own needs four things of it: a put of one
+object that succeeds only if the object is still the one that was read, reads that see every finished
+write, a range read, and plain put, delete and list. No database and no lock service.
+
+- **One object decides.** `manifest` is the only object that ever changes. It holds the root of a tree,
+  the newest changes (the tail, 64 KiB) and the names of what was retired. A small commit writes only
+  the manifest. When the tail is full, a commit moves it into the tree and writes the nodes that
+  changed into one pack. Values over 64 KiB are objects of their own, written before the manifest that
+  names them. A record and the content it names therefore come into force together or not at all.
+- **Bytes are stored as they are.** Records, the tree's nodes and the manifest have one form
+  (`encodeLogValue`): JSON for the structure, and behind it the keys, signatures and content it holds. A
+  leaf of the tree with 64 signed entries takes 394 KB where base64 took 671 KB, and is decoded in about a
+  tenth of the time.
+- **Commits share a put.** R2 takes one put of an object a second and answers 429 above that. What
+  arrives through one `ObjectLog` while a put is under way goes together into the next one. So a busy log
+  commits once a second, with everything that arrived in that second; content uploads need no puts
+  of the manifest of their own. A 429 is waited out, up to `patienceMs` (30 seconds). Several processes
+  that write one log take turns at the same put, so with N of them each gets about one in N seconds: a
+  host sends a log's writes through one process where it can (on Cloudflare, one Durable Object).
+- **A lost answer is no lost commit.** Each manifest has an id. A process that did not hear whether its
+  put took looks whether the manifest in force is its own.
+- **Deleting.** Commits delete what was retired longer ago than the grace for readers
+  (`readerGraceMs`, 10 minutes). `ObjectLog.sweep()` does the rest: it writes packs anew without what
+  the log dropped, and with `all` finds what a process left that ended in the middle of a commit. After
+  the last write of a log, sweep until it answers `done`; there is one grace period between two sweeps.
+- **No transaction inside another** on the same `ObjectLog`: the inner one would wait for the outer.
+
+Small commits stay small as the log grows. One 1 KB piece of content with its record, per commit:
+
+| Pieces in the log | Written per commit | Puts per commit | Reads to find one piece, cold |
+|---:|---:|---:|---:|
+| 1,000 | 32 KB | 1.02 | 3 |
+| 100,000 | 46 KB | 1.05 | 4 |
+| 1,000,000 | 58 KB | 1.05 | 4 |
+
+What a service without anything cached reads until a new device shows the page (measured with a bucket in
+memory, one `ObjectLog` per request; "before" is the store of 0.3):
+
+| Page | Reads before | of them one after another | KB | Reads now | one after another | KB |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 notes of 300 bytes | 23 | 11 | 3,867 | 18 | 7 | 2,177 |
+| 2,000 operations | 76 | 61 | 7,449 | 36 | 18 | 3,094 |
+
+A service that has the page's packs in memory reads the manifest once per request and nothing else that did
+not change.
+
+## What a page loads
+
+A page's tab starts with 39 KB of Chronolog and its worker with 662 KB (gzip). `page-size.check.ts` holds
+both to a limit and fails when something meant for later is in them:
+
+- **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
+  the log's content, by hash. Only a page that binds one itself loads its text
+  (`seedStandardModules(cas, names)`), and the import map it gets names no others, so a new device fetches
+  no program that nothing reaches.
+- **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
+  process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
+- **The server's side of a log** is no part of a page.
+
+Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
+for use offline. When a part arrives never changes a result.
 
 ## Lazy builtins
 

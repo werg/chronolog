@@ -61,8 +61,6 @@ function invocation(env: Awaited<ReturnType<typeof setup>>, state: unknown, step
     payload: { emulator: `cas:sha256-${env.emulator}`, ramRoot: `cas:sha256-${env.ramRoot}`, steps },
     tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
     topics: {},
-    executionState: null,
-    publicOnly: true,
     cas: env.cas,
     casPartition: 'public',
     readOnly: false,

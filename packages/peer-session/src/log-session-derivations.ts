@@ -37,6 +37,14 @@ const loadDerivationModule = (): Promise<DerivationModule> => {
   return derivationModule
 }
 
+/**
+ * Load ahead what runs processes. A page that shows a machine calls it at its start, so that the first
+ * run waits for nothing; any other page never loads it.
+ */
+export async function preloadProcesses(): Promise<void> {
+  await loadDerivationModule()
+}
+
 export interface LogSessionDerivationsAccess {
   readonly claimFacts: Map<string, { readonly domain: string; readonly fact: SignedFact; readonly timeMs: number }>
   readonly now: () => number

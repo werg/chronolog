@@ -1,13 +1,11 @@
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex } from '@chronolog/canonical'
 import {
   computeDerivationHash,
   computeFactId,
   computeIntentId,
-  encodeKernelCbor,
   signFact,
   verifySignedFact,
   type DerivationRecord,
-  type DerivationRecordV2,
   type FactLabel,
   type FactPart,
   type FactTarget,
@@ -48,28 +46,21 @@ export type ClaimVerificationPolicy =
   | { readonly mode: 'spot-check'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
 
 // ---------------------------------------------------------------------------
-// Unified First-Class SignedFact Claims, Audits & Challenges (Phase 3)
+// Claims, audits and challenges, each a signed fact
 // ---------------------------------------------------------------------------
 
 export type UnifiedClaimKind =
   | 'build'
   | 'publication'
-  | 'state'
-  | 'control'
-  | 'checkpoint'
-  | 'verify'
   | 'execution'
 
 export interface UnifiedClaimPartInput {
   readonly kind: UnifiedClaimKind
   readonly derivationHash: string
   readonly outputRoot: string
-  readonly height?: number | null
   readonly runtime?: string | null
   /** Optional semantic invocation identity (`computeIntentId`) this execution claim memoizes. */
   readonly intentId?: string | null
-  /** Optional CAS reference to step-commitment transcript (`chronolog-replay-steps/v1`). */
-  readonly stepsRef?: string | null
   readonly context?: unknown
 }
 
@@ -85,7 +76,6 @@ export interface UnifiedChallengePartInput {
   readonly disputedFactId: string
   readonly claimedOutputRoot: string
   readonly expectedOutputRoot: string
-  readonly stepIndex?: number | null
 }
 
 export interface ParsedClaimFact {
@@ -95,10 +85,8 @@ export interface ParsedClaimFact {
   readonly kind: UnifiedClaimKind
   readonly derivationHash: string
   readonly outputRoot: string
-  readonly height: number | null
   readonly runtime: string | null
   readonly targetIntentId: string | null
-  readonly stepsRef: string | null
   readonly context: unknown
 }
 
@@ -109,7 +97,6 @@ export interface ParsedChallengeFact {
   readonly disputedFactId: string
   readonly claimedOutputRoot: string
   readonly expectedOutputRoot: string
-  readonly stepIndex: number | null
 }
 
 export function buildClaimPart(input: UnifiedClaimPartInput): FactPart {
@@ -120,10 +107,8 @@ export function buildClaimPart(input: UnifiedClaimPartInput): FactPart {
       input.kind,
       input.derivationHash,
       input.outputRoot,
-      input.height ?? null,
       input.runtime ?? null,
       input.intentId ?? null,
-      input.stepsRef ?? null,
       input.context ?? null,
     ],
   }
@@ -151,7 +136,6 @@ export function buildChallengePart(input: UnifiedChallengePartInput): FactPart {
       input.disputedFactId,
       input.claimedOutputRoot,
       input.expectedOutputRoot,
-      input.stepIndex ?? null,
     ],
   }
 }
@@ -205,11 +189,10 @@ export function signChallengeFact(params: {
   )
 }
 
-const VALID_CLAIM_KINDS = new Set<string>(['build', 'publication', 'state', 'control', 'checkpoint', 'verify', 'execution'])
+const VALID_CLAIM_KINDS = new Set<string>(['build', 'publication', 'execution'])
 
 /**
- * Canonical claim reference: a lowercase SHA-256 digest, bare (derivation hashes, state, control
- * and checkpoint roots) or as a `cas:sha256-<digest>` CAS ref (package builds). Anything else
+ * Canonical claim reference: a lowercase SHA-256 digest, bare (derivation hashes) or as a `cas:sha256-<digest>` CAS ref (package builds). Anything else
  * (wrong length, uppercase, other algorithms, free text) is not a root a verifier can compare.
  */
 const CLAIM_REF_RE = /^(?:cas:sha256-)?[0-9a-f]{64}$/u
@@ -217,7 +200,7 @@ const isClaimRef = (value: unknown): value is string => typeof value === 'string
 
 /**
  * Verify `fact` once and extract all well-formed `claim` assertions it carries. A claim whose
- * `derivationHash`, `outputRoot` or `stepsRef` is not a canonical reference (`isClaimRef`) is
+ * `derivationHash`, or `outputRoot` is not a canonical reference (`isClaimRef`) is
  * dropped as malformed.
  */
 export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFact[] {
@@ -228,11 +211,10 @@ export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFa
   const out: ParsedClaimFact[] = []
   for (const part of fact.parts) {
     if (part.kind !== 'assertion' || part.relation !== 'claim') continue
-    const [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context] = part.tuple
+    const [kind, derivationHash, outputRoot, runtime, targetIntentId, context] = part.tuple
     if (
       typeof kind !== 'string' || !VALID_CLAIM_KINDS.has(kind) ||
-      !isClaimRef(derivationHash) || !isClaimRef(outputRoot) ||
-      (typeof stepsRef === 'string' && !isClaimRef(stepsRef))
+      !isClaimRef(derivationHash) || !isClaimRef(outputRoot)
     ) continue
     out.push({
       factId,
@@ -241,10 +223,8 @@ export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFa
       kind: kind as UnifiedClaimKind,
       derivationHash,
       outputRoot,
-      height: typeof height === 'number' ? height : null,
       runtime: typeof runtime === 'string' ? runtime : null,
       targetIntentId: typeof targetIntentId === 'string' ? targetIntentId : null,
-      stepsRef: typeof stepsRef === 'string' ? stepsRef : null,
       context: context ?? null,
     })
   }
@@ -259,7 +239,7 @@ export function extractChallengeAssertions(fact: SignedFact): readonly ParsedCha
   const out: ParsedChallengeFact[] = []
   for (const part of fact.parts) {
     if (part.kind !== 'assertion' || part.relation !== 'challenge') continue
-    const [derivationHash, disputedFactId, claimedOutputRoot, expectedOutputRoot, stepIndex] = part.tuple
+    const [derivationHash, disputedFactId, claimedOutputRoot, expectedOutputRoot] = part.tuple
     if (
       typeof derivationHash !== 'string' ||
       typeof disputedFactId !== 'string' ||
@@ -273,7 +253,6 @@ export function extractChallengeAssertions(fact: SignedFact): readonly ParsedCha
       disputedFactId,
       claimedOutputRoot,
       expectedOutputRoot,
-      stepIndex: typeof stepIndex === 'number' ? stepIndex : null,
     })
   }
   return out
@@ -497,7 +476,7 @@ export function evaluateClaimFacts(
  * opened private `DerivationSaltedInput` hashes (which are NOT ordinary public CAS links).
  */
 export function collectDerivationRetentionPins(
-  derivation: DerivationRecordV2,
+  derivation: DerivationRecord,
   openSaltedInput?: (input: UnifiedDerivationInputSalted) => string | null,
 ): {
   readonly publicRefs: readonly string[]
@@ -520,69 +499,6 @@ export function collectDerivationRetentionPins(
     publicRefs: [...publicRefs].sort(),
     privateRefs: [...privateRefs].sort(),
     unresolvedSalted: unresolvedSalted.sort(),
-  }
-}
-
-export interface LadderCheckpoint {
-  readonly height: number
-  readonly stateRoot: string
-  readonly claim: SignedFact
-  /**
-   * Where the state is: the bundle's content roots on the log (its parts, in order; the service
-   * retains them while the checkpoint is on the ladder) and their references as the claimer's
-   * content API returned them (a private part's reference carries what a reader needs to open it).
-   */
-  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
-}
-
-/**
- * Logarithmic checkpoint ladder (§11.3) so author-clock rewinds cost O(1) extra fetch.
- * Keeps the tip plus roughly one checkpoint per power-of-2 distance bucket behind tip.
- */
-export class CheckpointLadder {
-  readonly #entries = new Map<number, LadderCheckpoint>()
-
-  add(entry: LadderCheckpoint): void {
-    this.#entries.set(entry.height, entry)
-    this.#compact()
-  }
-
-  list(): readonly LadderCheckpoint[] {
-    return [...this.#entries.values()].sort((a, b) => a.height - b.height)
-  }
-
-  bestAtOrBefore(height: number): LadderCheckpoint | null {
-    let best: LadderCheckpoint | null = null
-    for (const entry of this.#entries.values()) {
-      if (entry.height <= height && (best === null || entry.height > best.height)) {
-        best = entry
-      }
-    }
-    return best
-  }
-
-  #compact(): void {
-    const sorted = this.list()
-    if (sorted.length <= 4) return
-    const tip = sorted[sorted.length - 1]!.height
-    const keep = new Set<number>([sorted[0]!.height, tip])
-    const buckets = new Map<number, number>()
-    for (const entry of sorted) {
-      const dist = tip - entry.height
-      if (dist <= 2) {
-        keep.add(entry.height)
-        continue
-      }
-      const bucket = Math.floor(Math.log2(dist))
-      const existing = buckets.get(bucket)
-      if (existing === undefined || entry.height > existing) {
-        buckets.set(bucket, entry.height)
-      }
-    }
-    for (const h of buckets.values()) keep.add(h)
-    for (const h of [...this.#entries.keys()]) {
-      if (!keep.has(h)) this.#entries.delete(h)
-    }
   }
 }
 
@@ -807,20 +723,4 @@ export function reconstructCleanForkDb(
       // ignore if already closed by commit/driver
     }
   }
-}
-
-export function computeCleanForkDerivationHash(
-  sourceDbRoot: string,
-  permittedTables: readonly string[],
-): string {
-  return bytesToHex(
-    sha256Sync(
-      encodeKernelCbor({
-        v: 1,
-        kind: 'clean-fork',
-        sourceDbRoot,
-        permittedTables: [...permittedTables].sort(),
-      }),
-    ),
-  )
 }

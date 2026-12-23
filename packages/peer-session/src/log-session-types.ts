@@ -115,7 +115,6 @@ export interface ForkOriginMetadata {
   /** The root of the fork family (`familyRootOf` of the parent); absent when the parent is the root. */
   readonly familyRootLogId?: string
   readonly parentThroughMs: number
-  readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
   readonly inheritedGroups?: readonly string[]
   /** What the child forked from, so every participant starts from the same base (`ForkBase`). */
@@ -269,10 +268,12 @@ export interface PublishedCheckpoint extends LogCheckpoint {
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
-  /** For complete first pages only, the paired entry and statement positions and row counts. */
-  readonly completePages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number }>>
-  /** For every first page (complete or partial), the paired entry/statement cursors, counts and continuation flag. */
-  readonly bootPages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number; readonly more: boolean }>>
+  /**
+   * The domains answered from their beginning: how many entries and anchor statements this answer
+   * carries of them (an answer cut short on its way is not taken for the page), and whether more
+   * follow `cursors` and `anchorCursors`.
+   */
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
@@ -434,13 +435,25 @@ export interface LogServiceInfo {
 /** A genesis the creator built (`createLog`), with the signed authority facts that settle with it. */
 export interface OpenLogParams {
   readonly genesis: DomainLogGenesis
-  /** The creator's authority facts (say, `group_epoch` for its first key groups), settled in order. */
-  readonly facts?: readonly SignedFact[]
-  /** Lockboxes of the epochs those facts start; kept with the last fact. */
-  readonly lockboxes?: readonly GroupLockbox[]
-  /** Roots a fork keeps so they outlive its parent log (at most `MAX_FORK_RETAINED_ROOTS`). */
-  readonly retain?: readonly string[]
+  /** The log's first entries (say, the `group_epoch` of its first key groups, then what it seals under it), stored with it or not at all. */
+  readonly entries?: readonly JointEntry[]
+  /** Content those entries name. */
+  readonly content?: PutContentRequest
 }
+
+/** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
+export interface JointEntry {
+  readonly domain: string
+  readonly publicFact?: SignedFact
+  readonly encryptedEnvelope?: EncryptedFactEnvelope
+  /** Lockboxes of the epochs an authority fact starts or lists. */
+  readonly lockboxes?: readonly GroupLockbox[]
+}
+
+/** All entries of a joint write as stored, in order; or which one was refused and why, and nothing is stored. */
+export type SubmitTogetherResult =
+  | { readonly ok: true; readonly entries: readonly StoredLogEntry[] }
+  | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
 export interface StartingEpochKey {
@@ -1028,4 +1041,3 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
 
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 
-export interface ForeignImportCut { readonly cutTimeMs: number; readonly root: string }

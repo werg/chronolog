@@ -84,8 +84,6 @@ function call(env: Env, derive: DerivationTable, payload: JsonValue): ReducerInv
     payload,
     tx: { logId: 'a'.repeat(64), opId: 'b'.repeat(64), author: 'c'.repeat(64), authorTimestampMs: 1, operationId: 'b'.repeat(64) },
     topics: {},
-    executionState: null,
-    publicOnly: true,
     cas: env.cas,
     casPartition: 'public',
     readOnly: false,

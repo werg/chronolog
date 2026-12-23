@@ -236,10 +236,10 @@ describe('fuel usage is a function of the call alone', () => {
         const schedule = SCHEDULES[o.schedule]
         return {
           imports, builtins: CRYPTO, topicBindings: { other: { module: 'app/o' } },
-          moduleSpecifier: 'app/w', exportName: 'default', logId: 'ab'.repeat(32), executionEnvironment: 'on-log',
+          moduleSpecifier: 'app/w', exportName: 'default', logId: 'ab'.repeat(32),
           method: 'reduce', state, payload: payloadOf(o), topics: { other: 3 },
           tx: { opId: i.toString(16).padStart(64, '0'), author: 'd'.repeat(64), authorTimestampMs: 10 + i, operationId: `op${i}` },
-          cas, casPartition: 'private', readOnly: false, executionState: null, publicOnly: false,
+          cas, casPartition: 'private', readOnly: false,
           maxMemoryBytes: 16 * 1024 * 1024, maxFuel: o.budget, reportUsage: true,
           ...(schedule === undefined ? {} : { costSchedule: schedule }),
         }
@@ -290,7 +290,6 @@ describe('fuel usage is a function of the call alone', () => {
           topicPrograms: () => new Map([['other', other.programHash]]),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined,
           foldHeads: () => undefined,
-          importLocalView: () => undefined,
           intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `cmd${i}`,
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'w', command: 'w', input: payload }], updateIndex: 0, content: [],
         } as unknown as FoldContext

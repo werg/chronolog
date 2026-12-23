@@ -23,9 +23,20 @@ export class TopicPageMiss extends Error {
 /** What `held` is, or was loaded as. */
 export const residentValue = <T>(held: T | TopicPage<T>): T => held instanceof TopicPage ? held.read() : held
 
+/** The state of `topics[name]`, loaded first when it is still in storage. */
+export async function loadedTopic(topics: Readonly<Record<string, unknown>>, name: string): Promise<unknown> {
+  try { return topics[name] } catch (error) {
+    if (!(error instanceof TopicPageMiss)) throw error
+    await error.page.hydrate()
+    return topics[name]
+  }
+}
+
 // Reducer hosts can mirror immutable values without invoking the isolation
 // getter, which would both copy the value and count a read the VM never made.
 const mirrors = new WeakMap<object, Map<string, unknown>>()
+/** In a mirror: the fold notes when this topic is read, so its host reads it only when the program does. */
+export const READ_WHEN_ASKED = Symbol('chronolog.readWhenAsked')
 export function registerTopicMirror(record: object, key: string, value: unknown): void {
   let index = mirrors.get(record)
   if (!index) mirrors.set(record, index = new Map<string, unknown>())

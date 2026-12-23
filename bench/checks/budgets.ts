@@ -97,4 +97,9 @@ export const BUDGET = {
     coldRead: { readMs: 3_000, requests: 8.5 },
     warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
   } as Record<string, Record<string, number>>,
+  /**
+   * Code a page starts with, gzip bytes (`page-size.check.ts`). Set 2026-12-23 from the measured size
+   * plus 3%. Room for something new comes from loading it when it is used, not from a higher limit.
+   */
+  pageSize: { tab: 39_700, worker: 700_400 },
 } as const
