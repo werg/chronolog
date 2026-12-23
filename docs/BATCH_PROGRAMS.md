@@ -128,3 +128,25 @@ All work is counted in instructions of the metered module. The host's own work h
 - **What a log begins with** has to fit into one message and the module's memory. More comes in by entries. With the test module and 128 MiB, 100,000 accounts with a
   topic each fit, and 150,000 don't.
 
+### What it costs
+
+`node bench/batch-program.mjs --rounds 3 --browsers --throttle 6`, with the test module: a payment reads and writes two rows. In µs for each payment, state
+100,000 rows, the best of three rounds. Other jobs ran on the machine (x64), so compare the columns with care.
+
+| | Node | Chromium | the same, 6 times slower | Firefox | WebKit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10,000 at once, all rows in one topic | 717 | 768 | 6,600 | 1,800 | 2,780 |
+| by 1,000 | 860 | 750 | 6,270 | 3,860 | 3,490 |
+| one by one | 1,620 | 3,210 | 15,500 | 8,350 | 5,490 |
+| by 16, each time a fresh instance | 1,200 | 1,770 | 12,500 | 6,740 | 20,900 |
+| taking over from another program, for each row | 50 | 62 | 409 | 269 | 160 |
+| a plain instruction, in ns | 0.06 | 0.20 | 0.22 | 0.13 | 0.54 |
+| an instruction that waits for memory, in ns | 6.9 | 6.2 | 40.5 | 8.7 | 11.3 |
+
+- **With a topic for each account it is much less:** in Node 177 at once, 162 by 1,000 and 646 one by one, with 100,000 rows in 63,097 topics.
+- **The module's memory** stays at 10 to 34 MiB, 79 with the state after each payment. Node's process took 2,055 MiB at most, which includes the test's own store.
+- **The largest fact:** with 128 MiB, one that changes 8,000 rows of one topic takes 4.3 × 10^9 instructions in a fresh instance and 3.1 in a warm one, 1.3 and
+  0.7 s in Node. With 32 MiB it is 1,900 rows and 0.7 × 10^9.
+- **A fresh instance is dear in WebKit,** about 0.3 s each. So a host keeps its instance, and a change of the program is felt there.
+
+
