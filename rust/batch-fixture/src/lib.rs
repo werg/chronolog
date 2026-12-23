@@ -174,7 +174,9 @@ const ROW_ROOM: u64 = 16 << 10;
 /// The topic of a row.
 fn topic(key: &[u8], split: u64) -> String {
     let hash = blake3::hash(key);
-    format!("t{}", u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()) % split)
+    // With the highest bit they are called as a log's template `row/*` makes them
+    let (kind, split) = if split >> 63 == 1 { ("row/", split & !(1 << 63)) } else { ("t", split) };
+    format!("{kind}{}", u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap()) % split)
 }
 fn split(config: &V) -> u64 {
     config.get("split").and_then(|s| s.u()).unwrap_or(1).max(1)

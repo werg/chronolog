@@ -61,8 +61,8 @@ const NOTHING = noRows()
 const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
 const resultRows = ({ first, kept }: TopicResults): Map<number, unknown> => new Map(kept.map((r, i) => [first + i, resultRow(r)]))
 
-/** The edits for one topic. It stands under `topic`, or, with a batch program, under `tree` and `waiting`, and never under both. What was there and goes needn't be loaded. */
-function topicEdits(topic: string, before: TopicState, after: TopicState, out: Edit[]): void {
+/** The edits for one topic, in a private state or a public one. It stands under `topic`, or, with a batch program, under `tree` and `waiting`, and never under both. What was there and goes needn't be loaded. */
+function topicEdits(topic: string, before: TopicState, after: TopicState, isPrivate: boolean, out: Edit[]): void {
   const was = before.has(topic) ? before.raw(topic) : undefined, now = after.has(topic) ? after.raw(topic) : undefined
   const wasTree = was instanceof TopicTree ? was : null, nowTree = now instanceof TopicTree ? now : null, wasPlain = before.has(topic) && wasTree === null
   const at = (member: 'topic' | 'tree' | 'waiting'): Path => [member, topic]
@@ -73,7 +73,7 @@ function topicEdits(topic: string, before: TopicState, after: TopicState, out: E
   } else if (wasPlain) out.push({ path: at('topic'), gone: true })
   const from = wasTree?.state?.root, to = nowTree?.state?.root
   if (to === undefined) { if (from !== undefined) out.push({ path: at('tree'), gone: true }) }
-  else if (from === undefined || !equalBytes(from, to)) out.push({ path: at('tree'), known: to, private: false })
+  else if (from === undefined || !equalBytes(from, to)) out.push({ path: at('tree'), known: to, private: isPrivate })
   const waited = wasTree?.waiting ?? [], waits = nowTree?.waiting ?? []
   if (waits.length === 0) { if (waited.length > 0) out.push({ path: at('waiting'), gone: true }) }
   else if (waited.length === 0) out.push({ path: at('waiting'), value: waits })
@@ -81,9 +81,9 @@ function topicEdits(topic: string, before: TopicState, after: TopicState, out: E
 }
 
 /** The edits that lead from the tree of `before` to that of `after`: work for what is another object in the two, where one began as a copy of the other. */
-function edits(before: DomainRows, after: DomainRows): Edit[] {
+function edits(before: DomainRows, after: DomainRows, isPrivate: boolean): Edit[] {
   const out: Edit[] = []
-  for (const topic of after.states.changedSince(before.states)) topicEdits(topic, before.states, after.states, out)
+  for (const topic of after.states.changedSince(before.states)) topicEdits(topic, before.states, after.states, isPrivate, out)
   for (const [at, was, now] of [['program', before.programs, after.programs], ['write', before.writes, after.writes]] as const) for (const key of now.changedSince(was)) {
     const id = now.get(key)
     out.push(id === undefined ? { path: [at, key], gone: true } : { path: [at, key], value: hexToBytes(id) })
@@ -195,12 +195,15 @@ export class DomainTree {
   /** Values just read for pages that take them now (`loadHere`). */
   readonly #given = new Map<unknown, unknown>()
 
-  /** The tree of a domain that begins. `nodes` gives the parts of the states it opens (`open`), `topics` has those of batch programs. `proofs`: only for `proveTopics`. */
-  constructor(key?: StateKey, nodes: ReadNodes = NO_NODES, topics = new TopicNodes(), proofs = false) {
+  /**
+   * The tree of a domain that begins. `nodes` gives the parts of the states it opens (`open`), `topics` has those of batch programs. `proofs`: only for `proveTopics`,
+   * in a private domain with the keys of all epochs until now, since a program's topics are not written anew with each.
+   */
+  constructor(key?: StateKey, nodes: ReadNodes = NO_NODES, topics = new TopicNodes(), proofs: false | readonly StateKey[] = false) {
     this.#key = key
     this.#nodes = nodes
     this.#topics = topics
-    this.#parts = stateParts(key === undefined ? undefined : { all: new Map([[key.epoch, key]]), write: key.epoch }, proofs)
+    this.#parts = stateParts(key === undefined ? undefined : { all: new Map([...proofs === false ? [] : proofs, key].map(k => [k.epoch, k])), write: key.epoch }, proofs !== false)
     this.#points = [{ rows: NOTHING, tree: this.#parts.of(EMPTY) }]
   }
 
@@ -267,7 +270,7 @@ export class DomainTree {
    * nodes of another form than ours (`stateParts`). Then there are no witnesses below its topics. A fold looks for wrong nodes, not this.
    */
   async #loadTopic(topic: string, digest: Uint8Array): Promise<void> {
-    const { hash } = this.#placeOf(digest), [node] = await this.#nodes.all([hash]), part = decodeStateNode(node!)
+    const { hash } = this.#placeOf(digest), [node] = await this.#topics.read([hash], places => this.#nodes.all(places)), part = decodeStateNode(node!)
     if (part === null) throw damaged('not a part of a state')
     try { this.#parts.load(digest, part.bytes) } catch (error) {
       throwHostFault(error)
@@ -393,12 +396,12 @@ export class DomainTree {
 
   /** The part's own bytes, once it is sure that it leads to the content its values name and to nothing else: others keep whatever it leads to. */
   #readNames(bytes: Uint8Array, places: readonly string[]): Uint8Array {
-    const own = this.#key === undefined ? bytes : bytes.subarray(places.length), names = this.#namesIn(own)
-    if (this.#key === undefined ? !sameNames(names, places) : names.length !== places.length) throw damaged('a part that leads to other content than it names')
-    if (this.#key === undefined || names.length === 0) return own
-    // Before a private part's bytes stands for each name, in order, which of the places is its own
-    const at = names.map((_, i) => places[bytes[i]!] ?? '')
-    if (!sameNames([...at].sort(), places)) throw damaged('a part that leads to other content than it names')
+    const count = this.#key === undefined ? 0 : bytes[0]! + 256 * bytes[1]!, own = this.#key === undefined ? bytes : bytes.subarray(2 + count), names = this.#namesIn(own)
+    if (this.#key === undefined ? !sameNames(names, places) : names.length !== count) throw damaged('a part that leads to other content than it names')
+    if (this.#key === undefined) return own
+    // Before a private part's bytes stands how many names there are, and for each, in order, which of the places is its own. Two may have the same one
+    const at = names.map((_, i) => places[bytes[2 + i]!] ?? '')
+    if (!sameNames([...new Set(at)].sort(), places)) throw damaged('a part that leads to other content than it names')
     const sealed = new Set(sealedContentIds(valuesIn(own, true)))
     if (names.some((name, i) => sealed.has(name) && at[i] !== name)) throw damaged('sealed content lies under its own name')
     names.forEach((name, i) => { this.#places.set(name, at[i]!) })
@@ -429,7 +432,7 @@ export class DomainTree {
       const n = apart(other.rows, rows, near)
       if (n < near) [point, near] = [other, n]
     }
-    const list = edits(point.rows, rows)
+    const list = edits(point.rows, rows, this.#key !== undefined)
     if (list.length === 0) {
       this.#points = this.#points.filter(p => p !== point)
       return this.#keep({ rows, tree: point.tree })
@@ -496,10 +499,12 @@ export class DomainTree {
         const at = this.#key === undefined || sealed.has(name) ? name : this.#places.get(name)
         if (at === undefined) lacking.add(name)
         return at ?? []
-      }), content = [...lies].sort()
+      })
+      for (const link of links) if ('own' in link) for (const name of this.#topics.lacking(link.digest)) lacking.add(name)
+      const content = [...new Set(lies)].sort()
       // Those after it may lack some too, and one answer brings all
       if (lacking.size > 0) continue
-      const own = this.#key === undefined || names.length === 0 ? bytes : concatBytes(Uint8Array.from(lies, at => content.indexOf(at)), bytes)
+      const own = this.#key === undefined ? bytes : concatBytes(Uint8Array.of(names.length & 255, names.length >> 8), Uint8Array.from(lies, at => content.indexOf(at)), bytes)
       const at = links.map((link: PartLink): StatePart => {
         const part = 'made' in link ? made[link.made] : 'node' in link ? this.#links.get(bytesToHex(link.node))?.links[link.at] : this.#saved(link.digest)
         if (part === undefined) throw damaged('a part that nobody named')

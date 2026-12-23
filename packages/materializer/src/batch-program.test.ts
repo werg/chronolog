@@ -17,7 +17,7 @@ import {
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
 import { partName } from './batch-nodes.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
-import { decodeStateNode, encodeStateNode, MAX_STATE_NODE_BYTES, type StatePart } from './state-node.js'
+import { decodeStateNode, encodeStateNode, MAX_STATE_NODE_BYTES, MAX_STATE_PART_BYTES, type StatePart } from './state-node.js'
 
 const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url))
 const WASM = new Uint8Array(readFileSync(here('./fixtures/batch-program/program.wasm')))
@@ -709,7 +709,7 @@ describe('a node that is another', () => {
       // Cut short; a link that is none; one that nobody names; a level too high; too many links; too long
       [new Uint8Array(3), []], [new Uint8Array([1, 0, 0, 0]), []], [new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), [a]], [new Uint8Array([1, 0, 0, 0, ...link(1)]), [a]],
       [new Uint8Array([0, 0, 0, 0, 1]), [a]], [new Uint8Array([1, 0, 0, 0, ...link(0, 64)]), [a]], [new Uint8Array([1, 1, 0, 0, ...new Uint8Array(5 * 257)]), [a]],
-      [new Uint8Array(4 + MAX_STATE_NODE_BYTES + 1), []],
+      [new Uint8Array(4 + MAX_STATE_PART_BYTES + 1), []],
       // Contents: cut short; one that is none; twice the same; not in order; too many
       [new Uint8Array([0, 0, 1, 0, 0]), [a]], [new Uint8Array([0, 0, 1, 0, 1, 0]), [a]], [new Uint8Array([0, 0, 2, 0, 0, 0, 0, 0]), [a]], [new Uint8Array([0, 0, 2, 0, 1, 0, 0, 0]), [a, b]],
       [new Uint8Array([0, 0, 1, 1, ...Array.from({ length: 257 }, (_, i) => [i & 255, i >> 8]).flat()]), Array.from({ length: 257 }, (_, i) => i.toString(16).padStart(64, '0'))],

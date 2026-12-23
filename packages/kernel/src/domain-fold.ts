@@ -436,6 +436,8 @@ export interface FoldRow {
   readonly authorityPosition: number
   /** The time of a fact that names none itself (`authorTime`). */
   readonly timeMs: number
+  /** Its place in the log, where that isn't the time that counts (`BatchCommand.placeMs`). */
+  readonly placeMs?: number
   /**
    * What it is judged by besides its place, as one value (the authority's version). A fact that
    * finished behind one the last fold stopped at is not run again when it comes back with the same.
@@ -1353,7 +1355,7 @@ export class DomainFoldEngine {
     void (async () => {
       const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
       for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
-      const commands = group.jobs.map(({ row, plan }) => ({ fact: row.fact, factId: computeFactId(row.fact), input: plan!.batch!.input, atMs: timeOf(row) }))
+      const commands = group.jobs.map(({ row, plan }) => ({ fact: row.fact, factId: computeFactId(row.fact), input: plan!.batch!.input, atMs: timeOf(row), placeMs: row.placeMs ?? timeOf(row) }))
       for (const job of group.jobs) job.row.begin?.()
       await group.program.run(commands, states, group.sinceMs, result => {
         const job = group.jobs[done]!, { factId, atMs } = commands[done]!, { partIndex, topic, bound: { uses } } = job.plan!.batch!, run = job.run!

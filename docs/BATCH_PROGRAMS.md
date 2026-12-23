@@ -103,6 +103,26 @@ most 512, with what is done to each.
   as if the part were missing, so a wrong one costs a fetch and never changes an outcome.
 - **The root over all topics is the caller's.** The module never sees the list of them.
 
+## In a private domain
+
+A session does all of this by itself. A program has to bring what `BatchTopic.keys` and `BatchContext.stateKey` say: trees whose places stand under keys.
+
+- **Each topic has two keys for each epoch of the group,** those of its place in the domain's tree (`['tree', topic]`, docs/STATE_TREE.md, §8.6). The number of a key
+  is the epoch's. The program gets those of all epochs until now and writes with the last one.
+- **A fact writes with the key of its place in the log**, so every device gets the same roots. Where an epoch ends, a call ends too. What was only added is put in with the
+  key of when it was added: its epoch stands before it (4 bytes, the lower one first), also in `waiting`. A program that takes over writes with the key of its own place.
+- **After a new epoch a topic stays as it is**, and only what changes stands under the new key. The rest of the domain's state is written anew.
+- **Before the group has its first key**, a domain with a program has no state. The program begins under that key.
+- **The nodes lie sealed at the service**, each with the group's key of when it was made, and it names the epoch. The service sees how many there are, how large they are, which
+  one leads to which, their `level` and `near`, and when they are read. It sees no row, no key of one, and not which content a row names.
+- **Name a fact's content by its own hash** (`content` of `authorCommand`). The fact then declares a sealed copy, and so shows nobody which module or file it is. The
+  program learns the content's own hash, once all of the copy was opened and is what it says. Anything else that is declared stands for itself. Content that
+  the service has in the clear already stays there.
+- **Whoever reads a row can fetch what it names** (`fetchContent`). Before that a device doesn't know where it lies.
+- **A device that lacks a key has no outcome** for what needs it. The fold stops there (`key-missing`) and goes on when the key is there.
+- **A witness for something that isn't there shows places of other rows**, and so does one for a row that comes or goes. From a place anyone can try out what the key is. So
+  `prove` refuses it (`STATE_TREE_NEIGHBOUR`) unless the caller says `neighbours: true`.
+
 ## A fact that is its own entry
 
 A payload may bear its author's own signature. Then `bound` also says whose it is, its id, its dates and which signature is to be checked. What proves the

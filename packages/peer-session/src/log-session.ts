@@ -2,7 +2,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { type SharedMap, type TreeState, TopicPageMiss, TopicState, TopicTree, decodeKernelCbor } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
-import { openSealedContent, sealContent } from './log-sealed-content.js'
+import { openDeclared, openSealedContent, sealContent } from './log-sealed-content.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
@@ -1563,6 +1563,9 @@ export class LogSession {
         topics: domain => this.#states.topics(domain),
         parts: (domain, hashes) => this.#states.nodes(domain, hashes),
         bad: (domain, hash) => { this.#states.parts(domain).bad(hash) },
+        epoch: (domain, atMs) => this.#states.epochOf(domain, atMs),
+        keys: (domain, epoch) => this.#states.topicKeys(domain, epoch),
+        declared: (domain, ids, atMs) => this.#openDeclared(modules.cas, domain, ids, atMs),
         content: async hash => { if (await modules.cas.get(hash, 'public') === null) await this.fetchContent([hash]) },
       }),
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
@@ -2838,9 +2841,10 @@ export class LogSession {
   readonly #states = new DomainStates({
     logId: () => this.logId,
     keptParts: domain => this.#store?.keptParts(domain),
-    epochAt: (domain, atMs) => {
+    epochAt: (domain, atMs) => this.#epochAt(domain, atMs),
+    epochs: domain => {
       const label = domainLabel(this.#domainSpecs.get(domain))
-      return label === undefined || label === 'public' ? null : this.#authorityView?.atTime(atMs).registers.groups.get(label)?.currentEpoch ?? null
+      return label === undefined || label === 'public' ? null : [...this.#authorityView?.latest().registers.groups.get(label)?.commitments.keys() ?? []].sort((a, b) => a - b)
     },
     epochKey: (domain, epoch) => this.getGroupKey(domainLabel(this.#domainSpecs.get(domain)) ?? 'public', epoch)?.key,
     placeContent: (key, hashes, known) => this.#placeContent(key, hashes, known),
@@ -4430,16 +4434,33 @@ export class LogSession {
   /** Of `hashes`, those that a private state names sealed are opened into `cas` with all they name. The others are the answer. */
   async #openSealed(cas: ContentAddressedStore, hashes: readonly string[]): Promise<readonly string[]> {
     const rest: string[] = []
-    const byDomain = new Map<string, { readonly key: StateKey; readonly roots: [string, string][] }>()
+    const byDomain = new Map<string, [string, string][]>()
     for (const hash of hashes) {
       const sealed = this.#states.sealedAt(hash)
       if (sealed === undefined || await cas.getRaw(hash, 'private') !== null) { rest.push(hash); continue }
-      const name = `${sealed.key.epoch} ${sealed.domain}`, of = byDomain.get(name) ?? { key: sealed.key, roots: [] }
-      of.roots.push([hash, sealed.at])
-      byDomain.set(name, of)
+      byDomain.set(sealed.domain, [...byDomain.get(sealed.domain) ?? [], [hash, sealed.at]])
     }
-    for (const [name, { key, roots }] of byDomain) await openSealedContent(cas, key, roots, asked => this.#states.nodes(name.slice(name.indexOf(' ') + 1), asked))
+    for (const [domain, roots] of byDomain) await openSealedContent(cas, epoch => this.#states.key(domain, epoch), roots, asked => this.#states.nodes(domain, asked))
     return rest
+  }
+
+  /** What a fact declares, the service sees. So in a private domain a batch program's content goes sealed for the readers, unless it lies open for anyone anyway. */
+  async #sealDeclared(domain: string, hashes: readonly string[]): Promise<readonly string[]> {
+    const { places, nodes } = await this.#placeContent(this.#states.key(domain, this.#states.epochOf(domain, Number.MAX_SAFE_INTEGER)!), hashes, () => undefined)
+    for (const { bytes, links } of nodes) await this.#modulePrograms!.options.cas.put(bytes, links, 'public')
+    this.#states.topics(domain).tell(places)
+    return hashes.map(hash => places.get(hash)!)
+  }
+
+  /** What each fact of a private domain declares came sealed: this opens it into `cas`, and says what it is. */
+  async #openDeclared(cas: ContentAddressedStore, domain: string, ids: readonly string[], atMs: number): Promise<readonly string[]> {
+    const last = this.#states.epochOf(domain, atMs)!, epochs = this.#states.epochs(domain)!
+    await this.fetchContent(ids)
+    return Promise.all(ids.map(async id => {
+      const hash = await openDeclared(cas, epoch => epoch <= last && epochs.includes(epoch) ? this.#states.key(domain, epoch) : null, id)
+      if (hash !== id) this.#states.topics(domain).tell([[hash, id]])
+      return hash
+    }))
   }
 
   /**
@@ -4721,19 +4742,20 @@ export class LogSession {
     const program = { module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef }
     return {
       ...program, topics, domain, interpreter, programHash: bindingProgramHash(program), initialState: a.initialState === undefined ? bound?.initialState : a.initialState,
-      revision: bound === undefined ? 0 : bound.revision + 1, boundMs: topics.map(() => 0), sinceMs: 0, ...(bound === undefined ? {} : earlierBindings(bound, interpreterRef)),
+      revision: bound === undefined ? 0 : bound.revision + 1, boundMs: topics.map(() => 0), sinceMs: Number.MAX_SAFE_INTEGER, ...(bound === undefined ? {} : earlierBindings(bound, interpreterRef)),
     }
   }
 
   /** What stands against binding the batch program `next` to its topics as they are now, or null. In the log its place there decides, and whoever writes it can do nothing about it any more. */
   async #batchProblem(next: BindRegister): Promise<BatchBindRefused | null> {
     const engine = runsBatch(next) ? this.#engines.get(next.domain)?.ahead.clone() : undefined, names = next.topics.join(', ')
-    if (engine === undefined || this.#modulePrograms === null) return null
+    // A private domain whose readers have no key yet has no state either
+    if (engine === undefined || this.#modulePrograms === null || this.#states.epochs(next.domain)?.length === 0) return null
     await syncTrackedBinding(engine, next, this.#modulePrograms, exactNames(this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []), b => this.#programFor(b))
     const refused = engine.followed.get(next.topics[0]!)?.refused ?? null, program = this.#modulePrograms.get(next.programHash, next.domain)
     if (refused !== null) return { ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: `${names} can't go on with this program: ${refused}` }
     if (!isBatch(program) || (await engine.batchTopics()).some(([topic]) => engine.programAt(topic) === program.hash)) return null
-    const first = await program.first(next.initialState)
+    const first = await program.first(next.initialState, next.sinceMs)
     return 'refused' in first ? { ok: false, code: 'BATCH_GENESIS_REFUSED', reason: `the program of ${names} can't begin: ${first.refused}` } : null
   }
 
@@ -5702,7 +5724,8 @@ export class LogSession {
     readonly assumes?: readonly FactAssumption[]
     /**
      * Content ids the write declares beyond what its parts name (`UnsignedFact.content`). A sealed
-     * write declares the private content references its parts carry by itself (`#declarations`).
+     * write declares the private content references its parts carry by itself (`#declarations`). To
+     * a batch program in a private domain name the content by its own hash: a sealed copy goes out.
      */
     readonly content?: readonly string[]
     /** Previews of what the author saw, on topics the write commands (public domains; `log-previews.ts`). */
@@ -5728,7 +5751,10 @@ export class LogSession {
     /** Every part's outcome, in order. */
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
   }> {
-    return this.#whileOpen(() => this.#requested(() => authorCommand(this.#authoringAccess, { ...params, ...(params.target !== undefined ? { target: this.#homeTarget(params.target) } : {}) })))
+    const write = (content = params.content) => authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}), ...(params.target !== undefined ? { target: this.#homeTarget(params.target) } : {}) })
+    const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? []
+    const sealed = names.length > 0 && hash !== undefined && isBatch(this.#modulePrograms?.get(hash, params.domain)) && this.#states.epochs(params.domain) !== null
+    return this.#whileOpen(() => this.#requested(async () => sealed ? write(await this.#sealDeclared(params.domain, names)) : write()))
   }
 
   /**
@@ -9977,7 +10003,7 @@ export class LogSession {
       const { id, fact, t } = row, kept = tail?.get(id)
       const taken = kept !== undefined && this.#sameBindings(domain, kept.at, positionOf(row)) ? kept.folded : undefined
       return {
-        fact, authority, authorityPosition: t, timeMs: t,
+        fact, authority, authorityPosition: t, timeMs: t, placeMs: positionOf(row),
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
         ...(taken !== undefined ? { folded: taken } : {}),
         // What this fold of the fact uses replaces what an earlier fold of it used
@@ -10017,10 +10043,18 @@ export class LogSession {
     for (const table of this.#derivationTables.get(domain) ?? []) if (table.hasPending) table.endFold(new Set(left.map(r => r.id)), stepsOf(err))
   }
 
-  /** Whether `domain`'s topics run the same bindings at both times. */
+  /** The epoch of the group that reads `domain` at this time; null for a public one, and while there is none. */
+  #epochAt(domain: string, atMs: number): number | null {
+    const label = domainLabel(this.#domainSpecs.get(domain))
+    return label === undefined || label === 'public' ? null : this.#authorityView?.atTime(atMs).registers.groups.get(label)?.currentEpoch ?? null
+  }
+
+  /** Whether `domain`'s topics run the same bindings at both times, and its state is written with the same key. */
   #sameBindings(domain: string, a: number, b: number): boolean {
     const view = this.#authorityView
     if (view === null || a === b) return true
+    // Under another key a private state gets another root
+    if (this.#epochAt(domain, a) !== this.#epochAt(domain, b)) return false
     const before = view.bindings(a), after = view.bindings(b)
     if (before === after) return true
     for (const [topic, binding] of after) if (binding.domain === domain && before.get(topic) !== binding) return false

@@ -4,6 +4,7 @@ import type { BatchLimits } from '@chronolog/materializer/batch-program'
 import { putBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BatchBinding } from './batch-binding.js'
 import type { LogProgram } from './log-programs.js'
+import type { TopicKeys } from './log-session-states.js'
 import type { TopicNodes } from './topic-nodes.js'
 
 /** Limits for a binding that has no reason for others. */
@@ -24,12 +25,18 @@ export interface BatchAccess {
   /** The public key that made the log. */
   creator(): Promise<Uint8Array>
   topics(domain: string): TopicNodes
+  /** The epoch whose key a private state is written with at this place of the log; null for a public domain. */
+  epoch(domain: string, atMs: number): number | null
+  /** The keys for whoever writes with the one of `epoch`: it throws when this device lacks that. Without `epoch` all that are here, to read with. Null for a public domain. */
+  keys(domain: string, epoch?: number): TopicKeys | null
   /** Parts of the domain's state, from here or from elsewhere. It throws when one is not to be had. */
   parts(domain: string, hashes: readonly string[]): Promise<readonly CasNode[]>
   /** This part is a damaged or wrong one: from now on `parts` looks elsewhere for it. */
   bad(domain: string, hash: string): void
   /** Brings this content into the store with all it links, if it isn't there. It throws when it is not to be had. */
   content(hash: string): Promise<void>
+  /** Which contents a fact of a private domain means that declares these (`openDeclared`). */
+  declared(domain: string, ids: readonly string[], atMs: number): Promise<readonly string[]>
 }
 
 /** What a query of a batch program asks: `name` is an interface it offers, with version, and `topics` are those that it will need, as far as the caller knows. */

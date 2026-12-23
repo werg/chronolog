@@ -24,7 +24,7 @@ export async function followBindings(engine: DomainFoldEngine, binding: BindRegi
     const before = steps.slice(0, i).filter(s => s.programHash === running), held = before.length === 0 ? undefined : await binder.program(before[0]!)
     let refused: string | null = null
     if (isBatch(next) ? running === undefined || isBatch(held) : !isBatch(held)) {
-      if (isBatch(next)) refused = await takeOver(engine, step, next, held as BatchBinding | undefined, before.map(b => b.initialState))
+      if (isBatch(next)) refused = await takeOver(engine, step, next, held as BatchBinding | undefined, before)
       else await binder.module(step)
     } else refused = 'module' // The one keeps trees and the other values
     if (!engine.hasProgram(next.hash)) engine.registerProgram(next)
@@ -36,11 +36,11 @@ export async function followBindings(engine: DomainFoldEngine, binding: BindRegi
  * Null when `next` runs the topics now, otherwise why it can't. That follows from the topics, the two modules and their configs alone, so every device finds the
  * same. What this device lacks or fails at is thrown, and then nothing has changed.
  */
-async function takeOver(engine: DomainFoldEngine, step: BindRegister, next: BatchBinding, held: BatchBinding | undefined, beginnings: readonly unknown[]): Promise<string | null> {
+async function takeOver(engine: DomainFoldEngine, step: BindRegister, next: BatchBinding, held: BatchBinding | undefined, beginnings: readonly BindRegister[]): Promise<string | null> {
   const trees = held === undefined ? [] : (await engine.batchTopics()).filter(([topic]) => engine.programAt(topic) === held.hash)
   // One that never began, since it can't run or doesn't take what it was to begin with, leaves nothing to go on from
-  if (held === undefined || trees.length === 0 && (await Promise.all(beginnings.map(b => held.first(b)))).every(first => 'refused' in first)) {
-    const first = await next.first(step.initialState)
+  if (held === undefined || trees.length === 0 && (await Promise.all(beginnings.map(b => held.first(b.initialState, b.sinceMs)))).every(first => 'refused' in first)) {
+    const first = await next.first(step.initialState, step.sinceMs)
     engine.bindBatch(step.topics, next.hash, 'refused' in first ? [] : first.map(([topic, state]) => [topic, new TopicTree(state)] as const))
     return null
   }
@@ -51,13 +51,13 @@ async function takeOver(engine: DomainFoldEngine, step: BindRegister, next: Batc
   for (const [topic, tree] of trees) {
     let { state, waiting } = tree
     if (how === 'converts' && state !== null) {
-      const adopted = await next.adopt(held.binding, topic, state)
+      const adopted = await next.adopt(held.binding, topic, state, step.sinceMs)
       if ('refused' in adopted) return adopted.refused
       state = adopted.state
     }
     // What the last program failed to put in, this one may be able to
     if (waiting.length > 0) {
-      const all = waiting, merged = await next.merge(topic, state, all)
+      const all = waiting, merged = await next.merge(topic, state, all, step.sinceMs)
       state = merged.state
       waiting = merged.waiting.map(i => all[i]!)
     }

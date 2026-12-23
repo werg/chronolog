@@ -5,7 +5,7 @@
  * A read of the state that fails is never an outcome. The call ends and gives what was finished before; the parts are fetched and it goes on, or the fold stops
  * there and tries again (`FoldInterruptedError`). The program learns nothing of it.
  */
-import { bytesToHex, hexToBytes, sha256Sync, templateOf } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, sha256Sync, templateOf } from '@chronolog/canonical'
 import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeMerged, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
@@ -15,6 +15,7 @@ import type { BindRegister } from './datalog-authority.js'
 import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
 import { declaredContent } from './log-programs.js'
 import { requestHash } from './log-session-derivations.js'
+import type { TopicKeys } from './log-session-states.js'
 import type { TopicNodes } from './topic-nodes.js'
 
 /** The most a module, or what a program begins with, may take. */
@@ -41,6 +42,10 @@ type Host = typeof BatchHostModule
 const batchHost = (): Promise<Host> => import('@chronolog/materializer/batch-program')
 
 const NOTHING = new Uint8Array(0)
+/** What is added to a topic is put in later, and in a private domain with the key of its place in the log. So its epoch goes with it (4 bytes, the lower one first). */
+const EPOCH = 4
+const withEpoch = (keys: TopicKeys | null, add: Uint8Array): Uint8Array => keys === null ? add : concatBytes(new Uint8Array(Uint32Array.of(keys.epoch).buffer), add)
+const epochIn = (add: Uint8Array): number => new DataView(add.buffer, add.byteOffset).getUint32(0, true)
 const MODULE = /^cas:sha256-([0-9a-f]{64})$/u
 /** Answers of `bound` that are kept, by the bytes asked about. */
 const BOUNDS_KEPT = 4_096
@@ -71,7 +76,7 @@ export class BatchModules {
   async blob(hash: string): Promise<Uint8Array | null> {
     await this.access.content(hash)
     for (const asked = new Set<string>();;) {
-      try { return await readBlobDag(this.#cas, hash, 'public', { canonical: true, maxBytes: MAX_CONTENT_BYTES }) } catch (error) {
+      try { return await readBlobDag(this.#cas, hash, 'any', { canonical: true, maxBytes: MAX_CONTENT_BYTES }) } catch (error) {
         if (error instanceof CasContentInvalidError || error instanceof Error && error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') return null
         if (!(error instanceof CasMissingNodeError) || asked.has(error.hash)) throw error
         asked.add(error.hash)
@@ -140,7 +145,7 @@ export class BatchBinding implements BatchDomainProgram {
   readonly #modules: BatchModules
   #ready: Ready | null | undefined
   #readying: Promise<void> | null = null
-  readonly #first = new Map<unknown, Promise<FirstStates | BatchRefused>>()
+  readonly #first = new Map<string, Promise<FirstStates | BatchRefused>>()
   /** What it made of topics of another program, as long as somebody has it: each fold of this device that comes to the change needs the same. */
   readonly #adopted = new Map<string, WeakRef<TreeState>>()
   readonly #bounds = new Map<string, BatchBound | null>()
@@ -171,9 +176,18 @@ export class BatchBinding implements BatchDomainProgram {
     return this.#ready
   }
 
-  /** The states it begins with, by topic. Refused: it can't run, doesn't take `initialState`, or begins with topics that it isn't bound to. */
-  first(initialState: unknown): Promise<FirstStates | BatchRefused> {
-    const known = this.#first.get(initialState)
+  /** The context of a call that writes. */
+  #writing(ready: Ready, keys: TopicKeys | null): BatchContext { return keys === null ? ready.context : { ...ready.context, stateKey: keys.epoch } }
+  #topic(name: string, state: TreeState | null, keys: TopicKeys | null): BatchTopic { return { name, state: bare(state), ...(keys === null ? {} : { keys: keys.of(name) }) } }
+  /** The keys for whoever writes at this place of the log. */
+  #keysAt(atMs: number): TopicKeys | null {
+    const epoch = this.#access.epoch(this.#domain, atMs)
+    return epoch === null ? null : this.#access.keys(this.#domain, epoch)
+  }
+
+  /** The states it begins with, by topic, at this place of the log. Refused: it can't run, doesn't take `initialState`, or begins with topics that it isn't bound to. */
+  async first(initialState: unknown, atMs: number): Promise<FirstStates | BatchRefused> {
+    const keys = this.#keysAt(atMs), name = `${keys?.epoch ?? ''} ${JSON.stringify(initialState)}`, known = this.#first.get(name)
     if (known !== undefined) return known
     const first = (async (): Promise<FirstStates | BatchRefused> => {
       await this.ready()
@@ -181,9 +195,9 @@ export class BatchBinding implements BatchDomainProgram {
       if (ready === null) return { refused: 'module' }
       const bytes = genesis === undefined ? null : await this.#modules.blob(genesis)
       if (bytes === null) return { refused: 'initialState' }
-      const { host: { BatchProgramError, BatchFaultError }, program, context } = ready
+      const { host: { BatchProgramError, BatchFaultError }, program } = ready
       const started = await this.#call(ready, call => {
-        try { return program.start(context, bytes, call) } catch (error) {
+        try { return program.start(this.#writing(ready, keys), bytes, call, keys?.of) } catch (error) {
           if (error instanceof BatchProgramError || error instanceof BatchFaultError && error.reason === 'config') return { refused: error.message }
           throw error
         }
@@ -191,11 +205,11 @@ export class BatchBinding implements BatchDomainProgram {
       if ('refused' in started) return started
       const strange = started.topics.find(({ name }) => ![name, templateOf(name)].some(t => this.binding.topics.includes(t ?? '')))
       if (strange !== undefined) return { refused: `topics:${strange.name}` }
-      const state = this.#access.topics(this.#domain).made(started.nodes)
+      const state = this.#access.topics(this.#domain).made(started.nodes, keys?.epoch)
       return started.topics.map(({ name, state: made }) => [name, state(made)] as const)
     })()
-    this.#first.set(initialState, first)
-    first.catch(() => { this.#first.delete(initialState) })
+    this.#first.set(name, first)
+    first.catch(() => { this.#first.delete(name) })
     return first
   }
 
@@ -214,16 +228,16 @@ export class BatchBinding implements BatchDomainProgram {
     try { return ready.program.follows(ready.context, before) } catch (error) { throw this.#fault(error) }
   }
 
-  /** The state of `topic` as this program keeps it. */
-  async adopt(binding: BindRegister, topic: string, from: TreeState): Promise<{ readonly state: TreeState | null } | BatchRefused> {
-    const ready = this.#now()!, before = this.#before(binding)!, key = `${binding.programHash} ${bytesToHex(from.root)} ${topic}`, known = this.#adopted.get(key)?.deref()
+  /** The state of `topic` as this program keeps it, from this place of the log on. */
+  async adopt(binding: BindRegister, topic: string, from: TreeState, atMs: number): Promise<{ readonly state: TreeState | null } | BatchRefused> {
+    const ready = this.#now()!, before = this.#before(binding)!, keys = this.#keysAt(atMs), key = `${keys?.epoch ?? ''} ${binding.programHash} ${bytesToHex(from.root)} ${topic}`, known = this.#adopted.get(key)?.deref()
     if (known !== undefined) return { state: known }
     const topics = this.#access.topics(this.#domain)
     let so: BatchAdopted | undefined, state: TreeState | null
     do {
-      const step: BatchAdopted | BatchRefused = await this.#call(ready, call => ready.program.adopt(ready.context, before, { name: topic, state: bare(from) }, call, so))
+      const step: BatchAdopted | BatchRefused = await this.#call(ready, call => ready.program.adopt(this.#writing(ready, keys), before, this.#topic(topic, from, keys), call, so))
       if ('refused' in step) return step
-      state = step.state === null ? null : topics.made(step.nodes)(step.state)
+      state = step.state === null ? null : topics.made(step.nodes, keys?.epoch)(step.state)
       // Its state keeps the nodes of this step for the next one
       so = { ...step, state: bare(state) }
       await pause()
@@ -272,32 +286,36 @@ export class BatchBinding implements BatchDomainProgram {
   async run(commands: readonly BatchCommand[], topics: ReadonlyMap<string, TreeState | null>, sinceMs: number, done: (result: BatchCommandDone) => void): Promise<void> {
     const ready = this.#now()
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
-    const { program, context, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
+    const { program, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
     const bounds = this.#boundsOf(commands.map(c => c.input)), now = new Map<string, TreeState | null>(topics)
-    const facts = commands.map(({ fact, factId, input, atMs }): BatchFact => ({ id: hexToBytes(factId), request: hexToBytes(requestHash(this.#logId, fact)), author: fact.author, atMs, payload: input, seal: NOTHING, content: declaredContent(fact) }))
+    const facts = await Promise.all(commands.map(async ({ fact, factId, input, atMs, placeMs }): Promise<BatchFact> => ({ id: hexToBytes(factId), request: hexToBytes(requestHash(this.#logId, fact)), author: fact.author, atMs, payload: input, seal: NOTHING, content: await this.#declared(fact, placeMs) })))
     const call = this.#newCall(ready)
     for (let at = 0; at < facts.length;) {
-      const names = [...new Set(bounds.slice(at).flatMap(b => b?.uses.map(u => u.name) ?? []))]
+      // One call writes with one key
+      const keys = this.#keysAt(commands[at]!.placeMs)
+      let end = keys === null ? facts.length : at + 1
+      while (end < facts.length && this.#access.epoch(this.#domain, commands[end]!.placeMs) === keys!.epoch) end++
+      const names = [...new Set(bounds.slice(at, end).flatMap(b => b?.uses.map(u => u.name) ?? []))]
       let result: BatchResult, stopped: unknown = null
       try {
-        result = program.run(context, {
-          topics: names.map(name => { const state = now.get(name); return state === undefined ? { name, state: 'unseen' as const } : { name, state: bare(state) } }),
-          sinceMs: at === 0 ? sinceMs : facts[at - 1]!.atMs, facts: facts.slice(at), bounds: bounds.slice(at), each: true,
+        result = program.run(this.#writing(ready, keys), {
+          topics: names.map(name => { const state = now.get(name); return state === undefined ? { name, state: 'unseen' as const } : this.#topic(name, state, keys) }),
+          sinceMs: at === 0 ? sinceMs : facts[at - 1]!.atMs, facts: facts.slice(at, end), bounds: bounds.slice(at, end), each: true,
         }, call)
       } catch (error) {
         stopped = error
         if (!(error instanceof BatchInterruptedError)) { await this.#mend(ready, call, error); continue }
         result = error.done
       }
-      const state = nodes.made(result.nodes), made = (s: BatchState | null): TreeState | null => s === null ? null : state(s)
+      const state = nodes.made(result.nodes, keys?.epoch), made = (s: BatchState | null): TreeState | null => s === null ? null : state(s)
       // They live on in the states: this one holds those that no fact left behind it
       result.states.forEach((s, i) => { if (s !== 'unseen') now.set(names[i]!, made(s)) })
       result.outcomes.forEach(({ code, stage, fuel, answer }, i) => {
         done({
           code, stage, fuel, answer,
           states: result.each![i]!.map(({ topic, state: s }) => [names[topic]!, made(s)] as const),
-          adds: result.adds[i]!.map(({ topic, add }) => [names[topic]!, add] as const),
-          waiting: result.waiting.filter(w => w.fact === i).map(({ topic, add }) => [names[topic]!, add] as const),
+          adds: result.adds[i]!.map(({ topic, add }) => [names[topic]!, withEpoch(keys, add)] as const),
+          waiting: result.waiting.filter(w => w.fact === i).map(({ topic, add }) => [names[topic]!, withEpoch(keys, add)] as const),
         })
       })
       at += result.outcomes.length
@@ -305,11 +323,31 @@ export class BatchBinding implements BatchDomainProgram {
     }
   }
 
-  async merge(topic: string, state: TreeState | null, adds: readonly Uint8Array[]): Promise<TreeMerged> {
-    const ready = this.#now()
+  /** The contents that `fact` lets the program know of. */
+  async #declared(fact: BatchCommand['fact'], placeMs: number): Promise<readonly string[]> {
+    const ids = declaredContent(fact)
+    if (fact.label === 'public' || ids.length === 0) return ids
+    try { return await this.#access.declared(this.#domain, ids, placeMs) } catch (cause) {
+      throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: ids, detail: `BATCH_CONTENT_MISSING:${this.#domain}`, cause })
+    }
+  }
+
+  /** `atMs`: put all of it in as of this place of the log, whenever it was added. */
+  async merge(topic: string, state: TreeState | null, adds: readonly Uint8Array[], atMs?: number): Promise<TreeMerged> {
+    const ready = this.#now(), waiting: number[] = [], isPrivate = this.#access.keys(this.#domain) !== null
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
-    const merged = await this.#call(ready, call => ready.program.merge(ready.context, { name: topic, state: bare(state) }, adds, call))
-    return { state: merged.state === null ? null : this.#access.topics(this.#domain).made(merged.nodes)(merged.state), waiting: merged.waiting }
+    const now = atMs === undefined ? null : this.#keysAt(atMs)
+    for (let at = 0; at < adds.length;) {
+      const keys = !isPrivate ? null : now ?? this.#access.keys(this.#domain, epochIn(adds[at]!))
+      let end = keys === null || now !== null ? adds.length : at + 1
+      while (end < adds.length && epochIn(adds[end]!) === keys!.epoch) end++
+      const some = adds.slice(at, end).map(add => isPrivate ? add.subarray(EPOCH) : add), before = state
+      const merged = await this.#call(ready, call => ready.program.merge(this.#writing(ready, keys), this.#topic(topic, before, keys), some, call))
+      state = merged.state === null ? null : this.#access.topics(this.#domain).made(merged.nodes, keys?.epoch)(merged.state)
+      for (const i of merged.waiting) waiting.push(at + i)
+      at = end
+    }
+    return { state, waiting }
   }
 
   // ---- as a session asks it ----
@@ -318,8 +356,8 @@ export class BatchBinding implements BatchDomainProgram {
   async ask(query: unknown, stateOf: StateOf): Promise<Uint8Array> {
     const { name, ask, topics = [] } = (query ?? {}) as Partial<BatchQuery>
     if (typeof name !== 'string' || !(ask instanceof Uint8Array) || !Array.isArray(topics) || !topics.every(t => typeof t === 'string')) throw new Error('BATCH_QUERY_INVALID: a batch program is asked { name, ask, topics? }')
-    const ready = await this.#offering(name), { host: { BatchFaultError }, program, context } = ready, given = new Map<string, BatchTopic>()
-    const give = async (topic: string): Promise<void> => { given.set(topic, { name: topic, state: bare((await stateOf(topic))?.state ?? null) }) }
+    const ready = await this.#offering(name), { host: { BatchFaultError }, program, context } = ready, given = new Map<string, BatchTopic>(), keys = this.#access.keys(this.#domain)
+    const give = async (topic: string): Promise<void> => { given.set(topic, this.#topic(topic, (await stateOf(topic))?.state ?? null, keys)) }
     for (const topic of topics) await give(topic)
     return this.#call(ready, call => program.query(context, [...given.values()], name, ask, call), async error => {
       if (!(error instanceof BatchFaultError) || error.reason !== 'topics' || error.what === undefined || given.has(error.what)) return false
@@ -330,10 +368,10 @@ export class BatchBinding implements BatchDomainProgram {
 
   /** What differs in `topic` between two states of it, in parts to be applied in this order. */
   async changes(name: string, topic: string, from: TreeState | null, to: TreeState | null): Promise<readonly BatchChanges[]> {
-    const ready = await this.#offering(name)
+    const ready = await this.#offering(name), now = this.#topic(topic, to, this.#access.keys(this.#domain))
     return this.#call(ready, call => {
       const parts: BatchChanges[] = []
-      ready.program.changes(ready.context, bare(from), { name: topic, state: bare(to) }, name, call, part => { parts.push(part) })
+      ready.program.changes(ready.context, bare(from), now, name, call, part => { parts.push(part) })
       return parts
     })
   }
@@ -363,8 +401,7 @@ export class BatchBinding implements BatchDomainProgram {
     if (error instanceof WrongNodeError && call.wrong++ < WRONG_PARTS) {
       for (const hash of [error.part.hash, ...error.parent === null ? [] : [error.parent]]) {
         call.read.delete(hash)
-        topics.bad(hash)
-        this.#access.bad(this.#domain, hash)
+        this.#access.bad(this.#domain, topics.bad(hash))
       }
       return
     }
@@ -372,8 +409,8 @@ export class BatchBinding implements BatchDomainProgram {
     const parts = (error as { readonly parts?: readonly unknown[] }).parts, hashes = [...new Set(error.nodes)]
     try {
       if (parts === undefined || parts.length === 0) { for (const module of hashes) await this.#modules.load(module, limits); return }
-      const nodes = await this.#access.parts(this.#domain, hashes)
-      hashes.forEach((hash, i) => { call.read.set(hash, nodes[i]!); topics.read(hash, nodes[i]!) })
+      const nodes = await topics.read(hashes, places => this.#access.parts(this.#domain, places))
+      hashes.forEach((hash, i) => { call.read.set(hash, nodes[i]!) })
     } catch (cause) {
       throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: hashes, detail: `BATCH_CONTENT_MISSING:${this.#domain}`, cause })
     }
