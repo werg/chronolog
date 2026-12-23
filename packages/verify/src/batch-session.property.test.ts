@@ -101,7 +101,7 @@ async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest
 }
 /** Gives these facts to `to` as its peers do: in a private domain sealed, by their writers and under the last key. */
 async function hand(entries: readonly AuthoredEntry[], to: LogSession, epoch = 1): Promise<void> {
-  if (to.genesis!.domains[0]!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
+  if (to.peerDomain(DOMAIN)!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
   await giveTo(to, DOMAIN, await Promise.all(entries.map(e => sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
 }
 /** A device that has just heard of all that `s` holds. */

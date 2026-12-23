@@ -9,6 +9,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { admitAs } from './datalog-authority.js'
 import { DeclaredContent } from './declared-content.js'
 import { give, written } from './entries.fixture.js'
+import { votedOn } from './entry-log.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
@@ -45,12 +46,12 @@ async function committee() {
       [b.session, new PeerFactLink({ session: b.session, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.id })],
     ] as const) {
       l.start()
-      onTestFinished(session.onAnchors((domains, from) => { if (from !== l) for (const d of domains) l.pushAnchors(d) }))
+      onTestFinished(session.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (on !== null && from !== l) l.pushVotes(on, copies) }))
     }
   }
   for (const [i, a] of apps.entries()) for (const b of apps.slice(i + 1)) link(a, b)
   for (const app of apps) {
-    const member = await joinCommittee(app.session, { domain: 'pay', engine, store: new MemoryBytesStore(), owner: 'test', create: true })
+    const member = await joinCommittee(app.session, { domain: 'pay', engine })
     onTestFinished(() => member.close())
     members.push(member)
   }

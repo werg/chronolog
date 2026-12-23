@@ -33,7 +33,7 @@ import { readStatement } from './authority-relations.js'
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersOf as signersIn, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
+import { entryHolds, entryRow, keysById, outerEntry, signerKeys, signersOf as entrySigners, votedOn, votesDomain, votesRecord, type OuterEntry } from './entry-log.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
@@ -1570,7 +1570,7 @@ export class LogService {
 
   /** The whole keys of those who signed `rows`, each once: whoever gets them can check them at once. */
   async #signerKeys(logId: string, rows: readonly StoredLogEntry[]): Promise<WholeKey[]> {
-    const ids = signersIn(rows.flatMap(({ entry }) => entry ?? [])).map(id => bytesToHex(id) as PrincipalId)
+    const ids = entrySigners(rows.flatMap(({ entry }) => entry ?? [])).map(id => bytesToHex(id) as PrincipalId)
     const missing = ids.filter(id => !this.#keysById.has(id))
     const found = missing.length === 0 ? [] : await this.#getMany<WholeKey>(missing.map(id => LogStoreKeys.key(logId, id)))
     const read = new Map(missing.map((id, i) => [id, found[i] ?? null]))

@@ -1,5 +1,6 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
+import { genesisRecordOf } from './log-session-genesis.js'
 import { entryRow, type EntryLogs, type TakenEntries } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
