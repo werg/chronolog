@@ -28,14 +28,14 @@ async function fixture(sandbox: QuickJsSandbox) {
 describe('QuickJS unmetered calls', () => {
 
   it('interrupts a stuck unmetered call without returning an outcome and runs the next call', async () => {
-    const sandbox = new QuickJsSandbox({ unmeteredWatchdogMs: 150 })
+    const sandbox = new QuickJsSandbox(), impatient = new QuickJsSandbox({ unmeteredWatchdogMs: 150 })
     try {
-      const run = await fixture(sandbox)
       // Unmetered runs past the budget a metered call is held to
+      const run = await fixture(sandbox), runImpatient = await fixture(impatient)
       expect(await run('loop', { n: 2_000_000 })).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
       expect(await run('free', { n: 2_000_000 })).toMatchObject({ ok: true, value: { state: 1_999_999_000_000 } })
-      await expect(run('free', { forever: true })).rejects.toThrow(ReducerStuckError)
-      expect(await run('loop', { n: 3 })).toEqual({ ok: true, value: { ok: true, state: 3 } })
-    } finally { sandbox.dispose() }
+      await expect(runImpatient('free', { forever: true })).rejects.toThrow(ReducerStuckError)
+      expect(await runImpatient('loop', { n: 3 })).toEqual({ ok: true, value: { ok: true, state: 3 } })
+    } finally { sandbox.dispose(); impatient.dispose() }
   })
 })

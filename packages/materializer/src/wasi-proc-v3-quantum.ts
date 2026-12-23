@@ -6,6 +6,7 @@ import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validT
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
 } from './wasm-sandbox.js'
+import { outOfFrames } from './wasm-instrumentation.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, CanonicalError, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, joinBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
@@ -2424,7 +2425,7 @@ function buildQuantumWasiHost(init: {
           }
           // The child used its own budget: it stops with SIGXCPU, and the parent pays that budget.
           if (own && (fuel.value as bigint) < 0n) return { exitCode: 0, signal: SIGXCPU }
-          if (Number((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value) > WASM_MAX_CALL_DEPTH) {
+          if (Number((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value) > WASM_MAX_CALL_DEPTH || outOfFrames(exports)) {
             throw new Error('WASM_CONTINUATION_DEPTH_EXHAUSTED', { cause: error })
           }
           throw error

@@ -70,6 +70,6 @@ Node 22, Chromium 158, Firefox 159, WebKit 27.2 on Linux and workerd, each with 
 
 ## Limits
 
-- Programs that are stopped and resumed (`wasi-proc-v3`) refuse a second memory: they save the first only. They have their own stack in memory (`WASM_CONTINUATIONS.md`).
+- A command (`wasi-proc-v3`) runs such a program from start to end, also as another program's child. Programs that are stopped and resumed refuse a second memory, and so do those that fork: what is saved or copied is the first memory. A stopped program has its own stack in memory (`WASM_CONTINUATIONS.md`).
 - Tail calls, tables that change while running, and functions of more than one result among those that call themselves are refused (`WASM_DEEP_CALLS_UNSUPPORTED`), as are functions with more than several hundred locals.
 - The memory for frames has a fixed size and counts towards the program's limit, whether it is used or not.
