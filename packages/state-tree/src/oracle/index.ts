@@ -7,6 +7,7 @@ export {
 export { EMPTY_LIST, type List, type ListChange, listGet, listRoot, listWith } from './list.js'
 export { type Hashed, type MapChange, mapGet, type MapNode, mapRoot, mapWith } from './map.js'
 export {
-  closeList, closeMap, covered, type Edit, editKeysHash, keyAt, type Keys, keysOfEdit, type LongNode, nodeAt, type Plain, recordNode, type TreeList, type TreeMap, type TreeNode, treeEdited, treeOf, wholeKeys,
+  closeList, closeMap, covered, type Edit, type EditKey, type EditKeys, editKeysHash, holds, KeyError, type Keys, keysAt, keysOfEdit, type LongNode, nodeAt, type Plain, recordNode, type StateKeys, stateKeys, type TreeList,
+  type TreeMap, type TreeNode, treeEdited, treeOf, writtenWith,
 } from './tree.js'
-export { type Answer, check, checkWhole, type NotShown, openWitness, pathLimits, prove, recordWitness, StateView, WitnessError, type WitnessLimits } from './witness.js'
+export { type Answer, check, checkWhole, type NotShown, openWitness, pathLimits, prove, proveWhole, recordWitness, StateView, WitnessError, type WitnessLimits } from './witness.js'

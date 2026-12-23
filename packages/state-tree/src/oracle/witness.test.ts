@@ -1,14 +1,17 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { type Digest, digestBytes, sameDigest } from './blake3.js'
-import { EMPTY, KIND, type Path, type PlaceKey, placeOf, type Step, topDigest, turn, valueDigest } from './layout.js'
+import { EMPTY, KIND, type Path, placeOf, type Step, topDigest, turn, valueDigest } from './layout.js'
 import { mapInnerDigest, mapLeafDigest, mapWith } from './map.js'
 import { anyValue } from './model.test-support.js'
-import { type Answer, check, checkWhole, openWitness, prove, recordWitness, StateView } from './witness.js'
-import { closeMap, type Edit, nodeAt, plainBytes, keyAt, keysOfEdit, recordNode, type TreeNode, treeOf, wholeKeys } from './tree.js'
+import { type Answer, check, checkWhole, openWitness, prove, proveWhole, recordWitness, StateView } from './witness.js'
+import { closeMap, type Edit, type Keys, KeyError, keysAt, keysOfEdit, nodeAt, plainBytes, recordNode, stateKeys, type TreeNode, treeOf, writtenWith } from './tree.js'
 
-const keys = wholeKeys(Uint8Array.from({ length: 32 }, (_, i) => 255 - i))
-const rootKeys = keys[0]!.key as Required<PlaceKey>
+const mineAlone = stateKeys(Uint8Array.from({ length: 32 }, (_, i) => 255 - i))
+const keys: Keys = { state: mineAlone }
+const rootKeys = mineAlone[0]!
+/** For whoever knows how large the state is. */
+const WIDE = { maxBytes: 1 << 24, maxNodes: 1 << 20 }
 const step = fc.oneof(fc.constantFrom<Step>('a', 'b', 'c', 'a/b', '1', '', 0, 1, 2, 5, -1), fc.string({ maxLength: 2 }))
 const path = fc.array(step, { maxLength: 5 })
 
@@ -126,7 +129,7 @@ describe('a proof of one path', () => {
     expect(check(tree.digest, ['account'], prove(tree, ['account']))).toMatchObject({ found: 'record', bytes })
     expect(check(tree.digest, ['account', 'x'], prove(tree, ['account', 'x']))).toEqual({ found: false })
     // A byte string is another state, also with the same bytes
-    expect(checkWhole(tree.digest, ['account'], prove(tree, ['account']), bytes)).toBe(false)
+    expect(checkWhole(tree.digest, ['account'], prove(tree, ['account']), bytes, WIDE)).toBe(false)
   })
 })
 
@@ -171,7 +174,7 @@ describe('trees no honest maker builds', () => {
       expect(refused(lying.digest, ['a'], prove(lying, ['a']))).toBe(true)
     }
     const four = closeMap(tree.root, 4)
-    expect(checkWhole(four.digest, [], prove(four, []), { a: 1, b: 2, c: 3 })).toBe(false)
+    expect(checkWhole(four.digest, [], prove(four, []), { a: 1, b: 2, c: 3 }, WIDE)).toBe(false)
     const all = recordWitness(four, w => { for (const k of ['a', 'b', 'c']) w.get([k]) })
     expect(refused(four.digest, ['a'], all)).toBe(true)
   })
@@ -224,7 +227,7 @@ describe('a witness', () => {
       const limits = { maxBytes: bytes.length, maxNodes: bytes.length }
       const got = work(openWitness(tree.digest, bytes, limits, s))
       expect(got).toEqual(expected)
-      expect(JSON.stringify(got, (_, v: unknown) => (typeof v === 'bigint' ? String(v) : v))).not.toContain('missing')
+      expect(JSON.stringify(got, (_, v: unknown) => (typeof v === 'bigint' ? String(v) : v))).not.toContain('"found":"missing"')
     }), { numRuns: 500 })
     expect(changed).toBeGreaterThan(100)
   })
@@ -277,7 +280,8 @@ describe('a witness', () => {
     const mine = treeOf({ a: 1 }, rootKeys)
     for (const path of [['a'], []]) {
       expect(() => new StateView(mine).with([{ path, value: 2 }])).toThrow('STATE_TREE_EDIT')
-      expect(() => new StateView(mine, wholeKeys(new Uint8Array(32))).with([{ path, value: 2 }])).toThrow('STATE_TREE_EDIT')
+      // Somebody else's key says nothing about the edit
+      expect(() => new StateView(mine, { state: stateKeys(new Uint8Array(32)) }).with([{ path, value: 2 }])).toThrow(KeyError)
       expect(() => new StateView(tree, keys).with([{ path, value: 2 }])).toThrow('STATE_TREE_EDIT')
     }
   })
@@ -289,15 +293,15 @@ describe('a private state', () => {
 
   it('gives the keys of one edit, which are enough for it and for nothing beside it', () => {
     const edits: Edit[] = [{ path: ['names', 'alice'], value: 9 }, { path: ['votes', 2], value: 'yes' }, { path: ['rows', 's'], value: { y: [1] } }, { path: ['names', 'carol'], gone: true }]
-    const some = keysOfEdit(tree, edits, rootKeys)
+    const some = keysOfEdit(tree, edits, mineAlone)
     expect(some.map(k => [k.path, k.key.inside !== undefined])).toEqual([
       [[], false], [['rows'], false], [['rows', 's'], true], [['names'], false], [['names', 'alice'], false], [['votes'], false], [['votes', 2], false],
     ].sort((a, b) => order(a[0] as Path, b[0] as Path)))
     const after = { names: { alice: 9, bob: 2 }, votes: ['yes', 'no', 'yes'], rows: { r: { x: 1 }, s: { y: [1] } } }
-    expect(sameDigest((new StateView(tree, some).with(edits) as StateView).root, treeOf(after, rootKeys).digest)).toBe(true)
-    for (const less of some.map(k => some.filter(x => x !== k))) expect(() => new StateView(tree, less).with(edits)).toThrow('STATE_TREE_EDIT')
+    expect(sameDigest((new StateView(tree, { edit: some }).with(edits) as StateView).root, treeOf(after, rootKeys).digest)).toBe(true)
+    for (const less of some.map(k => some.filter(x => x !== k))) expect(() => new StateView(tree, { edit: less }).with(edits)).toThrow('STATE_TREE_EDIT')
     for (const beside of [{ path: ['names', 'bob'], value: 1 }, { path: ['votes', 0], value: 1 }, { path: ['rows', 'r', 'x'], value: 1 }]) {
-      expect(() => new StateView(tree, some).with([beside]), String(beside.path)).toThrow('a key is missing')
+      expect(() => new StateView(tree, { edit: some }).with([beside]), String(beside.path)).toThrow('STATE_TREE_EDIT')
     }
   })
 
@@ -323,6 +327,47 @@ const order = (a: Path, b: Path): number => {
   return x!.length - y!.length
 }
 
+describe('a state with several keys', () => {
+  const [one, two] = [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)]
+  const all = stateKeys(one, two)
+  const value = { money: { a: 5, b: 6 }, n: 1 }
+  const tree = treeOf(value, all[0])
+  const after = (edits: readonly Edit[], from: TreeNode = tree): TreeNode => (new StateView(from, { state: all }).with(edits) as StateView).tree
+
+  it('writes what an edit goes through and sets with the newest, and leaves the rest as it stands', () => {
+    const next = after([{ path: ['money', 'a'], value: 7 }])
+    expect(([[], ['money'], ['money', 'a'], ['money', 'b'], ['n']] satisfies Path[]).map(p => writtenWith(next, p, all))).toEqual([1, 1, 1, 0, 0])
+    expect(nodeAt(next, ['money', 'b'])!.digest).toEqual(nodeAt(tree, ['money', 'b'])!.digest)
+    // Also a value set to what it is, and what is around a key that was never there
+    expect(nodeAt(after([{ path: ['n'], value: 1 }]), ['n'])!.digest).not.toEqual(nodeAt(tree, ['n'])!.digest)
+    expect(after([{ path: ['x'], gone: true }]).digest).not.toEqual(tree.digest)
+  })
+
+  it('gives a judge the old secret where the place has another, and never reads what it lacks a key for as a refusal', () => {
+    const edits: Edit[] = [{ path: ['money', 'a'], value: { x: 1 } }]
+    const handed = keysOfEdit(tree, edits, all)
+    expect(handed.map(k => [k.path, k.key.inside !== undefined, k.key.old !== undefined])).toEqual([[[], false, true], [['money'], false, true], [['money', 'a'], true, false]])
+    const next = after(edits)
+    expect((new StateView(tree, { edit: handed }).with(edits) as StateView).root).toEqual(next.digest)
+    expect(keysOfEdit(next, edits, all).every(k => k.key.old === undefined)).toBe(true)
+    for (const lacking of [[all[1]!], [all[0]!]]) {
+      const from = lacking[0] === all[0] ? next : tree
+      expect(() => new StateView(from, { state: lacking }).with(edits)).toThrow(KeyError)
+      expect(() => keysOfEdit(from, edits, lacking)).toThrow(KeyError)
+      expect(new StateView(from, { state: lacking }).covered(edits)).toBe(false)
+    }
+  })
+
+  it('opens a part as a state of its own for whoever has its keys', () => {
+    const inMoney: Edit[] = [{ path: ['b'], value: 9 }]
+    const from = after([{ path: ['money', 'a'], value: 7 }])
+    const part = nodeAt(from, ['money'])!.place
+    const its = new StateView(part, { state: keysAt(from, ['money'], all) }).with(inMoney) as StateView
+    expect(its.root).toEqual(nodeAt(after([{ path: ['money', 'b'], value: 9 }], from), ['money'])!.digest)
+    expect(() => new StateView(from, { state: keysAt(from, ['money'], all) }).with(inMoney)).toThrow(KeyError)
+  })
+})
+
 describe('a whole part', () => {
   it('is exactly the value, with nothing missing, added or changed', () => {
     fc.assert(fc.property(anyValue, anyValue, fc.boolean(), (value, other, isPrivate) => {
@@ -330,28 +375,28 @@ describe('a whole part', () => {
       const tree = treeOf(value, s && rootKeys)
       for (const at of pathsOf(value).slice(0, 12)) {
         const there = look(value, at)!.value
-        const proof = prove(tree, at, true)
-        const secret = s && keyAt(tree, at, rootKeys)
-        expect(checkWhole(tree.digest, at, proof, there, secret)).toBe(true)
+        // A public place says what is in it by its digest alone
+        expect(checkWhole(tree.digest, at, isPrivate ? proveWhole(tree, at, there) : prove(tree, at), there, WIDE)).toBe(true)
         const same = Buffer.compare(digestBytes(treeOf(other).digest), digestBytes(treeOf(there).digest)) === 0
-        expect(checkWhole(tree.digest, at, proof, other, secret)).toBe(same)
+        expect(checkWhole(tree.digest, at, proveWhole(tree, at, other, true), other, WIDE)).toBe(same)
       }
     }), { numRuns: 200 })
     const months = { june: { p1: 5, p2: 7 }, july: { p3: 1 } }
     const tree = treeOf(months)
     const proof = prove(tree, ['june'])
-    expect(checkWhole(tree.digest, ['june'], proof, { p2: 7, p1: 5 })).toBe(true)
-    for (const wrong of [{ p1: 5 }, { p1: 5, p2: 7, p3: 1 }, { p1: 5, p2: 8 }, [5, 7], {}]) expect(checkWhole(tree.digest, ['june'], proof, wrong)).toBe(false)
+    expect(checkWhole(tree.digest, ['june'], proof, { p2: 7, p1: 5 }, WIDE)).toBe(true)
+    for (const wrong of [{ p1: 5 }, { p1: 5, p2: 7, p3: 1 }, { p1: 5, p2: 8 }, [5, 7], {}]) expect(checkWhole(tree.digest, ['june'], proof, wrong, WIDE)).toBe(false)
   })
 
-  it('opens with the secret of its place, which is not that of its neighbour', () => {
+  it('needs no key in a private state, but all of the place open', () => {
     const value = { june: { p1: true }, july: { p1: true } }
     const tree = treeOf(value, rootKeys)
-    const [june, july] = ['june', 'july'].map(m => keyAt(tree, [m], rootKeys))
     // The same content under two keys looks different, so a guess at a neighbour cannot be tried out
     expect(nodeAt(tree, ['june'])!.digest).not.toEqual(nodeAt(tree, ['july'])!.digest)
-    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june, june)).toBe(true)
-    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june, july)).toBe(false)
-    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june)).toBe(false)
+    expect(checkWhole(tree.digest, ['june'], proveWhole(tree, ['june'], value.june), value.june, WIDE)).toBe(true)
+    expect(() => checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june, WIDE)).toThrow('does not show all of this place')
+    expect(() => checkWhole(tree.digest, ['july'], proveWhole(tree, ['june'], value.june), value.july, WIDE)).toThrow('does not show all of this place')
+    // That it is not so may show other entries
+    expect(() => proveWhole(tree, ['june'], { p2: 1 })).toThrow('STATE_TREE_NEIGHBOUR')
   })
 })

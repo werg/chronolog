@@ -39,17 +39,17 @@ describe('rules', () => {
     for (let i = 0; i < 256; i++) deep = i % 2 ? { a: deep } : [deep]
     const path: Path = Array.from({ length: 256 }, (_, i) => (i % 2 ? 0 : 'a'))
     const edits: Edit[] = [{ path, value: 'x'.repeat(5000) }]
-    for (const key of [undefined, keyOf(new Uint8Array(32))]) {
-      const tree = Tree.of(deep, key)
+    for (const own of [undefined, [keyOf(new Uint8Array(32))]]) {
+      const tree = Tree.of(deep, own)
       const proof = tree.prove(path)
       for (const read of [check, checkAlone]) expect(read(tree.root, path, proof)).toMatchObject({ found: 'value', value: 1 })
-      const keys = key && tree.keysFor(edits)
+      const keys = own && tree.keysFor(edits)
       const witness = tree.record(t => { (t.with(edits) as Tree).release() })
       const judge = Tree.open(tree.root, witness, { maxBytes: witness.length, maxNodes: 2000 }, keys)
       expect(judge.covered(edits)).toBe(true)
       const [after, again] = [judge.with(edits) as Tree, tree.with(edits) as Tree]
       expect(after.root).toEqual(again.root)
-      expect(checkWhole(tree.root, [], tree.prove([]), deep, key)).toBe(true)
+      expect(checkWhole(tree.root, [], tree.proveWhole([], deep), deep)).toBe(true)
       for (const t of [tree, judge, after, again]) t.release()
     }
     expect(() => Tree.of([deep])).toThrow('STATE_TREE_VALUE')
@@ -76,7 +76,7 @@ describe('rules', () => {
   })
 
   it('a private witness shows neighbours only with leave', () => {
-    const tree = Tree.of({ alice: 1 }, keyOf(new Uint8Array(32)))
+    const tree = Tree.of({ alice: 1 }, [keyOf(new Uint8Array(32))])
     expect(() => tree.prove(['bob'])).toThrow('STATE_TREE_NEIGHBOUR')
     expect(check(tree.root, ['bob'], tree.prove(['bob'], { neighbours: true }))).toEqual({ found: false })
     expect(check(tree.root, ['alice'], tree.prove(['alice']))).toMatchObject({ value: 1 })

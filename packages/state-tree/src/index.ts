@@ -6,9 +6,9 @@
  * holds a tree gives it back with `release`.
  */
 import { changes, type Edit } from './changes.js'
-import { type Answer, type CheckExports, lazily, type NotShown, pathLimits, TreeDeviceError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
+import { type Answer, type CheckExports, lazily, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
 import { TREE_WASM_BASE64 } from './tree-wasm.js'
-import { Bytes, type Path } from './value.js'
+import { Bytes, type Path, placesIn } from './value.js'
 
 /** The name signed beside a root. */
 export const TREE_FORMAT = 'chronolog/state-tree/v1'
@@ -20,9 +20,11 @@ interface TreeExports extends CheckExports {
   record(): void
   recorded(tree: number, neighbours: number): number
   key_of(size: number): number
-  key_at(tree: number, size: number): number
+  keys_at(tree: number, size: number): number
+  written_with(tree: number, size: number): number
   keys_of_edit(tree: number, size: number): number
   keys_hash(size: number): number
+  holds(tree: number, size: number): number
 }
 
 const host = lazily('tree', TREE_WASM_BASE64, module => new TreeModule<TreeExports>(module))
@@ -32,10 +34,16 @@ export const preloadStateTree = host.preload
 export const treeNodes = (): number => host.load().run(e => e.nodes()) >>> 0
 
 /**
- * The two keys of one place in a private state, 32 bytes each. `secret` makes the salt of what stands there and leads nowhere else; `inside` opens all that is
- * in the map or list there, now and later. So both are for whoever may read that place for good. Anyone else gets a witness.
+ * The two keys of one place in a private state under one state key, 32 bytes each. `secret` makes the salt of what is written there and leads nowhere else;
+ * `inside` opens all that is written in the map or list there, now and later. So both are for whoever may read that place for good. Anyone else gets a witness.
  */
 export interface PlaceKey { readonly secret: Uint8Array; readonly inside: Uint8Array }
+
+/**
+ * All the keys that a state has had, the oldest first; for a part of a state, those of its place (`keysAt`). A state gets another key when a member leaves. What an
+ * edit writes gets the last one, and everything else keeps the one it has, which the tree finds out by itself (docs/STATE_TREE.md §8.6).
+ */
+export type StateKeys = readonly PlaceKey[]
 
 /**
  * The keys that one edit needs, for a judge who makes a private step again and must not become a reader. **The tree cannot tell every wrong one:** at a place
@@ -50,7 +58,7 @@ function ask(module: TreeModule<TreeExports>, args: Bytes, run: (exports: TreeEx
 }
 const placeKey = (bytes: Uint8Array): PlaceKey => ({ secret: bytes.slice(0, 32), inside: bytes.slice(32) })
 
-/** The key of a whole state, from the 32-byte key its readers hold. */
+/** One of the keys of a whole state, from the 32 bytes that its readers hold. */
 export function keyOf(stateKey: Uint8Array): PlaceKey {
   if (stateKey.length !== 32) throw new Error('STATE_TREE_SECRET: a state key has 32 bytes')
   return placeKey(ask(host.load(), new Bytes().put(stateKey), (e, size) => e.key_of(size)))
@@ -63,6 +71,7 @@ function putKey(args: Bytes, key: PlaceKey): Bytes {
   if (key.secret.length !== 32 || key.inside.length !== 32) throw new Error('STATE_TREE_SECRET: a secret and an inside have 32 bytes each')
   return args.put(key.secret).put(key.inside)
 }
+const putKeys = (args: Bytes, keys: StateKeys): Bytes => keys.reduce(putKey, args.u32(keys.length))
 
 function putEdits(args: Bytes, edits: readonly Edit[]): Bytes {
   for (const e of edits) {
@@ -86,27 +95,29 @@ export interface WitnessOptions {
 
 export class Tree {
   readonly #module: TreeModule<TreeExports>
-  readonly #keys: PlaceKey | EditKeys | undefined
+  readonly #keys: StateKeys | EditKeys | undefined
   #id: number
-  private constructor(module: TreeModule<TreeExports>, id: number, keys: PlaceKey | EditKeys | undefined) {
+  private constructor(module: TreeModule<TreeExports>, id: number, keys: StateKeys | EditKeys | undefined) {
     this.#module = module
     this.#id = id
     this.#keys = keys
   }
 
-  /** The tree of a value; for a private state with the key of its place. */
-  static of(value: unknown, key?: PlaceKey): Tree {
+  /** The tree of a value; for a private state with its keys, all of it written with the last. */
+  static of(value: unknown, keys?: StateKeys): Tree {
+    const key = keys?.at(-1)
+    if (keys !== undefined && key === undefined) throw new Error('STATE_TREE_SECRET: a private state has a key')
     const args = key === undefined ? new Bytes().byte(0) : putKey(new Bytes().byte(1), key)
     args.value(value)
     const module = host.load()
-    return new Tree(module, module.call(args, (e, size) => e.build(size)) as number, key)
+    return new Tree(module, module.call(args, (e, size) => e.build(size)) as number, keys)
   }
 
   /**
    * The state with this root, as far as `witness` shows it. Throws a `WitnessError` unless it leads to `root` within `limits`. From then on each read and
-   * change works as on the whole tree. `keys` are needed only to change a private state: that of the whole, or those of one edit (`EditKeys`).
+   * change works as on the whole tree. `keys` are needed only to change a private state: those of the state, or those of one edit (`EditKeys`).
    */
-  static open(root: Uint8Array, witness: Uint8Array, limits: WitnessLimits, keys?: PlaceKey | EditKeys): Tree {
+  static open(root: Uint8Array, witness: Uint8Array, limits: WitnessLimits, keys?: StateKeys | EditKeys): Tree {
     const module = host.load()
     return new Tree(module, module.open(root, witness, limits), keys)
   }
@@ -125,7 +136,15 @@ export class Tree {
 
   get(path: Path): Answer | NotShown { return this.#module.get(this.#at, path) }
 
-  /** The state after `edits`, all at once. */
+  /**
+   * The same tree for somebody with other keys, for instance when the state gets a new one. It is a tree of its own, so both are given back.
+   */
+  withKeys(keys: StateKeys): Tree {
+    const id = this.#module.call(new Bytes().byte(0), (e, size) => e.edit(this.#at, size)) as number
+    return new Tree(this.#module, id, keys)
+  }
+
+  /** The state after `edits`, all at once. A private one throws a `TreeKeyError` if none of its keys opens a place on the way. */
   with(edits: readonly Edit[]): Tree | NotShown {
     const id = this.#change(edits, (e, at, size) => e.edit(at, size))
     return typeof id === 'number' ? new Tree(this.#module, id, this.#keys) : id
@@ -144,7 +163,7 @@ export class Tree {
     const keys = this.#keys
     const args = new Bytes().byte(keys === undefined ? 0 : keys instanceof Uint8Array ? 2 : 1)
     if (keys instanceof Uint8Array) args.sized(() => args.put(keys))
-    else if (keys !== undefined) putKey(args, keys)
+    else if (keys !== undefined) putKeys(args, keys)
     const at = this.#at
     return this.#module.call(putEdits(args, edits), (exports, size) => run(exports, at, size))
   }
@@ -177,10 +196,32 @@ export class Tree {
   /** The proof of what is at `path`. */
   prove(path: Path, options?: WitnessOptions): Uint8Array { return this.record(tree => { tree.get(path) }, options) }
 
-  /** The key of the place at `path`, for someone who may read all of it, now and later. */
-  keyAt(path: Path): PlaceKey {
+  /**
+   * Whether exactly `value` stands at `path`, with nothing missing and nothing added. It needs no key, but in a private state all of the place open. A record is no
+   * value, not even the byte string with the same bytes; `get` gives all of it.
+   */
+  holds(path: Path, value: unknown): boolean | NotShown {
+    const args = new Bytes().path(path)
+    args.value(value)
     const at = this.#at
-    return placeKey(ask(this.#module, this.#whole().path(path), (e, size) => e.key_at(at, size)))
+    const holds = this.#module.call(args, (e, size) => e.holds(at, size))
+    return typeof holds === 'number' ? holds === 1 : holds
+  }
+
+  /** The proof for `checkWhole`. */
+  proveWhole(path: Path, value: unknown, options?: WitnessOptions): Uint8Array { return this.record(tree => { tree.holds(path, value) }, options) }
+
+  /** The keys of the place at `path`, one for each of the state, for someone who may read all of it, now and later: with them it is a state of its own. */
+  keysAt(path: Path): StateKeys {
+    const at = this.#at
+    const bytes = ask(this.#module, this.#whole().path(path), (e, size) => e.keys_at(at, size))
+    return Array.from({ length: bytes.length / 64 }, (_, i) => placeKey(bytes.slice(64 * i, 64 * (i + 1))))
+  }
+
+  /** Which of the state's keys the place at `path` was last written with, counted from 0. */
+  writtenWith(path: Path): number | NotShown {
+    const at = this.#at
+    return this.#module.call(this.#whole().path(path), (e, size) => e.written_with(at, size))
   }
 
   /** The keys that `edits` need and no more, for someone who is to make this one step again. */
@@ -189,10 +230,10 @@ export class Tree {
     return ask(this.#module, putEdits(this.#whole(), edits), (e, size) => e.keys_of_edit(at, size)) as EditKeys
   }
 
-  /** A call that begins with the key of the whole state. */
+  /** A call that begins with the keys of the whole state. */
   #whole(): Bytes {
-    if (this.#keys === undefined || this.#keys instanceof Uint8Array) throw new Error('STATE_TREE_SECRET: only whoever has the key of a whole private state can hand on keys')
-    return putKey(new Bytes(), this.#keys)
+    if (this.#keys === undefined || this.#keys instanceof Uint8Array) throw new Error('STATE_TREE_SECRET: only whoever has the keys of a whole private state can do this')
+    return putKeys(new Bytes(), this.#keys)
   }
 
   /** Gives the nodes back that no other tree uses. */
@@ -206,19 +247,22 @@ export class Tree {
 export const check = (root: Uint8Array, path: Path, proof: Uint8Array): Answer => host.load().check(root, path, proof)
 
 /**
- * Whether the state with this root has exactly `value` at `path`, with nothing missing and nothing added. For a private state `key` is that of the place
- * (`keyAt`). A record is no value, not even the byte string with the same bytes; `check` gives all of it.
+ * Whether the state with this root has exactly `value` at `path` (`Tree.holds`). `proof` is that of `Tree.proveWhole`; in a public state that of the path is enough.
+ * Its size is limited by what was asked, and not by whoever answers.
  */
-export function checkWhole(root: Uint8Array, path: Path, proof: Uint8Array, value: unknown, key?: PlaceKey): boolean {
-  const answer = check(root, path, proof)
-  if (answer.found === false || answer.found === 'record') return false
-  const tree = Tree.of(value, key)
+export function checkWhole(root: Uint8Array, path: Path, proof: Uint8Array, value: unknown): boolean {
+  const { places, bytes } = placesIn(value)
+  // Every place in it as one more step to a key of a map
+  const [around, all] = [pathLimits(path), pathLimits([''])]
+  const tree = Tree.open(root, proof, { maxBytes: around.maxBytes + bytes + places * all.maxBytes, maxNodes: around.maxNodes + places * all.maxNodes })
   try {
-    return tree.root.every((byte, i) => byte === answer.digest[i])
+    const holds = tree.holds(path, value)
+    if (typeof holds !== 'boolean') throw new WitnessError('it does not show all of this place')
+    return holds
   } finally {
     tree.release()
   }
 }
 
-export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceError, WitnessError, type WitnessLimits }
+export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, WitnessError, type WitnessLimits }
 export type { Path, Plain, Step } from './value.js'

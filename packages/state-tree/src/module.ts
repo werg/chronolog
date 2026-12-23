@@ -35,6 +35,14 @@ export class WitnessError extends Error {
  */
 export class TreeDeviceError extends Error {}
 
+/**
+ * None of the state keys opens the place with this digest. This device lacks a key or has a wrong one, so it says nothing about the state or an edit of it, and
+ * nobody makes a verdict of it.
+ */
+export class TreeKeyError extends Error {
+  constructor(readonly digest: Uint8Array) { super('STATE_TREE_UNKNOWN_KEY: none of the state keys opens this place') }
+}
+
 export interface CheckExports {
   readonly memory: WebAssembly.Memory
   input(size: number): number
@@ -84,6 +92,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     const result = this.run(run)
     if (result >= 0) return result
     if (result === -1) return { found: 'missing', digest: this.output() }
+    if (result === -7) throw new TreeKeyError(this.output())
     const reason = new TextDecoder().decode(this.output())
     if (result === -2) throw new WitnessError(reason)
     if (result === -6) throw new TreeDeviceError(`STATE_TREE_MEMORY: ${reason}`)

@@ -187,6 +187,17 @@ export function encodeValue(value: unknown): Uint8Array {
   return out.done()
 }
 
+/** How many places a value takes, itself and all that is in it, and how many bytes. */
+export function placesIn(value: unknown): { readonly places: number; readonly bytes: number } {
+  const bytes = encodeValue(value).length
+  const count = (v: unknown): number => {
+    if (typeof v !== 'object' || v === null || v instanceof Uint8Array) return 1
+    const inside: readonly unknown[] = Array.isArray(v) ? v : v instanceof Map ? [...(v as Map<Step, unknown>).values()] : Object.values(v)
+    return inside.reduce<number>((n, one) => n + count(one), 1)
+  }
+  return { places: count(value), bytes }
+}
+
 /** A plain value from the bytes that the tree has checked. */
 export function decodePlain(bytes: Uint8Array): Plain {
   const major = bytes[0]! >> 5

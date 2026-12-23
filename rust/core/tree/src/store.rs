@@ -98,33 +98,64 @@ impl Edit<'_> {
     }
 }
 
-/// What opens a private state for an edit: the keys of its root, or only those the edit needs, for a judge who must not become a reader.
-///
-/// **The tree cannot tell every wrong key.** At a place that is new, or whose old content stays closed, a wrong key gives another root and no error. So
-/// keys from somebody else count only if whoever answers for the step has committed to their `hash`.
+/// The keys a private state has had, oldest first: for each state key both keys of its root (`Key::root`), or of the place where it stands in a larger
+/// state (`Store::keys_at`). What an edit writes gets the last one. Which of them a place was written with is told by its salt.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Keys(Vec<(Vec<Vec<u8>>, Key)>);
+pub struct StateKeys(Vec<Key>);
 
-impl Keys {
-    /// The keys of the whole state.
-    pub fn root(key: Key) -> Self {
-        Self(alloc::vec![(Vec::new(), key)])
+impl StateKeys {
+    pub fn new(keys: &[Key]) -> Result<Self> {
+        if keys.is_empty() { Err(Error::Edit("a private state has a key")) } else { Ok(Self(keys.to_vec())) }
     }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Key> + ExactSizeIterator {
+        self.0.iter()
+    }
+    /// The one to write with.
+    pub fn last(&self) -> &Key {
+        &self.0[self.0.len() - 1]
+    }
+}
 
+/// What one edit needs at one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditKey {
+    /// Of the key that the edit writes with.
+    pub secret: Digest,
+    /// The same key's, where the edit sets a map or a list with something in it.
+    pub inside: Option<Digest>,
+    /// The one that made the salt which stands there, if it is another.
+    pub old: Option<Digest>,
+}
+
+impl EditKey {
+    fn known(&self) -> (Digest, Inside, Option<Digest>) {
+        (self.secret, self.inside.map_or(Inside::Unknown, Inside::Known), self.old)
+    }
+}
+
+/// The keys that one edit needs and no more, for a judge who must not become a reader.
+///
+/// **The tree cannot tell every wrong key.** Only an old secret is checked. A wrong new one gives another root and no error. So keys from somebody else count
+/// only if whoever answers for the step has committed to their `hash`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditKeys(Vec<(Vec<Vec<u8>>, EditKey)>);
+
+impl EditKeys {
     /// Those of some places by their paths, each once.
-    pub fn places(all: Vec<(Vec<Vec<u8>>, Key)>) -> Result<Self> {
-        let all = by_path(all);
+    pub fn new(mut all: Vec<(Vec<Vec<u8>>, EditKey)>) -> Result<Self> {
+        all.sort_by(|a, b| a.0.cmp(&b.0));
         if all.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err(Error::Edit("two keys for one place"));
         }
         Ok(Self(all))
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &(Vec<Vec<u8>>, Key)> {
+    pub fn iter(&self) -> impl Iterator<Item = &(Vec<Vec<u8>>, EditKey)> {
         self.0.iter()
     }
 
-    /// As they are handed over and hashed: by path, each `steps (4) ‖ (length (4) ‖ step) ‖ 1 or 2 ‖ secret ‖ inside if 2`.
+    /// As they are handed over and hashed: by path, each `steps (4) ‖ (length (4) ‖ step) ‖ form ‖ secret ‖ [inside] ‖ [old]`, where the form is 1, and 1 more
+    /// with an inside, and 2 more with an old secret.
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();
         for (path, key) in &self.0 {
@@ -133,8 +164,8 @@ impl Keys {
                 out.extend((step.len() as u32).to_le_bytes());
                 out.extend(step);
             }
-            out.push(1 + key.inside.is_some() as u8);
-            out.extend(key.secret.iter().chain(key.inside.iter().flatten()));
+            out.push(1 + key.inside.is_some() as u8 + 2 * key.old.is_some() as u8);
+            out.extend(key.secret.iter().chain(key.inside.iter().flatten()).chain(key.old.iter().flatten()));
         }
         out
     }
@@ -150,8 +181,11 @@ impl Keys {
         fn size(b: &mut &[u8]) -> Result<usize> {
             Ok(u32::from_le_bytes(take(b, 4)?.try_into().unwrap()) as usize)
         }
+        fn digest(b: &mut &[u8]) -> Result<Digest> {
+            Ok(take(b, 32)?.try_into().unwrap())
+        }
         let mut b = bytes;
-        let mut all: Vec<(Vec<Vec<u8>>, Key)> = Vec::new();
+        let mut all: Vec<(Vec<Vec<u8>>, EditKey)> = Vec::new();
         while !b.is_empty() {
             let mut path = Vec::new();
             for _ in 0..size(&mut b)? {
@@ -160,16 +194,17 @@ impl Keys {
             }
             steps_ok(&path)?;
             let form = take(&mut b, 1)?[0];
-            let secret = take(&mut b, 32)?.try_into().unwrap();
-            let inside = match form {
-                1 => None,
-                2 => Some(take(&mut b, 32)?.try_into().unwrap()),
-                _ => return Err(BAD),
-            };
-            if all.last().is_some_and(|last| last.0 >= path) {
+            if !(1..=4).contains(&form) || all.last().is_some_and(|last| last.0 >= path) {
                 return Err(BAD);
             }
-            all.push((path, Key { secret, inside }));
+            let secret = digest(&mut b)?;
+            let inside = if form % 2 == 0 { Some(digest(&mut b)?) } else { None };
+            let old = if form > 2 { Some(digest(&mut b)?) } else { None };
+            // One that does not differ is not written
+            if old == Some(secret) {
+                return Err(BAD);
+            }
+            all.push((path, EditKey { secret, inside, old }));
         }
         Ok(Self(all))
     }
@@ -179,12 +214,19 @@ impl Keys {
         hash::bytes(&keys::EDIT_KEYS, &self.bytes())
     }
 
-    fn at(&self, path: &[Vec<u8>]) -> Option<&Key> {
-        self.0.binary_search_by(|k| k.0.as_slice().cmp(path)).ok().map(|i| &self.0[i].1)
+    fn at(&self, path: &[Vec<u8>]) -> Result<&EditKey> {
+        self.0.binary_search_by(|k| k.0.as_slice().cmp(path)).map(|i| &self.0[i].1).map_err(|_| Error::Edit("a key is missing"))
     }
 }
 
-/// The inside of a place: known, or made only when something is found there.
+/// What opens a private state for an edit.
+#[derive(Clone, Copy, Debug)]
+pub enum Keys<'a> {
+    State(&'a StateKeys),
+    Edit(&'a EditKeys),
+}
+
+/// The inside of a place for what is written there: known, or made only when something is found there.
 #[derive(Clone, Copy)]
 enum Inside {
     Known(Digest),
@@ -205,38 +247,59 @@ impl Inside {
 }
 
 /// Where an edit is in a private state.
-struct Within<'a> {
-    keys: &'a Keys,
+struct Within<'u, 'a> {
+    keys: Keys<'a>,
+    /// The place around it, and its own place or number in that.
+    up: Option<(&'u Within<'u, 'a>, Digest)>,
+    /// Both of the key that the edit writes with.
     secret: Digest,
     inside: Inside,
+    /// The secret that made the salt here, if it is another: given, or with the state keys found once the place is open.
+    old: Option<Digest>,
+    /// Which of the state keys that is, or the last one, and its keys here.
+    wrote: Option<(usize, Key)>,
 }
 
-impl<'a> Within<'a> {
-    fn root(keys: &'a Keys) -> Result<Self> {
-        let key = keys.at(&[]).ok_or(Error::Edit("a key is missing"))?;
-        Ok(Self { keys, secret: key.secret, inside: key.inside.map_or(Inside::Unknown, Inside::Known) })
+impl<'a> Within<'_, 'a> {
+    fn root(keys: Keys<'a>) -> Result<Self> {
+        let (secret, inside, old) = match keys {
+            Keys::State(all) => (all.last().secret, Inside::Known(all.last().inside), None),
+            Keys::Edit(some) => some.at(&[])?.known(),
+        };
+        Ok(Self { keys, up: None, secret, inside, old, wrote: None })
     }
     /// The place at `path`, which is `at` (its place or number) in this one.
-    fn next(&mut self, path: &[Vec<u8>], at: &Digest) -> Result<Self> {
-        let given = self.keys.at(path);
-        // Whatever is not given comes from the inside here
-        if let (true, Inside::Of(..)) = (given.is_none_or(|key| key.inside.is_none()), self.inside) {
-            self.inside = Inside::Known(self.inside.get()?);
+    fn next(&mut self, path: &[Vec<u8>], at: &Digest) -> Result<Within<'_, 'a>> {
+        let (secret, inside, old) = match self.keys {
+            Keys::State(_) => {
+                let around = self.inside.get()?;
+                self.inside = Inside::Known(around);
+                (layout::secret(&around, at), Inside::Of(around, *at), None)
+            }
+            Keys::Edit(some) => some.at(path)?.known(),
+        };
+        Ok(Within { keys: self.keys, up: Some((self, *at)), secret, inside, old, wrote: None })
+    }
+    /// The keys here of the state key `n`.
+    fn of(&self, all: &StateKeys, n: usize) -> Key {
+        match (self.wrote, self.up) {
+            (Some((wrote, key)), _) if wrote == n => key,
+            (_, Some((up, at))) => up.of(all, n).member(&at),
+            (_, None) => all.0[n],
         }
-        let around = match self.inside {
-            Inside::Known(inside) => Some(inside),
-            _ => None,
-        };
-        let secret = match given {
-            Some(key) => key.secret,
-            None => layout::secret(&around.ok_or(Error::Edit("a key is missing"))?, at),
-        };
-        let inside = match (given.and_then(|key| key.inside), around) {
-            (Some(inside), _) => Inside::Known(inside),
-            (None, Some(around)) => Inside::Of(around, *at),
-            _ => Inside::Unknown,
-        };
-        Ok(Self { keys: self.keys, secret, inside })
+    }
+    /// Whether `salt`, which stands here over `digest`, is made with one of the keys.
+    fn opens(&mut self, salt: &Digest, digest: &Digest) -> bool {
+        match self.keys {
+            Keys::Edit(_) => *salt == layout::salt(&self.old.unwrap_or(self.secret), digest),
+            Keys::State(all) => {
+                // Mostly it is the last one, or the one that wrote the place around
+                let around = self.up.and_then(|(up, _)| up.wrote).map(|(n, _)| n);
+                self.wrote = around.into_iter().chain((0..all.0.len()).rev()).map(|n| (n, self.of(all, n))).find(|(_, key)| *salt == layout::salt(&key.secret, digest));
+                self.old = self.wrote.map(|(_, key)| key.secret).filter(|old| *old != self.secret);
+                self.wrote.is_some()
+            }
+        }
     }
     /// Whether these keys are enough to set what `edit` sets here.
     fn holds(&self, edit: &Edit) -> bool {
@@ -480,11 +543,19 @@ impl Store {
     }
 
     /// `enter` for an edit, which needs the right key.
-    fn unlock(&mut self, place: Id, key: Option<&Within>) -> Result<Id> {
+    fn unlock(&mut self, place: Id, key: Option<&mut Within>) -> Result<Id> {
         let content = self.enter(place)?;
         match (self.body(place), key) {
-            (Body::Blind { salt, .. }, Some(key)) if *salt == layout::salt(&key.secret, &self.digest(content)) => Ok(content),
-            (Body::Blind { .. }, Some(_)) => Err(Error::Edit("a key is not the one of its place")),
+            (Body::Blind { salt, .. }, Some(key)) => {
+                if key.opens(salt, &self.digest(content)) {
+                    return Ok(content);
+                }
+                Err(match key.keys {
+                    // A device that lacks a key says nothing about the state
+                    Keys::State(_) => Error::Key(self.digest(place)),
+                    Keys::Edit(_) => Error::Edit("a key is not the one of its place"),
+                })
+            }
             (Body::Blind { .. }, None) => Err(Error::Edit("a private state is changed only with its keys")),
             (_, Some(_)) => Err(Error::Edit("a public state has no keys")),
             (_, None) => Ok(content),
@@ -600,7 +671,7 @@ impl Store {
         self.list_part(root, height, depth, 0, count, before, changes)
     }
 
-        fn list_inner(&mut self, node: Id) -> Result<(Id, Id)> {
+    fn list_inner(&mut self, node: Id) -> Result<(Id, Id)> {
         match self.open(node)? {
             Body::ListInner { left, right, .. } => Ok((*left, *right)),
             _ => Err(Error::Edit("not a list")),
@@ -638,16 +709,56 @@ impl Store {
         Ok(node)
     }
 
-// ----------------------------------------------------------------------------------------
+    // ----------------------------------------------------------------------------------------
     // Values
 
-    /// The tree of a value in canonical CBOR; for a private state with the keys of its place.
+    /// The tree of a value in canonical CBOR; for a private state with the keys of its place, under which all of it is written.
     pub fn build(&mut self, value: &[u8], key: Option<&Key>) -> Result<Id> {
-        let inside = key.map(|key| key.inside.map_or(Inside::Unknown, Inside::Known));
+        let inside = key.map(|key| Inside::Known(key.inside));
         self.change(|s| {
             let content = s.value(value, inside.as_ref(), MAX_DEPTH)?;
             s.blinded(content, key.map(|key| &key.secret))
         })
+    }
+
+    /// Whether exactly `value` stands at `path`, with nothing missing and nothing added. In a private state that needs no key, but all of the place open: a witness
+    /// recorded over this call has it. A record is no value, not even the byte string with the same bytes.
+    pub fn holds(&mut self, tree: Id, path: &[Vec<u8>], value: &[u8]) -> Result<bool> {
+        let place = self.at(tree, path)?;
+        let model = self.build(value, None)?;
+        let holds = if place == NONE { Ok(false) } else if self.private(tree) { self.same(model, place) } else { Ok(self.digest(model) == self.digest(place)) };
+        self.release(model);
+        if holds == Ok(false) && self.private(tree) {
+            self.shows_neighbours();
+        }
+        holds
+    }
+
+    /// Whether a private `place` has what the public tree `model` has. The shape follows from the content, so the two go side by side.
+    fn same(&mut self, model: Id, place: Id) -> Result<bool> {
+        let mut parts = alloc::vec![(model, place, true)];
+        while let Some((model, node, is_place)) = parts.pop() {
+            if model == NONE || node == NONE {
+                if model != node { return Ok(false) }
+                continue;
+            }
+            let node = if is_place { self.enter(node)? } else { self.open(node).map(|_| node)? };
+            let two = match (self.body(model), self.body(node)) {
+                (Body::MapInner { left, right }, Body::MapInner { left: l, right: r }) => [(*left, *l, false), (*right, *r, false)],
+                (Body::Leaf { value, place }, Body::Leaf { value: v, place: p }) if place == p => [(*value, *v, true), (NONE, NONE, false)],
+                (Body::ListInner { left, right, level }, Body::ListInner { left: l, right: r, .. }) => [(*left, *l, *level == 1), (*right, *r, *level == 1)],
+                (Body::Map { root, count }, Body::Map { root: r, count: c }) if count == c => [(*root, *r, false), (NONE, NONE, false)],
+                (Body::List { root, count }, Body::List { root: r, count: c }) if count == c => [(*root, *r, *count == 1), (NONE, NONE, false)],
+                // Nothing inside either: what stands there has the digest it has in a public state
+                (Body::Short { .. } | Body::Value(_) | Body::Long(_), Body::Short { .. } | Body::Value(_) | Body::Long(_)) if self.digest(model) == self.digest(node) => continue,
+                _ => return Ok(false),
+            };
+            // The left one first, so that everybody stops at the same difference
+            for part in two.into_iter().rev() {
+                push(&mut parts, part)?;
+            }
+        }
+        Ok(true)
     }
 
     /// `item` is one whole value, `below` how many steps may go into it. This is what stands at a place, without its blind.
@@ -813,119 +924,125 @@ impl Store {
         Ok(node)
     }
 
-    /// The keys of every place on the way to `path`, its own last. A place that is not there yet has keys too, if a map or list is around it. The way
-    /// ends where nothing can be.
-    fn keys_along(&mut self, tree: Id, path: &[Vec<u8>], key: &Key) -> Result<Vec<Key>> {
+    /// `path` as places and numbers, as keys are made with them. A place that is not there yet has keys too, if a map or list is around it.
+    fn way(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Vec<Digest>> {
         steps_ok(path)?;
-        // This is no look that a witness would have to show
-        let recordings = core::mem::take(&mut self.recordings);
-        let made = (|| {
-            let keys = Keys::root(*key);
-            let mut within = Within::root(&keys)?;
-            self.unlock(tree, Some(&within))?;
-            let mut all = alloc::vec![*key];
-            for (i, step) in path.iter().enumerate() {
-                let node = self.at(tree, &path[..i])?;
-                let content = if node == NONE { NONE } else { self.enter(node)? };
-                let at = match (content != NONE).then(|| self.body(content)) {
-                    Some(Body::Map { .. }) => layout::place(step),
-                    Some(Body::List { .. }) => match layout::index(step, u64::MAX) {
-                        Some(index) => layout::item(index),
-                        None => break,
-                    },
-                    _ => break,
-                };
-                within = within.next(&path[..i + 1], &at)?;
-                all.push(Key { secret: within.secret, inside: Some(within.inside.get()?) });
-            }
-            Ok(all)
-        })();
-        self.recordings = recordings;
-        made
+        let mut way = Vec::new();
+        for (i, step) in path.iter().enumerate() {
+            let node = self.at(tree, &path[..i])?;
+            let content = if node == NONE { NONE } else { self.enter(node)? };
+            way.push(match (content != NONE).then(|| self.body(content)) {
+                Some(Body::Map { .. }) => layout::place(step),
+                Some(Body::List { .. }) => layout::item(layout::index(step, u64::MAX).ok_or(NO_PLACE)?),
+                _ => return Err(NO_PLACE),
+            });
+        }
+        Ok(way)
     }
 
-    /// Both keys of the place at `path`, for someone who may read all of it, now and later.
-    pub fn key_at(&mut self, tree: Id, path: &[Vec<u8>], key: &Key) -> Result<Key> {
-        self.keys_along(tree, path, key)?.get(path.len()).copied().ok_or(Error::Edit("no place is there"))
+    /// Runs what is no look that a witness would have to show.
+    fn aside<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let recordings = core::mem::take(&mut self.recordings);
+        let result = run(self);
+        self.recordings = recordings;
+        result
+    }
+
+    /// All keys of the place at `path`, as if it were a state of its own: for someone who may read all of it until there is a new state key.
+    pub fn keys_at(&mut self, tree: Id, path: &[Vec<u8>], keys: &StateKeys) -> Result<StateKeys> {
+        self.aside(|s| {
+            s.unlock(tree, Some(&mut Within::root(Keys::State(keys))?))?;
+            let way = s.way(tree, path)?;
+            Ok(StateKeys(keys.iter().map(|key| way.iter().fold(*key, |key, at| key.member(at))).collect()))
+        })
+    }
+
+    /// Which of the keys the place at `path` was last written with, from 0.
+    pub fn written_with(&mut self, tree: Id, path: &[Vec<u8>], keys: &StateKeys) -> Result<usize> {
+        self.aside(|s| {
+            let place = s.at(tree, path)?;
+            if place == NONE {
+                return Err(NO_PLACE);
+            }
+            let here = s.keys_at(tree, path, keys)?;
+            let mut within = Within::root(Keys::State(&here))?;
+            s.unlock(place, Some(&mut within))?;
+            within.wrote.map(|(n, _)| n).ok_or(NO_PLACE)
+        })
     }
 
     /// The keys that `edits` need and no more, for someone who is to make this one step again: just those that `covered` asks for.
-    pub fn keys_of_edit(&mut self, tree: Id, edits: &[Edit], key: &Key) -> Result<Keys> {
+    pub fn keys_of_edit(&mut self, tree: Id, edits: &[Edit], keys: &StateKeys) -> Result<EditKeys> {
         let sorted = in_order(edits)?;
-        let mut all: Vec<(Vec<Vec<u8>>, Key)> = Vec::new();
-        for edit in edits {
-            let holds = edit.holds_something();
-            for (steps, key) in self.keys_along(tree, edit.path, key)?.into_iter().enumerate() {
-                let own = steps == edit.path.len();
-                if steps == 0 || !own || !matches!(edit.what, What::Gone) {
-                    all.push((edit.path[..steps].to_vec(), Key { secret: key.secret, inside: key.inside.filter(|_| own && holds) }));
-                }
-            }
-        }
-        // Edits have places on their way in common, and those have the same keys
-        let mut all = by_path(all);
-        all.dedup_by(|a, b| a.0 == b.0);
-        let keys = Keys(all);
-        // They cover every edit, as far as anybody has found. If not, the signer learns it here and not from a judge
-        let recordings = core::mem::take(&mut self.recordings);
-        let covered = self.covers_all(tree, &sorted, Some(&keys));
-        self.recordings = recordings;
-        if covered? { Ok(keys) } else { Err(Error::Edit("the keys made for this edit do not cover it")) }
+        self.aside(|s| {
+            let mut cover = Cover { ok: true, made: Some(Vec::new()) };
+            s.covers_all(tree, &sorted, Some(Keys::State(keys)), &mut cover)?;
+            let keys = EditKeys(cover.made.unwrap_or_default());
+            // They cover every edit, as far as anybody has found. If not, the signer learns it here and not from a judge
+            let mut cover = Cover { ok: true, made: None };
+            s.covers_all(tree, &sorted, Some(Keys::Edit(&keys)), &mut cover)?;
+            if cover.ok { Ok(keys) } else { Err(Error::Edit("the keys made for this edit do not cover it")) }
+        })
     }
 
     /// Whether `keys` cover `edits`. If they do and the edit is refused, that is not because of them: they have a secret for every place it goes through or
     /// sets, and the right one at every place it goes through. A judge asks this before the edit. It looks at every such place, so a closed one is `Missing`
     /// whatever the keys are.
-    pub fn covered(&mut self, tree: Id, edits: &[Edit], keys: Option<&Keys>) -> Result<bool> {
-        self.covers_all(tree, &in_order(edits)?, keys)
+    pub fn covered(&mut self, tree: Id, edits: &[Edit], keys: Option<Keys>) -> Result<bool> {
+        let sorted = in_order(edits)?;
+        let mut cover = Cover { ok: true, made: None };
+        self.covers_all(tree, &sorted, keys, &mut cover)?;
+        Ok(cover.ok)
     }
 
-    fn covers_all(&mut self, tree: Id, edits: &[&Edit], keys: Option<&Keys>) -> Result<bool> {
+    fn covers_all(&mut self, tree: Id, edits: &[&Edit], keys: Option<Keys>, cover: &mut Cover) -> Result<()> {
         if edits.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
-        let mut covered = self.private(tree) == keys.is_some();
+        cover.ok = self.private(tree) == keys.is_some();
         let within = keys.and_then(|keys| Within::root(keys).ok());
-        self.covers(tree, 0, edits, within, &mut covered)?;
-        Ok(covered)
+        self.covers(tree, 0, edits, within, cover)
     }
 
     /// `edits` agree in the first `depth` steps, which lead to `place`. `within` is that place as far as its secret is known.
-    fn covers(&mut self, place: Id, depth: usize, edits: &[&Edit], mut within: Option<Within>, covered: &mut bool) -> Result<()> {
+    fn covers(&mut self, place: Id, depth: usize, edits: &[&Edit], mut within: Option<Within>, cover: &mut Cover) -> Result<()> {
         let content = self.enter(place)?;
-        *covered &= match (self.body(place), &within) {
-            (Body::Blind { salt, .. }, Some(w)) => *salt == layout::salt(&w.secret, &self.digest(content)),
-            (Body::Blind { .. }, None) => false,
-            _ => true,
-        };
         let private = matches!(self.body(place), Body::Blind { .. });
-        if edits[0].path.len() == depth {
-            *covered &= !private || within.is_some_and(|w| w.holds(edits[0]));
+        if let Body::Blind { salt, .. } = self.body(place) {
+            let opened = within.as_mut().is_some_and(|w| w.opens(salt, &self.digest(content)));
+            if !opened && cover.made.is_some() {
+                return Err(Error::Key(self.digest(place)));
+            }
+            cover.ok &= opened;
+        }
+        let own = (edits[0].path.len() == depth).then_some(edits[0]);
+        if private {
+            cover.place(&edits[0].path[..depth], within.as_ref(), own)?;
+        }
+        if own.is_some() {
             return Ok(());
         }
         for group in edits.chunk_by(|a, b| a.path[depth] == b.path[depth]) {
-            let step = &group[0].path[depth];
+            let path = &group[0].path[..depth + 1];
             // An edit that ends here is alone, and what it sets is not looked at
             let ends = group[0].path.len() == depth + 1;
             let (found, at) = match *self.body(content) {
                 Body::Map { root, .. } => {
-                    let at = layout::place(step);
+                    let at = layout::place(&path[depth]);
                     (if ends { NONE } else { self.map_get(root, &at)? }, at)
                 }
-                Body::List { root, count, .. } => match layout::index(step, u64::MAX) {
+                Body::List { root, count, .. } => match layout::index(&path[depth], u64::MAX) {
                     Some(index) => (if ends || index >= count { NONE } else { self.list_get(root, count, index)? }, layout::item(index)),
                     None => continue,
                 },
                 _ => continue,
             };
-            let next = within.as_mut().filter(|_| private).and_then(|w| w.next(&group[0].path[..depth + 1], &at).ok());
+            let next = within.as_mut().filter(|_| private).and_then(|w| w.next(path, &at).ok());
             if found != NONE {
-                self.covers(found, depth + 1, group, next, covered)?;
-            } else if ends {
-                *covered &= !private || matches!(group[0].what, What::Gone) || next.is_some_and(|w| w.holds(group[0]));
-            } else {
-                *covered &= !private || next.is_some();
-                if private && matches!(self.body(content), Body::Map { count: 1.., .. }) {
+                self.covers(found, depth + 1, group, next, cover)?;
+            } else if private && !(ends && matches!(group[0].what, What::Gone)) {
+                cover.place(path, next.as_ref(), ends.then_some(group[0]))?;
+                if !ends && matches!(self.body(content), Body::Map { count: 1.., .. }) {
                     self.shows_neighbours();
                 }
             }
@@ -934,34 +1051,28 @@ impl Store {
     }
 
     /// The tree after `edits`, all at once. Every place an edit goes through must exist, and no edit may lie inside another. A private state needs `keys`.
-    pub fn edit(&mut self, tree: Id, edits: &[Edit], keys: Option<&Keys>) -> Result<Id> {
+    pub fn edit(&mut self, tree: Id, edits: &[Edit], keys: Option<Keys>) -> Result<Id> {
         let sorted = in_order(edits)?;
         let made = self.edit_whole(tree, &sorted, keys);
         // The witness of a refused edit has to be enough for `covered`, which also notes the neighbours that this shows
         if matches!(made, Err(Error::Edit(_) | Error::Value(_))) && !self.recordings.is_empty() && self.private(tree) {
-            if let Err(Error::Memory) = self.covers_all(tree, &sorted, keys) {
+            if let Err(Error::Memory) = self.covers_all(tree, &sorted, keys, &mut Cover { ok: true, made: None }) {
                 return Err(Error::Memory);
             }
         }
         made
     }
 
-    fn edit_whole(&mut self, tree: Id, edits: &[&Edit], keys: Option<&Keys>) -> Result<Id> {
+    fn edit_whole(&mut self, tree: Id, edits: &[&Edit], keys: Option<Keys>) -> Result<Id> {
         self.change(|s| {
             if edits.is_empty() {
                 return Ok(tree);
             }
-            let mut within = keys.map(Within::root).transpose();
             // What is closed is missing, whatever the keys are
-            let content = match &within {
-                Ok(within) => s.unlock(tree, within.as_ref())?,
-                Err(_) => s.enter(tree)?,
-            };
-            let within = match &mut within {
-                Ok(within) => within.as_mut(),
-                Err(e) => return Err(*e),
-            };
-            s.edited(content, 0, edits, within)
+            s.enter(tree)?;
+            let mut within = keys.map(Within::root).transpose()?;
+            let content = s.unlock(tree, within.as_mut())?;
+            s.edited(content, 0, edits, within.as_mut())
         })
     }
 
@@ -1007,7 +1118,7 @@ impl Store {
                     if old == NONE {
                         return Err(Error::Edit("an edit goes through a place that is not there"));
                     }
-                    self.unlock(old, next.as_ref())?
+                    self.unlock(old, next.as_mut())?
                 };
                 self.edited(old, depth + 1, group, next.as_mut())?
             };
@@ -1038,11 +1149,24 @@ impl Store {
     }
 }
 
-/// By path. In boxes, because sorting large things in place makes much code.
-fn by_path(all: Vec<(Vec<Vec<u8>>, Key)>) -> Vec<(Vec<Vec<u8>>, Key)> {
-    let mut all: Vec<_> = all.into_iter().map(Box::new).collect();
-    all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    all.into_iter().map(|one| *one).collect()
+const NO_PLACE: Error = Error::Edit("no place is there");
+
+/// Whether keys cover some edits, and the keys that would, if they are made.
+struct Cover {
+    ok: bool,
+    made: Option<Vec<(Vec<Vec<u8>>, EditKey)>>,
+}
+
+impl Cover {
+    /// A place that an edit goes through, or that `sets` sets. The way to it goes up by path.
+    fn place(&mut self, path: &[Vec<u8>], within: Option<&Within>, sets: Option<&Edit>) -> Result<()> {
+        self.ok &= within.is_some_and(|w| sets.is_none_or(|edit| w.holds(edit)));
+        if let (Some(made), Some(w)) = (&mut self.made, within) {
+            let inside = if sets.is_some_and(Edit::holds_something) { Some(w.inside.get()?) } else { None };
+            made.push((path.to_vec(), EditKey { secret: w.secret, inside, old: w.old }));
+        }
+        Ok(())
+    }
 }
 
 /// The edits by their paths. What makes no sense in any state is refused here, before anything is looked at.

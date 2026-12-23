@@ -6,7 +6,7 @@ import { expect, it } from 'vitest'
 import { type Edit, keyOf, Tree, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
 import * as oracle from './oracle/index.js'
-import { modelDigest, modelKey } from './oracle/model.test-support.js'
+import { modelKey, modelWritten } from './oracle/model.test-support.js'
 import type { Path, Step } from './value.js'
 
 const ROUNDS = 300 * Number(process.env.TREE_ROUNDS ?? 1)
@@ -34,7 +34,8 @@ const near: readonly Step[] = (() => {
 
 type State = Map<Step, unknown> | unknown[]
 it('one answer and one next root, by the whole tree, by a witness, by the oracle and by the model', async () => {
-  const stateKey = new Uint8Array(32).fill(9)
+  const [one, two] = [new Uint8Array(32).fill(9), new Uint8Array(32).fill(10)]
+  const name = (s: Step): string => (s instanceof Uint8Array ? `b${hex(s)}` : `${typeof s} ${s}`)
   const count = { edits: 0, refused: 0, partial: 0, missing: 0, bent: 0, passed: 0 }
   for (let round = 0; round < ROUNDS; round++) {
     // The runner's own messages need a turn
@@ -48,12 +49,17 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       return kind === 2 ? new Map(Array.from({ length: roll(most + 1) }, () => [pick(near), value(room - 1, 4)])) : Array.from({ length: roll(most + 1) }, () => value(room - 1, 4))
     }
     const secret = roll(3) === 0
-    const [key, theirKeys, model] = secret ? [keyOf(stateKey), oracle.wholeKeys(stateKey), modelKey(stateKey)] : [undefined, undefined, undefined]
+    // The second key comes with the second change. Every change is to an entry of the root, so this says which key wrote what: the root's, and whole entries
+    const [keys, theirKeys, models] = secret ? [[keyOf(one), keyOf(two)], oracle.stateKeys(one, two), [modelKey(one), modelKey(two)]] : [undefined, undefined, undefined]
+    const late = new Set<string>()
+    const by = (path: readonly unknown[]): number => (path.length === 0 ? (late.size > 0 ? 1 : 0) : late.has(name(path[0] as Step)) ? 1 : 0)
     let state: State = roll(2) ? new Map(Array.from({ length: roll(41) }, () => [pick(near), value(2, 6)])) : Array.from({ length: roll(41) }, () => value(2, 6))
-    let tree = Tree.of(state, key)
+    let tree = Tree.of(state, keys?.slice(0, 1))
     for (let i = 0; i < 3; i++) {
+      if (i === 1 && keys) { const more = tree.withKeys(keys); tree.release(); tree = more }
       const root = tree.root
-      expect(hex(root)).toBe(hex(modelDigest(state, model)))
+      const now = keys?.slice(0, i === 0 ? 1 : 2)
+      expect(hex(root)).toBe(hex(modelWritten(state, models, by)))
       // Edits that make sense, on the plain value too
       const next: State = state instanceof Map ? new Map(state) : [...state]
       const edits: Edit[] = []
@@ -70,12 +76,13 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       edits.reverse()
       let after: Tree | undefined
       const witness = tree.record(t => { after = t.with(edits) as Tree }, { neighbours: true })
-      const want = hex(modelDigest(next, model))
+      if (i > 0 && edits.length > 0) { late.add('the root'); for (const e of edits) if ('gone' in e) late.delete(name(e.path[0]!)); else late.add(name(e.path[0]!)) }
+      const want = hex(modelWritten(next, models, by))
       expect(hex(after!.root), `round ${round}`).toBe(want)
-      const part = Tree.open(root, witness, LIMITS, key)
+      const part = Tree.open(root, witness, LIMITS, now)
       const again = part.with(edits) as Tree
       expect(hex(again.root)).toBe(want)
-      const theirs = oracle.openWitness(oracle.digestOf(root), witness, LIMITS, theirKeys).with(edits) as oracle.StateView
+      const theirs = oracle.openWitness(oracle.digestOf(root), witness, LIMITS, theirKeys && { state: theirKeys.slice(0, now!.length) }).with(edits) as oracle.StateView
       expect(hex(oracle.digestBytes(theirs.root))).toBe(want)
       count.edits += 1
       // An edit that makes no sense in between leaves everything as it was
@@ -86,7 +93,7 @@ it('one answer and one next root, by the whole tree, by a witness, by the oracle
       // Fewer nodes than the edits need
       const path: Path = [state instanceof Map ? pick(near) : roll(state.length + 2)]
       const proof = tree.prove(path, { neighbours: true })
-      const little = Tree.open(root, proof, LIMITS, key)
+      const little = Tree.open(root, proof, LIMITS, now)
       const maybe = little.with(edits)
       if (maybe instanceof Tree) { count.partial += 1; expect(hex(maybe.root)).toBe(want); maybe.release() } else count.missing += 1
       // Bent bytes: refused, or the same answer, and the same from all three readers

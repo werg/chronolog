@@ -141,22 +141,22 @@ export function comparePlaces(a: Digest, b: Digest): number {
   return 0
 }
 
-/** The keys of one place in a private state (§8.6). `inside` may be unknown to someone who was given keys. */
+/** The two keys of one place in a private state, made with one state key (§8.6). */
 export interface PlaceKey {
   /** Makes the salt of what stands there. */
   readonly secret: Digest
   /** Gives both keys of each place in the map or list that stands there. */
-  readonly inside?: Digest
+  readonly inside: Digest
 }
 
 /** The keys of a whole state, from the 32-byte key its readers hold. */
-export function rootKey(stateKey: Uint8Array): Required<PlaceKey> {
+export function rootKey(stateKey: Uint8Array): PlaceKey {
   if (stateKey.length !== 32) throw new Error('STATE_TREE_SECRET: a state key has 32 bytes')
   return { secret: hashBytes(USES.secret, stateKey), inside: hashBytes(USES.inside, stateKey) }
 }
 
 /** The keys of the member at `place`, or of item `index`, of a map or list whose place has this `inside`. */
-export function keyWithin(inside: Digest, member: Digest | number | bigint): Required<PlaceKey> {
+export function keyWithin(inside: Digest, member: Digest | number | bigint): PlaceKey {
   const at = typeof member === 'object' ? member : itemWords(member)
   return { secret: hashPair(USES.secret, inside, at), inside: hashPair(USES.inside, inside, at) }
 }

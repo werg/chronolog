@@ -19,7 +19,7 @@ const manifestPath = join(out, 'wasm/tree.manifest.json')
 const FLAGS = '-C target-feature=+simd128,+bulk-memory'
 const READ = ['memory', 'input', 'output', 'output_size', 'open', 'get', 'digest', 'release', 'nodes']
 const MODULES = [
-  { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'key_at', 'keys_of_edit', 'keys_hash'] },
+  { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds'] },
   { name: 'tree-check', args: ['--no-default-features'], exports: READ },
 ]
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')

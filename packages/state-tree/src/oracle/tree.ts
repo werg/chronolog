@@ -54,14 +54,9 @@ export const recordNode = (bytes: Uint8Array): RecordNode => ({ type: 'record', 
 /** The tree of `value`; in a private state with the keys of its place, which lies `depth` steps below the root. */
 export const treeOf = (value: unknown, key?: PlaceKey, depth = 0): TreeNode => placed(contentOf(value, key, depth), key?.secret)
 
-const insideOf = (key: PlaceKey): Digest => {
-  if (key.inside === undefined) throw new Error('STATE_TREE_EDIT: a key is missing')
-  return key.inside
-}
-
 function contentOf(value: unknown, key: PlaceKey | undefined, depth: number): Content {
   if (depth > MAX_DEPTH) throw new Error('STATE_TREE_VALUE: nested too deep')
-  const within = (member: Digest | number): PlaceKey | undefined => key && keyWithin(insideOf(key), member)
+  const within = (member: Digest | number): PlaceKey | undefined => key && keyWithin(key.inside, member)
   if (Array.isArray(value)) {
     const items = Array.from(value as unknown[], (v, index): ListChange<TreeNode> => ({ index, value: treeOf(v, within(index), depth + 1) }))
     return closeList(listWith(EMPTY_LIST as List<TreeNode>, items.length, items))
@@ -163,39 +158,51 @@ type Change =
 /** One edit: a value or a record at `path`, or nothing there any more. A list grows by an edit right after its end, and only its end can go. */
 export type Edit = { readonly path: Path } & ({ readonly value: unknown } | { readonly record: Uint8Array } | { readonly gone: true })
 
-/** The keys of places by their paths (§8.8): that of the root alone opens the whole state. */
-export type Keys = readonly { readonly path: Path; readonly key: PlaceKey }[]
-export const wholeKeys = (stateKey: Uint8Array): Keys => [{ path: [], key: rootKey(stateKey) }]
+/** All the keys a state has had, for its root's place, the oldest first. The last one is the one to write with. */
+export type StateKeys = readonly PlaceKey[]
+/** What a judge gets for one place: the new secret; the inside, if a map or list with something in it is set there; and the secret that made the salt there, if it is another. */
+export interface EditKey { readonly secret: Digest; readonly inside?: Digest; readonly old?: Digest }
+export type EditKeys = readonly { readonly path: Path; readonly key: EditKey }[]
+/** The keys an edit is made with (§8.8). */
+export type Keys = { readonly state: StateKeys } | { readonly edit: EditKeys }
+export const stateKeys = (...keys: readonly Uint8Array[]): StateKeys => keys.map(rootKey)
 
 const refuse = (why: string): never => { throw new Error(`STATE_TREE_EDIT: ${why}`) }
 const stepName = (step: Step): string => (typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${step}`)
 const pathName = (path: Path): string => JSON.stringify(path.map(stepName))
 
-/** A place of a private state on the way of an edit: its keys as far as they are known, and those that were given. */
-interface Within { readonly secret: Digest; readonly inside?: Digest; readonly path: Path; readonly given: ReadonlyMap<string, PlaceKey> }
-
-function rootWithin(keys: Keys): Within {
-  const given = new Map(keys.map(k => [pathName(k.path), k.key]))
-  const root = given.get(pathName([])) ?? refuse('a key is missing')
-  return { ...root, path: [], given }
+/** None of the state keys opens a place. That says something about this device and nothing about the state. */
+export class KeyError extends Error {
+  constructor(readonly digest: Digest) { super('STATE_TREE_UNKNOWN_KEY: none of the state keys opens this place') }
 }
 
-/** The place one step further, which is `member` in the map or list here. Each key that is not given comes from the inside here. */
-function next(from: Within, step: Step, member: Digest | number): Within {
-  const path = [...from.path, step]
-  const given = from.given.get(pathName(path))
-  const made = from.inside && keyWithin(from.inside, member)
-  const secret = given?.secret ?? made?.secret ?? refuse('a key is missing')
-  const inside = given?.inside ?? made?.inside
-  return { secret, path, given: from.given, ...(inside && { inside }) }
-}
+/** What somebody knows about the keys of one place. `write` makes the salt of what is written there, `inside` the keys of what is set in it. */
+interface Within { readonly write: Digest | undefined; readonly inside: Digest | undefined; readonly opens: readonly Digest[]; readonly state: StateKeys | undefined }
 
-/** `enter` on the way of an edit: the secret has to make the salt that stands there. */
+const ofState = (state: StateKeys): Within => ({ write: state.at(-1)!.secret, inside: state.at(-1)!.inside, opens: state.map(k => k.secret), state })
+function ofEdit(keys: EditKeys, path: Path): Within {
+  const key = keys.find(k => pathName(k.path) === pathName(path))?.key
+  const opens = key === undefined ? [] : [key.old ?? key.secret]
+  return { write: key?.secret, inside: key?.inside, opens, state: undefined }
+}
+/** The keys of the place at `path`, which is `member` in the map or list whose place has those of `around`. */
+const inner = (keys: Keys, around: Within | undefined, path: Path, member: Digest | number | bigint): Within =>
+  ('edit' in keys ? ofEdit(keys.edit, path) : ofState(around!.state!.map(k => keyWithin(k.inside, member))))
+const outermost = (keys: Keys): Within => ('edit' in keys ? ofEdit(keys.edit, []) : ofState(keys.state))
+
+/** Which of the known secrets makes the salt that stands at `place`, or -1. */
+const openedBy = (within: Within, place: BlindNode): number => within.opens.findIndex(secret => sameDigest(saltOf(secret, place.content.digest), place.salt))
+
+/** `enter` on the way of an edit: one of the secrets has to make the salt that stands there. */
 function unlock(place: TreeNode, within: Within | undefined, seen: Seen): Content {
   const content = enter(place, seen)
-  if (place.type === 'blind' ? within === undefined || !sameDigest(saltOf(within.secret, content.digest), place.salt) : within !== undefined) refuse('these are not the keys of this state')
+  if (place.type !== 'blind') return within === undefined ? content : refuse('a public state has no keys')
+  if (within === undefined) return refuse('a private state needs keys')
+  if (openedBy(within, place) < 0) throw within.state ? new KeyError(place.digest) : new Error('STATE_TREE_EDIT: a key is missing or does not open what stands there')
   return content
 }
+/** The secret to write a place with. */
+const writes = (within: Within | undefined): Digest | undefined => within && (within.write ?? refuse('a key is missing'))
 
 /** What makes no sense in any state is refused before anything is looked at. */
 function checkPaths(edits: readonly Edit[]): void {
@@ -214,38 +221,51 @@ function memberOf(content: Content, step: Step): Digest | number | bigint | unde
 }
 
 /** Whether an edit sets a map or list with something in it, whose places need keys of their own. */
-const holdsSomething = (e: Edit): boolean => 'value' in e && (Array.isArray(e.value) ? e.value.length > 0 : isObject(e.value) && members(e.value).length > 0)
+const hasSomething = (value: unknown): boolean => (Array.isArray(value) ? value.length > 0 : isObject(value) && members(value).length > 0)
+const holdsSomething = (e: Edit): boolean => 'value' in e && hasSomething(e.value)
 
 /** Whether `keys` cover `edits`: if the edit is refused then, it is not because of them (§8.8). Looks at every place on the way of every edit, so a closed one is missing in any case. */
 export function covered(tree: TreeNode, edits: readonly Edit[], keys?: Keys, seen?: Seen): boolean {
   checkPaths(edits)
   if (edits.length === 0) return true
   enter(tree, seen)
-  const given = new Map(keys?.map(k => [pathName(k.path), k.key]))
   const hidden = tree.type === 'blind'
   let covers = hidden === (keys !== undefined)
   for (const e of edits) {
-    let place: TreeNode | undefined = tree
-    let key: Partial<PlaceKey> = given.get(pathName([])) ?? {}
-    for (let steps = 0; ; steps++) {
-      const ends = steps === e.path.length
-      if (hidden && !(ends && 'gone' in e) && key.secret === undefined) covers = false
-      if (hidden && ends && holdsSomething(e) && key.inside === undefined) covers = false
-      // What is set is not looked at, but the root always is
-      if (place === undefined || (ends && steps > 0)) break
-      const content = enter(place, seen)
-      if (place.type === 'blind' && !(key.secret && sameDigest(saltOf(key.secret, content.digest), place.salt))) covers = false
-      const step = e.path[steps]
-      const member = step === undefined ? undefined : memberOf(content, step)
-      if (member === undefined) break
-      const made: Partial<PlaceKey> = key.inside ? keyWithin(key.inside, member) : {}
-      key = { ...made, ...given.get(pathName(e.path.slice(0, steps + 1))) }
-      const through = steps + 1 < e.path.length
-      place = !through ? undefined : content.type === 'map' ? mapGet(content.root, member as Digest, seen) : listGet((content as TreeList).list, Number(member), seen)
-      if (through && place === undefined && hidden && seen && content.type === 'map' && content.count > 0) seen.neighbours = true
-    }
+    onTheWay(tree, e, hidden ? keys : undefined, seen, ({ place, within, through, set }) => {
+      if (!hidden) return
+      if ((through || set) && within?.write === undefined) covers = false
+      if (set && holdsSomething(e) && within?.inside === undefined) covers = false
+      if (place?.type === 'blind' && (within === undefined || openedBy(within, place) < 0)) covers = false
+    })
   }
   return covers
+}
+
+/** A place of an edit's path: the way goes `through` it, or it is `set`. `place` is given where what stands there counts: on the way, and always for the root. */
+interface Stop { readonly path: Path; readonly place: TreeNode | undefined; readonly within: Within | undefined; readonly through: boolean; readonly set: boolean }
+
+/** Every place on the way of an edit that needs a key, from the root on, as far as there can be any. */
+function onTheWay(tree: TreeNode, e: Edit, keys: Keys | undefined, seen: Seen, visit: (stop: Stop) => void): void {
+  let place: TreeNode | undefined = tree
+  let within = keys && outermost(keys)
+  for (let steps = 0; ; steps++) {
+    const ends = steps === e.path.length
+    // The root always counts as one on the way
+    const through = !ends || steps === 0
+    const looked = through ? place : undefined
+    if (looked !== undefined) enter(looked, seen)
+    visit({ path: e.path.slice(0, steps), place: looked, within, through, set: ends && !('gone' in e) })
+    if (ends || place === undefined) return
+    const content = enter(place, seen)
+    const step = e.path[steps]!
+    const member = memberOf(content, step)
+    if (member === undefined) return
+    within = keys && inner(keys, within, e.path.slice(0, steps + 1), member)
+    if (steps + 1 === e.path.length) { place = undefined; continue }
+    place = content.type === 'map' ? mapGet(content.root, member as Digest, seen) : listGet((content as TreeList).list, Number(member), seen)
+    if (place === undefined && tree.type === 'blind' && seen && content.type === 'map' && content.count > 0) seen.neighbours = true
+  }
 }
 
 /** The tree after `edits`, all at once. Every place an edit goes through must exist; no edit may lie inside another. */
@@ -279,22 +299,26 @@ function edited(tree: TreeNode, edits: readonly Edit[], keys: Keys | undefined, 
       if (!last) at = change as Change & { kind: 'steps' }
     })
   }
-  // A root that is closed is missing, whatever the keys are
-  enter(tree, seen)
-  const within = keys && rootWithin(keys)
-  return apply(unlock(tree, within, seen), root!, within, 0, seen)
+  const within = keys && outermost(keys)
+  return apply(unlock(tree, within, seen), root!, keys, within, [], seen)
 }
 
-/** The place anew where `node` stood, `depth` steps below the root. */
-function apply(node: Content | undefined, c: Change, within: Within | undefined, depth: number, seen: Seen): TreeNode {
-  if (c.kind === 'set') return treeOf(c.value, within, depth)
-  if (c.kind === 'record') return placed(recordNode(c.bytes), within?.secret)
+/** The place at `path` anew, where `node` stood. All that is written gets its salt from the newest key. */
+function apply(node: Content | undefined, c: Change, keys: Keys | undefined, within: Within | undefined, path: Path, seen: Seen): TreeNode {
+  if (c.kind === 'set') {
+    const secret = writes(within)
+    const inside = within?.inside
+    // What has something in it needs the inside; nothing else has any use for it
+    if (secret && inside === undefined && hasSomething(c.value)) refuse('a key is missing')
+    return treeOf(c.value, secret && { secret, inside: inside ?? secret }, path.length)
+  }
+  if (c.kind === 'record') return placed(recordNode(c.bytes), writes(within))
   const steps = [...c.steps.values()]
   // What it goes through is looked up in the old state; what it sets is not looked at
   const one = (step: Step, m: Change, member: Digest | number, old: () => TreeNode | undefined): TreeNode => {
-    const inner = within && next(within, step, member)
-    if (m.kind !== 'steps') return apply(undefined, m, inner, depth + 1, seen)
-    return apply(unlock(old() ?? refuse('an edit goes through a place that is not there'), inner, seen), m, inner, depth + 1, seen)
+    const at = [...path, step]
+    const there = keys && inner(keys, within, at, member)
+    return apply(m.kind === 'steps' ? unlock(old() ?? refuse('an edit goes through a place that is not there'), there, seen) : undefined, m, keys, there, at, seen)
   }
   if (node?.type === 'map') {
     const { root, added, found } = mapWith(node.root, steps.map(({ step, change }): MapChange<TreeNode> => {
@@ -303,7 +327,7 @@ function apply(node: Content | undefined, c: Change, within: Within | undefined,
     }), seen)
     if (within && seen && node.count > found && (found < steps.length || steps.some(s => s.change === null))) seen.neighbours = true
     if (!Number.isSafeInteger(node.count + added)) refuse('too many entries')
-    return placed(closeMap(root, node.count + added), within?.secret)
+    return placed(closeMap(root, node.count + added), writes(within))
   }
   if (node?.type === 'list') {
     if (!steps.every(s => (typeof s.step === 'number' || typeof s.step === 'bigint') && s.step >= 0)) refuse('an item of a list has a number')
@@ -313,13 +337,13 @@ function apply(node: Content | undefined, c: Change, within: Within | undefined,
     if (!Number.isSafeInteger(count)) refuse('too many items')
     if (gone.some((index, i) => index !== count + i) || (gone.length > 0 && count + gone.length !== node.list.count)) refuse('an item goes from the middle of a list')
     return placed(closeList(listWith(node.list, count, items.filter(i => i[1] !== null).map(([index, m, step]): ListChange<TreeNode> =>
-      ({ index, value: one(step, m!, index, () => listGet(node.list, index, seen)) })), seen)), within?.secret)
+      ({ index, value: one(step, m!, index, () => listGet(node.list, index, seen)) })), seen)), writes(within))
   }
   return refuse('an edit goes through a place that has nothing inside')
 }
 
 /** What stands at `path`, and the digest of its place, if there is something. */
-export function nodeAt(tree: TreeNode, path: Path, seen?: Seen): { readonly content: Content; readonly digest: Digest } | undefined {
+export function nodeAt(tree: TreeNode, path: Path, seen?: Seen): { readonly content: Content; readonly digest: Digest; readonly place: TreeNode } | undefined {
   // Every step is looked at first, so that a wrong one is an error wherever it stands
   const places = path.map(placeOf)
   if (path.length > MAX_DEPTH) return undefined
@@ -337,38 +361,65 @@ export function nodeAt(tree: TreeNode, path: Path, seen?: Seen): { readonly cont
     place = found
     content = enter(place, seen)
   }
-  return { content, digest: place.digest }
+  return { content, digest: place.digest, place }
 }
 
-/** Both keys of the place at `path`, given those of the whole tree. A place that is not there yet has keys too. */
-export function keyAt(tree: TreeNode, path: Path, root: Required<PlaceKey>): Required<PlaceKey> {
-  return path.reduce<Required<PlaceKey>>((key, step, i) => keyWithin(key.inside, nodeAt(tree, path.slice(0, i))?.content.type === 'list' ? step as number | bigint : placeOf(step)), root)
+/** The state keys of the place at `path`, as if it were a state of its own, given those of the whole tree. A place that is not there yet has keys too. */
+export const keysAt = (tree: TreeNode, path: Path, keys: StateKeys): StateKeys => keys.map(key =>
+  path.reduce<PlaceKey>((at, step, i) => keyWithin(at.inside, nodeAt(tree, path.slice(0, i))?.content.type === 'list' ? step as number | bigint : placeOf(step)), key))
+
+/** Which of the keys the place at `path` was last written with. */
+export function writtenWith(tree: TreeNode, path: Path, keys: StateKeys): number {
+  const place = nodeAt(tree, path)?.place ?? refuse('nothing stands there')
+  if (place.type !== 'blind') return refuse('a public state has no keys')
+  const number = openedBy(ofState(keysAt(tree, path, keys)), place)
+  if (number < 0) throw new KeyError(place.digest)
+  return number
+}
+
+/** Whether exactly `value` stands at `path`, by comparing part with part. Needs no key, but all of the place open. */
+export function holds(tree: TreeNode, path: Path, value: unknown, seen?: Seen): boolean {
+  const at = nodeAt(tree, path, seen)
+  const model = treeOf(value) as Content
+  if (tree.type !== 'blind') return at !== undefined && sameDigest(at.digest, model.digest)
+  const same = at !== undefined && sameContent(at.content, model, seen)
+  if (!same && seen) seen.neighbours = true
+  return same
+}
+function sameContent(there: Content, model: Content, seen: Seen): boolean {
+  if (there.type !== model.type) return false
+  const samePlace = (a: TreeNode, b: TreeNode): boolean => sameContent(enter(a, seen), b as Content, seen)
+  if (there.type === 'map' && model.type === 'map') return there.count === model.count && sameMap(there.root, model.root, samePlace, seen)
+  if (there.type === 'list' && model.type === 'list') return there.list.count === model.list.count && Array.from({ length: there.list.count }, (_, i) => i).every(i => samePlace(listGet(there.list, i, seen)!, listGet(model.list, i)!))
+  return sameDigest(there.digest, model.digest)
+}
+function sameMap(a: MapNode<TreeNode> | null, b: MapNode<TreeNode> | null, samePlace: (a: TreeNode, b: TreeNode) => boolean, seen: Seen): boolean {
+  if (a === null || b === null) return a === b
+  const [x, y] = [open(a, seen), open(b, undefined)]
+  if (x.type === 'leaf' && y.type === 'leaf') return sameDigest(x.place, y.place) && samePlace(x.value, y.value)
+  return x.type === 'inner' && y.type === 'inner' && sameMap(x.left, y.left, samePlace, seen) && sameMap(x.right, y.right, samePlace, seen)
 }
 
 /** The keys that `edits` need and no more, by path (§8.8). */
-export function keysOfEdit(tree: TreeNode, edits: readonly Edit[], root: Required<PlaceKey>): Keys {
+export function keysOfEdit(tree: TreeNode, edits: readonly Edit[], state: StateKeys): EditKeys {
   checkPaths(edits)
-  const all = new Map<string, Keys[number]>()
+  const all = new Map<string, EditKeys[number]>()
   for (const e of edits) {
-    for (let steps = 0; steps <= e.path.length; steps++) {
-      const own = steps === e.path.length
-      const path = e.path.slice(0, steps)
-      if (steps > 0) {
-        // Under what is no map or list, and beside the numbers of a list, no place can be
-        const around = nodeAt(tree, path.slice(0, -1))?.content
-        if (around === undefined || memberOf(around, path.at(-1)!) === undefined) break
-      }
-      if (own && steps > 0 && 'gone' in e) continue
-      const { secret, inside } = keyAt(tree, path, root)
-      all.set(pathName(path), { path, key: { secret, ...(own && holdsSomething(e) && { inside }) } })
-    }
+    onTheWay(tree, e, { state }, undefined, ({ path, place, within, through, set }) => {
+      if (!through && !set) return
+      const by = place?.type === 'blind' ? openedBy(within!, place) : undefined
+      if (by === -1) throw new KeyError(place!.digest)
+      const { secret, inside } = within!.state!.at(-1)!
+      const old = by === undefined ? secret : within!.opens[by]!
+      all.set(pathName(path), { path, key: { secret, ...(set && holdsSomething(e) && { inside }), ...(!sameDigest(old, secret) && { old }) } })
+    })
   }
   const keys = [...all.values()].sort((a, b) => comparePaths(a.path, b.path))
-  if (!covered(tree, edits, keys)) refuse('the keys made for this edit do not cover it')
+  if (!covered(tree, edits, { edit: keys })) refuse('the keys made for this edit do not cover it')
   return keys
 }
 
-function comparePaths(a: Path, b: Path): number {
+export function comparePaths(a: Path, b: Path): number {
   for (let i = 0; i < a.length && i < b.length; i++) {
     const order = Buffer.compare(keyBytes(a[i]!), keyBytes(b[i]!))
     if (order !== 0) return order
@@ -377,11 +428,11 @@ function comparePaths(a: Path, b: Path): number {
 }
 
 /** The bytes a signer's hash of an edit's keys is made of, and that hash. */
-export function editKeysHash(keys: Keys): { readonly bytes: Uint8Array; readonly hash: Uint8Array } {
+export function editKeysHash(keys: EditKeys): { readonly bytes: Uint8Array; readonly hash: Uint8Array } {
   const u32 = (n: number): Uint8Array => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n, true); return b }
   const parts = keys.flatMap(({ path, key }) => [
     u32(path.length), ...path.flatMap(step => [u32(keyBytes(step).length), keyBytes(step)]),
-    Uint8Array.of(key.inside === undefined ? 1 : 2), digestBytes(key.secret), ...(key.inside === undefined ? [] : [digestBytes(key.inside)]),
+    Uint8Array.of(1 + (key.inside ? 1 : 0) + (key.old ? 2 : 0)), ...[key.secret, key.inside, key.old].flatMap(k => (k ? [digestBytes(k)] : [])),
   ])
   const bytes = new Uint8Array(Buffer.concat(parts))
   return { bytes, hash: blake3(bytes, { key: digestBytes(USES.editKeys) }) }

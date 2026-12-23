@@ -2,15 +2,17 @@
 //! there, and reads what comes back at `output`. Trees are numbers; the host gives each back with `release`.
 //!
 //! A call gives a tree or a kind (0 and up), or why not: -1 a part was not handed over (its digest is the output), -2 a witness is refused, -3 an
-//! edit makes no sense, -4 the bytes are no value, -5 a witness would show neighbours, -6 there is no room (the output is the reason).
+//! edit makes no sense, -4 the bytes are no value, -5 a witness would show neighbours, -6 there is no room (the output is the reason),
+//! -7 none of the state keys opens a place (its digest is the output).
 //!
-//! In calls: a path is a count (4) and for each step its length (4) and bytes; a key is a secret and an inside (32 each). A call whose bytes are not all
+//! In calls: a path is a count (4) and for each step its length (4) and bytes; a key is a secret and an inside (32 each); state keys are a count (4) and that
+//! many keys, the oldest first. A call whose bytes are not all
 //! read is an error, and nothing of it is done.
 #![allow(static_mut_refs)]
 
 use chronolog_tree::{Answer, Error, Limits, Result, Store};
 #[cfg(feature = "change")]
-use chronolog_tree::{Edit, Key, Keys, What};
+use chronolog_tree::{Edit, EditKeys, Key, Keys, StateKeys, What};
 
 struct State {
     store: Store,
@@ -69,6 +71,7 @@ fn call<'a, T>(size: usize, read: impl FnOnce(&mut Args<'a>) -> Result<T>, run: 
                 Error::Value(why) => (-4, why.as_bytes()),
                 Error::Neighbour => (-5, b"it would show entries that nobody asked for"),
                 Error::Memory => (-6, b"there is no room for it"),
+                Error::Key(digest) => (-7, digest),
             };
             output.clear();
             output.extend_from_slice(why);
@@ -149,19 +152,31 @@ mod change {
 
     type Change<'a> = (Vec<Vec<u8>>, What<'a>);
 
+    enum Given {
+        State(StateKeys),
+        Edit(EditKeys),
+    }
+    fn keys(given: &Option<Given>) -> Option<Keys<'_>> {
+        given.as_ref().map(|given| match given { Given::State(keys) => Keys::State(keys), Given::Edit(keys) => Keys::Edit(keys) })
+    }
+
     impl<'a> Args<'a> {
         fn key(&mut self) -> Result<Key> {
-            Ok(Key { secret: self.take(32)?.try_into().unwrap(), inside: Some(self.take(32)?.try_into().unwrap()) })
+            Ok(Key { secret: self.take(32)?.try_into().unwrap(), inside: self.take(32)?.try_into().unwrap() })
         }
-        /// `0`, `1 ‖ the root's key` or `2 ‖ size (4) ‖ the keys of the edit (Keys::bytes)`; then the edits.
-        fn keys_and_edits(&mut self) -> Result<(Option<Keys>, Vec<Change<'a>>)> {
-            let keys = match self.take(1)?[0] {
+        fn state_keys(&mut self) -> Result<StateKeys> {
+            let count = self.size()?;
+            StateKeys::new(&(0..count).map(|_| self.key()).collect::<Result<Vec<_>>>()?)
+        }
+        /// `0`, `1 ‖ the state keys` or `2 ‖ size (4) ‖ the keys of the edit (EditKeys::bytes)`; then the edits.
+        fn keys_and_edits(&mut self) -> Result<(Option<Given>, Vec<Change<'a>>)> {
+            let given = match self.take(1)?[0] {
                 0 => None,
-                1 => Some(Keys::root(self.key()?)),
-                2 => { let size = self.size()?; Some(Keys::read(self.take(size)?)?) }
+                1 => Some(Given::State(self.state_keys()?)),
+                2 => { let size = self.size()?; Some(Given::Edit(EditKeys::read(self.take(size)?)?)) }
                 _ => return Err(Error::Edit("unknown keys")),
             };
-            Ok((keys, self.edits()?))
+            Ok((given, self.edits()?))
         }
         /// For each edit `path ‖ 0` (gone), `path ‖ 1 ‖ size (4) ‖ value` or `path ‖ 2 ‖ record (64)`, to the end.
         fn edits(&mut self) -> Result<Vec<Change<'a>>> {
@@ -183,7 +198,7 @@ mod change {
         all.iter().map(|(path, what)| Edit { path, what: *what }).collect()
     }
     fn put(out: &mut Vec<u8>, key: &Key) {
-        out.extend(key.secret.iter().chain(key.inside.iter().flatten()));
+        out.extend(key.secret.iter().chain(&key.inside));
     }
 
     /// `0 ‖ value`, or `1 ‖ key ‖ value` for a private state.
@@ -199,12 +214,12 @@ mod change {
     /// Keys and edits. Gives the tree after them.
     #[no_mangle]
     pub extern "C" fn edit(tree: u32, size: usize) -> i32 {
-        call(size, |args| args.keys_and_edits(), |store, (keys, all), _| Ok(store.edit(tree, &edits(&all), keys.as_ref())? as i32))
+        call(size, |args| args.keys_and_edits(), |store, (given, all), _| Ok(store.edit(tree, &edits(&all), keys(&given))? as i32))
     }
     /// Keys and edits. Gives 1 if the keys cover the edits and 0 if not.
     #[no_mangle]
     pub extern "C" fn covered(tree: u32, size: usize) -> i32 {
-        call(size, |args| args.keys_and_edits(), |store, (keys, all), _| Ok(store.covered(tree, &edits(&all), keys.as_ref())? as i32))
+        call(size, |args| args.keys_and_edits(), |store, (given, all), _| Ok(store.covered(tree, &edits(&all), keys(&given))? as i32))
     }
 
     /// Notes from here on what is looked into, for `recorded`.
@@ -221,7 +236,7 @@ mod change {
         })
     }
 
-    /// A state key of 32 bytes: the root's key.
+    /// A state key of 32 bytes: the key of the root's place.
     #[no_mangle]
     pub extern "C" fn key_of(size: usize) -> i32 {
         call(size, |args| Ok(args.take(32)?.try_into().unwrap()), |_, state_key, out| {
@@ -229,26 +244,36 @@ mod change {
             Ok(0)
         })
     }
-    /// `the root's key ‖ path`: the key of the place there.
+    /// `state keys ‖ path`: those of the place there, as if it were a state of its own.
     #[no_mangle]
-    pub extern "C" fn key_at(tree: u32, size: usize) -> i32 {
-        call(size, |args| Ok((args.key()?, args.path()?)), |store, (key, path), out| {
-            put(out, &store.key_at(tree, &path, &key)?);
+    pub extern "C" fn keys_at(tree: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.state_keys()?, args.path()?)), |store, (keys, path), out| {
+            store.keys_at(tree, &path, &keys)?.iter().for_each(|key| put(out, key));
             Ok(0)
         })
     }
-    /// `the root's key ‖ edits`: the keys that these need (Keys::bytes).
+    /// `state keys ‖ path`: which of them the place there was last written with, from 0.
+    #[no_mangle]
+    pub extern "C" fn written_with(tree: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.state_keys()?, args.path()?)), |store, (keys, path), _| Ok(store.written_with(tree, &path, &keys)? as i32))
+    }
+    /// `state keys ‖ edits`: the keys that these need (EditKeys::bytes).
     #[no_mangle]
     pub extern "C" fn keys_of_edit(tree: u32, size: usize) -> i32 {
-        call(size, |args| Ok((args.key()?, args.edits()?)), |store, (key, all), out| {
-            *out = store.keys_of_edit(tree, &edits(&all), &key)?.bytes();
+        call(size, |args| Ok((args.state_keys()?, args.edits()?)), |store, (keys, all), out| {
+            *out = store.keys_of_edit(tree, &edits(&all), &keys)?.bytes();
             Ok(0)
         })
     }
-    /// Keys::bytes: their hash.
+    /// `path ‖ value`. Gives 1 if exactly this value stands there and 0 if not.
+    #[no_mangle]
+    pub extern "C" fn holds(tree: u32, size: usize) -> i32 {
+        call(size, |args| Ok((args.path()?, args.rest())), |store, (path, value), _| Ok(store.holds(tree, &path, value)? as i32))
+    }
+    /// EditKeys::bytes: their hash.
     #[no_mangle]
     pub extern "C" fn keys_hash(size: usize) -> i32 {
-        call(size, |args| Keys::read(args.rest()), |_, keys, out| {
+        call(size, |args| EditKeys::read(args.rest()), |_, keys, out| {
             out.extend(keys.hash());
             Ok(0)
         })

@@ -33,6 +33,38 @@ fn path(v: &Value) -> Vec<Vec<u8>> {
 fn state_key(v: &Value) -> Key {
     Key::root(&hex(&v["stateKey"]).try_into().unwrap())
 }
+/// The state keys of a case, the oldest first, or the one that most of them have.
+fn state_keys(v: &Value, case: &Value) -> StateKeys {
+    let all = case.get("stateKeys").map_or_else(|| vec![state_key(v)], |all| list(all).iter().map(|k| Key::root(&digest(k))).collect());
+    StateKeys::new(&all).unwrap()
+}
+/// The keys somebody has: `keys` those of an edit, `stateKeys` those of the state, or none.
+enum Has { None, State(StateKeys), Edit(EditKeys) }
+impl Has {
+    fn of(v: &Value) -> Self {
+        match (v.get("keys"), v.get("stateKeys")) {
+            (Some(keys), _) => Has::Edit(EditKeys::read(&hex(keys)).unwrap()),
+            (_, Some(_)) => Has::State(state_keys(v, v)),
+            _ => Has::None,
+        }
+    }
+    fn keys(&self) -> Option<Keys<'_>> {
+        match self { Has::None => None, Has::State(k) => Some(Keys::State(k)), Has::Edit(k) => Some(Keys::Edit(k)) }
+    }
+}
+/// The states that several keys wrote: built under the first, then changed under one after another.
+fn written(store: &mut Store, w: &Value) -> Id {
+    let all: Vec<Key> = list(&w["stateKeys"]).iter().map(|k| Key::root(&digest(k))).collect();
+    let mut tree = store.build(&hex(&w["state"]), Some(&all[0])).unwrap();
+    for s in list(&w["steps"]) {
+        let keys = StateKeys::new(&all[..=s["with"].as_u64().unwrap() as usize]).unwrap();
+        let next = with_edits(&s["edits"], |e| store.edit(tree, e, Some(Keys::State(&keys)))).unwrap();
+        assert_eq!(store.digest(next), digest(&s["root"]), "{}", s["why"]);
+        store.release(tree);
+        tree = next;
+    }
+    tree
+}
 fn with_edits<T>(v: &Value, run: impl FnOnce(&[Edit]) -> T) -> T {
     let paths: Vec<_> = list(v).iter().map(|e| path(&e["path"])).collect();
     let values: Vec<_> = list(v).iter().map(|e| e.get("state").map(hex)).collect();
@@ -86,7 +118,7 @@ fn keys_places_and_nodes() {
     for p in list(&v["places"]) {
         let (secret, inside) = (digest(&p["secret"]), digest(&p["inside"]));
         match around {
-            None => assert_eq!(state_key(&v), Key { secret, inside: Some(inside) }),
+            None => assert_eq!(state_key(&v), Key { secret, inside }),
             Some(around) => {
                 let last = path(&p["path"]).pop().unwrap();
                 let at = layout::index(&last, u64::MAX).map_or_else(|| layout::place(&last), layout::item);
@@ -169,30 +201,32 @@ fn states_changes_and_refusals() {
     }
     for r in list(&v["refusedKeys"]) {
         let tree = store.build(&hex(&r["state"]), (r["private"] == true).then_some(&key)).unwrap();
-        let keys = r.get("keys").map(|k| Keys::read(&hex(k)).unwrap());
-        assert!(matches!(with_edits(&r["edits"], |e| store.edit(tree, e, keys.as_ref())), Err(Error::Edit(_))), "{}", r["why"]);
+        let done = with_edits(&r["edits"], |e| store.edit(tree, e, Has::of(r).keys()));
+        // No verdict from somebody whose state keys do not open the state
+        if r["lacks"] == true { assert_eq!(done, Err(Error::Key(store.digest(tree))), "{}", r["why"]) } else { assert!(matches!(done, Err(Error::Edit(_))), "{}", r["why"]) }
         store.release(tree);
     }
     for (state, c) in list(&v["changes"]).iter().map(|c| (sample.clone(), c)).chain(list(&v["smallChanges"]).iter().enumerate().map(|(i, c)| ([&[0x82, 1, 2][..], &[0x85, 1, 2, 3, 4, 5], &[0x82, 1, 2]][i % 3].to_vec(), c))) {
         let key = (c["private"] == true).then_some(&key);
-        let all = key.map(|key| Keys::root(*key));
+        let mine = StateKeys::new(&[state_key(&v)]).unwrap();
+        let all = key.map(|_| Keys::State(&mine));
         let whole = store.build(&state, key).unwrap();
         assert_eq!(store.digest(whole), digest(&c["root"]));
         store.start_recording();
-        let next = with_edits(&c["edits"], |e| store.edit(whole, e, all.as_ref())).unwrap();
+        let next = with_edits(&c["edits"], |e| store.edit(whole, e, all)).unwrap();
         assert_eq!(store.recorded(whole, true).unwrap(), hex(&c["witness"]));
         assert_eq!(store.digest(next), digest(&c["after"]));
         store.start_recording();
-        let again = with_edits(&c["edits"], |e| store.edit(whole, e, all.as_ref())).unwrap();
+        let again = with_edits(&c["edits"], |e| store.edit(whole, e, all)).unwrap();
         assert_eq!(store.recorded(whole, false).is_err(), c["neighbours"] == true);
         // What a judge gets: the witness, and the keys of this edit
-        let some = key.map(|key| with_edits(&c["edits"], |e| store.keys_of_edit(whole, e, key)).unwrap());
+        let some = key.map(|_| with_edits(&c["edits"], |e| store.keys_of_edit(whole, e, &mine)).unwrap());
         if let Some(some) = &some {
             assert_eq!((some.bytes(), some.hash()), (hex(&c["keys"]), digest(&c["keysHash"])));
-            assert_eq!(Keys::read(&some.bytes()).as_ref(), Ok(some));
+            assert_eq!(EditKeys::read(&some.bytes()).as_ref(), Ok(some));
         }
         let part = store.open_witness(&digest(&c["root"]), &hex(&c["witness"]), WIDE).unwrap();
-        let after = with_edits(&c["edits"], |e| store.edit(part, e, some.as_ref())).unwrap();
+        let after = with_edits(&c["edits"], |e| store.edit(part, e, some.as_ref().map(Keys::Edit))).unwrap();
         assert_eq!(store.digest(after), digest(&c["after"]));
         for id in [whole, next, again, part, after] {
             store.release(id);
@@ -390,14 +424,14 @@ fn keys_cover_an_edit_or_not() {
     let v = vectors();
     let key = state_key(&v);
     let mut store = Store::new();
-    let of = |v: &Value| v.get("keys").map(|k| Keys::read(&hex(k)).unwrap());
+    let mine = StateKeys::new(&[key]).unwrap();
     let c = &v["covered"];
     let (private, public) = (store.build(&hex(&c["state"]), Some(&key)).unwrap(), store.build(&hex(&c["state"]), None).unwrap());
     assert_eq!((store.digest(private), store.digest(public)), (digest(&c["root"]), digest(&c["publicRoot"])));
     for case in list(&c["cases"]) {
         let (why, edits) = (&case["why"], &case["edits"]);
-        let made = with_edits(edits, |e| store.keys_of_edit(private, e, &key)).unwrap();
-        assert_eq!(Some(made), of(&case["by"][0]), "{why}");
+        let made = with_edits(edits, |e| store.keys_of_edit(private, e, &mine)).unwrap();
+        assert_eq!(made.bytes(), hex(&case["by"][0]["keys"]), "{why}");
         for (tree, witness, by) in [(private, &case["witness"], list(&case["by"]).clone()), (public, &case["public"]["witness"], vec![])] {
             store.start_recording();
             with_edits(edits, |e| store.covered(tree, e, None)).unwrap();
@@ -405,61 +439,103 @@ fn keys_cover_an_edit_or_not() {
             assert_eq!(store.recorded(tree, true).unwrap(), witness, "{why}");
             let part = store.open_witness(&store.digest(tree), &witness, WIDE).unwrap();
             for b in &by {
-                let keys = of(b);
+                let keys = Has::of(b);
                 for tree in [tree, part] {
-                    let covered = with_edits(edits, |e| store.covered(tree, e, keys.as_ref())).unwrap();
+                    let covered = with_edits(edits, |e| store.covered(tree, e, keys.keys())).unwrap();
                     assert_eq!(covered, b["covered"], "{why}: {}", b["why"]);
                 }
-                let done = with_edits(edits, |e| store.edit(tree, e, keys.as_ref()));
+                let done = with_edits(edits, |e| store.edit(tree, e, keys.keys()));
                 assert_eq!(done.is_ok(), b["covered"] == true && case["refused"] == false, "{why}: {}", b["why"]);
             }
             if by.is_empty() {
-                let all = of(&case["by"][0]);
+                let all = Has::of(&case["by"][0]);
                 assert_eq!(with_edits(edits, |e| store.covered(part, e, None)).unwrap(), case["public"]["without"], "{why}");
-                assert_eq!(with_edits(edits, |e| store.covered(part, e, all.as_ref())).unwrap(), case["public"]["with"], "{why}");
+                assert_eq!(with_edits(edits, |e| store.covered(part, e, all.keys())).unwrap(), case["public"]["with"], "{why}");
             }
         }
     }
     let part = store.open_witness(&digest(&c["root"]), &hex(&c["closed"]["witness"]), WIDE).unwrap();
     for b in list(&c["closed"]["by"]) {
         assert_eq!(b["covered"], "missing");
-        assert!(matches!(with_edits(&c["closed"]["edits"], |e| store.covered(part, e, of(b).as_ref())), Err(Error::Missing(_))));
+        assert!(matches!(with_edits(&c["closed"]["edits"], |e| store.covered(part, e, Has::of(b).keys())), Err(Error::Missing(_))));
     }
     let closed = store.open_witness(&digest(&c["root"]), &[&[1, 0][..], &hex(&c["root"])].concat(), WIDE).unwrap();
     for case in list(&v["contradictions"]) {
         for tree in [private, closed] {
-            assert!(matches!(with_edits(&case["edits"], |e| store.edit(tree, e, Some(&Keys::root(key)))), Err(Error::Edit(_))), "{}", case["why"]);
+            assert!(matches!(with_edits(&case["edits"], |e| store.edit(tree, e, Some(Keys::State(&mine)))), Err(Error::Edit(_))), "{}", case["why"]);
             assert!(matches!(with_edits(&case["edits"], |e| store.covered(tree, e, None)), Err(Error::Edit(_))), "{}", case["why"]);
-            assert!(matches!(with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &key)), Err(Error::Edit(_))), "{}", case["why"]);
+            assert!(matches!(with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &mine)), Err(Error::Edit(_))), "{}", case["why"]);
         }
     }
     for case in list(&v["otherKeys"]) {
-        let keys = of(case);
-        assert_eq!(with_edits(&case["edits"], |e| store.covered(private, e, keys.as_ref())), Ok(true), "{}", case["why"]);
-        let after = with_edits(&case["edits"], |e| store.edit(private, e, keys.as_ref())).unwrap();
-        assert_eq!(store.digest(after), digest(&case["after"]), "{}", case["why"]);
+        let keys = Has::of(case);
+        let covers = case["covered"] == true;
+        assert_eq!(with_edits(&case["edits"], |e| store.covered(private, e, keys.keys())), Ok(covers), "{}", case["why"]);
+        let after = with_edits(&case["edits"], |e| store.edit(private, e, keys.keys()));
+        if covers { assert_eq!(store.digest(after.unwrap()), digest(&case["after"]), "{}", case["why"]) } else { assert!(matches!(after, Err(Error::Edit(_))), "{}", case["why"]) }
     }
     let tree = store.build(&hex(&v["randomEdits"]["state"]), Some(&key)).unwrap();
     for case in list(&v["randomEdits"]["cases"]) {
-        let keys = with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &key)).unwrap();
-        assert_eq!((Some(&keys), keys.hash()), (of(case).as_ref(), digest(&case["keysHash"])), "{}", case["edits"]);
-        assert_eq!(with_edits(&case["edits"], |e| store.covered(tree, e, Some(&keys))), Ok(true));
-        let done = with_edits(&case["edits"], |e| store.edit(tree, e, Some(&keys))).map(|t| store.digest(t)).ok();
+        let keys = with_edits(&case["edits"], |e| store.keys_of_edit(tree, e, &mine)).unwrap();
+        assert_eq!((keys.bytes(), keys.hash()), (hex(&case["keys"]), digest(&case["keysHash"])), "{}", case["edits"]);
+        assert_eq!(with_edits(&case["edits"], |e| store.covered(tree, e, Some(Keys::Edit(&keys)))), Ok(true));
+        let done = with_edits(&case["edits"], |e| store.edit(tree, e, Some(Keys::Edit(&keys)))).map(|t| store.digest(t)).ok();
         assert_eq!(done, case.get("after").map(digest), "{}", case["edits"]);
+    }
+}
+
+#[test]
+fn a_state_keeps_the_key_each_place_was_written_with() {
+    let v = vectors();
+    let mut store = Store::new();
+    for w in list(&v["written"]) {
+        let tree = written(&mut store, w);
+        let keys = state_keys(&v, w);
+        for p in list(&w["places"]) {
+            let at = path(&p["path"]);
+            assert_eq!(store.written_with(tree, &at, &keys), Ok(p["with"].as_u64().unwrap() as usize), "{}", p["path"]);
+            let here: Vec<Key> = store.keys_at(tree, &at, &keys).unwrap().iter().copied().collect();
+            let want: Vec<Key> = list(&p["keys"]).iter().map(|k| Key { secret: digest(&k["secret"]), inside: digest(&k["inside"]) }).collect();
+            assert_eq!(here, want, "{}", p["path"]);
+        }
+        for h in list(&w["holds"]) {
+            let part = store.open_witness(&store.digest(tree), &hex(&h["witness"]), WIDE).unwrap();
+            for tree in [tree, part] { assert_eq!(store.holds(tree, &path(&h["path"]), &hex(&h["value"])), Ok(h["holds"] == true), "{}", h["path"]) }
+            store.release(part);
+        }
+        for c in list(&w["edits"]) {
+            let some = with_edits(&c["edits"], |e| store.keys_of_edit(tree, e, &keys)).unwrap();
+            assert_eq!((some.bytes(), some.hash()), (hex(&c["keys"]), digest(&c["keysHash"])), "{}", c["why"]);
+            store.start_recording();
+            let after = with_edits(&c["edits"], |e| store.edit(tree, e, Some(Keys::State(&keys)))).unwrap();
+            assert_eq!(store.recorded(tree, true).unwrap(), hex(&c["witness"]), "{}", c["why"]);
+            assert_eq!(store.digest(after), digest(&c["after"]), "{}", c["why"]);
+            let part = store.open_witness(&store.digest(tree), &hex(&c["witness"]), WIDE).unwrap();
+            for b in list(&c["by"]) {
+                let has = Has::of(b);
+                assert_eq!(with_edits(&c["edits"], |e| store.covered(part, e, has.keys())), Ok(b["covered"] == true), "{}: {}", c["why"], b["why"]);
+                let done = with_edits(&c["edits"], |e| store.edit(part, e, has.keys())).map(|t| store.digest(t));
+                match (b.get("after"), b.get("lacks")) {
+                    (Some(after), _) => assert_eq!(done, Ok(digest(after)), "{}: {}", c["why"], b["why"]),
+                    (_, Some(place)) => assert_eq!(done, Err(Error::Key(digest(place))), "{}: {}", c["why"], b["why"]),
+                    _ => assert!(matches!(done, Err(Error::Edit(_))), "{}: {}", c["why"], b["why"]),
+                }
+            }
+        }
     }
 }
 
 #[test]
 fn neighbours_need_leave_where_the_vectors_say() {
     let v = vectors();
-    let keys = Keys::root(state_key(&v));
+    let keys = StateKeys::new(&[state_key(&v)]).unwrap();
     let mut store = Store::new();
     for c in list(&v["neighbours"]) {
         let tree = store.build(&hex(&c["state"]), Some(&state_key(&v))).unwrap();
         store.start_recording();
         match c.get("path") {
             Some(p) => { store.get(tree, &path(p)).unwrap(); }
-            None => { with_edits(&c["edits"], |e| store.edit(tree, e, Some(&keys))).unwrap(); }
+            None => { with_edits(&c["edits"], |e| store.edit(tree, e, Some(Keys::State(&keys)))).unwrap(); }
         }
         assert_eq!(store.recorded(tree, false) == Err(Error::Neighbour), c["neighbours"] == true, "{}", c["why"]);
     }

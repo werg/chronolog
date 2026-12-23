@@ -15,4 +15,4 @@ default = ["change"]
 change = []
 
 [dependencies]
-chronolog-tree = { path = "../tree", default-features = false }
+chronolog-tree = { path = "../tree", default-features = false, features = ["simd"] }

@@ -1,7 +1,7 @@
 //! For the attacks: a generator, a state as plain values with its root made the slowest way, edits on it by the words of docs/STATE_TREE.md, and a
 //! witness as a tree of its own that can be bent and written out again. It shares only the bytes of steps with the crate.
 #![allow(dead_code)]
-use chronolog_tree::{Edit, Key, What};
+use chronolog_tree::{Edit, Key, StateKeys, What};
 use std::collections::BTreeMap;
 
 pub type D = [u8; 32];
@@ -62,8 +62,28 @@ pub struct Place { pub secret: D, pub inside: D }
 impl Place {
     pub fn root(state_key: &D) -> Self { Self { secret: h("secret", &[state_key]), inside: h("inside", &[state_key]) } }
     pub fn under(&self, at: &D) -> Self { Self { secret: h("secret", &[&self.inside, at]), inside: h("inside", &[&self.inside, at]) } }
-    pub fn theirs(&self) -> Key { Key { secret: self.secret, inside: Some(self.inside) } }
+    pub fn theirs(&self) -> Key { Key { secret: self.secret, inside: self.inside } }
     pub fn salt(&self, digest: &D) -> D { h("salt", &[&self.secret, digest]) }
+}
+
+/// The keys a private state has had, and which of them each place was last written with, by its path.
+#[derive(Clone, Debug)]
+pub struct Hidden { pub keys: Vec<Place>, pub by: BTreeMap<Path, usize> }
+impl Hidden {
+    /// All of `v` under one key.
+    pub fn new(state_key: &D, v: &Val) -> Self { Self { keys: vec![Place::root(state_key)], by: v.paths().into_iter().map(|p| (p, 0)).collect() } }
+    pub fn theirs(&self) -> StateKeys { StateKeys::new(&self.keys.iter().map(Place::theirs).collect::<Vec<_>>()).unwrap() }
+    /// After `edits`, which are made: what they go through and what they set is written, and nothing else.
+    pub fn after(&self, edits: &[Change]) -> Self {
+        let mut out = self.clone();
+        let last = self.keys.len() - 1;
+        for (path, what) in edits {
+            for i in 0..path.len() { out.by.insert(path[..i].to_vec(), last); }
+            out.by.retain(|p, _| !p.starts_with(path));
+            if let Do::Set(v) = what { out.by.extend(v.paths().into_iter().map(|p| ([path.clone(), p].concat(), last))); }
+        }
+        out
+    }
 }
 
 // ---- states
@@ -89,12 +109,27 @@ pub fn list_root(items: &[D], level: usize) -> D {
 fn list_all(items: &[D]) -> D { if items.is_empty() { ZERO } else { list_root(items, depth(items.len() as u64)) } }
 
 impl Val {
-    /// The digest of a place that has this.
+    /// The digest of a place that has this, all of it under one key.
     pub fn root(&self, s: Option<Place>) -> D {
-        let digest = self.content(s);
+        let digest = self.content(&mut |_, at, v| v.root(s.map(|s| s.under(at))));
         blind(s.map(|s| s.salt(&digest)), digest)
     }
-    fn content(&self, s: Option<Place>) -> D {
+    /// The digest of the place at `path` in this state.
+    pub fn digest(&self, path: &[Step], hidden: Option<&Hidden>) -> D {
+        let Some(hidden) = hidden else { return self.at(path).unwrap().root(None) };
+        self.at(path).unwrap().written(&mut path.to_vec(), &hidden.keys.iter().map(|k| self.keys_at(path, *k)).collect::<Vec<_>>(), hidden)
+    }
+    fn written(&self, path: &mut Path, here: &[Place], hidden: &Hidden) -> D {
+        let digest = self.content(&mut |step, at, v| {
+            path.push(step);
+            let d = v.written(path, &here.iter().map(|k| k.under(at)).collect::<Vec<_>>(), hidden);
+            path.pop();
+            d
+        });
+        blind(Some(here[hidden.by[path]].salt(&digest)), digest)
+    }
+    /// `member` gives the digest of each place in it, from its step and its place or number.
+    fn content(&self, member: &mut dyn FnMut(Step, &D, &Val) -> D) -> D {
         match self {
             Val::Plain(b) => h("value", &[b]),
             Val::Record(b) => h("record", &[b]),
@@ -103,11 +138,11 @@ impl Val {
                 top(&list_all(&pieces), if *text { 3 } else { 4 }, bytes.len() as u64)
             }
             Val::Map(m) => {
-                let entries: Vec<_> = m.iter().map(|(k, v)| { let p = place(k); (p, v.root(s.map(|s| s.under(&p)))) }).collect();
+                let entries: Vec<_> = m.iter().map(|(k, v)| { let p = place(k); (p, member(k.clone(), &p, v)) }).collect();
                 top(&map_root(&entries, 0), 1, m.len() as u64)
             }
             Val::List(l) => {
-                let items: Vec<_> = l.iter().enumerate().map(|(i, v)| v.root(s.map(|s| s.under(&numbered(i as u64))))).collect();
+                let items: Vec<_> = l.iter().enumerate().map(|(i, v)| member(num(i as i64), &numbered(i as u64), v)).collect();
                 top(&list_all(&items), 2, l.len() as u64)
             }
         }

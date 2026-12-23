@@ -8,10 +8,10 @@
  * Rust, so that the two can disagree.
  */
 import { type Digest, digestBytes, digestOf, sameDigest } from './blake3.js'
-import { isEmpty, KIND, listDepth, MAX_DEPTH, type Path, PIECE_BYTES, type PlaceKey, topDigest, turn, valueDigest } from './layout.js'
+import { isEmpty, KIND, listDepth, MAX_DEPTH, type Path, PIECE_BYTES, topDigest, turn, valueDigest } from './layout.js'
 import { joinList, type ListInner, type ListNode } from './list.js'
 import { joinMap, Look, mapLeafDigest, type MapNode, Missing, type Seen, type Stub } from './map.js'
-import { blindNode, closeList, closeMap, type Content, covered, type Edit, type Keys, nodeAt, type Plain, plainOf, recordNode, topOf, treeEdited, type TreeNode, treeOf } from './tree.js'
+import { blindNode, closeList, closeMap, type Content, covered, type Edit, holds, type Keys, nodeAt, type Plain, plainOf, recordNode, topOf, treeEdited, type TreeNode } from './tree.js'
 
 /** What a state has at a path. The digest is that of the place, so in a private state its blind. */
 export type Answer =
@@ -69,6 +69,9 @@ export class StateView {
 
   /** Whether the keys of this view cover `edits`. */
   covered(edits: readonly Edit[]): boolean | NotShown { return orMissing(() => covered(this.tree, edits, this.#keys, this.#seen)) }
+
+  /** Whether exactly `value` stands at `path`. */
+  holds(path: Path, value: unknown): boolean | NotShown { return orMissing(() => holds(this.tree, path, value, this.#seen)) }
 }
 
 /**
@@ -104,13 +107,14 @@ export function check(root: Digest, path: Path, proof: Uint8Array): Answer {
   return answer
 }
 
-/**
- * Whether the state with this root has exactly `value` at `path`, with nothing missing and nothing added. For a private
- * state `key` is that of the place (`keyAt`), which opens all of it and nothing beside it.
- */
-export function checkWhole(root: Digest, path: Path, proof: Uint8Array, value: unknown, key?: PlaceKey): boolean {
-  const answer = check(root, path, proof)
-  return answer.found !== false && sameDigest(treeOf(value, key).digest, answer.digest)
+/** The witness that exactly this value stands at `path`, or that it does not. */
+export const proveWhole = (tree: TreeNode, path: Path, value: unknown, neighbours = false): Uint8Array => recordWitness(tree, state => state.holds(path, value), undefined, neighbours)
+
+/** Whether the state with this root has exactly `value` at `path`, with nothing missing and nothing added. In a private state the proof has to show all of the place (`proveWhole`). */
+export function checkWhole(root: Digest, path: Path, proof: Uint8Array, value: unknown, limits: WitnessLimits): boolean {
+  const holds = openWitness(root, proof, limits).holds(path, value)
+  need(typeof holds === 'boolean', 'it does not show all of this place')
+  return holds
 }
 
 // ---------------------------------------------------------------------------------------------

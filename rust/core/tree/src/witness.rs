@@ -452,7 +452,7 @@ mod tests {
     //! bits it shares with somebody's place.
     use super::*;
     use crate::layout::Key;
-    use crate::store::{Edit, Entry, Keys, What};
+    use crate::store::{Edit, Entry, Keys, StateKeys, What};
     use alloc::vec;
 
     /// `place` with bit `at` turned, and other bits after it.
@@ -469,7 +469,7 @@ mod tests {
 
     /// A map with these places, each holding a value of the greatest size, and the key's own if it `has` it.
     fn map(store: &mut Store, places: &[Digest], own: &Digest, has: bool, key: Option<&Key>) -> Id {
-        let inside = key.and_then(|k| k.inside);
+        let inside = key.map(|k| k.inside);
         let big = [&[0x59, 0x10, 0x00][..], &[7; 4096]].concat();
         store
             .change(|s| {
@@ -501,11 +501,12 @@ mod tests {
         cases.extend((0..250).step_by(7).map(|at| [every[..at].to_vec(), chain(at)].concat()));
         cases.push(every.iter().enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, p)| *p).collect());
         let key = Key::root(&PRIVATE);
-        let keys = Keys::root(key);
+        let keys = StateKeys::new(&[key]).unwrap();
+        let keys = Keys::State(&keys);
         for private in [false, true] {
         let mut most = 0;
         let (mut most_opened, mut most_made) = (0, 0);
-        let (key, keys) = (private.then_some(&key), private.then_some(&keys));
+        let (key, keys) = (private.then_some(&key), private.then_some(keys));
         for places in &cases {
             for has in [false, true] {
                 let mut store = Store::new();

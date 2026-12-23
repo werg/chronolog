@@ -1,4 +1,4 @@
-//! What the tree costs on this machine: `cargo run --release --example measure [entries] [rounds]`. The same work as packages/state-tree/measure.
+//! What the tree costs on this machine: `cargo run --release --features std --example measure [entries] [rounds]`. The same work as packages/state-tree/measure.
 
 use chronolog_tree::*;
 use std::time::Instant;
@@ -78,6 +78,32 @@ fn main() {
             assert!(matches!(reader.get(part, &path(77)).unwrap(), Answer::Value(..)));
             reader.release(part);
         });
+        // A private state that has had many keys: every place in it was written with one of them, and the newest is tried first or last
+        let some = 10_000.min(entries);
+        let state = [vec![0xa1, 0x64, b'r', b'o', b'w', b's', 0xb9], (some as u16).to_be_bytes().to_vec(), (0..some).flat_map(|i| [name(i), row(i)].concat()).collect()].concat();
+        for had in [1usize, 2, 10, 100] {
+            let keys: Vec<Key> = (0..had).map(|k| Key::root(&[k as u8; 32])).collect();
+            let mut store = Store::new();
+            let mut tree = store.build(&state, Some(&keys[0])).unwrap();
+            for k in 1..had {
+                let paths: Vec<_> = (0..some).skip(k).step_by(had).map(|i| path(i)[..2].to_vec()).collect();
+                let rows: Vec<_> = (0..some).skip(k).step_by(had).map(row).collect();
+                let edits: Vec<Edit> = paths.iter().zip(&rows).map(|(path, v)| Edit { path, what: What::Value(v) }).collect();
+                let next = store.edit(tree, &edits, Some(Keys::State(&StateKeys::new(&keys[..=k]).unwrap()))).unwrap();
+                store.release(tree);
+                tree = next;
+            }
+            let all = StateKeys::new(&keys).unwrap();
+            for (count, repeat) in [(1, 500), (100, 20)] {
+                let paths: Vec<_> = (0..count).map(|i| path(i * 7919 % some)).collect();
+                let values: Vec<_> = (0..count).map(|i| number(i + 7)).collect();
+                let edits: Vec<Edit> = paths.iter().zip(&values).map(|(path, v)| Edit { path, what: What::Value(v) }).collect();
+                time(&format!("private, {had} keys: change {count}"), repeat, || {
+                    let next = store.edit(tree, &edits, Some(Keys::State(&all))).unwrap();
+                    store.release(next);
+                });
+            }
+        }
         // The ledger's accounts: records in a list
         let account = |i: u64| { let mut r = [7u8; 64]; r[..8].copy_from_slice(&i.to_le_bytes()); r };
         let mut list = time("accounts: build 1000000", 1, || DenseList::new((0..1_000_000).map(|i| record(&account(i))).collect()));

@@ -112,19 +112,23 @@ pub fn turn(place: &Digest, depth: usize) -> bool {
     place[depth >> 3] >> (7 - (depth & 7)) & 1 == 1
 }
 
-/// The keys of one place in a private state: the root, a member of a map, or an item of a list.
+/// Both keys of one place in a private state, of one state key: the root, a member of a map, or an item of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
     /// Makes the salt of what stands there, and leads nowhere else.
     pub secret: Digest,
-    /// Gives both keys of each place in the map or list that stands there. Needed only if one does.
-    pub inside: Option<Digest>,
+    /// Gives both keys of each place in the map or list that stands there.
+    pub inside: Digest,
 }
 
 impl Key {
     /// The keys of a whole state, from the 32-byte key its readers hold.
     pub fn root(state_key: &[u8; 32]) -> Self {
-        Self { secret: hash::bytes(&keys::SECRET, state_key), inside: Some(hash::bytes(&keys::INSIDE, state_key)) }
+        Self { secret: hash::bytes(&keys::SECRET, state_key), inside: hash::bytes(&keys::INSIDE, state_key) }
+    }
+    /// Those of the place `at` (a member's place, or `item`) in the map or list that stands here.
+    pub fn member(&self, at: &Digest) -> Self {
+        Self { secret: secret(&self.inside, at), inside: inside(&self.inside, at) }
     }
 }
 

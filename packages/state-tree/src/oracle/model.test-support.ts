@@ -15,7 +15,7 @@ const zero = new Uint8Array(32)
 /** The two keys of a place in a private state. */
 export interface ModelKey { readonly secret: Uint8Array; readonly inside: Uint8Array }
 export const modelKey = (...parts: readonly Uint8Array[]): ModelKey => ({ secret: h('secret', ...parts), inside: h('inside', ...parts) })
-const under = (k: ModelKey | undefined, member: Uint8Array): ModelKey | undefined => k && modelKey(k.inside, member)
+const under = (k: ModelKey, member: Uint8Array): ModelKey => modelKey(k.inside, member)
 
 export const modelPlace = (key: unknown): Uint8Array => h('key', typeof key === 'string' ? cat(number(1, 1), text.encode(key))
   : key instanceof Uint8Array ? cat(number(2, 1), key) : cat(number(3, 1), number(BigInt.asUintN(64, BigInt(key as number)), 8)))
@@ -38,14 +38,20 @@ export function modelList(items: readonly Uint8Array[]): Uint8Array {
   return row[0]!
 }
 
-/** The digest of a place with this value. */
-export function modelDigest(value: unknown, k?: ModelKey): Uint8Array {
-  const digest = content(value, k)
-  return k ? h('blind', h('salt', k.secret, digest), digest) : digest
+/** The digest of a place with this value, all of it written with one key. */
+export const modelDigest = (value: unknown, k?: ModelKey): Uint8Array => modelWritten(value, k && [k], () => 0)
+
+/**
+ * The same where the state has had several keys: `keys` are those of the place, the oldest first, and `by` says for each path below it which of them the place
+ * there was last written with.
+ */
+export function modelWritten(value: unknown, keys: readonly ModelKey[] | undefined, by: (path: readonly unknown[]) => number, path: readonly unknown[] = []): Uint8Array {
+  const digest = content(value, (v, step, member) => modelWritten(v, keys?.map(k => under(k, member)), by, [...path, step]))
+  return keys ? h('blind', h('salt', keys[by(path)]!.secret, digest), digest) : digest
 }
 
-function content(value: unknown, k: ModelKey | undefined): Uint8Array {
-  if (Array.isArray(value)) return modelTop(modelList(value.map((v, i) => modelDigest(v, under(k, number(i, 32))))), 2, value.length)
+function content(value: unknown, inner: (value: unknown, step: unknown, member: Uint8Array) => Uint8Array): Uint8Array {
+  if (Array.isArray(value)) return modelTop(modelList(value.map((v, i) => inner(v, i, number(i, 32)))), 2, value.length)
   const bytes = typeof value === 'string' ? text.encode(value) : value
   if (bytes instanceof Uint8Array && bytes.length > 4096) {
     const pieces: Uint8Array[] = []
@@ -54,7 +60,7 @@ function content(value: unknown, k: ModelKey | undefined): Uint8Array {
   }
   if (typeof value === 'object' && value !== null && !(value instanceof Uint8Array)) {
     const entries = (value instanceof Map ? [...value as Map<unknown, unknown>] : Object.entries(value).filter(([, v]) => v !== undefined))
-      .map(([key, v]) => { const place = modelPlace(key); return [place, modelDigest(v, under(k, place))] as const })
+      .map(([key, v]) => { const place = modelPlace(key); return [place, inner(v, key, place)] as const })
     return modelTop(modelMap(entries), 1, entries.length)
   }
   return h('value', encodeValue(value))

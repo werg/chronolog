@@ -20,7 +20,7 @@ mod witness;
 pub use dense::{DenseList, Touched, Trace};
 pub use hash::node;
 pub use layout::{depth, empties, record, Key, Kind, EMPTY, MAX_COUNT, MAX_DEPTH};
-pub use store::{Edit, Id, Keys, Store, What};
+pub use store::{Edit, EditKey, EditKeys, Id, Keys, StateKeys, Store, What};
 pub use witness::{Answer, Limits};
 
 pub type Digest = [u8; 32];
@@ -33,8 +33,10 @@ pub enum Error {
     Missing(Digest),
     /// These nodes are refused.
     Witness(&'static str),
-    /// An edit that makes no sense: through a place that is not there, twice at one place, past the end of a list, or with a wrong key.
+    /// An edit that makes no sense: through a place that is not there, twice at one place, past the end of a list, or with a wrong key among those of the edit.
     Edit(&'static str),
+    /// None of the state's keys that were given opens the place with this digest. Never a verdict: this device lacks one.
+    Key(Digest),
     /// Bytes that are no value in the kernel's canonical encoding.
     Value(&'static str),
     /// The witness would show places of entries that nobody asked for, and the caller did not allow it.
