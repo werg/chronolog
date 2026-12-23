@@ -40,6 +40,7 @@ import { isPrivateContentReference, type BlobReference, type ContentPutInput, ty
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
+import { requestIdOf } from './log-session-derivations.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
@@ -2032,7 +2033,7 @@ export class LogApplicationSession {
     // ahead of `operations.get` (a page reads the write's fact id as soon as it renders it)
     let early: string | null = null
     const onFactId = (factId: string, fact: SignedFact) => {
-      early = operationId ?? factId
+      early = requestIdOf(fact)
       this.#operations.set(early, recordOf(factId, fact))
     }
     let authored: Awaited<ReturnType<LogSession['authorCommand']>>
@@ -2062,7 +2063,7 @@ export class LogApplicationSession {
     }
     this.#hints?.authored([first, ...rest])
     const record = recordOf(authored.factId, authored.fact)
-    const id = operationId ?? authored.factId
+    const id = requestIdOf(authored.fact)
     this.#operations.set(id, record)
     // Start network push/broadcast immediately while own-write tracking persists to IndexedDB.
     this.#publicationDue()

@@ -904,8 +904,8 @@ describe('guest limits in the fold', () => {
     const revised = await op.inspect()
     expect(revised.revisions).toEqual([{ factId: third.opId, code: 'quota' }])
     expect(Number(revised.authorTimestampMs) % WINDOW).toBe(0)
-    // The same command, by the first fact's id (it named none of its own)
-    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.opId)
+    // The same command, by the id programs and events know the first fact's by (it named none of its own)
+    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.operationId)
     expect(await texts(back)).toEqual(['a', 'b', 'c'])
     // Due: it lands once, everywhere
     clock.t = Number(revised.authorTimestampMs) + 10

@@ -4,6 +4,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { FoldInterruptedError, type DomainFoldEngine, type PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
+  computeIntentId,
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
@@ -221,6 +222,19 @@ export function once(topics: readonly string[]): ActUntil {
 /** The topics `fact` writes commands to. */
 export function commandTopics(fact: SignedFact): readonly string[] {
   return fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : [])
+}
+
+const intents = new WeakMap<SignedFact, string>()
+
+/**
+ * The request `fact` carries: its command id, else its intent id. Programs see it as `tx.operationId`,
+ * the person's operation goes by it, and a fact written again for this one is signed with it.
+ */
+export function requestIdOf(fact: SignedFact): string {
+  if (fact.commandId !== undefined) return fact.commandId
+  let id = intents.get(fact)
+  if (id === undefined) intents.set(fact, id = computeIntentId(fact))
+  return id
 }
 
 /** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */

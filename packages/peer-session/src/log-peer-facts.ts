@@ -1047,11 +1047,11 @@ export class PeerFactLink {
         for (const batch of batches(statements)) this.#send({ v: 2, t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { facts: rawFacts, envelopes } = await session.peerFacts(domain, ids)
+      const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids)
       // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.
       const facts = skipOwnAuthor && this.#o.peerKey !== undefined ? rawFacts.filter(f => bytesToHex(f.author) !== this.#o.peerKey) : rawFacts
-      for (const id of ids) this.#peerHas.add(`f:${id}`)
+      for (const id of ids) if (keptBack?.has(id) !== true) this.#peerHas.add(`f:${id}`)
       this.#factsSent += facts.length + envelopes.length
       for (const batch of batches(facts)) {
         const budget = this.#remainingBudget()

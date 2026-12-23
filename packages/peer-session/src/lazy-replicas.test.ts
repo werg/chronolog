@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, type TestContext } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox,
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putMachineDescriptor, putWasiProcessDescriptor,
@@ -106,6 +106,7 @@ function gatedHost(host: LogService) {
 
 describe('lazy against eager replicas', () => {
   it('a lazy replica takes the submitter\'s claims without running or fetching the program, and once forced matches an eager replica, also after reopening', async context => {
+    resetPerfCounters()
     let programHash = ''
     const { app, owner, open } = await pageLog(context, WASI_REDUCER, async a => {
       const wasm = await putBlobDag(a.cas, buildInvocationWasiProcWasm(), 'public')
@@ -122,7 +123,8 @@ describe('lazy against eager replicas', () => {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await app.sync()
-    expect(app.costs().executedSteps).toBe(3)
+    // A write that took longer than its window to arrive is written again, and its step runs again
+    expect(app.costs().executedSteps).toBe(3 + (perfCounters()['session.ownWrite.rewritten:late'] ?? 0))
 
     const lazyIdentity = createLogIdentity(), eagerIdentity = createLogIdentity()
     const heldProgram: boolean[] = []
@@ -499,7 +501,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
 
-  it('writes a late edit again beside newer writes to other records, and never over a newer one of its own', async context => {
+  it('writes a late edit again beside newer writes to other records, and before a newer one of its own to the same record', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
@@ -530,8 +532,9 @@ describe('lazy against eager replicas', () => {
     await app.caughtUp()
     for (const op of recent) expect((await op.finalized()).outcome).toBe('accepted')
     expect(await free.finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(await taken.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
-    expect(await gone.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    // The newer ones were written again after them
+    expect(await taken.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await gone.finalized()).toMatchObject({ outcome: 'accepted' })
     const notes = { barrier: 'x', free: 'late', recent: 'new', taken: 'new' }
     expect(await app.query('notes', null)).toEqual(notes)
     await other.caughtUp()
@@ -544,7 +547,7 @@ describe('lazy against eager replicas', () => {
     expect(await reopened.query('notes', null)).toEqual(notes)
   }, 60_000)
 
-  it('never retries an older offline edit over a newer on-time write on the same topic', async context => {
+  it('an older offline edit comes before a newer write of its own that was in time, on the same topic', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
@@ -573,13 +576,13 @@ describe('lazy against eager replicas', () => {
     expect((await recent.finalized()).outcome).toBe('accepted')
     const result = await old.finalized()
     expect((await note.finalized()).outcome).toBe('accepted')
-    expect(await app.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
-    expect(result).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    expect(await app.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'old' }, { title: 'new' }])
+    expect(result).toMatchObject({ outcome: 'accepted' })
     await app.close()
     const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
     context.onTestFinished(() => reopened.close())
     await reopened.caughtUp()
-    expect(await reopened.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
+    expect(await reopened.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'old' }, { title: 'new' }])
     expect(await reopened.query('notes', null)).toEqual([{ text: 'keep' }])
   }, 60_000)
 

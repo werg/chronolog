@@ -664,7 +664,7 @@ export interface FoldedCommand {
   readonly factId: string
   readonly authorHex: string
   readonly authorTimeMs: number | null
-  /** The request it carries: the fact's signed command id, else its fact id. */
+  /** The request it carries, as programs see it (`tx.operationId`): the fact's signed command id, else its intent id. */
   readonly operationId: string
   /** Present on an import (`SettledCommand.imported`). */
   readonly imported?: ImportedCommand

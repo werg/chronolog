@@ -5,6 +5,7 @@ import { bytesToHex, equalBytes } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { decryptFactFromGroup } from './log-session-identity.js'
 import { admitsFact, computeGenesisLogId, genesisRecordOf } from './log-session-genesis.js'
+import { requestIdOf } from './log-session-derivations.js'
 import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
 import { errorMessage } from './log-session-wire-limits.js'
 
@@ -71,7 +72,7 @@ export interface VerifiedLogFact {
   readonly fact: SignedFact
   readonly author: string
   readonly authorTimeMs: number | null
-  /** The request it carries: its command id, else its fact id. */
+  /** The request it carries, as programs see it (`tx.operationId`): its command id, else its intent id. */
   readonly operationId: string
   /**
    * The entry that carries it (`null`: the export names none). `binding` is `fact` when the
@@ -234,7 +235,7 @@ export async function verifyLogHistory(
       fact,
       author: bytesToHex(fact.author),
       authorTimeMs: fact.authorTime ?? null,
-      operationId: fact.commandId ?? factId,
+      operationId: requestIdOf(fact),
       settlement,
     })
   }
