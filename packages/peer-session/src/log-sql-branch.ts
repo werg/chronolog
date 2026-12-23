@@ -44,7 +44,7 @@ export type LogSqlMergeGuard =
 export interface LogSqlMergeSubmission<Operation> {
   submit(submission: {
     readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-    readonly assumes?: readonly { readonly topic: string; readonly lastOpId: string | null }[]
+    readonly expects?: readonly EntryExpectation[]
     readonly operationId?: string
   }): Promise<Operation>
 }
@@ -185,7 +185,7 @@ export function openLogSqlBranch<Operation>(params: {
       const preconditions = guard === 'rows' ? sqlRowGuards((await diff()).tables) : []
       return params.session.submit({
         updates: [sqlExecUpdate(topic, statements, preconditions)],
-        ...(guard === 'topic' ? { assumes: [{ topic, lastOpId: baseLastOpId }] } : {}),
+        ...(guard === 'topic' ? { expects: [{ topic, entry: baseLastOpId }] } : {}),
         ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
       })
     }),

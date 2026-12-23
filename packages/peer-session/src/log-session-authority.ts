@@ -2,7 +2,7 @@ import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNo
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import type { EntryLogs } from './entry-log.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { GroupLockbox } from './log-session-identity.js'
@@ -270,7 +270,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
     }
   /**
    * Join with an invitation: the invite key's signature over this log, the invite and this device.
-   * An invite bound to an account also needs that account's attested join, sent in the same fact.
+   * An invite bound to an account also needs that account's attested join, sent in the same entry.
    */
   | {
       readonly invite: { readonly inviteId: string; readonly signatureHex: string }
@@ -289,7 +289,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   readonly reason?: string
 }> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
-  const joinFact = createAuthorityFact({
+  const { entry, keys } = createAuthorityEntry({
     logId: session.logId,
     author: session.identity,
     authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
@@ -307,7 +307,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
       // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
       // the group keys without waiting for this device to come back and publish it
       // then a secret for its seat, which counts where its person has none yet, so that they can show
-      // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first fact
+      // rights without a name from their first minute, and, last, the name its person confirmed, so the others know it by name from its first entry
       const tail: AuthorityAssertion[] = [
         { relation: 'wrap_key', wrapKeyHex: bytesToHex(session.identity.wrapPublicKey) },
         { relation: 'seat_secret', ...session.makeSeatSecret() },
@@ -322,7 +322,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
     })(),
   })
   const res = await session.host.selfAdmit(session.logId, {
-    joinFact,
+    join: { entry, keys },
     ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
   })
   if (!res.ok) {

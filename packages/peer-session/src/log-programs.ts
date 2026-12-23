@@ -175,8 +175,7 @@ export function declaredContent(entry: Pick<LogEntry, 'commands' | 'says' | 'not
 export function contentOf({ label, entry }: { readonly label: string; readonly entry?: Uint8Array }): readonly string[] {
   const outer = decodeAnyEntry(entry!)
   if (!('sealing' in outer)) return declaredContent(readEntry(outer), label)
-  const [, ...roots] = outer.content?.part ?? []
-  return roots as readonly string[]
+  return ((outer.content?.part[1] ?? []) as readonly Uint8Array[]).map(bytesToHex)
 }
 
 function partitionOf(label: string): CasPartition {

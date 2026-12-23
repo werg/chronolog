@@ -1,4 +1,4 @@
-import type { FoldedFact } from '@chronolog/kernel'
+import type { FoldedFact, LogEntry } from '@chronolog/kernel'
 
 /** What the facts kept may hold at most, about. */
 const KEPT_BYTES = 16 * 1024 * 1024
@@ -30,14 +30,14 @@ export class FoldedTail {
   has(id: string): boolean { return this.#facts.has(id) }
   get(id: string): Pick<KeptFact, 'folded' | 'at'> | undefined { return this.#facts.get(id) }
 
-  /** The authority is now `facts`, at `version`: what stands at or after one that is new would be judged by it. */
-  judgedBy(version: number, facts: ReadonlyMap<string, { readonly authorTime?: number | null }>): this {
+  /** The authority is now `entries`, at `version`: what stands at or after one that is new would be judged by it. */
+  judgedBy(version: number, entries: ReadonlyMap<string, Pick<LogEntry, 'head'>>): this {
     if (version === this.#version) return this
     let since = Infinity
-    if (this.#facts.size > 0) for (const [id, fact] of facts) if (!this.#authority.has(id)) since = Math.min(since, fact.authorTime ?? 0)
+    if (this.#facts.size > 0) for (const [id, { head }] of entries) if (!this.#authority.has(id)) since = Math.min(since, head.at!)
     for (const [id, { at }] of this.#facts) if (at >= since) this.delete(id)
     this.#version = version
-    this.#authority = new Set(facts.keys())
+    this.#authority = new Set(entries.keys())
     return this
   }
 

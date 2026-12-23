@@ -53,8 +53,8 @@ export interface OwnWriteRecord {
   readonly parts: number
   /** The updates, wire-encoded (`encodeLogWire`): what a rebase signs again and a refusal lists. */
   readonly updates: string
-  /** Topics the write assumed: a rebase assumes each at its last write then. */
-  readonly assumes: readonly string[]
+  /** Topics whose last write the write relied on: a rebase relies on their last one then. */
+  readonly expects: readonly string[]
   readonly onLateRefusal: 'report' | 'rebase'
   readonly rebaseOn: readonly string[]
   readonly family?: true
