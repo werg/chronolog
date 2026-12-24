@@ -767,6 +767,11 @@ const AUTHORITY_UNDECIDED_RETRY_MS = 5_000
 /** The most pages the authority's history before a checkpoint is read in. */
 const AUTHORITY_HISTORY_PAGES = 4_096
 
+/** Entries folded without a pause. */
+const FOLD_PIECE = 32
+/** The clock of the machine, whatever a test puts in its place. */
+const later = setTimeout
+
 const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0, provisional: [], decided: null }
 
 /** How long an answer over a link is waited for before a key is asked for again. */
@@ -2206,8 +2211,9 @@ export class LogSession {
   async flush(): Promise<void> {
     this.#assertOpen()
     await this.#saveFoldsWhole()
-    if (this.#foldingAnew.size > 0) {
-      await Promise.all(this.#foldingAnew.values())
+    // One that goes on is saved once it ends. Where others follow without a pause the last isn't waited for
+    for (let i = 0; i < 3 && this.#foldingAnew.size + this.#runs.size > 0; i++) {
+      await Promise.all([...this.#foldingAnew.values(), ...[...this.#runs.values()].map(run => run.over)])
       await this.#saveFoldsWhole()
     }
     await this.#store?.flush()
@@ -11138,7 +11144,9 @@ export class LogSession {
     let left: FoldRow[] | null = null
     for (let at = 0; at < rows.length;) {
       let next = at + 1
-      while (next < rows.length && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
+      // Whoever waits for this session gets a turn between two pieces, however much there is to fold
+      if (at > 0) await new Promise<void>(resolve => { later(resolve, 0) })
+      while (next < rows.length && next - at < FOLD_PIECE && this.#sameBindings(domain, positionOf(rows[at]!), positionOf(rows[next]!))) next++
       const batch = rows.slice(at, next)
       try {
         // What withdrawn entries leave goes to their own places among them
@@ -11770,8 +11778,8 @@ export class LogSession {
       // once it completes
       const copyAt = (n: number, total: number) => (n % LIVE_KEEP_EVERY === 0 && n > total - LIVE_KEPT_COPIES * LIVE_KEEP_EVERY) || sparseLiveCount(n, total)
       await prefetch(todo)
-      // Readers follow it unless it folds again what they already see
-      const visible = tip === undefined || (start === resumed && resumed.whole) || count >= tip.items.length
+      // Readers follow it unless it folds again what they already see: they go over from that in one step
+      const visible = tip === undefined ? !this.#shownFolds.has(domain) : (start === resumed && resumed.whole) || count >= tip.items.length
       const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops, withdrawn, finalCount }, todo, going => {
         if (settled === null && going.committed === finalCount) settled = { engine: going.engine.clone(), applied: finalCount }
         if (copyAt(going.committed, going.items.length)) copies.push({ count: going.committed, engine: going.engine.clone() })
