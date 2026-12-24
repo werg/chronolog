@@ -12,6 +12,7 @@ import type { CreateDomainLogOptions } from './log-session-types.js'
 import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
 import { sequencerPolicy } from './settled-sequence.js'
 import { finalityBinding } from './domain-records.js'
+import { handIn } from './entries.fixture.js'
 
 const DAY = 24 * 60 * 60 * 1000
 
@@ -26,11 +27,11 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
   const submit = async (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
     now += 1000
     const fact = createAuthorityEntry({ logId: genesis.logId, author, authorTimeMs: now, assertions })
-    const res = await host.submitAuthorityEntry(genesis.logId, fact)
+    const res = await handIn(host, genesis.logId, { domain: 'authority', ...fact })
     if (res.ok) history.push({ entry: fact.said, timeMs: now })
     return res.ok ? 'ok' : res.code
   }
-  const hand = async (fact: AuthoredEntry) => { const res = await host.submitAuthorityEntry(genesis.logId, fact); return res.ok ? 'ok' : res.code }
+  const hand = async (fact: AuthoredEntry) => { const res = await handIn(host, genesis.logId, { domain: 'authority', ...fact }); return res.ok ? 'ok' : res.code }
   const regs = async () => host.authorityRegisters(genesis.logId)
   const step = async () => { const { step: { number, hash } } = (await regs()).signers; return { number, hash } }
   const ask = async (author: LogPrincipalIdentity, ...changes: SignerChange[]) => submit(author, [{ relation: 'signers_ask', changes, step: await step() }])

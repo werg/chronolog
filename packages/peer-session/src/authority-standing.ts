@@ -21,8 +21,8 @@ export interface LogStanding {
   readonly accountId: string | null
   /** What was granted to it, its account or a group it is in. */
   readonly grants: readonly Pick<GrantRegister, 'role' | 'target' | 'untilMs'>[]
-  /** The epochs of the key groups it holds. */
-  readonly epochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
+  /** The current epoch of each key group it holds. */
+  readonly epochs: Readonly<Record<string, string>>
   /** While it waits and only the page's quorum lets it in: the proposal for it, and how many have to confirm still. */
   readonly approval: { readonly proposalId: string | null; readonly endorsements: number; readonly threshold: number; readonly missing: number } | null
   /** Its own request for recovery, and the shares its guardians sealed to it. */
@@ -86,7 +86,7 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
     accountId,
     grants: [...regs.grants.values()].filter(x => mine.has(x.subject)).map(({ role, target, untilMs }) => ({ role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
     epochs: Object.fromEntries([...regs.groups].filter(([group]) => groupAdmits(genesis, regs, group, who, nowMs))
-      .map(([group, { currentEpoch, minWriteEpoch }]) => [group, { currentEpoch, minWriteEpoch }])),
+      .map(([group, { currentEpoch }]) => [group, currentEpoch])),
     approval: approval && { proposalId: approval.proposalId, endorsements: approval.endorsements, threshold: approval.threshold, missing: approval.missing },
     recovery: recoveryOf(regs, who),
     guards: g === null || guard === undefined ? null : {

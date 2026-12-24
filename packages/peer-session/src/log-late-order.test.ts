@@ -1,4 +1,4 @@
-import { give, given, written } from './entries.fixture.js'
+import { handIn, give, given, written } from './entries.fixture.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
@@ -7,6 +7,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogSessionStore } from './log-session-store.js'
+import { epochNo, newestNo } from './log-testing.js'
 import { LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 
 /**
@@ -61,7 +62,7 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
   const open = async (identity = owner, on: MemoryBytesStore = store, service: LogService = identity === owner ? wire : host) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: service, store: on, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     onTestFinished(() => app.close())
-    if (sealed) app.session.setGroupKey(group, 1, key)
+    if (sealed) app.session.setGroupKey(group, key)
     return app
   }
   const a = await open(), b = await open(writer, new MemoryBytesStore())
@@ -79,7 +80,7 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
   /** What a device that joins now replays from the log's start. */
   const whole = async (topic = 'list') => {
     const app = await LogApplicationSession.open({ genesis, identity: sealed ? writer : createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none', publishEvery: 0 } })
-    if (sealed) app.session.setGroupKey(group, 1, key)
+    if (sealed) app.session.setGroupKey(group, key)
     onTestFinished(() => app.close())
     await app.caughtUp()
     return list(app, topic)
@@ -106,7 +107,7 @@ async function away(p: Awaited<ReturnType<typeof page>>, texts: readonly string[
 /** `by` was given `id` over a link, and gives it to the service. */
 async function deliver(p: Awaited<ReturnType<typeof page>>, by: LogApplicationSession, id: string) {
   const facts = await given(by.session, 'app', [id])
-  expect(await p.host.submitEntry(p.logId, { domain: 'app', ...facts[0]! })).toMatchObject({ ok: true })
+  expect(await handIn(p.host, p.logId, { domain: 'app', ...facts[0]! })).toMatchObject({ ok: true })
 }
 
 const once = (list: readonly string[], text: string) => list.filter(t => t === text).length
@@ -398,7 +399,7 @@ describe('while a later write may be with somebody', () => {
     // Of `one` nothing may come back: it holds up nothing. For `two` all is as before
     if (which === 'one') expect((await sent(p)).slice(-1)).toEqual(['three'])
     else expect(await sent(p)).toEqual(['first'])
-    if (outcome === 'taken') await p.host.submitAuthorityEntry(p.logId, withdraw)
+    if (outcome === 'taken') await handIn(p.host, p.logId, { domain: 'authority', ...withdraw })
     await p.write(p.a, 'elsewhere', 'other')
     await p.a.sync()
     // The window of `two` is over, and that of its withdrawal is not: refused as late, it still does not go out again
@@ -581,7 +582,7 @@ describe('what a write says of itself', () => {
     await p.settle(p.a, p.b)
     const all = ['first', 'theirs', 'one', 'two']
     expect([await p.list(p.a), await p.list(p.b), await p.whole()]).toEqual([all, all, all])
-    expect(p.a.session.getGroupKey('7'.repeat(64))!.epoch).toBe(2)
+    expect([newestNo(p.a.session, '7'.repeat(64)), p.a.session.getGroupKey('7'.repeat(64))!.epoch]).toEqual([2, epochNo(p.a.session, '7'.repeat(64), 2)])
   }, 120_000)
 
   it('a sealed write that was stored though its answer was lost counts once, also after the page is opened again', async () => {
@@ -736,7 +737,7 @@ describe('what entries that come too late cost a service that signs', () => {
       return Object.fromEntries(count)
     }
     // All dated an hour before, by a device with a wrong clock
-    const late = (i: number, domain: string) => host.submitEntry(genesis.logId, { domain, ...written(owner, { logId: genesis.logId, domain, at: genesis.createdAtMs + i, commands: [{ topic: domain, command: 'add', input: i }] }) })
+    const late = (i: number, domain: string) => handIn(host, genesis.logId, { domain, ...written(owner, { logId: genesis.logId, domain, at: genesis.createdAtMs + i, commands: [{ topic: domain, command: 'add', input: i }] }) })
     // The log was in use: every domain is sealed past what the late ones are dated at
     clock.t += 60 * MINUTE
     await late(clock.t - genesis.createdAtMs, 'd1')

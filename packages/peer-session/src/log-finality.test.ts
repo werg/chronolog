@@ -1,4 +1,4 @@
-import { give, given, held, written } from './entries.fixture.js'
+import { handIn, give, given, held, written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -408,7 +408,7 @@ describe('finality with no service', () => {
     const a = open(genesis, owner, clock)
     const m = open(genesis, member, clock)
     await give(a, 'authority', facts)
-    for (const s of [a, m]) s.setGroupKey(group, 1, key1)
+    for (const s of [a, m]) s.setGroupKey(group, key1)
     await gossip(a, m)
     clock.t += 10
     await write(m, 's1', undefined, 'secret')
@@ -417,10 +417,10 @@ describe('finality with no service', () => {
 
     // The owner starts epoch 2; the key reaches the member out of band (no lockbox service here)
     const key2 = generateEpochKey()
-    const rotated = await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(group, key2, 2) }])
+    const rotated = await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(group, key2) }])
     expect(rotated.ok).toBe(true)
-    a.setGroupKey(group, 2, key2)
-    m.setGroupKey(group, 2, key2)
+    a.setGroupKey(group, key2)
+    m.setGroupKey(group, key2)
     clock.t += 10
     await write(a, 's2', undefined, 'secret')
     await gossip(a, m)
@@ -892,12 +892,12 @@ describe('facts dated before the genesis', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
     const fact = (authorTime: number) => written(owner, { logId: genesis.logId, domain: 'notes', at: authorTime, commands: [{ topic: 'list', command: 'add', input: authorTime }] })
-    const before = await service.submitEntry(genesis.logId, { domain: 'notes', ...fact(genesis.createdAtMs - 1) })
+    const before = await handIn(service, genesis.logId, { domain: 'notes', ...fact(genesis.createdAtMs - 1) })
     expect(before).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
-    expect(await service.submitEntry(genesis.logId, { domain: 'notes', ...fact(genesis.createdAtMs) })).toMatchObject({ ok: true })
+    expect(await handIn(service, genesis.logId, { domain: 'notes', ...fact(genesis.createdAtMs) })).toMatchObject({ ok: true })
     const auth = (t: number) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions: admitAs(createLogIdentity().publicKeyHex, 'reader') })
-    expect(await service.submitAuthorityEntry(genesis.logId, auth(genesis.createdAtMs - 1))).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
-    expect(await service.submitAuthorityEntry(genesis.logId, auth(genesis.createdAtMs + 1))).toMatchObject({ ok: true })
+    expect(await handIn(service, genesis.logId, { domain: 'authority', ...auth(genesis.createdAtMs - 1) })).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
+    expect(await handIn(service, genesis.logId, { domain: 'authority', ...auth(genesis.createdAtMs + 1) })).toMatchObject({ ok: true })
   }, 120_000)
 })
 

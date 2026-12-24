@@ -229,11 +229,16 @@ that could read the keys at the start has lost read through an `until` before `t
 Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
 may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
 stalls and the expired reader receives nothing written after its `until`.
-Two devices may start the same epoch at once. The entry signed first starts it. The other entry's key
-is none, and the rest of that entry holds: a removal stays a removal, and marks the group for its next
-epoch, since the removed device may hold the key that counts. Nobody starts a circle under the name
-of one that ended, whatever the epoch: they would come back to its keys.
-Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
+An epoch is named by its key (`epochKeyCommitment`), and the place of its entry in the log's order, by
+date and then by id, says which one is the newest. So two devices may start one at once: both start,
+both keys can be read by whoever got them, and what is written goes under the later one.
+An epoch's entry says which departures its author knew of (`left`): a hash over the entries that made
+somebody leave the group and who that was, each upon the one before. If the log holds others before
+it, or not all of these, the group stays marked: the device that started it may have given the key to
+somebody whose removal it hadn't heard of. The next writer starts a further epoch. One key too many
+does no harm, one too few would.
+Nobody starts a circle under the name of one that ended: they would come back to its keys.
+Peers check the epoch too, as the service does, but at the fact's author time. They refuse an
 envelope under an epoch that a rotation closed before the fact was written. History written before
 the rotation still passes from peer to peer. The writer seals its unsettled write again under the
 current epoch when it next sends it (`peerFacts`), so a revoked reader receives nothing new from a

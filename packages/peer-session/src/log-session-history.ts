@@ -121,7 +121,7 @@ export async function verifyLogHistory(
     /** The log the caller expects: the id of the genesis it pinned. */
     readonly logId: string
     /** The epoch key of a key group the caller reads (`null`: not held). */
-    readonly groupKey?: (group: string, epoch: number) => Uint8Array | null | undefined
+    readonly groupKey?: (group: string, epoch: string) => Uint8Array | null | undefined
   },
 ): Promise<VerifiedLogHistory> {
   const h = history as Partial<LogHistoryExport> | null

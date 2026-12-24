@@ -118,12 +118,10 @@ describe('encrypted resumable content', () => {
     detach()
     await expect(a!.get({ ...reference, bytes: 8 }, { maxBytes: 9 })).rejects.toBeInstanceOf(ContentBrokenError)
     await expect(a!.get({ ...reference, id: 'none' }, { maxBytes: 9 })).rejects.toBeInstanceOf(ContentBrokenError)
-    // Another key than the one it is sealed with: its own fault, unless the log names that key
+    // Read with another key than the one the reference names: the reader's fault, not the content's
     const right = f.epochKey.slice()
     f.epochKey.set(right.map(byte => byte ^ 1))
     await expect(a!.get(reference, { maxBytes: 9 })).rejects.not.toBeInstanceOf(ContentBrokenError)
-    f.authorities[0]!.isEpochKey = () => true
-    await expect(a!.get(reference, { maxBytes: 9 })).rejects.toBeInstanceOf(ContentBrokenError)
     f.epochKey.set(right)
     expect(await a!.get(reference, { maxBytes: 9 })).toEqual(payload(9))
   })

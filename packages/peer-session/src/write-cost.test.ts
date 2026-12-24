@@ -32,7 +32,7 @@ async function page() {
     } })
     const session = new LogSession({ logId: genesis.logId, identity, host: api, genesis, domains: genesis.domains, now })
     onTestFinished(() => session.close())
-    session.setGroupKey(GROUP, 1, KEY)
+    session.setGroupKey(GROUP, KEY)
     await session.bootFromHost(); await session.syncWithHost()
     calls.length = 0
     return { session, calls }
@@ -74,8 +74,8 @@ it('a change of the authority comes back with the answer, without its bytes, and
   p.clock.t += 10
   expect((await writer.session.submitAuthority([...admitAs(member.publicKeyHex, 'writer')])).ok).toBe(true)
   const [submitted, ...rest] = writer.calls
-  expect(submitted!.method).toBe('submitAuthorityEntry')
-  expect(withoutSigners({ down: submitted!.down, answer: { result: (submitted!.answer as { result: { authorityPage: object } }).result.authorityPage } })).toBeLessThan(1_200)
+  expect(submitted!.method).toBe('submitEntries')
+  expect(withoutSigners({ down: submitted!.down, answer: { result: (submitted!.answer as { result: { page: object }[] }).result[0]!.page } })).toBeLessThan(1_200)
   expect(rest.filter(c => c.method === 'pullAfter')).toEqual([])
   expect(writer.session.authority!.latest().registers.devices.has(member.id)).toBe(true)
 })

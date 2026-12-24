@@ -577,7 +577,7 @@ Extend the page-log peer fabric (`log-peer-facts.ts`, `PAGE_PEERS.md`):
   jitter) and cancels immediately if the cut arrives via `$log` or WebRTC first.
 * **Host ingress coalescing (respecting partial chunks):**
   * For **complete (non-partial)** relay facts: if the log already holds `(alias, cutTimeMs, viewRoot)`
-    as its active completed cut, `LogService.submitAuthorityFact` returns `{ ok: true, deduplicated: true }`
+    as its active completed cut, `LogService.submitEntries` answers `{ ok: true, deduplicated: true }`
     without appending a duplicate fact.
   * For **chunked (`partial: true`)** relay facts: deduplication keys on
     `(author, alias, cutTimeMs, viewRoot, chunkIndex, chunkDigest)` so chunks `1 .. chunkCount - 1`

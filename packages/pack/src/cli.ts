@@ -410,7 +410,7 @@ ${isPrivate ? `  const group = bytesToHex(crypto.getRandomValues(new Uint8Array(
 ${isPrivate ? '    initialGroups: [groupEpoch(group, key)],\n' : ''}  })
   const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
   try {
-${isPrivate ? '    session.session.setGroupKey(group, 1, key)\n' : ''}    await session.sync()
+${isPrivate ? '    session.session.setGroupKey(group, key)\n' : ''}    await session.sync()
     await session.cas.putManyVerified(bundle.casNodes)
     const imports = { ...await seedStandardModules(session.cas), ...bundle.imports }
     await session.bindTopic({ topic: 'app', module: imports['app/main'], imports })

@@ -50,7 +50,7 @@ it.each([
   const device = (identity: ReturnType<typeof createLogIdentity>, at: LogServiceApi = host) =>
     LogApplicationSession.open({ genesis, identity, host: at, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
   const apps = await Promise.all([owner, ...others].map(identity => device(identity)))
-  if (!open) apps[0]!.session.setGroupKey(group, 1, key)
+  if (!open) apps[0]!.session.setGroupKey(group, key)
   const settle = async () => {
     for (const app of apps) await app.sync()
     clock.t += SLACK + 1

@@ -37,7 +37,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   await bind(setup, setupCas)
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    app.session.setGroupKey(group, 1, key)
+    app.session.setGroupKey(group, key)
     await app.sync()
     return app
   }

@@ -18,6 +18,7 @@ import {
   type ReleaseChannelEntry,
 } from './index.js'
 import { assertValidChannelAncestry, ChannelFollowerPool, sealChannelPayload, readPrivateTrack } from './proofs.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
 
@@ -140,7 +141,7 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
       expect(await consumer.query('core', {})).toBe(42)
     } finally { await consumer.close() }
 
-    const epoch = { group: 'a'.repeat(64), epoch: 1n, key: crypto.getRandomValues(new Uint8Array(32)) }
+    const key0 = generateEpochKey(), epoch = { group: 'a'.repeat(64), epoch: epochKeyCommitment(key0), key: key0 }
     const privateRule = { ...rule, targetPrivateDomain: 'private' }
     expect(() => pool.followTrack(privateRule, { host })).toThrow('CHANNEL_PRIVATE_EPOCH_REQUIRED')
     const privateOptions = { privateGroupId: epoch.group, privateEpoch: epoch }
@@ -159,11 +160,11 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     const destination = await createLog(host, {
       creator: m1, createdAtMs: clock, track: privateRule,
       domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['chronolog.track.' + group] }],
-      initialGroups: [groupEpoch(group, key, 1)],
+      initialGroups: [groupEpoch(group, key)],
     })
     const page = await LogApplicationSession.open({ genesis: destination, identity: m1, host, now: () => clock, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     try {
-      page.session.setGroupKey(group, 1, key)
+      page.session.setGroupKey(group, key)
       await page.sync()
       await privateHandle.relayTo(page, 'main')
       await page.sync()

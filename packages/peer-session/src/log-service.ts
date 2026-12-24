@@ -244,7 +244,7 @@ export function openLogServiceHost(options: {
  * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
  * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
  * every other rule it still checks itself. Only calls that carry entries are looked at
- * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityEntry`), and nothing at all when the call carries
+ * (`submitEntries`, `submitTogether`, `selfAdmit`), and nothing at all when the call carries
  * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
  * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
  */
@@ -252,7 +252,7 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
   const max = options?.maxSignatures ?? 1
   const given: GivenEntry[] = []
   const item = (x: unknown) => { if ((x as GivenEntry | null)?.entry instanceof Uint8Array && Array.isArray((x as GivenEntry).keys)) given.push(x as GivenEntry) }
-  if (method === 'submitEntry' || method === 'submitAuthorityEntry') item(args[1])
+  if (method === 'selfAdmit') item(args[1])
   else if (method === 'submitEntries' || method === 'submitTogether') {
     const items = (args[1] as Record<string, unknown> | undefined)?.[method === 'submitEntries' ? 'items' : 'entries']
     if (!Array.isArray(items)) return []
@@ -1135,7 +1135,7 @@ export function connectLogService(
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityEntry') writes += 1
+    if (method === 'submitEntries' || method === 'submitTogether' || method === 'selfAdmit') writes += 1
     const options3 = args[3] as { reader?: unknown; have?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     // One that names what its asker has is for nobody else: no cache keeps it

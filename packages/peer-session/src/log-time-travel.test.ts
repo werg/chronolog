@@ -162,7 +162,7 @@ describe('reading the machine at a past moment', () => {
     const open = async (identity: typeof owner) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       context.onTestFinished(() => app.close())
-      app.session.setGroupKey(group, 1, key)
+      app.session.setGroupKey(group, key)
       await app.sync()
       return app
     }

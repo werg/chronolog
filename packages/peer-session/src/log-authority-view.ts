@@ -6,7 +6,7 @@ import { staticSignerSegments, withWeights, type ResolvedSettlement, type Signer
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
 import type { GuestStanding, LogEntry } from '@chronolog/kernel'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
@@ -17,6 +17,7 @@ import { domainFactKey, factsNamedIn,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
+  capable,
   deviceSubjectOf,
   domainFinalityAt,
   domainPrivacyAt,
@@ -322,6 +323,50 @@ export class LogAuthorityView {
   }
 
   /**
+   * What of `entry` the authority would go by today had the log taken it when it was written: each of its statements without
+   * which the authority would be another one. What somebody has said since took the place of the others.
+   */
+  stillSaid(entry: LogEntry): LogEntry['says'] {
+    if (this.#base !== null && entry.head.at! <= this.#base.throughMs) return entry.says
+    const others = [...this.#entries.values()].filter(e => e.id !== entry.id && !this.#excluded.has(e.id))
+    const stateWith = (says: LogEntry['says']): string => whatItSays(foldLogAuthority(this.#genesis, says.length === 0 ? others : [...others, { ...entry, says }], undefined, this.#base ?? undefined).registers)
+    const today = stateWith(entry.says)
+    return entry.says.filter(one => stateWith(entry.says.filter(s => s !== one)) !== today)
+  }
+
+  /** Whether `entry` would change what the authority says if somebody said it at `atMs`, after all there is. */
+  wouldChange(entry: LogEntry, atMs: number): boolean {
+    const { registers, evaluation, timeMs } = this.latest(), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), registers, evaluation, entry, Math.max(atMs, timeMs + 1))
+    return applied.ok && whatItSays(applied.registers) !== whatItSays(registers)
+  }
+
+  /** Why an entry that is held has no effect, by the rules and what stands before it; null: it has. */
+  whyWithout(entry: LogEntry): { readonly code: string; readonly reason: string } | null {
+    const t = entry.head.at!
+    if (t - 1 < this.startsAtMs) return null
+    const before = this.atTime(t - 1), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), before.registers, before.evaluation, entry, t)
+    return applied.ok ? null : { code: applied.code, reason: applied.reason }
+  }
+
+  /** When `who` stopped reading the log by an entry held here, and by which: null, it reads, never did, or its time just ran out. */
+  stoppedReading(who: PrincipalId): { readonly atMs: number; readonly by: readonly LogEntry[] } | null {
+    const genesis = authorityGenesisOf(this.#genesis), reads = (regs: AuthorityRegisters, at: number): boolean => capable(genesis, regs, who, 'read', PAGE, at)
+    const states = [[Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0, this.#startRegisters()] as const, ...this.#snapshots()]
+    for (let i = states.length - 1; i >= 0; i--) {
+      const [atMs, regs] = states[i]!
+      if (reads(regs, atMs)) return null
+      if (i > 0 && reads(states[i - 1]![1], atMs)) return { atMs, by: [...this.#entries.values()].filter(e => e.head.at === atMs && !this.#excluded.has(e.id)) }
+    }
+    return null
+  }
+
+  /** Takes back an entry that nobody else has. */
+  forget(id: string): void {
+    if (!this.#entries.delete(id)) return
+    this.#refold()
+  }
+
+  /**
    * The signers of a settlement policy per author time: its keys and every principal holding one of
    * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
    * start where the set changes. `from`: the earliest author time the caller decides; the first
@@ -579,5 +624,10 @@ function canonicalForm(value: unknown): unknown {
  * stands for) give the same digest.
  */
 export function authorityRegistersDigest(registers: AuthorityRegisters): string {
-  return bytesToHex(sha256Sync(new TextEncoder().encode(JSON.stringify(canonicalForm(registers.toRecord())))))
+  return digestOf(registers.toRecord())
 }
+
+const digestOf = (record: object): string => bytesToHex(sha256Sync(new TextEncoder().encode(JSON.stringify(canonicalForm(record)))))
+
+/** The same whatever entries said it, and when the last one came. */
+export const whatItSays = (registers: AuthorityRegisters): string => digestOf({ ...registers.toRecord(), timeMs: 0, history: '' })

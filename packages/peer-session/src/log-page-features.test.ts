@@ -349,12 +349,12 @@ describe('what a program can read of another domain', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
     const group = 'e'.repeat(64), key = generateEpochKey(), hidden = ['secret', '$builders', '$keys']
     const genesis = await createLog(host, {
-      creator: owner, finality: quickFinality(host), initialGroups: [groupEpoch(group, key, 1)],
+      creator: owner, finality: quickFinality(host), initialGroups: [groupEpoch(group, key)],
       domains: [{ domain: 'open', isDefaultDomain: true, topics: ['spy', 'beside'] }, { domain: 'closed', topics: hidden, privacy: { content: { group } } }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), put = async (source: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
     const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    session.setGroupKey(group, 1, key)
+    session.setGroupKey(group, key)
     await session.bootFromHost()
     const look = "const look = (ctx, names) => names.map(name => { const read = f => { try { return f() ?? null } catch (e) { return 'refused' } }; return [read(() => ctx.topic(name)), read(() => ctx.query(name, null)), read(() => ctx.topicLastOpId(name))] });"
     const spy = await put(`${look} export default { reduce(state, tx, ctx) { return { ok: true, state: look(ctx, tx.payload) } }, query(state, input, ctx) { return [state, look(ctx, input)] } }`), notes = await put(NOTES)

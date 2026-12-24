@@ -141,7 +141,7 @@ it fixes every byte of the ciphertext.
 - **A good one listed later** counts there, in its own place.
 - **Of two good ones** the first in the order counts. The second is the same id again and changes nothing, nor does it get an outcome of its own.
 - The service never replaces a copy: two sealings are two items to it. A store may hold several side by side, `history` has only the one that counts.
-- **No copy counts whose epoch is older than the one the authority demands at its place:** at the entry's date in the order of the dates, at the batch's
+- **No copy counts whose epoch is older than the group's newest at its place:** at the entry's date in the order of the dates, at the batch's
   `authorityMs` in an agreed order. An orderer leaves such a copy out, and members refuse a batch that names one. The epoch is in clear, so all judge
   alike. The author seals the entry again.
 - Two honest devices can hold different seals for one entry. **So no root, and no digest of a saved fold, covers a seal or a sealing, and no program
@@ -154,7 +154,7 @@ it fixes every byte of the ciphertext.
 | Order by the authors' dates, nothing listed yet | Both copies have the same date and id, so the same place. If one is good, the entry counts there, whichever good one a device has. What a device doesn't have, it is missing like any entry, and gets it by comparing copies. What closes the window lists copies |
 | Agreed order | A batch names one copy. If it is broken, its place is empty for all. A good one that is listed later counts there. If its signature is wrong here, the batch waits for it like for one that was never sent, so nothing after it has counted before |
 | Start from a checkpoint | In the order of the dates none can come in after the window. In an agreed order the ids that counted are remembered as long as section 7 says, and **the checkpoint carries them** |
-| Somebody lacks the key of the named epoch | An older epoch than the authority demands is refused, see above. For a newer one the device waits for the key. Whoever starts before a change without its key takes a checkpoint after it |
+| Somebody lacks the key of the named epoch | An epoch older than the newest at its place is refused, see above. For a newer one the device waits for the key. Whoever starts before a change without its key takes a checkpoint after it |
 | The service shows each member another copy | If both are good, the state is the same. If one is broken, that is the same as holding an entry back, and shows with the first list |
 | Hidden author | The same by the inner id, which all members see |
 
@@ -277,7 +277,10 @@ content = [ part, salt, place, way ]                            as any shown par
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
 - **Sealed again** under a newer epoch it is another copy of the same entry, with a new signature by the author. Those who sign along aren't needed.
-- The group stands there, since a domain's record can change and each group counts its epochs by itself. The group `default` is 32 zero bytes.
+- The group stands there, since a domain's record can change and each group has epochs of its own. The group `default` is 32 zero bytes.
+- **An epoch is named by its key,** by the SHA-256 of `chronolog/epoch-key-commitment/v2:` ‖ key (32 bytes): whoever opens a key can check it against the name.
+  Which epoch is the newest says the order of the entries that start them, by date and then by id, as for everything else in the log. So two devices can
+  start one at the same moment without a clash, and both keys count.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the
   sealing.
 - **A hidden author:** the entry outside is signed by the pseudonym, has `at: null`, and its only sealed part is `entry`, the real one. The log goes by
@@ -613,8 +616,8 @@ enters it in the authority first.
 | `invite` | `key` (whole), `role`, `uses`, `until`, `account?` (a hash) |
 | `revoke_invite` | `invite` |
 | `redeem` | `invite`, `signature` |
-| `group_epoch` | `group`, `epoch`, `commitment`, `pseudonyms` |
-| `group_pseudonyms` | `group`, `epoch`, `pseudonyms` |
+| `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `number?` (at least 2) |
+| `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `import` | `alias`, `log`, `view`, `cut`, `genesis?`, `grants?`, `proofs?` |
 | `track` | `id`, `rule?` (*none*: it goes) |

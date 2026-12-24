@@ -64,6 +64,9 @@ export interface StoredOutboxItem {
 /** The same with what it says: its id, its time and its request place its rows. */
 export interface AuthoredItem { readonly domain: string; readonly entry: LogEntry; readonly row: KeptEntry; readonly writer?: string }
 
+/** An entry made here, as it is kept, with what it says. */
+export interface MadeEntry { readonly row: KeptEntry; readonly entry: LogEntry }
+
 /** A write of this device written again as `to` (`moveAuthored`). */
 export interface OwnMove {
   readonly domain: string
@@ -161,7 +164,7 @@ export interface LoadedSessionState {
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
   readonly disproofs: readonly StoredDisproof[]
-  readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
+  readonly groupKeys: readonly { readonly group: string; readonly epoch: string; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   readonly seatSecrets: readonly HeldSeatSecret[]
   readonly keys: readonly WholeKey[]
   /** Builds this device made: build key (`buildKey`) to stored program. */
@@ -436,6 +439,19 @@ export class LogSessionStore {
     return moved
   }
 
+  /**
+   * Change what is kept beside an entry made here, alone among the sessions over this store. `change` answers null where that
+   * isn't for this session to do any more: a sibling tab wrote it again, say. `to`: the entry that takes its place, kept in the same step. Whether it was done.
+   */
+  noteMade({ row, entry }: MadeEntry, change: (kept: KeptEntry) => KeptEntry | null, to?: MadeEntry): Promise<boolean> {
+    const keyOf = ({ row, entry }: MadeEntry): string => this.#at(row.domain, entry.head.at!, `e/${entry.id}/${row.copy}`)
+    return this.#alone(async () => {
+      const kept = await this.#store.get(keyOf({ row, entry })), next = kept === null ? null : change(decodeKernelCbor(kept) as KeptEntry)
+      if (next === null) return { put: [], answer: false }
+      return { put: [{ key: keyOf({ row, entry }), value: encodeKernelCbor(next) }, ...to === undefined ? [] : [{ key: keyOf(to), value: encodeKernelCbor(to.row) }]], answer: true }
+    })
+  }
+
   async #movedTo(factId: string): Promise<boolean> {
     const row = await this.#store.get(this.#prefix + `q/${factId}`)
     return row !== null && (decodeKernelCbor(row) as StoredQuotaRefusal).movedTo !== undefined
@@ -540,12 +556,8 @@ export class LogSessionStore {
     this.#del(`o/${factId}`)
   }
 
-  putGroupKey(group: string, epoch: number, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
-    this.#put(`k/${seg(group)}/${pad(epoch)}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
-  }
-
-  deleteGroupKey(group: string, epoch: number): void {
-    this.#del(`k/${seg(group)}/${pad(epoch)}`)
+  putGroupKey(group: string, epoch: string, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
+    this.#put(`k/${seg(group)}/${epoch}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
   }
 
   /** This person's two secrets for the log (`SeatSecrets`). */

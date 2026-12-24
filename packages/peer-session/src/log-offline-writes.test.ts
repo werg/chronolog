@@ -35,13 +35,13 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     creator: owner, createdAtMs: clock.t,
     finality: signers === 'one' ? notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) : { signers: { roles: ['owner', 'admin'] }, quorum: 2, slackMs: SLACK, intervalMs: 0 },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'], ...(sealed ? { privacy: { content: { group: groupId }, authorTime: 'sealed' as const, author: 'pseudonym' as const } } : {}) }],
-    ...(sealed ? { initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])] } : {}),
+    ...(sealed ? { initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])] } : {}),
   })
   for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-  if (sealed) setup.setGroupKey(groupId, 1, key, pseudonym.seed)
+  if (sealed) setup.setGroupKey(groupId, key, pseudonym.seed)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'app', topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
@@ -94,7 +94,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   } })
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), on: LogService = host, syncIntervalMs = 0) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs, now, checkpoints: { publishEvery: 0 } })
-    if (sealed) app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
+    if (sealed) app.session.setGroupKey(groupId, key, pseudonym.seed)
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app

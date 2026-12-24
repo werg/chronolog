@@ -1,4 +1,4 @@
-import { give, said, held } from './entries.fixture.js'
+import { handIn, give, said, held } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -8,6 +8,7 @@ import {
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { StoredLogEntry } from './log-session-types.js'
+import { newestNo, keyNo } from './log-testing.js'
 
 /**
  * A device starting from checkpoints against one replaying the log, where the authority's
@@ -45,7 +46,7 @@ async function log(byRoles = false) {
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-  setup.setGroupKey(group, 1, key)
+  setup.setGroupKey(group, key)
   await setup.bootFromHost()
   /** Bind `domain`'s topic to a version of the program. */
   const bind = async (domain: Domain, version: number) => {
@@ -59,7 +60,7 @@ async function log(byRoles = false) {
   const open = async (identity: Identity, options: Partial<Parameters<typeof LogApplicationSession.open>[0]> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...options })
     // Nobody seals the owner's own key a box in this log: its second session gets what the first one holds
-    if (identity === owner) for (let epoch = 1; epoch === 1 || epoch <= (apps[0]?.session.getGroupKey(group)?.epoch ?? 0); epoch++) app.session.setGroupKey(group, epoch, apps[0]?.session.getGroupKey(group, epoch)?.key ?? key)
+    if (identity === owner) for (const held of apps[0] === undefined ? [key] : Array.from({ length: newestNo(apps[0].session, group) }, (_, i) => keyNo(apps[0]!.session, group, i + 1)!.key)) app.session.setGroupKey(group, held)
     await app.caughtUp()
     apps.push(app)
     return app
@@ -77,7 +78,7 @@ async function log(byRoles = false) {
   /** Say what a helper may do, dated `agoMs` back: refused as late where the authority is final past that. */
   const helpers = async (mayWrite: boolean, agoMs = 0) => {
     const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
-    expect(await host.submitAuthorityEntry(genesis.logId, fact)).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: 'authority', ...fact })).toMatchObject({ ok: true })
     for (const app of apps) await app.caughtUp()
   }
   await helpers(true)
@@ -505,7 +506,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     })
     const app = await l.open(l.admin, { host: forgetful })
     // The removal made a second key
-    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, epoch, l.own.session.getGroupKey(l.group, epoch)!.key)
+    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, keyNo(l.own.session, l.group, epoch)!.key)
     await app.sync()
     await vi.waitFor(() => { expect(app.session.heldForCheckpoint('p')).toBe(false) })
     const stop = new AbortController(), [left, right] = memoryFrameLanePair()

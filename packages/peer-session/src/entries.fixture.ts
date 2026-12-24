@@ -1,11 +1,12 @@
 import { hexToBytes, KEY_SCHEME, principalIdSync } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { epochKeyCommitment, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { sealFor, type TakeOptions } from './entry-log.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogSession } from './log-session.js'
-import type { GivenEntry, PeerIngestResult } from './log-session-types.js'
+import type { LogServiceApi } from './log-service-runtime.js'
+import type { GivenEntry, PeerIngestResult, SubmitEntriesParams, SubmitEntryResult, SubmittedEntry } from './log-session-types.js'
 
 export interface WrittenDraft extends Omit<EntryDraft, 'takes'> { readonly logId: string; readonly domain: string; readonly at: number; readonly takes?: GivenEntry }
 
@@ -49,7 +50,7 @@ export const held = (session: Pick<LogSession, 'heldEntries'>, domain: string, i
 
 
 /** `entry` as its author seals it for a group. `hidden`: the author's pseudonym in it, which is then all that others see of who wrote it. */
-export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIdentity, 'signingSeed'>, { group, epoch, key, hidden }: { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly hidden?: Uint8Array }): Promise<GivenEntry> {
+export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIdentity, 'signingSeed'>, { group, key, named = key, hidden }: { readonly group: string; readonly key: Uint8Array; readonly named?: Uint8Array; readonly hidden?: Uint8Array }): Promise<GivenEntry> {
   let { head, seed, parts } = openly(entry.entry), keys = entry.keys, signer = author.signingSeed
   if (hidden !== undefined) {
     const as = mldsa65PublicKeyFromSeedSync(hidden)
@@ -57,6 +58,11 @@ export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIden
     keys = [[KEY_SCHEME, as]]; signer = hidden
   }
   const id = entryId(head, entryRoot(seed, parts)), content = parts[0]?.[0] === 'content' ? showPart(seed, parts, 0) : null
-  const sealing = await sealFor(group, epoch, key, entryContents(seed, parts), id), [seal] = sealEntries([entryCopy(id, sealing)], signer)
+  const sealing = { ...await sealFor(group, key, entryContents(seed, parts), id), epoch: hexToBytes(epochKeyCommitment(named)) }, [seal] = sealEntries([entryCopy(id, sealing)], signer)
   return { entry: encodeSentEntry({ head, root: entryRoot(seed, parts), content, sealing, seal: seal! }), keys }
+}
+
+/** Hand one entry to a service, as it comes, and its answer. */
+export async function handIn(service: Pick<LogServiceApi, 'submitEntries'>, logId: string, { domain, content, after, ...item }: SubmittedEntry & Omit<SubmitEntriesParams, 'items'>): Promise<SubmitEntryResult> {
+  return (await service.submitEntries(logId, { domain, items: [item], ...(content !== undefined ? { content } : {}), ...(after !== undefined ? { after } : {}) }))[0]!
 }

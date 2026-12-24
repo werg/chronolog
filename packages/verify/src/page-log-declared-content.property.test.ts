@@ -107,7 +107,7 @@ describe('page-log content reads: declared, held before settlement, never waited
 
         const open = async () => {
           const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-          if (visibility === 'private') app.session.setGroupKey(group, 1, key)
+          if (visibility === 'private') app.session.setGroupKey(group, key)
           await app.sync()
           return app
         }

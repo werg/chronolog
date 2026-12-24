@@ -29,6 +29,7 @@ import { putWasiProcV3Descriptor } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, parseCasRef, putBlobDag } from '@chronolog/records'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { votesFor } from './votes.fixture.js'
+import { handIn } from './entries.fixture.js'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
 
@@ -229,33 +230,33 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       delayMs: 5_000,
     })
     clock = 10_200
-    const trackRes = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const trackRes = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: owner,
       authorTimeMs: clock,
       assertions: [{ relation: 'track', id: 'main', rule }],
-    }))
+    }) })
     expect(trackRes.ok).toBe(true)
 
     // Guard 1: Admin (`bind`, NOT `govern`) tries to redirect tracked alias to `channel/dev` -> REJECTED!
     const rogueCut = signExportedViewCut(m1, { logId: channelGenesis.logId, domain: 'release', viewName: 'channel/dev', cutTimeMs: clock, viewRoot: draft1.viewRoot })
-    const redirectRes = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const redirectRes = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 1,
       assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/dev', sourceGenesis: channelGenesis, cut: rogueCut }],
-    }))
+    }) })
     expect(redirectRes.ok).toBe(false)
     if (!redirectRes.ok) expect(redirectRes.code).toBe('AUTHORITY_TRACK_PINNED')
 
     // Guard 2: a single creator signature cannot satisfy a two-signer quorum
     const singleCut = signExportedViewCut(m1, { logId: channelGenesis.logId, domain: 'release', viewName: 'channel/production', cutTimeMs: clock, viewRoot: draft1.viewRoot })
-    const singleRes = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const singleRes = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 2,
       assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis, cut: singleCut }],
-    }))
+    }) })
     expect(singleRes.ok).toBe(false)
     if (!singleRes.ok) expect(singleRes.code).toBe('AUTHORITY_MALFORMED')
 
@@ -264,12 +265,12 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       entries: [{ key: 'template/notes', proof: encodeProllyProof(tplLookup1.proof) }],
       ranges: [{ prefix: 'std/', proof: encodeProllyRangeProof(stdRange1.proof) }],
     }
-    const incRes = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const incRes = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 3,
       assertions: [{ relation: 'import', alias: 'release', sourceLogId: channelGenesis.logId, viewName: 'channel/production', sourceGenesis: channelGenesis, cut: cut1, proofs: incompleteBundle }],
-    }))
+    }) })
     expect(incRes.ok).toBe(false)
     if (!incRes.ok) expect(incRes.code).toBe('AUTHORITY_IMPORT_INCOMPLETE')
 
@@ -283,7 +284,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const chunk1Digest = computeImportChunkDigest(chunk1Payload)
 
     // Submit chunk 0 (partial: true)
-    const c0Res = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const c0Res = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 10,
@@ -296,11 +297,11 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
         cut: cut1,
         proofs: { ...chunk0Payload, chunk: { chunkIndex: 0, chunkCount: 2, chunkDigest: chunk0Digest, partial: true } },
       }],
-    }))
+    }) })
     expect(c0Res.ok).toBe(true)
 
     // Duplicate chunk 0 from same author coalesces cleanly without failing
-    const c0Dup = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const c0Dup = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 11,
@@ -312,12 +313,12 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
         cut: cut1,
         proofs: { ...chunk0Payload, chunk: { chunkIndex: 0, chunkCount: 2, chunkDigest: chunk0Digest, partial: true } },
       }],
-    }))
+    }) })
     expect(c0Dup.ok).toBe(true)
     if (c0Dup.ok) expect(c0Dup.deduplicated).toBe(true)
 
     // Completing chunk 1 MUST NOT be dropped by deduplication — commits atomically!
-    const c1Res = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const c1Res = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 12,
@@ -329,12 +330,12 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
         cut: cut1,
         proofs: { ...chunk1Payload, chunk: { chunkIndex: 1, chunkCount: 2, chunkDigest: chunk1Digest, partial: false } },
       }],
-    }))
+    }) })
     expect(c1Res.ok).toBe(true)
     if (c1Res.ok) expect(c1Res.deduplicated).toBeUndefined()
 
     // Duplicate complete relay from reader coalesces cleanly (`deduplicated: true`)
-    const fullRelay = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const fullRelay = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: reader,
       authorTimeMs: clock + 15,
@@ -352,29 +353,29 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
           ],
         },
       }],
-    }))
+    }) })
     expect(fullRelay.ok).toBe(true)
     if (fullRelay.ok) expect(fullRelay.deduplicated).toBe(true)
 
     // 4. Soak activation: `advisory/adv-1` (critical) activated immediately; `std/notes` is soaking until 15_100
     // Premature `track_activate` at 10_300 is rejected (`TRACK_SOAK_NOT_ELAPSED`)
     clock = 10_300
-    const earlyAct = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const earlyAct = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: reader,
       authorTimeMs: clock,
       assertions: [{ relation: 'track_activate', trackId: 'main', key: 'std/notes', seq: 1 }],
-    }))
+    }) })
     expect(earlyAct.ok).toBe(false)
     if (!earlyAct.ok) expect(earlyAct.code).toBe('TRACK_SOAK_NOT_ELAPSED')
 
     await app.sync()
     await app.session.publishVotes()
     clock = 15_200
-    const noProof = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const noProof = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId, author: reader, authorTimeMs: clock,
       assertions: [{ relation: 'track_activate', trackId: 'main', key: 'std/notes', seq: 1 }],
-    }))
+    }) })
     expect(noProof.ok).toBe(false)
     await app.session.publishVotes()
     const anchor = await certifyDomain(modules, {
@@ -382,12 +383,12 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       facts: [], ...await votesFor(app.session, 'authority'),
     })
     const finality = await collectReleaseEvidence(modules, anchor.ref)
-    const okAct = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const okAct = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: reader,
       authorTimeMs: clock,
       assertions: [{ relation: 'track_activate', finality, trackId: 'main', key: 'std/notes', seq: 1 }],
-    }))
+    }) })
     expect(okAct).toMatchObject({ ok: true })
     clock += 10
     await app.sync()
@@ -414,12 +415,12 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     await app.close()
 
     // Duplicate `track_activate` coalesces cleanly
-    const dupAct = await host.submitAuthorityEntry(pageGenesis.logId, createAuthorityEntry({
+    const dupAct = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: pageGenesis.logId,
       author: admin,
       authorTimeMs: clock + 1,
       assertions: [{ relation: 'track_activate', trackId: 'main', key: 'std/notes', seq: 1 }],
-    }))
+    }) })
     expect(dupAct.ok).toBe(true)
     if (dupAct.ok) expect(dupAct.deduplicated).toBe(true)
   })
@@ -545,11 +546,11 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
         const evidence = await collectReleaseEvidence(cas, certificateRef)
         expect(await verifyReleaseEvidence(evidence, genesis.logId, cut)).toBe(viewRoot === root ? cutTimeMs : null)
         if (viewRoot === root) {
-          const relay = (includeEvidence: boolean) => host.submitAuthorityEntry(destination.logId, createAuthorityEntry({
+          const relay = (includeEvidence: boolean) => handIn(host, destination.logId, { domain: 'authority', ...createAuthorityEntry({
             logId: destination.logId, author: owner, authorTimeMs: ++clock,
             assertions: [{ relation: 'import', alias: 'release', sourceLogId: genesis.logId, sourceGenesis: { ...genesis }, viewName, cut,
               proofs: { ranges: [{ prefix: 'std/', proof: encodeProllyRangeProof(range) }], ...(includeEvidence ? { observation: evidence } : {}) } }],
-          }))
+          }) })
           expect(await relay(false)).toMatchObject({ ok: false, code: 'AUTHORITY_TRACK_AUTH_POLICY' })
           expect(await relay(true)).toMatchObject({ ok: true })
         }
@@ -596,12 +597,12 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       sourceLogId,
       keys: ['std/notes'],
     })
-    const tRes = await host.submitAuthorityEntry(genesis.logId, createAuthorityEntry({
+    const tRes = await handIn(host, genesis.logId, { domain: 'authority', ...createAuthorityEntry({
       logId: genesis.logId,
       author: owner,
       authorTimeMs: Date.now(),
       assertions: [{ relation: 'track', id: 'main', rule }],
-    }))
+    }) })
     expect(tRes.ok).toBe(true)
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     try {

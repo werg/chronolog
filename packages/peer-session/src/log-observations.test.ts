@@ -44,14 +44,14 @@ async function page(service: LogService, options: { readonly private?: boolean }
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-  if (options.private === true) setup.setGroupKey(SECRET, 1, key)
+  if (options.private === true) setup.setGroupKey(SECRET, key)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(POLL), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'poll', topic: 'votes', module, initialState: {} })).ok).toBe(true)
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: voter.id, role: 'writer' })
   const open = async (identity: typeof owner, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: service, store, syncIntervalMs: 0 })
-    if (options.private === true) app.session.setGroupKey(SECRET, 1, key)
+    if (options.private === true) app.session.setGroupKey(SECRET, key)
     await app.sync()
     opened.push(app)
     return app

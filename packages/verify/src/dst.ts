@@ -180,7 +180,7 @@ export interface DstPeerOptions {
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** Group keys this peer holds (`[label, epoch, key]`). A peer without a domain's key is blind to it. */
-  readonly groupKeys?: readonly (readonly [string, number, Uint8Array])[]
+  readonly groupKeys?: readonly (readonly [string, Uint8Array])[]
   readonly store?: MemoryBytesStore
   readonly clockSkewMs?: number
 }
@@ -238,7 +238,7 @@ export class DstCluster {
       ...(config.programs === undefined ? {} : { programs: config.programs }),
       ...(config.initialBindings === undefined ? {} : { initialBindings: config.initialBindings }),
     })
-    for (const [label, epoch, key] of config.groupKeys ?? []) session.setGroupKey(label, epoch, key)
+    for (const [label, key] of config.groupKeys ?? []) session.setGroupKey(label, key)
     return session
   }
 

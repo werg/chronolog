@@ -87,7 +87,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const p = await page({ private: true })
     const held = p.b.session.getGroupKey(GROUP)!
     const fresh = createLogIdentity()
-    const envelope = await sealed(p.write(fresh), fresh, { group: GROUP, epoch: held.epoch, key: held.key })
+    const envelope = await sealed(p.write(fresh), fresh, { group: GROUP, key: held.key })
     for (const app of [p.a, p.b]) {
       await give(app.session, 'app', [envelope])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })

@@ -8,6 +8,7 @@ import { LOG_CHANGED_SIGNAL, createLogIdentity, type RelayedSignal } from './log
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, deviceSubjectOf } from './datalog-authority.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
+import { keyNo } from './log-testing.js'
 
 /** The peer mesh of a page log (`peers` option) over an in-memory WebRTC network. */
 closePagesAfterEach()
@@ -170,7 +171,7 @@ describe('the peer mesh of a page log', () => {
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
     for (const app of page.apps) await expect.poll(() => app.peers.list().length, { timeout: 10_000 }).toBe(2)
     expect(member.status.canAuthor).toBe(false)
-    expect(member.session.getGroupKey(SECRET, 1)).toBeNull()
+    expect(keyNo(member.session, SECRET, 1)).toBeNull()
     const heard: boolean[] = []
     member.onStatus(status => heard.push(status.canAuthor))
     page.gates[0]!.paused = true
@@ -192,14 +193,14 @@ describe('the peer mesh of a page log', () => {
     expect(await admin.session.submitAuthority([writer!])).toMatchObject({ ok: true })
     let submitted = page.gates[2]!.requests.length
     await expect.poll(() => heard.includes(true), { timeout: 15_000 }).toBe(true)
-    expect(member.session.getGroupKey(SECRET, 1)).toBeNull()
+    expect(keyNo(member.session, SECRET, 1)).toBeNull()
     expect(page.gates[2]!.requests.slice(submitted)).toEqual([])
 
     // Then a reader of the secret group's keys: the owner learns it over its link, seals the member
     // the group's key and hands it over their link
     expect(await admin.session.submitAuthority([keys!])).toMatchObject({ ok: true })
     submitted = page.gates[2]!.requests.length
-    await vi.waitFor(() => expect(member.session.getGroupKey(SECRET, 1)?.epoch).toBe(1), { timeout: 15_000 })
+    await vi.waitFor(() => expect(keyNo(member.session, SECRET, 1)).not.toBeNull(), { timeout: 15_000 })
     // None of it took a request to the service
     expect(page.gates[0]!.requests.slice(before[0])).toEqual([])
     expect(page.gates[1]!.requests.slice(before[1])).toEqual([])

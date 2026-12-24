@@ -1,4 +1,4 @@
-import { said, written } from './entries.fixture.js'
+import { handIn, said, written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { deferred } from './content-test-fixture.js'
 import { isJoined } from './datalog-authority.js'
@@ -468,7 +468,7 @@ describe('who decides derivations: the decide capability', () => {
         context: { reads: casRef(programHash) },
       })],
     })
-    const ingress = await host.submitEntry(genesis.logId, { domain: 'os', ...forgedFact })
+    const ingress = await handIn(host, genesis.logId, { domain: 'os', ...forgedFact })
     expect(ingress).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     // Once an authorized writer/owner attests, the claims-only reader converges with zero execution.

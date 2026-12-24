@@ -72,7 +72,7 @@ describe('no normal flow waits for finality', () => {
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    setup.setGroupKey(SECRET, 1, secretKey)
+    setup.setGroupKey(SECRET, secretKey)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
     for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
@@ -87,7 +87,7 @@ describe('no normal flow waits for finality', () => {
         genesis, identity, host: meteredHost(service, watchers, meters[i]!, { gate: gates[i]! }), store: stores[i]!, syncIntervalMs: 0,
         ...(mesh ? { peers: { createPeerConnection: network.createPeerConnection(String(i)), ice: { iceServers: [{ urls: 'stun:stun.example.test' }] }, retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: 500, timeoutMs: 30_000 } } : {}),
       })
-      if (i <= 2) app.session.setGroupKey(SECRET, 1, secretKey)
+      if (i <= 2) app.session.setGroupKey(SECRET, secretKey)
       return app
     }
     // 0 and 1 link (mesh); 2 has no mesh and reads through the service only

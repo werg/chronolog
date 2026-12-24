@@ -12,6 +12,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -478,7 +479,7 @@ export default {
         derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: true },
       })
       context.onTestFinished(() => app.close())
-      app.session.setGroupKey(group, 1, epochKey)
+      app.session.setGroupKey(group, epochKey)
       await app.sync()
       return app
     }
@@ -603,7 +604,7 @@ export default {
         derive: { policy: { mode: 'execute' }, attest: false },
       })
       context.onTestFinished(() => app.close())
-      app.session.setGroupKey(groupA, 1, keyA1)
+      app.session.setGroupKey(groupA, keyA1)
       await app.sync()
       return app
     }
@@ -611,22 +612,22 @@ export default {
     const writer = await open(alice)
     // Explicit epoch option on private convergent content.put pins ciphertext & manifest to that epoch
     const payload = utf8('epoch-pinned-source-file')
-    const refEpoch1First = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
-    const refEpoch1Second = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
+    const refEpoch1First = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: epochKeyCommitment(keyA1) })
+    const refEpoch1Second = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: epochKeyCommitment(keyA1) })
     expect(refEpoch1Second).toEqual(refEpoch1First)
     if (refEpoch1First.profile !== 'authored-content-v1') throw new Error('expected authored-content-v1')
-    expect(refEpoch1First.epoch).toBe(1)
+    expect(refEpoch1First.epoch).toBe(epochKeyCommitment(keyA1))
 
     // Rotate groupA to epoch 2
-    await writer.session.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(groupA, keyA2, 2) }], {
-      epochKeys: [{ group: groupA, epoch: 2, key: keyA2 }],
+    await writer.session.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(groupA, keyA2) }], {
+      epochKeys: [{ group: groupA, key: keyA2 }],
     })
     const refEpoch2 = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true })
     if (refEpoch2.profile !== 'authored-content-v1') throw new Error('expected authored-content-v1')
-    expect(refEpoch2.epoch).toBe(2)
+    expect(refEpoch2.epoch).toBe(epochKeyCommitment(keyA2))
     expect(refEpoch2.id).not.toBe(refEpoch1First.id)
     // Pinning epoch: 1 AFTER rotation to epoch 2 still reproduces the exact epoch-1 manifest bit-identically!
-    const refEpoch1AfterRotation = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
+    const refEpoch1AfterRotation = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: epochKeyCommitment(keyA1) })
     expect(refEpoch1AfterRotation).toEqual(refEpoch1First)
 
   }, 60_000)

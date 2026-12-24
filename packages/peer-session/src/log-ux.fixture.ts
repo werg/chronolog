@@ -25,7 +25,7 @@ export async function openMessages(encrypted = false) {
   })
   const open = async () => {
     const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    if (encrypted) app.session.setGroupKey(label, 1, key)
+    if (encrypted) app.session.setGroupKey(label, key)
     await app.sync()
     return app
   }

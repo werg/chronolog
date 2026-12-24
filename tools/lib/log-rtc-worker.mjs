@@ -73,7 +73,7 @@ async function handle(action, input) {
     case 'open':
       genesis = input.genesis
       await open(true)
-      app.session.setGroupKey(input.group, 1, hexToBytes(input.key))
+      app.session.setGroupKey(input.group, hexToBytes(input.key))
       await app.sync()
       return app.isWriter()
     case 'connect':

@@ -36,14 +36,14 @@ describe('vectors/entry-v2.json', () => {
     const id = keyed('id', blake3(hexToBytes(v.head)), level[0]!)
     expect(hex(id)).toBe(v.id)
     for (const c of v.copies) {
-      const copy = c.sealing === null ? id : keyed('sent', id, blake3(encodeKernelCbor([hexToBytes(c.sealing.group), c.sealing.epoch, hexToBytes(c.sealing.nonce), blake3(hexToBytes(c.sealing.ciphertext))])))
+      const copy = c.sealing === null ? id : keyed('sent', id, blake3(encodeKernelCbor([hexToBytes(c.sealing.group), hexToBytes(c.sealing.epoch), hexToBytes(c.sealing.nonce), blake3(hexToBytes(c.sealing.ciphertext))])))
       expect(hex(copy)).toBe(c.copy)
       expect(verifyMLDSA65Sync(keyOf(v.author), signed('chronolog/entries/v2', u32(1), copy), hexToBytes(c.signatures[0]!))).toBe(true)
       for (const [i, name] of v.along.entries()) expect(verifyMLDSA65Sync(keyOf(name), signed('chronolog/entry-with/v2', id), hexToBytes(c.signatures[i + 1]!))).toBe(true)
       expect(c.signatures.length).toBe(1 + v.along.length)
       if (c.sealing === null) continue
       // What a member finds inside, sealed for this entry's id and no other
-      const payload = { epoch: BigInt(c.sealing.epoch), nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }
+      const payload = { nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }
       const contents = await decryptEpochPayload(hexToBytes(c.sealing.key), payload, id)
       await expect(decryptEpochPayload(hexToBytes(c.sealing.key), payload, new Uint8Array(32).fill(9))).rejects.toThrow()
       expect(hex(contents)).toBe(c.sealing.contents)
@@ -268,7 +268,7 @@ describe('vectors/entry-v2.json', () => {
       expect(list.map((_, i) => hex(entrySalt(hexToBytes(v.seed), i)))).toEqual(v.parts.map(p => p.salt))
       const root = entryRoot(hexToBytes(v.seed), list), id = entryId(h, root)
       expect([hex(root), hex(id)]).toEqual([v.root, v.id])
-      for (const c of v.copies) expect(hex(entryCopy(id, c.sealing === null ? null : { group: hexToBytes(c.sealing.group), epoch: c.sealing.epoch, nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }))).toBe(c.copy)
+      for (const c of v.copies) expect(hex(entryCopy(id, c.sealing === null ? null : { group: hexToBytes(c.sealing.group), epoch: hexToBytes(c.sealing.epoch), nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }))).toBe(c.copy)
       for (const s of v.shown) {
         const { place, way } = showPart(hexToBytes(v.seed), list, s.part)
         expect([place, way.map(hex)]).toEqual([s.place, s.way])
@@ -291,7 +291,7 @@ interface VectorEntry {
   readonly parts: readonly { readonly json: string; readonly cbor: string; readonly salt: string }[]
   readonly root: string; readonly id: string
   readonly copies: readonly {
-    readonly sealing: { readonly group: string; readonly epoch: number; readonly nonce: string; readonly ciphertext: string; readonly key: string; readonly contents: string } | null
+    readonly sealing: { readonly group: string; readonly epoch: string; readonly nonce: string; readonly ciphertext: string; readonly key: string; readonly contents: string } | null
     readonly good: boolean; readonly copy: string; readonly bytes: string; readonly signatures: readonly string[]
   }[]
   readonly shown: readonly { readonly part: number; readonly place: number; readonly way: readonly string[] }[]

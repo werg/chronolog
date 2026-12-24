@@ -33,7 +33,9 @@ export interface LogSessionPersistenceAccess {
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
   /** Take the authority's entries from the store: they were checked before they were kept. How many were new. */
-  takeStoredAuthority(entries: readonly KeptEntry[]): Promise<number>
+  /** `made`: the changes made here that the store had before it was read. */
+  takeStoredAuthority(entries: readonly KeptEntry[], made?: readonly KeptEntry[]): Promise<number>
+  changesMade(): readonly KeptEntry[]
   /** Start `domain` from this device's own base (`OwnBase`), which lies on `published`. */
   startFromOwn(domain: string, base: LogBase, record: OwnBase, published: LogBase | undefined): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
@@ -56,7 +58,7 @@ export interface LogSessionPersistenceAccess {
   genesis: DomainLogGenesis | null
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   readonly pseudonymSeeds: Map<string, Uint8Array>
-  readonly groupKeys: Map<string, Map<number, Uint8Array>>
+  readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly seatSecrets: SeatSecrets
   readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
@@ -129,7 +131,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   for (const k of loaded.groupKeys) {
     if (k.pseudonymSeed !== undefined) session.pseudonymSeeds.set(`${k.group}@${k.epoch}`, k.pseudonymSeed)
     let byEpoch = session.groupKeys.get(k.group)
-    if (!byEpoch) session.groupKeys.set(k.group, (byEpoch = new Map<number, Uint8Array>()))
+    if (!byEpoch) session.groupKeys.set(k.group, (byEpoch = new Map<string, Uint8Array>()))
     byEpoch.set(k.epoch, k.key)
   }
   session.seatSecrets.restore(loaded.seatSecrets)
@@ -144,8 +146,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       for (const cursors of [session.serviceCursors, session.voteCursors]) cursors.delete(d)
       session.store?.dropCheckpointBase(d)
     }
-    for (const [d, b] of loaded.checkpointBases) {
-      if (b === null || b.format !== LOG_CHECKPOINT_FORMAT || b.logId !== session.logId || b.domain !== d) { without(d); continue }
+    const startAt = async (d: string, b: LogCheckpointBase | null): Promise<void> => {
+      if (b === null || b.format !== LOG_CHECKPOINT_FORMAT || b.logId !== session.logId || b.domain !== d) { without(d); return }
       let base: LogBase
       try {
         if (d === AUTHORITY_DOMAIN) {
@@ -157,10 +159,21 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
           })
           base = { ...b, log: NO_LOG_ROWS }
         } else base = { ...b, log: await session.states.log(d, b.state!) }
-      } catch { without(d); continue }
+      } catch { without(d); return }
       session.checkpointBases.set(d, base)
       if (!loaded.ownBases.has(d)) { session.startVotes(d, b.throughMs); session.startLane(d, base) }
     }
+    const lanes = (which: (domain: string) => boolean): void => {
+      const of = [...loaded.domains].filter(([d]) => which(d))
+      session.restoreLanes(of.flatMap(([, { certificates }]) => certificates), new Map(of.map(([d, { batches }]) => [d, batches])), new Map([...loaded.voidEntries].filter(([d]) => which(d))))
+    }
+    session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
+    // The authority first: which key a private state is written under is a number, and the authority says whose
+    const isAuthority = (d: string): boolean => d === AUTHORITY_DOMAIN, first = loaded.checkpointBases.get(AUTHORITY_DOMAIN)
+    if (first !== undefined) await startAt(AUTHORITY_DOMAIN, first)
+    lanes(isAuthority)
+    await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [])
+    for (const [d, b] of loaded.checkpointBases) if (!isAuthority(d)) await startAt(d, b)
     for (const [d, own] of loaded.ownBases) {
       // One whose state is not here any more is left again below (`ownBaseHolds`)
       const base = { ...own, log: await session.states.log(d, own.state!).catch(() => NO_LOG_ROWS) }
@@ -168,6 +181,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       session.startVotes(d, own.throughMs)
       session.startLane(d, base)
     }
+    lanes(d => !isAuthority(d))
     // Offered to peers as stored: a peer checks the claim and the bundle itself
     for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
     // A kept starting point for the past this version cannot read, or whose state no longer hashes
@@ -176,10 +190,6 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (base !== null && base.format === LOG_CHECKPOINT_FORMAT && base.logId === session.logId && base.domain === domain && base.throughMs === throughMs) session.keepPastCheckpoint(base)
       else session.store?.dropPastCheckpoint(domain, throughMs)
     }
-    const rows = [...loaded.domains.values()]
-    session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
-    session.restoreLanes(rows.flatMap(d => d.certificates), new Map([...loaded.domains].map(([d, { batches }]) => [d, batches])), loaded.voidEntries)
-    await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [])
     for (const [domain, { votes }] of loaded.domains) await session.takeStoredVotes(domain, votes)
   for (const [domain, { entries, origins }] of loaded.domains) {
     if (!session.domainSpecs.has(domain)) continue
@@ -208,6 +218,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
  * after that). Returns the domains that changed, and notifies change listeners about them.
  */
 export async function syncFromStore(session: LogSessionPersistenceAccess): Promise<readonly string[]> {
+  await session.store?.flush()
+  const made = session.changesMade()
   // From where this session stands, not from where the sibling would start
   const loaded = await session.store?.load(domain => { const base = domain === AUTHORITY_DOMAIN ? undefined : session.checkpointBases.get(domain); return base && loadAfter(base) })
   if (loaded === undefined || loaded === null) return []
@@ -215,7 +227,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     const byEpoch = session.groupKeys.get(k.group)
     if (byEpoch?.has(k.epoch) === true) continue
     // With its seed, or the write-back would drop the seed the sibling stored
-    session.setGroupKey(k.group, k.epoch, k.key, k.pseudonymSeed)
+    session.setGroupKey(k.group, k.key, k.pseudonymSeed)
   }
   session.seatSecrets.restore(loaded.seatSecrets)
   session.keys.restore(loaded.keys)
@@ -229,7 +241,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     const decided = session.restoreLanes(rows.flatMap(d => d.certificates), new Map(), loaded.voidEntries)
-    const authority = await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [])
+    const authority = await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [], made)
     // A sibling's cursors only page the service: take the further one's place (pulling again is
     // harmless). Not past a checkpoint this session does not stand on: that cursor skips the entries
     // the sibling's base holds, so this session would fold the tail alone

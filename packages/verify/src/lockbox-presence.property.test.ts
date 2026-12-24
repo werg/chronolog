@@ -26,6 +26,7 @@ import {
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { keptLockbox } from '@chronolog/peer-session/testing'
+import { handIn } from '../../peer-session/src/entries.fixture.js'
 
 const GROUPS = ['a'.repeat(64), 'b'.repeat(64)] as const
 const owner = createLogIdentity()
@@ -35,9 +36,9 @@ const members = Array.from({ length: 4 }, () => createLogIdentity())
 const keys = { a1: generateEpochKey(), a2: generateEpochKey(), b1: generateEpochKey() }
 /** The group epochs of the log: group a at epochs 1 and 2, group b at epoch 1. */
 const EPOCHS = [
-  { group: GROUPS[0], epoch: 1, key: keys.a1 },
-  { group: GROUPS[0], epoch: 2, key: keys.a2 },
-  { group: GROUPS[1], epoch: 1, key: keys.b1 },
+  { group: GROUPS[0], epoch: epochKeyCommitment(keys.a1), key: keys.a1 },
+  { group: GROUPS[0], epoch: epochKeyCommitment(keys.a2), key: keys.a2 },
+  { group: GROUPS[1], epoch: epochKeyCommitment(keys.b1), key: keys.b1 },
 ] as const
 // Every (epoch, member) lockbox, sealed once for every run
 const boxes: GroupLockbox[][] = []
@@ -45,7 +46,7 @@ const boxes: GroupLockbox[][] = []
 beforeAll(async () => {
   for (const e of EPOCHS) {
     boxes.push(await Promise.all(members.map(m => sealGroupLockbox({
-      logId: '', group: e.group, epoch: e.epoch, epochKey: e.key, recipientHex: m.id, recipientWrapPublicKey: m.wrapPublicKey,
+      logId: '', group: e.group, epochKey: e.key, recipientHex: m.id, recipientWrapPublicKey: m.wrapPublicKey,
     }))))
   }
 }, 60_000)
@@ -61,9 +62,9 @@ async function teamLog() {
   expect(genesis.domains.map(d => d.privacy.content)).toEqual(GROUPS.map(group => ({ group })))
   const rotate = createAuthorityEntry({
     logId: genesis.logId, author: owner, authorTimeMs: Date.now(),
-    assertions: [{ relation: 'group_epoch', group: GROUPS[0], epoch: 2, keyCommitment: epochKeyCommitment(keys.a2), pseudonyms: [] }],
+    assertions: [{ relation: 'group_epoch', group: GROUPS[0], epoch: epochKeyCommitment(keys.a2), pseudonyms: [] }],
   })
-  expect((await host.submitAuthorityEntry(genesis.logId, rotate)).ok).toBe(true)
+  expect((await handIn(host, genesis.logId, { domain: 'authority', ...rotate })).ok).toBe(true)
   for (const m of members) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: m.id, role: 'reader' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const req = <B>(signer: LogPrincipalIdentity, action: HostRequestAction, body: B) =>

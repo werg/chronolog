@@ -146,7 +146,7 @@ describe('a device joins and writes with no other device online', () => {
         initialGroups: [groupEpoch(group, key)] })
       const open = (identity: ReturnType<typeof createLogIdentity>, at: LogService) => LogApplicationSession.open({ genesis, identity, host: at, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       const app = await open(owner, host)
-      app.session.setGroupKey(group, 1, key)
+      app.session.setGroupKey(group, key)
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
       expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -166,7 +166,7 @@ describe('a device joins and writes with no other device online', () => {
             return async (...args: Parameters<LogService['selfAdmit']>) => {
               const answer = await target.selfAdmit(...args)
               if (!answer.ok || !letIn) return answer
-              return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
+              return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
             }
           },
         })
@@ -204,7 +204,7 @@ describe('a device joins and writes with no other device online', () => {
       trustedIssuers: [host.identity.publicKeyHex], grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }],
       initialGroups: [groupEpoch(group, key)] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    app.session.setGroupKey(group, 1, key)
+    app.session.setGroupKey(group, key)
     await app.sync()
     const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
     expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -226,7 +226,7 @@ describe('a device joins and writes with no other device online', () => {
           const at = calls.length
           await device.sync()
           midJoin = calls.slice(at)
-          const sealed = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })
+          const sealed = await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })
           return { ...answer, lockboxes: [...answer.lockboxes, sealed] }
         }
       },

@@ -60,7 +60,7 @@ const approve = (seed: Uint8Array, parts: readonly EntryPart[]): EntryPart[] => 
 const said = approve(SEED, [['request', 'coffee'], PAY, TIP])
 const headOf = (by: Uint8Array, at: number | null = AT): EntryHead => ({ log: LOG, domain: 'ledger', by, at })
 const idOf = (e: Omit<Entry, 'seal'>) => entryId(e.head, entryRoot(e.seed, e.parts))
-const sealed = (contents: Uint8Array): EntrySealing => ({ group: new Uint8Array(32).fill(0x61), epoch: 4, nonce: new Uint8Array(24).fill(0x6e), ciphertext: concatBytes(contents, new Uint8Array(16)) })
+const sealed = (contents: Uint8Array): EntrySealing => ({ group: new Uint8Array(32).fill(0x61), epoch: new Uint8Array(32).fill(0x62), nonce: new Uint8Array(24).fill(0x6e), ciphertext: concatBytes(contents, new Uint8Array(16)) })
 
 const readPart = (s: Shown, name: string): ShownPart | null => {
   const p = s.parts[name]

@@ -351,14 +351,14 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
   const group = bytesToHex(sha256Sync(utf8('test:group'))), key = (n: number) => sha256Sync(utf8(`group key ${n}`))
   const start = async () => {
     const log = await committeeLog(size, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], privacy: { content: { group } }, finality: (kind === 'bft-qc' ? bftPolicy : crashQuorumPolicy)(keys, { ...TIMING, stateBefore: FORMAT }) }], [groupEpoch(group, key(1))])
-    for (const s of log.sessions) { s.setGroupKey(group, 1, key(1)); s.attachAppState('pay', at => stateOf([finalTexts(s, 'pay'), at.stateKey])) }
+    for (const s of log.sessions) { s.setGroupKey(group, key(1)); s.attachAppState('pay', at => stateOf([finalTexts(s, 'pay'), at.stateKey])) }
     log.mesh.all(...log.sessions)
     for (const s of log.sessions) await log.mesh.seat(s, 'pay')
     const { mesh, clock, sessions: [owner] } = log
     return {
       ...log, keys: (s = owner!) => s.sequenceCertificates('pay').map(c => c.batch.stateBefore!.key),
       settle: async () => { await mesh.exchange(); for (let i = 0; i < 3; i++) await mesh.settle() },
-      rotate: async (epoch: number) => { clock.t += 10; expect(await owner!.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(group, key(epoch), epoch) }])).toMatchObject({ ok: true }) },
+      rotate: async (epoch: number) => { clock.t += 10; expect(await owner!.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(group, key(epoch)) }])).toMatchObject({ ok: true }) },
       /** The authority changes, so the quiet domain makes a batch. */
       stir: async () => { clock.t += 10; expect(await owner!.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))).toMatchObject({ ok: true }) },
     }
@@ -376,7 +376,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     await settle()
     expect(keys().length).toBeGreaterThan(height)
     // To one too few, who tried it once they had it for a while
-    for (const s of sessions.slice(0, quorum - 1)) s.setGroupKey(group, 2, key(2))
+    for (const s of sessions.slice(0, quorum - 1)) s.setGroupKey(group, key(2))
     for (let i = 0; i < 3; i++) {
       clock.t += 61_000
       await stir()
@@ -386,7 +386,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     }
     expect(new Set(keys())).toEqual(new Set([1]))
     // To a quorum
-    sessions[quorum - 1]!.setGroupKey(group, 2, key(2))
+    sessions[quorum - 1]!.setGroupKey(group, key(2))
     // By itself: a leader who lacks it goes on under the old one, and it may lead
     mesh.cut(last)
     for (let i = 0; i < 8 && keys().at(-1) !== 2; i++) { clock.t += 600_000; await stir(); await settle() }
@@ -397,7 +397,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     await settle()
     expect(finalTexts(sessions[0]!, 'pay')).toEqual(['one', 'two'])
     expect(finalTexts(last, 'pay')).toEqual(['one'])
-    last.setGroupKey(group, 2, key(2))
+    last.setGroupKey(group, key(2))
     await settle()
     expect(finalTexts(last, 'pay')).toEqual(['one', 'two'])
     expect(last.finality('pay').sequence!.head).toBe(sessions[0]!.finality('pay').sequence!.head)
@@ -416,7 +416,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     await settle()
     await rotate(2)
     await settle()
-    owner!.setGroupKey(group, 2, key(2))
+    owner!.setGroupKey(group, key(2))
     await write(owner!, 'pay', 'two')
     clock.t += SLACK + 10
     await owner!.publishVotes()
@@ -425,9 +425,9 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain)
     expect([0, 1, 2, 3].map(verdict)).toEqual(['invalid', 'valid', 'wait', 'invalid'])
     // Another key than the log committed to
-    other!.setGroupKey(group, 2, key(9))
+    other!.setGroupKey(group, key(9))
     expect(verdict(2)).toBe('wait')
-    other!.setGroupKey(group, 2, key(2))
+    other!.setGroupKey(group, key(2))
     expect(verdict(2)).toBe('valid')
     await mesh.close()
   }, 120_000)
@@ -621,7 +621,7 @@ describe('a private domain one member orders, beside a public committee', () => 
       { domain: 'secret', topics: ['secret'], privacy: { content: { group } }, finality: sequencerPolicy(keys[1]!, TIMING) },
     ], [groupEpoch(group, key)])
     const [owner, sequencer, member, outsider, other] = sessions
-    for (const s of [owner!, sequencer!, member!]) s.setGroupKey(group, 1, key)
+    for (const s of [owner!, sequencer!, member!]) s.setGroupKey(group, key)
     mesh.all(...sessions)
     for (const s of sessions.slice(0, 4)) await mesh.seat(s, 'open')
     const t = clock.t

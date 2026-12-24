@@ -4,7 +4,7 @@
  * reader ever sees one append twice, and in the end each write is in the log once or its author is
  * told. Compared with a replica that replays the log from its start and never took part.
  */
-import { given } from '../../peer-session/src/entries.fixture.js'
+import { handIn, given } from '../../peer-session/src/entries.fixture.js'
 import { expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
@@ -106,7 +106,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
         // A write of its own it keeps back is not among them
         const { session } = apps[s.by]!
         const facts = await given(session, 'app', session.peerItems('app').map(i => i.id))
-        for (const entry of facts) await host.submitEntry(genesis.logId, { domain: 'app', ...entry })
+        for (const entry of facts) await handIn(host, genesis.logId, { domain: 'app', ...entry })
       } else {
         await apps[s.by]!.close()
         apps[s.by] = await open(s.by)

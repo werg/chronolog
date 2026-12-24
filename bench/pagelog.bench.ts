@@ -153,14 +153,14 @@ async function benchNotary() {
     await writer.sync()
   }
   const singleWallMs = (performance.now() - t0) / SINGLE
-  const submitSingle = [...(serviceMs['submitEntries'] ?? []), ...(serviceMs['submitEntry'] ?? [])]
+  const submitSingle = serviceMs['submitEntries'] ?? []
   for (const k of Object.keys(serviceMs)) delete serviceMs[k]
   const BATCH = 256, BATCHES = 8
   for (let b = 0; b < BATCHES; b++) {
     for (let i = 0; i < BATCH; i++) await writer.write('counter', 'inc', { b, i })
     await writer.sync()
   }
-  const submitBatch = [...(serviceMs['submitEntries'] ?? []), ...(serviceMs['submitEntry'] ?? [])]
+  const submitBatch = serviceMs['submitEntries'] ?? []
   const batchCallMs = median(submitBatch)
   const out = {
     oneFactPerCall: { serviceMsMedian: round(median(submitSingle)), serviceMsP90: round([...submitSingle].sort((a, b) => a - b)[Math.floor(submitSingle.length * 0.9)]!),

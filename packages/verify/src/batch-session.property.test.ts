@@ -12,9 +12,10 @@ import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
 import { afterAll, describe, expect, it, vi } from 'vitest'
-import { give as giveTo, held, sealed as sealedBy, written } from '../../peer-session/src/entries.fixture.js'
+import { give as giveTo, handIn, held, sealed as sealedBy, written } from '../../peer-session/src/entries.fixture.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const DOMAIN = 'bank', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
@@ -28,13 +29,13 @@ const PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
 
 /** Of a private domain: the group that reads it, and its keys by epoch. */
 const GROUP = 'a1'.repeat(32), KEYS = Array.from({ length: 12 }, () => generateEpochKey())
-const giveKeys = (s: LogSession, epochs = 1): LogSession => { KEYS.slice(0, epochs).forEach((key, i) => { if (s.getGroupKey(GROUP, i + 1) === null) s.setGroupKey(GROUP, i + 1, key) }); return s }
+const giveKeys = (s: LogSession, epochs = 1): LogSession => { KEYS.slice(0, epochs).forEach(key => { s.setGroupKey(GROUP, key) }); return s }
 const domainOf = (sealed: boolean) => ({ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000, ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) })
 const groupsOf = (sealed: boolean) => sealed ? { initialGroups: [groupEpoch(GROUP, KEYS[0]!)] } : {}
 /** Somebody left the group: from here on the domain is written under another key. */
 async function rotate(s: LogSession, epoch: number): Promise<void> {
   const key = KEYS[epoch - 1]!
-  expect(await s.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, key, epoch) }], { epochKeys: [{ group: GROUP, epoch, key }] })).toMatchObject({ ok: true })
+  expect(await s.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, key) }], { epochKeys: [{ group: GROUP, key }] })).toMatchObject({ ok: true })
 }
 
 /** Everybody has 1,000. */
@@ -98,12 +99,12 @@ async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest
     : { relation: 'rebind' as const, ...own, from: { programHash: bound.programHash, revision: bound.revision } }
   const written = createAuthorityEntry({ logId: s.logId, author: owner, authorTimeMs: nowMs, assertions: [assertion] })
   if (host === undefined) await giveTo(s, AUTHORITY, [written])
-  else expect(await host.submitAuthorityEntry(s.logId, written, {})).toMatchObject({ ok: true })
+  else expect(await handIn(host, s.logId, { domain: 'authority', ...written })).toMatchObject({ ok: true })
 }
 /** Gives these facts to `to` as its peers do: in a private domain sealed, by their writers and under the last key. */
 async function hand(entries: readonly AuthoredEntry[], to: LogSession, epoch = 1): Promise<void> {
   if (to.peerDomain(DOMAIN)!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
-  await giveTo(to, DOMAIN, await Promise.all(entries.map(async e => 'sealing' in decodeAnyEntry(e.entry) ? e : sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
+  await giveTo(to, DOMAIN, await Promise.all(entries.map(async e => 'sealing' in decodeAnyEntry(e.entry) ? e : sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, key: KEYS[epoch - 1]! }))))
 }
 /** A device that has just heard of all that `s` holds. */
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession, epochs = 1): Promise<LogSession> {
@@ -548,9 +549,9 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (const s of [a, r]) await vi.waitFor(async () => { expect([await balance(s, 'p1'), await balance(s, 'p4')]).toEqual([1_000, 1_005]) })
     await reconcilePeerSessions(a, w)
     giveKeys(w, 2)
-    const epochs = (s: LogSession) => s.heldEntries(DOMAIN)!.map(e => { const sent = decodeAnyEntry(e.entry); return 'sealing' in sent ? sent.sealing.epoch : null })
-    await vi.waitFor(() => { expect(epochs(w)).toEqual([2, 2]) })
-    for (const s of [a, r]) { await reconcilePeerSessions(w, s); expect(epochs(s)).toEqual([2, 2]) }
+    const epochs = (s: LogSession) => s.heldEntries(DOMAIN)!.map(e => { const sent = decodeAnyEntry(e.entry); return 'sealing' in sent ? bytesToHex(sent.sealing.epoch) : null }), second = epochKeyCommitment(KEYS[1]!)
+    await vi.waitFor(() => { expect(epochs(w)).toEqual([second, second]) })
+    for (const s of [a, r]) { await reconcilePeerSessions(w, s); expect(epochs(s)).toEqual([second, second]) }
     const cold = await coldCopy(r, open, 2)
     for (const s of [...all, cold]) await vi.waitFor(async () => { expect(await balance(s, 'p1')).toBe(970) })
     for (const s of [...all, cold]) expect([await balance(s, 'p1'), stateRootOf(s.getEngine(DOMAIN))]).toEqual([970, stateRootOf(a.getEngine(DOMAIN))])
@@ -567,7 +568,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await reconcilePeerSessions(w, a)
     expect((await a.publishVotes()).map(v => v.domain)).toContain(DOMAIN)
     // Dated before that write, and here only now
-    await giveTo(a, AUTHORITY, [createAuthorityEntry({ logId: a.logId, author: owner, authorTimeMs: before, assertions: [{ relation: 'group_epoch', ...groupEpoch(GROUP, KEYS[1]!, 2) }] })])
+    await giveTo(a, AUTHORITY, [createAuthorityEntry({ logId: a.logId, author: owner, authorTimeMs: before, assertions: [{ relation: 'group_epoch', ...groupEpoch(GROUP, KEYS[1]!) }] })])
     giveKeys(a, 2)
     // A device that only links reach hears of the entry first, and then of the vote
     const cold = await coldCopy(a, open, 2)
@@ -587,13 +588,13 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     clock.t += 10
     const { factId } = await send(w, pay('p1', 'p2', 30)), first = w.heldEntries(DOMAIN)![0]!
     const others = await Promise.all(Array.from({ length: most }, async (_, i) =>
-      sealedBy(written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands: first.said.commands, request: { id: `other ${i}` } }), writer, { group: GROUP, epoch: 1, key: KEYS[0]! })))
+      sealedBy(written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands: first.said.commands, request: { id: `other ${i}` } }), writer, { group: GROUP, key: KEYS[0]! })))
     // The signer lists the first one before the rotation dated before it reaches anybody else
     const signer = open(owner)
     await reconcilePeerSessions(a, signer)
     await giveTo(signer, DOMAIN, [first])
     await signer.publishVotes()
-    const rotation = createAuthorityEntry({ logId: a.logId, author: owner, authorTimeMs: before, assertions: [{ relation: 'group_epoch', ...groupEpoch(GROUP, KEYS[1]!, 2) }] })
+    const rotation = createAuthorityEntry({ logId: a.logId, author: owner, authorTimeMs: before, assertions: [{ relation: 'group_epoch', ...groupEpoch(GROUP, KEYS[1]!) }] })
     const r = open(reader)
     await reconcilePeerSessions(a, r)
     for (const s of [r, signer]) { await giveTo(s, AUTHORITY, [rotation]); giveKeys(s, 2) }

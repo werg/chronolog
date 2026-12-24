@@ -105,7 +105,7 @@ count the calls. Three host-side reductions:
 ## Content transfer (lazy blob pipe)
 
 - **Raw bytes end to end.** An encrypted chunk is stored and sent as
-  `[format u8][epoch u64][nonce 12][AES-GCM ciphertext+tag]` (plaintext + 37 bytes). Public blob leaves are sent as their CAS bytes.
+  `[format u8][salt 24][AES-GCM ciphertext+tag]` (plaintext + 42 bytes). Public blob leaves are sent as their CAS bytes.
 - **Windowed multi-peer pull** (`content-pull.ts`): up to 4 MiB in flight ahead of the consumer,
   8-chunk batches spread over all attached sources; a chunk a source lacks or mis-delivers is
   retried on the next one. Streaming reads slow-start (window 1, doubling per chunk taken) so a

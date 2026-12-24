@@ -1,6 +1,6 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { signHostRequest } from './datalog-authority.js'
+import { epochsByNumber, signHostRequest, type AuthorityRegisters } from './datalog-authority.js'
 import {
   createLog,
   createLogIdentity,
@@ -23,9 +23,24 @@ export { memoryFrameLanePair } from './log-peer-facts.js'
 /** Make a standard program of any release (0 is older than all that shipped), to test what a device does with a bound one. */
 export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
 
-/** The box of `recipientHex` as the service keeps it, asked for by `signer`: the recipient, or a courier of the group. */
-export function keptLockbox(host: Pick<LogServiceApi, 'fetchLockbox' | 'address'>, logId: string, group: string, epoch: number, recipientHex: string, signer: LogPrincipalIdentity, atMs: number = Date.now()): Promise<GroupLockbox | null> {
-  return host.fetchLockbox(logId, signHostRequest({ action: 'fetch_lockbox', to: host.address, logId, body: { group, epoch, recipientHex }, issuedAtMs: atMs, signer }))
+/** The name of a group's epoch by its number, from 1, as a session or a service knows the log now. Where there is none, it is a name that no epoch has. */
+export function epochNo(of: Pick<LogSession, 'authority'> | Pick<AuthorityRegisters, 'groups'>, group: string, number: number): string {
+  const { groups } = 'groups' in of ? of : of.authority!.latest().registers
+  return epochsByNumber(groups.get(group)).get(number) ?? '00'.repeat(32)
+}
+/** The number of the newest epoch of a group. */
+export function newestNo(of: Pick<LogSession, 'authority'> | Pick<AuthorityRegisters, 'groups'>, group: string): number {
+  const at = ('groups' in of ? of : of.authority!.latest().registers).groups.get(group)
+  return at?.epochs.get(at.currentEpoch) ?? 0
+}
+/** The key `session` has of a group's epoch by its number. */
+export const keyNo = (session: Pick<LogSession, 'authority' | 'getGroupKey'>, group: string, number: number): ReturnType<LogSession['getGroupKey']> =>
+  session.getGroupKey(group, epochNo(session, group, number))
+
+/** The box of `recipientHex` as the service keeps it for a group's epoch, by its name or its number, asked for by `signer`: the recipient, or a courier of the group. */
+export async function keptLockbox(host: Pick<LogServiceApi, 'fetchLockbox' | 'address'> & Pick<LogService, 'authorityRegisters'>, logId: string, group: string, epoch: number | string, recipientHex: string, signer: LogPrincipalIdentity, atMs: number = Date.now()): Promise<GroupLockbox | null> {
+  const named = typeof epoch === 'string' ? epoch : epochNo(await host.authorityRegisters(logId), group, epoch)
+  return host.fetchLockbox(logId, signHostRequest({ action: 'fetch_lockbox', to: host.address, logId, body: { group, epoch: named, recipientHex }, issuedAtMs: atMs, signer }))
 }
 
 export interface LogSessionTestBinding {
@@ -128,7 +143,6 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     ? await Promise.all(identities.map(id => sealGroupLockbox({
         logId: genesis.logId,
         group: privateGroupId,
-        epoch: 1,
         epochKey: epoch1Key,
         recipientHex: id.publicKeyHex,
         recipientWrapPublicKey: id.wrapPublicKey,
@@ -163,7 +177,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     })
     if (i === 0) {
       if (hasPrivate && privateGroupId !== null && epoch1Key !== null) {
-        session.setGroupKey(privateGroupId, 1, epoch1Key)
+        session.setGroupKey(privateGroupId, epoch1Key)
       }
     } else {
       await session.selfAdmit({
@@ -176,7 +190,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
         ...(lockboxes[i] === undefined ? {} : { lockboxes: [lockboxes[i]!] }),
       })
       if (hasPrivate && privateGroupId !== null && epoch1Key !== null) {
-        session.setGroupKey(privateGroupId, 1, epoch1Key)
+        session.setGroupKey(privateGroupId, epoch1Key)
       }
     }
     peers.push({ name: peerNames[i]!, index: i, identity: id, session })

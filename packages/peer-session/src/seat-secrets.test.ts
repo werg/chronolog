@@ -102,7 +102,7 @@ describe('the secrets of a person', () => {
     const p = await page(), [phone, laptop, eve] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const a = await p.join(phone, 'ann'), b = await p.join(laptop, 'ann'), e = await p.join(eve, 'eve'), group = `seat:${bytesToHex(seat(a, 'acct:ann').changing!)}`
     const box = (to: LogPrincipalIdentity, as = group) => sealGroupLockbox({
-      logId: p.genesis.logId, group: as, epoch: 1, epochKey: new Uint8Array(32).fill(1), recipientHex: to.id, recipientWrapPublicKey: to.wrapPublicKey,
+      logId: p.genesis.logId, group: as, epochKey: new Uint8Array(32).fill(1), recipientHex: to.id, recipientWrapPublicKey: to.wrapPublicKey,
     })
     const store = async (signer: LogPrincipalIdentity, lockbox: Awaited<ReturnType<typeof box>>) => p.host.storeLockboxes(p.genesis.logId, signHostRequest({ to: p.host.address, action: 'store_lockboxes', logId: p.genesis.logId, body: { lockboxes: [lockbox] }, issuedAtMs: Date.now(), signer }))
     expect(await store(eve, await box(laptop))).toEqual({ ok: false, reason: 'LOCKBOX_SEAT_UNKNOWN' })
@@ -234,7 +234,7 @@ describe('taking somebody off the page', () => {
     const p = await page({ privacy: { content: { group: 'default' } } }), [phone, laptop, bob] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const [a, b, other] = [await p.join(phone, 'ann'), await p.join(laptop, 'ann'), await p.join(bob, 'bob')]
     await p.owner.sync()
-    const epoch = () => p.owner.session.authority!.latest().registers.groups.get('default')!.currentEpoch, first = epoch()
+    const epoch = () => { const g = p.owner.session.authority!.latest().registers.groups.get('default')!; return g.epochs.get(g.currentEpoch)! }, first = epoch()
     await p.owner.removeDevice(phone.publicKeyHex)
     expect([p.owner.isMember(phone.id), p.owner.isMember(laptop.id), epoch()]).toEqual([false, true, first + 1])
     await p.owner.removePerson('ann')

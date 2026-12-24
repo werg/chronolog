@@ -136,7 +136,7 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester & TypeScr
       })
       const session = await LogApplicationSession.open({ host, identity, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       try {
-        session.session.setGroupKey(group, 1, key)
+        session.session.setGroupKey(group, key)
         await session.sync()
         await session.cas.putManyVerified(packed.casNodes)
         await session.bindTopic({ topic: 'tasks', module: packed.imports['@app/tasks']!, initialState: [] })

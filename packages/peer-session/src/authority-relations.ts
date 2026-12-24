@@ -278,8 +278,8 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   invite: record({ publicKeyHex: must('key', bytes(1952)), role: must('role', role), maxUses: must('uses', count(1)), expiresAtMs: must('until', time), accountDigest: may('account', hash) }),
   revoke_invite: record({ inviteId: must('invite', hash) }),
   redeem: record({ inviteId: must('invite', hash), signatureHex: must('signature', bytes()) }),
-  group_epoch: record({ group: must('group', name), epoch: must('epoch', count(1)), keyCommitment: must('commitment', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
-  group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', count(1)), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
+  group_epoch: record({ group: must('group', name), epoch: must('epoch', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)), left: may('left', hash), number: may('number', count(2)) }),
+  group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),

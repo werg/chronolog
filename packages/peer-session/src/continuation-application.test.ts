@@ -145,7 +145,7 @@ describe('a signed reducer command with a locally installed continuation adapter
       derive: { policy: { mode: 'execute' }, continuationRunners: { [e.fn]: runner } } })
     try {
       await writer.sync()
-      writer.session.setGroupKey(group, 1, key)
+      writer.session.setGroupKey(group, key)
       for (const [domain, topic, descriptor, code] of [
         ['private', 'secret', e.fn, 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED'],
         ['public', 'counter', e.definitionRef, 'DERIVE_FN_NOT_GRANTED'],

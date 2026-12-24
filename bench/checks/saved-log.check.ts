@@ -33,7 +33,7 @@ async function saved(length: number) {
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-  setup.setGroupKey(GROUP, 1, key)
+  setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`, initialState: [] })).ok).toBe(true)
   await setup.close()
@@ -41,7 +41,7 @@ async function saved(length: number) {
   sandbox.dispose = () => {}
   const open = () => LogApplicationSession.open({ genesis, identity, host: service, store, sandbox, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
   const app = await open()
-  app.session.setGroupKey(GROUP, 1, key)
+  app.session.setGroupKey(GROUP, key)
   await app.sync()
   for (let n = 0; n < length; n++) {
     await app.write('notes', 'add', { id: `n${n}`, text: `line ${n} of a chat, about as long as people write` })

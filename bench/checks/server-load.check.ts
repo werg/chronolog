@@ -34,7 +34,7 @@ const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: 
 /** Calls the page Durable Object serves in Tendriller (the relay); the rest are the Worker and R2. */
 const DO_METHODS = new Set(['relaySignalFrame', 'sendSignal'])
 /** Calls that may store facts (each such commit has the page DO push a change notice). */
-const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityEntry', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
+const COMMIT_METHODS = new Set(['submitEntries', 'submitTogether', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
 
 /** Track R's prices (Cloudflare Workers Paid list prices, December 2026, included amounts left out). */
 const PRICE = { workerRequest: 0.30 / 1e6, doRequest: 0.15 / 1e6, doGbSecond: 12.50 / 1e6, doMemoryGb: 0.128 }

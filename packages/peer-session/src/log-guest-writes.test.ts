@@ -1,5 +1,5 @@
 import type { WholeKey } from './log-keys.js'
-import { give, given, said, written } from './entries.fixture.js'
+import { handIn, give, given, said, written } from './entries.fixture.js'
 import { MemoryBytesStore, ContentAddressedStore, parseCasRef } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
@@ -278,7 +278,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     const entry = pulled.entries.find(e => e.id === settled.factId)!
     expect(said(entry.entry)).toBeUndefined()
     expect((await given(owned.session, 'app', [settled.factId]))).toEqual([])
-    const again = await host.submitEntry(genesis.logId, { domain: 'app', ...body })
+    const again = await handIn(host, genesis.logId, { domain: 'app', ...body })
     expect(again).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     expect((again as { reason: string }).reason).toMatch(/FACT_WITHDRAWN/u)
     expect((await spam.inspect()).finalized).toBe(true)
@@ -376,21 +376,21 @@ describe('guest writes: writing to a public log without joining it', () => {
     const mk = (commands: readonly EntryCommand[], notes: readonly EntryStatement[]) => written(visitor, { logId: genesis.logId, domain: 'app', at: now, commands, notes })
 
     // Guests write but do not decide: the guest role has no decide
-    const refusedDefault = await host.submitEntry(genesis.logId, { domain: 'app', ...mk([cmd], [cred, execClaim]) })
+    const refusedDefault = await handIn(host, genesis.logId, { domain: 'app', ...mk([cmd], [cred, execClaim]) })
     expect(refusedDefault).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     // Once signed-in accounts decide (the writer role on the page, which has decide), same-fact
     // execution claims alongside an authorized guest command are accepted
     await owned.grant({ subject: SIGNED_IN, role: 'writer' })
-    const okRes = await host.submitEntry(genesis.logId, { domain: 'app', ...mk([cmd], [cred, execClaim]) })
+    const okRes = await handIn(host, genesis.logId, { domain: 'app', ...mk([cmd], [cred, execClaim]) })
     expect(okRes.ok, JSON.stringify(okRes)).toBe(true)
 
     // Checkpoint claim from a guest is refused
-    const badCkpt = await host.submitEntry(genesis.logId, { domain: 'app', ...mk([cmd], [cred, ckptClaim]) })
+    const badCkpt = await handIn(host, genesis.logId, { domain: 'app', ...mk([cmd], [cred, ckptClaim]) })
     expect(badCkpt.ok).toBe(false)
 
     // Standalone execution claim without any command part is refused
-    const badAlone = await host.submitEntry(genesis.logId, { domain: 'app', ...mk([], [cred, execClaim]) })
+    const badAlone = await handIn(host, genesis.logId, { domain: 'app', ...mk([], [cred, execClaim]) })
     expect(badAlone.ok).toBe(false)
 
     await owned.close()
@@ -427,7 +427,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     }
     const put = async (app: LogApplicationSession, text: string) =>
       app.session.publishContent([await app.cas.put(new TextEncoder().encode(text), [], 'public')])
-    const fact = (app: LogApplicationSession) => host.submitEntry(genesis.logId, { domain: 'app', ...written(app.session.identity, { logId: genesis.logId, domain: 'app', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: {} }] }) })
+    const fact = (app: LogApplicationSession) => handIn(host, genesis.logId, { domain: 'app', ...written(app.session.identity, { logId: genesis.logId, domain: 'app', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: {} }] }) })
 
     // Facts first: two facts use the key's budget, and its upload is refused before anything is stored
     const first = await open()
@@ -459,7 +459,7 @@ describe('guest writes: writing to a public log without joining it', () => {
       await app.sync()
       const attestation = accountId === null ? null : host.issueJoinAttestation(genesis.logId, { deviceHex: identity.publicKeyHex, accountId, issuedAtMs: Date.now() })
       if (accountId !== null) app.writeAsGuest({ accountId, attestation: attestation! })
-      const fact = () => host.submitEntry(genesis.logId, { domain: 'app', ...written(identity, { logId: genesis.logId, domain: 'app', at: Date.now(),
+      const fact = () => handIn(host, genesis.logId, { domain: 'app', ...written(identity, { logId: genesis.logId, domain: 'app', at: Date.now(),
         commands: [{ topic: 'book', command: 'sign', input: {} }], notes: attestation === null ? [] : [credentialNote(accountId!, attestation)] }) })
       const put = async (text: string) => app.session.publishContent([await app.cas.put(new TextEncoder().encode(text), [], 'public')])
       return { app, fact, put }
@@ -575,9 +575,9 @@ describe('a visitor\'s first write', () => {
 
     // Service ingress judges a fresh key the same way, from the grants: its command is taken (as a
     // member's, past the guest budget), and the role's limits hold: no decide, so no execution claim
-    expect((await host.submitEntry(genesis.logId, { domain: 'app', ...unjoinedFact(genesis, { commands: [sign] }) })).ok).toBe(true)
+    expect((await handIn(host, genesis.logId, { domain: 'app', ...unjoinedFact(genesis, { commands: [sign] }) })).ok).toBe(true)
     const claim = claimNote({ kind: 'execution', derivationHash: 'a'.repeat(64), outputRoot: 'cas:sha256-' + 'b'.repeat(64), runtime: 'wasi-proc-v3' })
-    expect(await host.submitEntry(genesis.logId, { domain: 'app', ...unjoinedFact(genesis, { commands: [sign], notes: [claim] }) })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect(await handIn(host, genesis.logId, { domain: 'app', ...unjoinedFact(genesis, { commands: [sign], notes: [claim] }) })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
     await Promise.all([visitor.close(), owned.close()])
   }, 120_000)
 
@@ -594,7 +594,7 @@ describe('a visitor\'s first write', () => {
     // The guest budget holds: the key's second write in the window is refused at ingress (`quota`)
     expect(visitor.joining).toBeUndefined()
     const fact = written(visitor.session.identity, { logId: genesis.logId, domain: 'app', at: Date.now(), commands: [sign] })
-    expect(await host.submitEntry(genesis.logId, { domain: 'app', ...fact })).toMatchObject({ ok: false, code: 'quota' })
+    expect(await handIn(host, genesis.logId, { domain: 'app', ...fact })).toMatchObject({ ok: false, code: 'quota' })
     // It stays a guest: no join, not a member
     await visitor.sync()
     expect(visitor.isMember()).toBe(false)
@@ -651,7 +651,7 @@ describe('guest limits in the fold', () => {
   it('a key new to the log writes at the newcomer rate (perNewKey) until it has written for newKeyMs; an established key keeps perKey: the service and an owner\'s replica agree', async () => {
     const { clock, host, owned, genesis } = await limitedPage('owners', { perKey: 3, perAccount: 100, perLog: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
     const signed = (who: ReturnType<typeof createLogIdentity>, account: string, text: string) => written(who, { logId: genesis.logId, domain: 'app', at: clock.t, commands: [{ topic: 'book', command: 'sign', input: text }], notes: [credentialNote(account, host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId: account, issuedAtMs: clock.t - 5 }))] })
-    const submit = (fact: AuthoredEntry) => host.submitEntry(genesis.logId, { domain: 'app', ...fact })
+    const submit = (fact: AuthoredEntry) => handIn(host, genesis.logId, { domain: 'app', ...fact })
     const veteran = createLogIdentity(), newcomer = createLogIdentity()
     // The veteran's first write: new then, so one in its window
     clock.t += 10
@@ -693,7 +693,7 @@ describe('guest limits in the fold', () => {
     clock.t += 10
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t - 5 })
     const third = written(visitor, { logId: genesis.logId, domain: 'app', at: clock.t, commands: [{ topic: 'book', command: 'sign', input: 'c' }], notes: [credentialNote('acct:visitor', attestation)] })
-    expect(await host.submitEntry(genesis.logId, { domain: 'app', ...third })).toMatchObject({ ok: false, code: 'quota' })
+    expect(await handIn(host, genesis.logId, { domain: 'app', ...third })).toMatchObject({ ok: false, code: 'quota' })
     // Over a link: the owner's device holds it and refuses it as past the limit
     await owned.sync()
     await give(owned.session, 'app', [third])
@@ -812,13 +812,13 @@ describe('guest limits in the fold', () => {
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t })
     const third = () => written(visitor, { logId: genesis.logId, domain: 'app', at: (clock.t += 10), commands: [{ topic: 'book', command: 'sign', input: 'c' }], notes: [credentialNote('acct:visitor', attestation)] })
     const reopened = new LogService({ identity: sequencer, store, now, autoVote: false })
-    expect(await reopened.submitEntry(genesis.logId, { domain: 'app', ...third() })).toMatchObject({ ok: false, code: 'quota' })
+    expect(await handIn(reopened, genesis.logId, { domain: 'app', ...third() })).toMatchObject({ ok: false, code: 'quota' })
     const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now, autoVote: false })
     await restoreLog({ service: restored, history: sourceOf(genesis, await historyOf(host, genesis)), signer: owner })
-    expect(await restored.submitEntry(genesis.logId, { domain: 'app', ...third() })).toMatchObject({ ok: false, code: 'quota' })
+    expect(await handIn(restored, genesis.logId, { domain: 'app', ...third() })).toMatchObject({ ok: false, code: 'quota' })
     // The next window takes it
     clock.t = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
-    expect((await restored.submitEntry(genesis.logId, { domain: 'app', ...third() })).ok).toBe(true)
+    expect((await handIn(restored, genesis.logId, { domain: 'app', ...third() })).ok).toBe(true)
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
@@ -941,7 +941,7 @@ describe('guest limits in the fold', () => {
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: banAt - 200 })
     const early = written(visitor, { logId: genesis.logId, domain: 'app', at: banAt - 100, commands: [{ topic: 'book', command: 'sign', input: 'early' }], notes: [credentialNote('acct:visitor', attestation)] })
     // The service judges by the ban it holds now: refused
-    expect(await host.submitEntry(genesis.logId, { domain: 'app', ...early })).toMatchObject({ ok: false })
+    expect(await handIn(host, genesis.logId, { domain: 'app', ...early })).toMatchObject({ ok: false })
     // A peer link delivers it: by its date it was before the ban, so it folds
     await owned.sync()
     await give(owned.session, 'app', [early])
@@ -962,7 +962,7 @@ describe('guest limits in the fold', () => {
   it('a checkpoint carries the facts that say a key is no longer new, past their window: a device booted from it keeps an established key at perKey', async () => {
     const { clock, host, owned, genesis, open } = await limitedPage('service', { perKey: 3, perAccount: 100, perLog: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
     const signed = (who: ReturnType<typeof createLogIdentity>, account: string, text: string) => written(who, { logId: genesis.logId, domain: 'app', at: (clock.t += 10), commands: [{ topic: 'book', command: 'sign', input: text }], notes: [credentialNote(account, host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId: account, issuedAtMs: clock.t - 5 }))] })
-    const submit = (fact: AuthoredEntry) => host.submitEntry(genesis.logId, { domain: 'app', ...fact })
+    const submit = (fact: AuthoredEntry) => handIn(host, genesis.logId, { domain: 'app', ...fact })
     const veteran = createLogIdentity(), newcomer = createLogIdentity()
     const v0 = signed(veteran, 'acct:vet', 'v0')
     expect(await submit(v0)).toMatchObject({ ok: true })
@@ -1507,7 +1507,7 @@ describe('a guest admitted while its write is on its way', () => {
     const before = (await op.inspect()).authorTimestampMs
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() })
     const late = written(visitor, { logId: genesis.logId, domain: 'app', at: Number(before) + 1, commands: [{ topic: 'book', command: 'sign', input: { fork: 3 } }], notes: [credentialNote('acct:bob', attestation)] })
-    expect(await restored.submitEntry(genesis.logId, { domain: 'app', ...late }), 'a guest write dated before the admission, at a restored service').toMatchObject({ ok: true })
+    expect(await handIn(restored, genesis.logId, { domain: 'app', ...late }), 'a guest write dated before the admission, at a restored service').toMatchObject({ ok: true })
     await Promise.all([guest.close(), owned.close()])
   }, 120_000)
 
