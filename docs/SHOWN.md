@@ -178,7 +178,7 @@ same taker, with `shown:taken`.
 
 ```js
 // Where the program is released
-const releases = await openLog(await createReleaseChannelLog(service, { creator: maker, finality: notaryPolicy(service.info().voterId, { slackMs: 200, intervalMs: 0 }) }), maker)
+const releases = await openLog(await createReleaseChannelLog(service, { creator: maker }), maker)
 const channel = await ReleaseChannelClient.bind(releases)
 const release = async (version, code) => {
   await channel.stage(stream, [{ key: 'pkg/notes', version, commitSha: '1'.repeat(40), pkgRef: await publish(releases, code), stateSchemaVersion: '1' }])
@@ -228,8 +228,7 @@ which interpreter it needs. If the binding lacks one, the release waits for an a
 - What isn't bound with `follows` stays as it is until an administrator changes it.
 
 A release can be shown once its entry is final and a device that signs states for its log has signed what the log says then. A device that stays open does so by itself when the log
-has been quiet for a while. A tool that releases and ends calls `ReleaseChannelClient.sign()` until it is true. `createReleaseChannelLog` closes each time after ten seconds, unless told
-otherwise.
+has been quiet for a while. A tool that releases and ends calls `ReleaseChannelClient.sign()` until it is true.
 
 ### Converting the state
 

@@ -564,7 +564,7 @@ entry_before`, zeros at the start, with the closing's digest in place of the ent
 everything before it, which the last entry's id alone wouldn't say. `from` is the time in ms since when the set of voters counts, that is the start of its
 segment. Votes are only compared within one segment, and only those who are voters in it answer.
 
-- **With `null` for the topic** it's about the domain's own history. Where a domain is closed by windows, that goes on by closings. A closing is about everything dated after a time S and up to a
+- **With `null` for the topic** it's about the domain's own history. Where a domain isn't settled by topic, that goes on by closings. A closing is about everything dated after a time S and up to a
   time T. It says which copies are in, and all others are out. It never goes beyond its segment, S is no earlier than the T of the closing before it, and
   `after` is zeros at the start of each segment.
 - **S is where the domain was final already** for whoever proposed it, by votes alone or by the closing before. Whoever votes for it is final up to there too.

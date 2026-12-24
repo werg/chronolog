@@ -44,7 +44,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const people = [createLogIdentity(), createLogIdentity()] as const
   const genesis = await createLog(host, {
-    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { slackMs: SLACK, intervalMs }),
+    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...TOPICS] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })

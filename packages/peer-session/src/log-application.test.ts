@@ -38,7 +38,7 @@ afterEach(async () => {
 })
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: 1_000, intervalMs: 0 })
 
 /** Learn what the others published (wrap keys, joins), let the authority settle, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {
@@ -721,11 +721,10 @@ describe('background sync scheduling', () => {
   it('publishes before the interval once the tail reaches CHECKPOINT_TAIL_BOUND times publishEvery facts', async () => {
     const SLACK = 1_000
     const host = new LogService(), owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
+    const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 }, creator: owner })
     let ahead = 0
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       now: () => Date.now() + ahead, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
-    // Voters close time in steps of a twentieth of the window (`roundMs`)
     const settle = async () => { await app.sync(); ahead += SLACK + 60; await app.sync(); await app.sync() }
     try {
       await app.sync()
@@ -751,7 +750,7 @@ describe('background sync scheduling', () => {
 async function pushedNotesLog() {
   const { QuickJsSandbox } = await import('@chronolog/materializer')
   const { utf8 } = await import('@chronolog/canonical')
-  const slackMs = 1_500
+  const quietMs = 1_500
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
   service.signalListener = (_logId, signal) => {
@@ -775,20 +774,20 @@ async function pushedNotesLog() {
     },
   }) as unknown as LogServiceApi
   const owner = createLogIdentity()
-  const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-  return { owner, service, genesis, host, listeners, slackMs }
+  return { owner, service, genesis, host, listeners, quietMs }
 }
 
 describe('an idle owner device publishes the checkpoint it owes once its facts turn final', () => {
   // The service's closing statement comes with a notice of its own: the owner syncs on it and
   // publishes, with no write, no timer and nobody awaiting finality (Tendriller pages rely on it)
   it('syncs on the notice of the closing statement and publishes', async () => {
-    const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
+    const { owner, service, genesis, host, listeners, quietMs } = await pushedNotesLog()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 4 } })
     try {
       await app.sync()
@@ -797,12 +796,12 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       await app.sync()
       // Nothing is final yet, so nothing is published, and nobody awaits finality or writes again
       expect(await service.getLatestCheckpoint(genesis.logId, 'notes')).toBeNull()
-      await expect.poll(async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
+      await expect.poll(async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null, { timeout: 4 * quietMs + 6_000, interval: 250 }).not.toBeNull()
     } finally { await app.close() }
   }, 30_000)
 
   it('publishes what the interval held back once it ends, with no write or notice then', async () => {
-    const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
+    const { owner, service, genesis, host, listeners, quietMs } = await pushedNotesLog()
     const minIntervalMs = 6_000, publishedAt: number[] = []
     const publish = service.publishCheckpoint.bind(service)
     vi.spyOn(service, 'publishCheckpoint').mockImplementation(async (logId, request) => {
@@ -815,12 +814,12 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       await app.sync()
       await expect.poll(() => listeners.size).toBe(1)
       for (let i = 0; i < 2; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(() => publishedAt.length, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(1)
+      await expect.poll(() => publishedAt.length, { timeout: 4 * quietMs + 6_000, interval: 50 }).toBe(1)
       // One write or both: the authority's checkpoint asks for this one as soon as anything is final
       const covered = app.checkpointedCount('notes')
       // Two more turn final inside the interval: held back, and nothing comes after them
       for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(4)
+      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * quietMs + 6_000, interval: 50 }).toBe(4)
       await expect.poll(() => publishedAt.length, { timeout: minIntervalMs + 10_000, interval: 50 }).toBe(2)
       expect(publishedAt[1]! - publishedAt[0]!).toBeGreaterThanOrEqual(minIntervalMs - 100)
       expect(app.checkpointedCount('notes') - covered).toBeGreaterThanOrEqual(2)
@@ -829,7 +828,7 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
 })
 
 describe('notices of new facts pushed by the service', () => {
-  it.each([500, 1_500])('syncs on the service\'s notice instead of a timer while its pushed stream is open (slack %i ms)', async slackMs => {
+  it.each([500, 1_500])('syncs on the service\'s notice instead of a timer while its pushed stream is open (slack %i ms)', async quietMs => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -858,7 +857,7 @@ describe('notices of new facts pushed by the service', () => {
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -868,7 +867,7 @@ describe('notices of new facts pushed by the service', () => {
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
     const a = await open(owner)
     await a.sync()
-    if (slackMs > 500) {
+    if (quietMs > 500) {
       // Finality comes with the service's closing statement once the window passes, which no notice
       // announces: the session waits on its own timer while someone awaits it, then goes quiet
       try {
@@ -876,7 +875,7 @@ describe('notices of new facts pushed by the service', () => {
         const op = await a.write('notes', 'add', { text: 'only write' })
         expect((await op.materialized()).outcome).toBe('accepted')
         expect(a.session.factStatus('notes', op.id)).not.toBe('final')
-        expect((await op.finalized({ signal: AbortSignal.timeout(slackMs + 3500) })).outcome).toBe('accepted')
+        expect((await op.finalized({ signal: AbortSignal.timeout(quietMs + 3500) })).outcome).toBe('accepted')
         const before = pulls
         await new Promise(resolve => setTimeout(resolve, 750))
         expect(pulls).toBe(before)
@@ -1809,7 +1808,7 @@ describe('members and keys over a log service', () => {
     const carol = createLogIdentity()
     const group = 'a'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs: 1_000, intervalMs: 0 }),
       creator: owner,
       domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
@@ -1830,7 +1829,8 @@ describe('members and keys over a log service', () => {
     }
 
     // Bob is admitted and keyed at once: nothing is final yet, and nobody waits for it
-    clock.t += 10
+    clock.t += 100
+    const bobAt = clock.t
     await a.admitMember({ principalHex: bob.id, role: 'writer', wrapKeyHex: bytesToHex(bob.wrapPublicKey) })
     expect(a.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(clock.t - 10)
     expect(await lockboxes(1)).toEqual(['bob'])
@@ -1838,10 +1838,8 @@ describe('members and keys over a log service', () => {
     await b.sync()
     expect(b.holdsGroup(group)).toBe(true)
 
-    // The signer closes a window (a statement past it) before Carol's admission, authored inside
-    // that window, reaches it: it never lists the admission, which every replica refuses as late
-    clock.t += 10
-    const windowAt = clock.t
+    // The signer closes past Bob's admission before Carol's, dated earlier, reaches it: it never lists
+    // that one, which every replica refuses as late
     await service.vote(genesis.logId)
     clock.t += 1_500
     await service.vote(genesis.logId)
@@ -1849,7 +1847,7 @@ describe('members and keys over a log service', () => {
     expect((await a.session.submitAuthority([
       ...admitAs(carol.publicKeyHex, 'reader'),
       { relation: 'member_wrap_key', principalHex: carol.id, wrapKeyHex: bytesToHex(carol.wrapPublicKey) },
-    ], { authorTimeMs: windowAt + 1 })).ok).toBe(true)
+    ], { authorTimeMs: bobAt - 50 })).ok).toBe(true)
     await a.sync()
     // Seen and valid here: Carol is keyed straight away
     expect(a.members().some(m => m.principalHex === carol.id)).toBe(true)

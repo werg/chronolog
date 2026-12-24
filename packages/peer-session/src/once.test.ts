@@ -18,7 +18,7 @@ async function page(onTestFinished: (done: () => unknown) => void, isPrivate = f
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { ms: START }, now = () => clock.ms
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: owner, createdAtMs: clock.ms, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), trustedIssuers: [service.publicKeyHex],
+    creator: owner, createdAtMs: clock.ms, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['paid'], ...(isPrivate ? { privacy: { content: { group } } } : {}) }],
     ...(isPrivate ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })

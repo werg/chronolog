@@ -1,7 +1,7 @@
 /** A page whose program follows a release line (docs/SHOWN.md §3). */
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { createLogIdentity, notaryPolicy } from '@chronolog/peer-session'
+import { createLogIdentity } from '@chronolog/peer-session'
 import { createReleaseChannelLog, RELEASE_STREAMS, ReleaseChannelClient } from '@chronolog/pack'
 import { bind, closeAll, newLog, openLog, publish, service, soon } from './logs.mjs'
 
@@ -12,7 +12,7 @@ const notes = mark => `export default {
 }`
 try {
   // Where the program is released
-  const releases = await openLog(await createReleaseChannelLog(service, { creator: maker, finality: notaryPolicy(service.info().voterId, { slackMs: 200, intervalMs: 0 }) }), maker)
+  const releases = await openLog(await createReleaseChannelLog(service, { creator: maker }), maker)
   const channel = await ReleaseChannelClient.bind(releases)
   const release = async (version, code) => {
     await channel.stage(stream, [{ key: 'pkg/notes', version, commitSha: '1'.repeat(40), pkgRef: await publish(releases, code), stateSchemaVersion: '1' }])

@@ -594,7 +594,7 @@ describe('hosted log service', () => {
     const store = new MemoryBytesStore(), kept = new MemoryBytesStore(), owner = createLogIdentity(), identity = createLogIdentity()
     const host = openLogServiceHost({ origins: [HERE], identity, store })
     const genesis = await createLog(host, {
-      creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(identity.publicKeyHex, { slackMs: 20, intervalMs: 0 }),
+      creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(identity.publicKeyHex, { quietMs: 20, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     const { logId } = genesis

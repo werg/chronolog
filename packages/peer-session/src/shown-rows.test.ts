@@ -23,7 +23,7 @@ afterEach(async () => { for (const app of open.splice(0)) await app.close() })
 async function page(topic: string, sealed: boolean, both = false) {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), [owner, key] = [createLogIdentity(), generateEpochKey()]
   const genesis = await createLog(host, {
-    finality: both ? committeePolicy([owner.publicKeyHex, service.publicKeyHex], 2, { slackMs: 300, intervalMs: 0 }) : notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
+    finality: both ? committeePolicy([owner.publicKeyHex, service.publicKeyHex], 2, { quietMs: 300, intervalMs: 0 }) : notaryPolicy(host.info().voterId, { quietMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
     domains: [{ domain: 'app', ...(sealed ? { privacy: { content: { group: TEAM } } } : {}), isDefaultDomain: true, topics: [topic] }], ...(sealed ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
   })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {

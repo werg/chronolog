@@ -21,7 +21,7 @@ const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
-const TIMES = { slackMs: 200, intervalMs: 0 } as const
+const TIMES = { quietMs: 200, intervalMs: 0 } as const
 const T0 = 1_000_000
 const owner = createLogIdentity(), member = createLogIdentity(), service = createLogIdentity(), orders = createLogIdentity()
 const pid = (k: { readonly publicKeyHex: string; readonly publicKey: Uint8Array }) => `pid:${principalIdHexSync(k.publicKey)}`
@@ -127,7 +127,7 @@ describe('a session that orders', () => {
     })
     const settle = async (...on: readonly [LogSession, LogSession]) => {
       for (let i = 0; i < 3; i++) {
-        clock.t += TIMES.slackMs + 10
+        clock.t += TIMES.quietMs + 10
         for (const s of on) await s.publishVotes()
         await reconcilePeerSessions(...on)
         for (const s of on) await s.publishBatches()

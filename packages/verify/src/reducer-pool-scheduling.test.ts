@@ -529,7 +529,7 @@ const LIST: DomainProgram = {
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
 const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
-const POLICY = { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
 const NOTES = 12
 
 function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: { t: number }, computePool?: WorkerReducerHost) {

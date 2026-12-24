@@ -114,7 +114,7 @@ async function pageLog() {
     // The host notary votes alone (Tendriller's default): checkpoints are published from the final
     // prefix, so the cold reader's checkpoint needs the writes final. The window outlasts a 256-write
     // batch under load: a fact uploaded after an anchor past its time is refused as late
-    finality: notaryPolicy((await host.info()).voterId, { slackMs: 120_000, intervalMs: 0 }),
+    finality: notaryPolicy((await host.info()).voterId, { quietMs: 120_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

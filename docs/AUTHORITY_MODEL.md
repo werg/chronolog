@@ -560,6 +560,7 @@ never the time of an open root: a removal dated before it may still arrive.
 
 **`left`** beside it says whose seats those were: up to 32 numbers with their times, and since when the list is whole. So another log that let people in by this row
 ([Going by another log](SHOWN.md) §1) looks at these again and at nobody else. When a whole cohort loses the right, or more than 32 do, the list starts anew, and everybody is looked at.
+Whoever is shown `left` learns those numbers and times, and no key, account or reason. Showing one's own right by name leaves it out.
 
 **Removing.** `removeDevice` takes one device and leaves the person the rest, also where the page knows them only by their seat in another log. `removePerson` takes all their devices and keyrings, what they were granted, and their groups. Neither a sign-in,
 nor a list, nor an invitation from before brings that person back; a new grant to the account does, or a new invitation. The seat keeps its number, and whoever returns gets it again.
@@ -758,7 +759,8 @@ from the registers: only those at which somebody can do something for the last t
   nothing, and a thousand people a day with an end of their own at most 24 votes.
 - **A guest whose sign-in has run out** can date back until somebody votes on the domain next. They could as well sign in again, so nothing is gained by it. If their account is put out (`ban`, `removePerson`),
   that is an entry, and it closes like any other. If the account was closed only where they signed in, the log knows nothing of it: whoever is not to write any more has to be put out here.
-- **What was written in time and arrives after that** waits on its author's device, visibly, and goes in once they may write again. Being out counts more than the date.
+- **What was written in time and arrives after that,** or was written while the right was over, waits on its author's device (`pending: { reason: 'right-ended' }`). It goes in by itself, with a new date, once they
+  may write again. Being out counts more than the date. Where somebody took the right away, the author is told that it is refused.
 
 ## 3. Mapping every authority relation
 
@@ -818,31 +820,23 @@ export (CR-1) writes the table above. There is no on-log reader of old relations
 
 ## 5. One evaluator
 
-`@chronolog/authority` (`packages/authority`, today holding only the v2 `admission.ts` that this
-deletes) becomes the evaluator package. It is pure TypeScript with no Node or DOM imports, so it
-runs in browsers, Workers (Tendriller's server), Node and the kernel worker:
+`@chronolog/authority` (`packages/authority`) is the only place that says what somebody may do. It is plain TypeScript with no Node or DOM imports, so it runs in browsers, Workers
+(Tendriller's server), Node and the kernel's worker. It reads an `AuthorityState`: what the rules derive (`subject_cap`, `group_closure`) and the base facts it looks up directly, such as accounts,
+bans, cuts and definitions of roles. The fold keeps that state from one entry to the next. A check takes as many lookups as the person has groups, however many members the page has.
 
-- `AuthorityIndex` holds the base relations and the `subject_cap` / `group_closure` /
-  `acts_as` / `handle` indexes. It is fed incrementally by the authority fold (the same
-  `IncrementalDatalogViews` engine, keyed `${rulesRef}:${logId}`), and committed to the
-  authority checkpoint as prolly trees.
-- `can(p, cap, target, at)`.
-- `capsOf(p, target, at)`, bounded, for the UI, Unix groups and the ledger snapshot.
-- `explain(p, cap, target, at)` returns the grant path: for "why can Alice do this" in the UI, and
-  as the opening list for proofs.
-- `principal(p)` returns `{kind, account?, handle, uid}`.
-- `holders(cap, target, at)` lists who holds a capability, expanded to device keys. It is paged,
-  and is not called per write. It serves three readers:
-  - quorum approvers;
-  - the UI;
-  - finality verifiers' committees, through `holders('anchor', domain:d, cut)`. That read is
-    O(committee) from a per-capability index the fold keeps for `anchor` and `govern`.
+| Function | Answers |
+|---|---|
+| `can(state, p, cap, target, at)` | whether they may |
+| `holdsWithin(state, p, cap, at, domain)` | whether they may on the domain or on anything in it |
+| `rightUntil(…, target)`, `withinUntil(…, domain)` | until when; `NOT_HELD` if they may not at all. `can` and `holdsWithin` say yes exactly until then |
+| `capsOf(state, p, target, at)` | everything they may do there: for the UI, Unix groups and the ledger's snapshot |
+| `explain(state, p, cap, target, at)` | by which grant: for "why can Alice do this?" |
+| `principal(state, p)` | what they are: a device, an account, an agent |
+| `holders(state, cap, target, at)` | who holds a capability, down to the devices, in pages. For approvers, the UI and committees, never for each write |
+| `checkGrant(state, author, …)` | whether the author may give this grant: for the fold, and for UIs that grey out what can't be chosen |
+| `cohortsOf`, `cohortUntil` | what seats and audiences are made from ([§2.10](#210-rights-that-others-can-check)) |
 
-  To keep committees bounded, `anchor` may be granted only to keys, accounts and named groups.
-  A grant to `@anyone`, `@signed-in` or an org group is refused with
-  `AUTHORITY_ANCHOR_UNBOUNDED`.
-- `checkGrant(author, assertion, at)` returns the dominance verdict, shared by the fold and by UIs
-  that grey out impossible choices.
+To keep committees bounded, `anchor` goes only to keys, accounts and named groups. A grant of it to `@anyone`, `@signed-in` or an org group is refused with `AUTHORITY_ANCHOR_UNBOUNDED`.
 
 Every caller asks the same functions:
 

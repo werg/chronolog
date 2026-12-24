@@ -178,7 +178,7 @@ it('stages the commands before each rename, then a move, and sees the moved entr
 it('replays the moves on a fresh peer, which reaches the same drive with the moved file\'s pages', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'mover', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const open = async (who: typeof identity, trust = false) => {

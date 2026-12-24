@@ -383,7 +383,8 @@ export interface SelfAdmitted {
 
 /** `deduplicated`: the log says it already, in another entry, and this one was not stored. */
 export type SubmitEntryResult =
-  | { readonly ok: true; readonly entry: EntryReceipt; readonly page?: PullAfterResponse; readonly deduplicated?: true }
+  /** `clock`: what the service's clock said when the entry came, where its date is another; `by`: it votes on the domain, by this name (`LogSession.noteVoterClock`). */
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly page?: PullAfterResponse; readonly deduplicated?: true; readonly clock?: { readonly by?: PrincipalId; readonly at: number } }
   | AuthorityRefusal
   | {
       readonly ok: false

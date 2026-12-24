@@ -46,7 +46,7 @@ export async function createReleaseChannelLog(
   const { createLog } = await import('@chronolog/peer-session')
   return createLog(service, {
     creator: options.creator,
-    finality: options.finality ?? { signers: { roles: ['owner', 'admin'] }, quorum: 'majority', slackMs: 10_000, intervalMs: 1_000 },
+    finality: options.finality ?? { signers: { roles: ['owner', 'admin'] }, quorum: 'majority' },
     domains: [
       {
         domain,

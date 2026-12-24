@@ -1,6 +1,6 @@
 /** When rights end by the clock, and when a domain has to be closed past it. */
 import { describe, expect, it } from 'vitest'
-import { ANYONE, PAGE, SIGNED_IN } from '@chronolog/authority'
+import { ANYONE, holdsWithin, PAGE, SIGNED_IN, withinUntil } from '@chronolog/authority'
 import { END_WAIT_MS, endsIn, openEnds } from './authority-ends.js'
 import { grant, HOUR, lend, member, MIN, page, pid, responsible, revoke, START, type Page } from './authority-page.fixture.js'
 import type { AuthorityGenesis } from './datalog-authority.js'
@@ -85,4 +85,18 @@ describe('ends of rights', () => {
     for (let closed = 0, open; (open = openEnds(p.genesis, p.regs(), 'app', closed)).length > 0; votes++) closed = open.filter(end => end.knownMs === open[0]!.knownMs).at(-1)!.t
     expect(votes).toBeLessThanOrEqual(24)
   })
+})
+
+it('until when somebody writes in a domain is one answer, however they come to it: `holdsWithin` says yes exactly until then', () => {
+  const p = open(), who = ['ann', 'ben', 'cleo', 'dan'], key = createLogIdentity()
+  p.ok(p.owner, [member('grp:team', 'acct:ann', FRIDAY + 3), grant('grp:team', 'writer', 'topic:votes', FRIDAY + 5), grant('grp:team', 'reader')])
+  p.ok(p.owner, [grant('acct:ben', 'writer', 'domain:team', FRIDAY), grant('acct:ben', 'writer', 'topic:plans', FRIDAY + 9), grant(SIGNED_IN, 'writer', 'topic:plans', FRIDAY + 1)])
+  p.ok(p.owner, [grant('acct:cleo', 'admin'), { relation: 'target_policy', target: 'domain:team', inherit: false }, responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
+  const seen = new Set<number>()
+  for (const subject of [...who.map(name => `acct:${name}`), `pid:${pid(key)}`, `pid:${createLogIdentity().id}`]) for (const domain of ['app', 'team']) {
+    const until = withinUntil(p.state(), subject, 'write', domain)
+    seen.add(until)
+    for (let at = FRIDAY - 1; at < FRIDAY + 12; at++) expect(holdsWithin(p.state(), subject, 'write', at, domain), `${subject} ${domain} ${at - FRIDAY}`).toBe(at <= until)
+  }
+  expect(seen.size).toBeGreaterThan(4)
 })

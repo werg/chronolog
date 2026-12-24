@@ -33,7 +33,7 @@ async function world(n = 4): Promise<World & { readonly a: LogSession; readonly 
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
     initialAuthority: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)),
-    finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { slackMs: SLACK, intervalMs: 0 }),
+    finality: committeePolicy(k.map(x => x.publicKeyHex), 'majority', { quietMs: SLACK, intervalMs: 0 }),
   })
   const open = (identity: Identity, store = new MemoryBytesStore(), engine = true) => LogSession.open({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store,

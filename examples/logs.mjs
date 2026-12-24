@@ -6,7 +6,7 @@ const open = new Set()
 
 /** A new log with these topics. The service says when something is final, soon after it was written. */
 export const newLog = (creator, topics) => createLog(service, {
-  creator, finality: notaryPolicy(service.info().voterId, { slackMs: 200, intervalMs: 0 }),
+  creator, finality: notaryPolicy(service.info().voterId),
   domains: [{ domain: 'app', isDefaultDomain: true, topics }],
 })
 

@@ -14,7 +14,7 @@ import { giveVotes, signedVote, votesBy, votesOf } from './votes.fixture.js'
  * everything before it, the ones it names everything after (docs/SOVEREIGN_DOMAINS.md §7).
  */
 type Identity = ReturnType<typeof createLogIdentity>
-const SLACK = 1000, TIMING = { slackMs: SLACK, intervalMs: 0 }
+const SLACK = 1000, TIMING = { quietMs: SLACK, intervalMs: 0 }
 const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
@@ -289,7 +289,7 @@ it('who has the genesis alone follows a rotation: the replaced signers close not
 it('a log whose replaced signer was away waits at the rotation, and goes on when it comes back days later', async () => {
   const { clock, owner, own, olds, youngs, stores, open, round } = await log(people(1), people(1))
   const all = [own, ...olds, ...youngs]
-  await round(all)
+  for (let i = 0; i < 2; i++) await round(all)
   const at = clock.t += 5
   const turned = await own.submitAuthority(rotation(youngs.map(s => s.identity))) as { factId: string }
   await own.submitAuthority(guest())

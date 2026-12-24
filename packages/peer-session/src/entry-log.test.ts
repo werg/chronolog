@@ -19,7 +19,7 @@ async function log({ both = false } = {}) {
   const a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t, key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: a, createdAtMs: T0, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    creator: a, createdAtMs: T0, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }),
     signers: { roots: { keys: [a.id, ...both ? [b.id] : []], quorum: 'any' } },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }, { domain: 'team', topics: ['p'], privacy: { content: { group: GROUP } } }],
     initialGroups: [groupEpoch(GROUP, key)],

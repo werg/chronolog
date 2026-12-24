@@ -43,7 +43,7 @@ async function sqlLog() {
   // their author time
   const genesis = await createLog(host, {
     creator: owner,
-    finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['db'] }],
   })
   const store = new MemoryBytesStore()

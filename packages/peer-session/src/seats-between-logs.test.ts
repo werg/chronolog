@@ -17,7 +17,7 @@ afterEach(async () => { for (const app of open.splice(0)) await app.close(); ser
 const service = (now?: () => number) => { const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...(now === undefined ? {} : { now, autoVote: false }) }); services.push(host); return host }
 async function log(host: LogService, owner: LogPrincipalIdentity, now?: () => number) {
   const genesis = await createLog(host, {
-    creator: owner, ...(now === undefined ? {} : { createdAtMs: now() }), finality: notaryPolicy(host.info().voterId, { slackMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex],
+    creator: owner, ...(now === undefined ? {} : { createdAtMs: now() }), finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex],
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   const device = async (identity: LogPrincipalIdentity) => {

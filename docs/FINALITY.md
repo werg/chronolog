@@ -13,14 +13,14 @@ store and relay facts, and it can be one of those signers, but no rule of the lo
   any order. A late fact is folded at its own place and the facts after it are folded again (suffix
   replay), so every replica holding the same facts holds the same state.
 - **Votes.** A signer named by the log signs an occasional *vote*: "I hold these entries, and I have now
-  listed all I ever will that are dated up to `T`". It votes only when the log changed, at most once per
-  `intervalMs` (default one minute). Each vote names the one before it, so none can be reordered or
+  listed all I ever will that are dated up to `T`". It votes only when the log changed: half a second after the
+  last entry it heard of (`quietMs`), and while entries keep coming every ten seconds (`intervalMs`). Each vote names the one before it, so none can be reordered or
   dropped without detection. A service, a committee and the log's own admin devices all give the same
   kind of vote.
-- **Bounded backdating.** A signer accepts an entry it listed before it closed that entry's time, and it
-  closes a time `slackMs` after it. An entry that enough signers listed in time is accepted. One that
-  enough signers closed past without listing it is refused as `late`. A grossly backdated one can
-  therefore never rewrite more than `slackMs` of history.
+- **Bounded backdating.** A signer accepts an entry it listed before it closed that entry's time. An entry that
+  enough signers listed in time is accepted. One that enough signers closed past without listing it is refused as
+  `late`, and its author's device writes it again under a new date by itself. So nothing goes in before what is
+  final already, which is what the log held a second ago.
 - **Final cut.** A domain is final through `F` when every fact dated at or before `F` is decided and
   held. The final prefix is the accepted facts up to `F` in authored order. It can't change, whoever
   sends what later.
@@ -48,7 +48,7 @@ replica learns it only by opening the entry, and a blind signer doesn't learn it
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
 time any signer has closed there + 1, newest fact time it holds in the domain or the authority
-domain + 1)`. The term of the closed time keeps an honest author with a slow clock from writing into a window
+domain + 1)`. The term of the closed time keeps an honest author with a slow clock from writing into a time
 that is already closed. The fact terms make it a Lamport clock: a write sorts after every fact its
 author had seen (a binding, its own admission, a key rotation), whatever the clocks. Facts held for
 future dates don't count, so a fast clock can push others forward by at most `maxFutureSkewMs`.
@@ -85,7 +85,7 @@ stand in `votes/notes`, with the same readers and sealed for the same group. No 
 | `list/n` | It holds this copy of an entry, with this date (none where the entry hides it) |
 | `also` | It lists what these votes of others list |
 | `closed` | It has listed everything dated up to then that it ever will |
-| `root` | The state of the domain at a cut ([below](#the-edge-of-a-window)) |
+| `root` | The state of the domain at a cut ([below](#the-edge-of-a-closing)) |
 
 A signer has one chain of votes for each domain, and its dates go up. A signature stands for every vote before it, so
 whoever takes a chain needs only the last one checked. A list names copies and not ids: an entry sealed twice for two
@@ -110,22 +110,43 @@ whatever becomes of the service keeps one on a device of their own. No verifier 
 **A vote speaks of nothing dated later than itself.** So no vote dated up to a cut says anything about what comes after
 it, and whoever starts at the cut needs none of them for what they list.
 
-**When a signer votes.** It votes on a domain only when the log changed:
+#### When a signer votes
 
-- it holds valid entries that it hasn't listed and whose time it hasn't closed, or
-- an entry it holds is dated `t`, with `t + slackMs <= now`, and it hasn't closed `t` yet. One vote then
-  closes everything up to `now - slackMs`, rounded down to a multiple of `roundMs` where several vote, so that
-  their cuts are the same and one root stands for all. This counts the entries of the log's other domains too, once the entry's
-  own window has also passed: a domain's cut never passes the authority domain's, which may be quiet. It
-  holds while writes go on, however close together they come.
+A signer closes no time because time passes, only because of what is dated there: the entries it holds. So a domain where
+nothing happens costs nothing, and when a vote closes which time is up to the voter alone (`vote-due.ts`). Nothing that is decided goes by its clock.
 
-It never votes twice within `intervalMs`. An idle log gets no votes. A log that stops changing gets one last
-vote `slackMs` later, which closes the window behind the last entry. A signer lists every valid
-entry it holds and hasn't listed, including those the log will refuse as unauthorized, since the
-fold decides that. One dated ahead of its clock waits until the clock is there. The vote that closes an entry's
-time may still list it, so a signer that was offline accepts what reached the log while it was away, and only
-what turns up after the signer closed its time is vetoed. When one vote can't hold everything, the
-oldest go first, and only the last vote closes.
+- **Half a second after the last entry it heard of** (`quietMs`) it gives one vote that lists what is new and closes the time
+  through the latest date. The half second is for what is still on its way.
+- **While entries keep coming** it votes every ten seconds (`intervalMs`), and closes through what it has known for half a second.
+- **Where somebody waits**, half a second after the entry they wait for ([below](#asking-for-it)).
+- **An entry whose content isn't there yet** is not listed. It holds back the closing for `intervalMs` at most.
+- **One dated ahead of its clock** waits until the clock is there, and holds up nothing else. More than `maxFutureSkewMs` ahead it isn't taken.
+- **One that hides its date** counts as dated a quarter of a second after the signer first knew of it. It is closed past for good once it can't be
+  dated ahead any more.
+
+The authority domain is closed past the entries of all domains, because no domain is final further than it is. The other domains are closed
+past an authority entry only where it takes a right away, or lets somebody vote (`turnsPage`): whoever lost the right could still date something
+before that.
+The same goes for a right that ends by the clock (`openEnds`, [AUTHORITY_MODEL.md §2.14](AUTHORITY_MODEL.md)): one vote closes past all the ends of an hour.
+
+A log that stops changing gets one last vote for each domain. A signer lists every valid entry it holds and hasn't listed, including those the log will
+refuse as unauthorized, since the fold decides that. The vote that closes an entry's time may still list it, so a signer that
+was offline accepts what reached the log while it was away, and only what turns up after it closed its time is vetoed. When one
+vote can't hold everything, the oldest go first, and only the last vote closes. No two votes of a key have the same date.
+
+#### Asking for it
+
+Whoever waits for an entry to be final asks its signers to vote soon (`LogSession.askClosing`). `finalized()` does, and so does whatever acts on
+a program's final state: an effect, a payment, a merge. So a neighbour who types without a pause holds up nobody who waits, and nobody pays for ten times as many votes
+where nobody waits.
+
+The request names the entry by its copy and goes to linked devices and to the log's service, which tells the signers it reaches in its
+notice. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it.
+
+Only who may write in the domain can ask, and only for an entry that is there and still open. A signer votes at most once each `quietMs`, whoever
+asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
+how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
+well by writing.
 
 **One key signs one chain,** however often its device stops or its page is open. Each vote stands in a journal in the
 device's store before it goes out (`OwnVotes`, `ProtocolStepJournal`), and whoever opens the journal last is the one who votes. Where
@@ -135,14 +156,25 @@ votes no more (`LogSession.votingError`).
 
 A signer's own writes are dated before they are signed and folded. While one is still being written,
 the signer closes no time past its date. The next vote after the write lists
-it, so a signer never vetoes its own write. A device's write that reached the signers after its
-window (the device was offline, or its upload was slow) is refused as `late` like any other.
-Unless it was dated at a time the caller asked for (`authorTimeMs`), the device writes it again
-in the open window, as a new fact with the same command id, at most three times. The app's outcome
-follows the new fact (`LogSession.revisedWrite`). A write refused for good reads as refused
-(`refusalOf`) and is counted as `session.ownWrite.refused:<code>`.
+it, so a signer never vetoes its own write.
 
-**Late writes keep their order.** Someone offline for hours writes twice to one list, and only the
+**A write that came too late is written again by itself.** The signers closed its date before it reached them: the device was
+offline, its line is slow, or its clock is behind. Then the write is refused as `late`, and the device writes it again as a new entry with the same command id and
+a new date, as often as it takes. Until then it shows on the device, and counts in `status.pendingOperations`. The app's
+outcome follows the new entry (`LogSession.revisedWrite`). Only the signers' votes say that a write came too late, never a clock, and no
+device gives one up because time passed. Not written again are one whose date the caller asked for (`authorTimeMs`), and one that would undo something newer
+([below](#late-writes-keep-their-order)). Such a write reads as refused with its reason (`refusalOf`, `operations.subscribe`), and is counted as `session.ownWrite.refused:<code>`.
+
+**A device dates by what it has learnt**, or a slow one would come too late for ever where others write all the time. A signer that gets an entry
+whose date is off by more than a quarter of a second says what its clock was. So does the service. The device takes how far that is
+from when it sent the entry, and dates the next ones by it. So a slow line, a clock that is behind and one that is ahead are one thing. It goes by as many
+signers as an entry needs, the middle one of three for example, so one signer whose clock is wrong moves nobody's dates. The offset is learnt anew with each entry, and never more than
+`maxFutureSkewMs`. An entry dated ahead waits until the signers' clocks are there, and gets no place before what is final. With 3 s of
+delay, or a clock 30 s off, a write is in at the second try and each later one at the first (`closings-pace.test.ts`).
+
+#### Late writes keep their order
+
+Someone offline for hours writes twice to one list, and only the
 second write is still in time when the device is back. The first alone, written again now, would come
 after the second. So the device reads what the signers said before it sends anything, and tries the
 late write on a copy of the state, then its own newer writes to those topics on top:
@@ -180,23 +212,12 @@ the same on every device. Somebody else's write under the same id takes nothing 
 **The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
 Until its signers decide it, the late write waits, and with it everything newer on those topics: it
 shows on the device, counts in `status.pendingOperations`, and is given to nobody. Other topics are
-not held up.
+not held up. The device asks the signers for the newer one ([asking for it](#asking-for-it)), which takes a moment where they are there.
 
 - The signers refuse it: all go out in their old order.
-- They accept it, or it comes back from the service or a link in time: somebody had it. The late
-  write stays refused, and the others go out at once.
-- Nobody says anything until its window and two voting intervals have passed: the signers are
-  away. All go out as they are, and the late write is refused and named.
-
-Signers vote only when there is something new. So where nobody else writes, the device
-sends the late write itself once the newer ones' windows are over. It is refused already and counts
-nowhere, but a service that votes lists it, closes the authority domain as far as that vote
-reaches, and so decides the newer ones. In two cases the wait still runs to its end in such a log, and
-the late write stays refused and named: the service holds it already, so there is nothing new to
-vote on, or the device was asleep until the wait was over.
-
-A log where that takes longer than 30 minutes (`LATE_HOLD_MAX_MS`) never waits: the others go out at
-once and the late write is named. With the default settings it takes 12 minutes.
+- They accept it: somebody had it. The late write stays refused, and the others go out at once.
+- Nobody says anything for a minute (`LATE_HOLD_MS`): the signers are away, or the newer one never reached anybody and nobody else
+  writes. All go out as they are, and once the signers accepted them the late write is refused and named.
 
 ### Votes and decisions
 
@@ -221,7 +242,7 @@ weighing at least `q` accept it, and **refused** (`late`) when signers weighing 
 
 An accepting and a refusing side then share signers weighing more than `3e`. So no fact can be both, even on two
 replicas that liars showed different chains, and a closing can settle what the votes leave open without contradicting
-anybody ([the edge of a window](#the-edge-of-a-window)). Each decision is a function of the signed votes, so it is the
+anybody ([the edge of a closing](#the-edge-of-a-closing)). Each decision is a function of the signed votes, so it is the
 same on every replica that holds them, and it never changes. Each signer counts once, however many of its
 votes list a fact. A key outside `S(t)` counts for nothing.
 
@@ -248,9 +269,9 @@ own clock before the binding arrived is folded and refused like any other write.
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
 
-### The edge of a window
+### The edge of a closing
 
-A fact that reaches half of the signers just before its window closes and the other half just after
+A fact that reaches half of the signers just before they close its date and the other half just after
 has neither side, votes never change, and it stays undecided, with everything after it.
 One author can do that on purpose, and a slow connection does it by itself: with two of three
 signers left, one lists a fact and the other closes past it.
@@ -300,7 +321,7 @@ the log and the same state of the authority (`VoteBook.latestRoot`). Of a signer
 goes on from there, then votes again. Where the policy reckons with nobody who lies, votes always suffice, and none of this is loaded.
 
 - **A voter asks for a closing** once voters weighing at least `W - e` closed past the cut and the votes left it open for longer than one more vote would take
-  (`slackMs`, `intervalMs` and `roundMs` after it). It joins in as soon as somebody else asked. The steps of the agreement are parts of its votes, so they are
+  (`intervalMs` and twice `quietMs`). It joins in as soon as somebody else asked. The steps of the agreement are parts of its votes, so they are
   stored, passed on and handed to new devices like all votes.
 - **It votes on the next one only if it knows how far the last one went.** Otherwise two closings could settle the same time.
 - **It needs the engine for that** (`engine` of `LogSession.open`, `loadCommitteeEngine` in Node). A device without it lists, closes and counts closings, and leaves
@@ -331,7 +352,8 @@ A segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact i
 Whoever loses `anchor` stops counting at once, but still weighs in what a decision takes until the period ends.
 
 Somebody who comes in the middle of a period reads, writes and pays as always, and votes from the next one on. Somebody who leaves without a word is waited for until
-the period ends. Everybody enrolled who is there gives one vote an hour even if nothing else happens, and that vote reaches everybody.
+the period ends. Everybody enrolled who is there gives two or three votes an hour even if nothing else happens, and they reach everybody: at the call, and once the next voters are fixed (and drawn).
+The second closes the authority through that time, so the first entry of a period waits for nothing.
 
 #### Groups
 
@@ -344,7 +366,7 @@ one in twenty.
 1. **A chain for each voter.** Once there are enough for groups, every voter begins one with `opens`: the first number of a hash chain, with one more for each hour of about a year.
    So all its numbers are settled before anybody can know what they will draw. A device works its numbers out of its key and keeps nothing.
 2. **Eight say their next number,** in the minute after the voters of the next period are fixed. Who they are the last seed draws, among those whose chain began before it was known.
-   They wait until no voter would list an entry any more that changes who votes: whoever knew the numbers could pick those people by them.
+   They wait until the authority is final up to when those are fixed, so no entry can change them any more: whoever knew the numbers could pick those people by them.
 3. **The hash of the last seed and of the numbers that are in is the next seed.** It draws the groups, and which of them has which topic. A liar can only keep its number back, so eight of them
    choose between 256 seeds at most, and the size of the groups reckons with that.
 4. **Groups are drawn only by a seed that has three before it, hour by hour.** Before that somebody could have picked their keys by one they knew. An hour in which nobody says a number begins that anew,
@@ -355,7 +377,7 @@ but that it closed. What one of them left open is settled by it also after its p
 
 ### Histories by topic
 
-`topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
+`topic-histories.ts` decides the same question topic by topic. Signers vote on what comes next in the
 history of each topic an entry writes, each for the first entry it holds. A change of who may write comes
 first, a strong one (two keys, or switching a device off) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
 `n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
@@ -372,7 +394,7 @@ one of them has gone past its date without it, and is then dated anew.
 An entry that writes two topics can wait up to 10 s after a strong change in one of them: it is dated after that change, and in the other topic nobody votes for it before its date. An ordinary entry may be dated up to
 now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing
 stands in the topics' order like an entry that writes all of them: once it is final, everything dated before it is in or out. It is no entry
-itself, but the next place in the domain's own history, and its digest says which copies are in ([the edge of a window](#the-edge-of-a-window)).
+itself, but the next place in the domain's own history, and its digest says which copies are in ([the edge of a closing](#the-edge-of-a-closing)).
 A voter doesn't name one as long as an entry before it is being decided in its author's topic, or the closing would overtake a payment.
 
 **Topics close by a calendar** (`place-histories.ts`). The end of every so many milliseconds is a closing, and it comes in each topic behind all entries dated up to it.
@@ -392,7 +414,7 @@ when an entry may be voted for.
 
 **A domain does this with `settles: 'topics'` in its policy,** from its start on and for good. `PlaceVoter` (`place-voter.ts`) then names, closes and settles by itself in every session of a voter (`log-session-places.ts`).
 An entry is `accepted` as soon as it stands in the history of every topic it writes, and `final` from the next closing on. The final cut is always a closing that the authority is final past.
-The authority itself closes by windows, and so does a domain that takes entries written long ago, since a history does not go back.
+The authority itself keeps to votes and closings, and so does a domain that takes entries written long ago, since a history does not go back.
 
 - **Who votes is the same for a whole period** (one hour, `voting-periods.ts`): whom the authority named five minutes before it began. So nothing that is written waits for the authority. Where nobody
   could vote by that, or fewer are present than the liars reckoned with allow, those of the period before go on.
@@ -406,7 +428,7 @@ The authority itself closes by windows, and so does a domain that takes entries 
   while something earlier in a topic it uses is open, while it is refused here, or while a program is the first there and the authority isn't final past the entry. Where it reads or writes something that others may
   still add to or change, it lasts once that time is closed, unless its program says that this can't make it fail (`fixed`, `spend`). An entry for any other program lasts once the authority is final past it. So with more
   than the liars reckoned with, and only then, can what lasts still change.
-- **When topics close stays as it was chosen at the start** (`closingEveryMs`, `slackMs`, `maxFutureSkewMs`), since every place is named after it. Who votes can change.
+- **When topics close stays as it was chosen at the start** (`closingEveryMs`, `quietMs`, `maxFutureSkewMs`), since every place is named after it. Who votes can change.
 
 ### The draw
 
@@ -433,7 +455,7 @@ found this (`specs/tla/VerifierFinality.tla`, `DecisionAgreement`).
 | any policy | `equivocators: e`, and never more than `floor((W - 1) / 3)` of those who sign at that time |
 
 **What it costs.** With four committee members (`e = 1`), votes alone settle a fact only if all four say the same. What
-three of them agree on takes [a closing](#the-edge-of-a-window). Until one is there the fact stays undecided and the cut stays
+three of them agree on takes [a closing](#the-edge-of-a-closing). Until one is there the fact stays undecided and the cut stays
 before it. Apps never wait for it: the fact folds provisionally
 (`factStatus` is `provisional`), writes, reads and replication go on, and `finality(domain)` shows the
 cut and the signers it waits on. Only `whenFinal` waits, as it always may for a cut.
@@ -460,9 +482,8 @@ add to what blocks nothing (`CutMonotone` in the model). A session also keeps th
 reached per domain and never reports a lower one. A fact can be accepted before it is final: its inclusion is then certain, but an
 earlier fact can still be decided before it.
 
-Signers weighing `v` must have closed `t`, which they do `slackMs` after it, so finality lags the signers' clocks by at least
-`slackMs`. The defaults (`slackMs` ten minutes, `intervalMs` one minute) favour offline authoring over
-fast finality. A domain that needs fast finality, for example process timers, sets a small `slackMs`.
+Signers weighing `v` must have closed `t`. They do so half a second after they heard of an entry dated there, or after `intervalMs` at most while others go on writing. So an entry is
+final about a second after it was written, plus the way it takes.
 
 ### What a signer is trusted with
 
@@ -472,7 +493,7 @@ fast finality. A domain that needs fast finality, for example process timers, se
 | Help refuse a fact by not listing it (one veto of `v`) | Make two replicas decide a fact differently, while at most `e` lie |
 | Help accept any validly signed fact (one vote of `q`) | Make a fact final that a quorum didn't accept |
 | Stall finality by listing a copy nobody can produce | Change a fact or its author time: the listing must match |
-| Show others different votes. Once the two meet, nothing it says from then on counts | Speed up finality past `slackMs` behind the quorum's clocks |
+| Show others different votes. Once the two meet, nothing it says from then on counts | Close a time later than its own vote, or make others close one |
 
 With `q` of `n` signers, finality stays live while at least `max(q, v)` of them are online and
 honest. It stays safe while at most `e` of them lie. A fact whose votes split short of both
@@ -529,11 +550,10 @@ A ban (`app.ban(subject)`, a key, its id or `acct:<id>`) judges a guest fact at 
 every authority rule: a fact dated before the ban is decided as if the ban did not exist, and one
 dated at or after it is refused. The service judges by the ban it holds when a fact arrives, so it
 refuses a banned key's fact whatever its date. A peer link can still deliver a fact the key signed
-after its ban but dated before it, while that date is within the slack (`slackMs`); every replica
-then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs, provisional: true })`
+after its ban but dated before it, until the signers have closed the time of the ban, which they do half a second after they heard of
+it; every replica then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs, provisional: true })`
 withdraws the subject's facts dated from `sinceMs`, final and provisional, at once (no finality
-wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
-fact, since no fact dated before the ban is taken after that (it is `late`).
+wait). Run once the ban is final, a sweep catches every such fact from the last cut before it on, since none dated before the ban is taken after that (it is `late`).
 
 **A ban keeps nobody out of a page that anyone may join or write to.** It holds for a key or an
 account, and whoever is banned comes back with a new key. Close the page to new writers as well, or
@@ -619,12 +639,11 @@ type SettlementPolicy =
         readonly keys?: readonly (string | { key: string; weight: number })[]
       }
       readonly quorum?: number | 'majority' | 'all' | 'any'   // a weight; default 'majority' (floor(n/2) + 1)
-      readonly slackMs?: number                               // default 600_000
-      readonly intervalMs?: number                            // default 60_000
-      readonly roundMs?: number                               // voters close only at multiples of it; default slackMs / 20, at least 1
+      readonly quietMs?: number                               // a voter votes so long after the last entry it heard of; default 500
+      readonly intervalMs?: number                            // while entries keep coming, so often; default 10_000
       readonly maxFutureSkewMs?: number                       // default 60_000
       readonly equivocators?: number                          // a weight; default 0 (committeePolicy: floor((n - 1) / 3))
-      readonly settles?: 'topics'                             // each topic by itself; then slackMs is 2_000 by default and maxFutureSkewMs 5_000
+      readonly settles?: 'topics'                             // each topic by itself; then quietMs is 2_000 by default and maxFutureSkewMs 5_000
       readonly closingEveryMs?: number                        // with settles: 'topics': all topics close at its multiples; default 60_000
     }
 ```
@@ -689,7 +708,7 @@ A device that lost its store is let in again like any new device. A service does
 2. The lost key signs one thing more: it asks for its successor (`{ service: old, with: new }`). The new key comes of the service's own and
    of the step before, so the service keeps no list of keys.
 3. The first device of the owner that syncs gives the service what it lacks, and then says yes by itself. Nobody has to click.
-4. The new key lists what is not settled yet and closes nothing for one window (`slackMs`), so that whoever has more of the log, or
+4. The new key lists what is not settled yet and closes nothing for `intervalMs`, so that whoever has more of the log, or
    votes of the old key, can bring it.
 
 A vote of the old key that turns up later is one more vote in its chain. It proves no lie, since that key signed nothing beside it.
@@ -732,12 +751,10 @@ What a device behind a broken connection wrote in that time is late once the oth
 ### Offline signers, writers, joins and clocks
 
 - **An offline writer** that isn't a signer goes on authoring. Its facts are held locally and fold
-  provisionally on its own device. If they reach enough signers before those close their times
-  (`slackMs` or more after them), they are
-  accepted. Otherwise they are refused as `late`.
-  The author sees `refusal.code === 'late'` and can sign the same request again under a new author
-  time (`operations.retry`, same `commandId`). A late fact is never folded anywhere, so nothing it
-  did is lost silently.
+  provisionally on its own device. In a log where nobody else wrote meanwhile they are accepted as they are, however old. Otherwise
+  the signers have closed their dates, and the device writes them again in their order when it is back. One it can't write again
+  shows as `refusal.code === 'late'`, and its author can sign the same request again (`operations.retry`, same `commandId`).
+  Nothing is lost silently.
 - **A change of the rights made offline** (a removal, a role, a device let in) takes effect at once on the device that made it and
   on those linked to it. For everybody else it doesn't yet, and the device says so: `ownChanges()` lists each with its state, `here`
   (no service has it), `sent` (one has it, not final yet), `late` or `refused`, and `status.ownChanges` counts them. If the signers
@@ -761,23 +778,20 @@ What a device behind a broken connection wrote in that time is late once the oth
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
   authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.
-- **Clock skew.** A signer with a fast clock closes windows early, but only its own vote. A signer
-  with a slow clock delays finality. Facts dated beyond a replica's clock plus `maxFutureSkewMs` are
+- **Clock skew.** A signer closes only through dates of entries it has known for `quietMs`, so a wrong clock closes nothing
+  early. One with a slow clock lists what is dated ahead of it later, and so delays finality where it is needed. Facts dated beyond a replica's clock plus `maxFutureSkewMs` are
   held. Honest authors keep their clocks above the newest time that any signer closed. Votes dated in the future
   are held too, so a signer can't close times ahead of real time.
 - **The revocation window.** A device removed at `r` can still sign facts dated before `r`. They are
-  accepted only if a quorum lists them before `r + slackMs` on its clocks. This is the bounded
-  rewrite window. Domains whose writes must stop at once use a small `slackMs`.
+  accepted only if a quorum lists them before it closes `r`, in every domain about half a second after it heard of the removal.
 
 ### Server load
 
-Server load is at most one vote per domain per `intervalMs`, only while the log changes, plus
-one that closes, not one signature per fact. A vote that lists new writes also closes what is due. A domain without
-writes of its own costs a service that votes on it about
-eight votes per `slackMs` while the log's other domains are written to.
-Entries that come after their window cost at most one more vote on the authority domain per
-`intervalMs`, however many there are and however many domains the log has. The other domains get none.
-A host with its own alarm (`autoVote: false`) runs `vote(logId)` after a write and again at
+A service that votes gives at most one vote per domain and `intervalMs`, only while the domain is written to, plus one when it goes quiet, not one signature per
+fact, and more only where somebody waits ([asking for it](#asking-for-it)). One vote lists and closes. The authority domain is closed past the writes of all others, so it gets as many
+votes as the busiest of them. A domain without writes of its own gets none.
+Entries that come too late cost no vote on their domain, however many there are.
+A host with its own alarm (`autoVote: false`) runs `vote(logId)` after a write and an `askClosing`, and again at
 `await nextVoteAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
 
@@ -793,11 +807,11 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   `t` and B removes A at `t' > t`, A's removal folds first and B's is rejected, because B is no longer
   an admin. Equal times break by fact id. Every replica agrees once it holds both facts. A fact that
   arrives later and sorts earlier causes a suffix replay of the authority fold and of every domain
-  whose permissions depend on it, until the window closes.
+  whose permissions depend on it, until its time is closed.
 - **Signer sets** come from the accepted facts before each `t` (see [Policies](#policies)).
 - **Key rotation.** A `group_epoch` fact at `t` starts the group's newest epoch from `t` on. A write sealed
   under an older one and dated after `t` waits until its author seals it again. A write dated before the
-  rotation stays valid only while its window is open. A copy under the older epoch that a link brings too late, from a
+  rotation stays valid only until its time is closed. A copy under the older epoch that a link brings too late, from a
   device that hadn't heard of the rotation, breaks no rule: it waits, shown nowhere, until a vote lists
   it, its writer seals the entry again under the new key, or the domain is final past its date. At most
   1,024 entries or 8 MiB of one link wait like that, and 4,096 or 32 MiB of all; the oldest go first, and
@@ -810,7 +824,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   the group's newest key, a device that hands out keys starts a new one, whether it was the one that let them in or not. A private log's members deliver
   keys among themselves, with no service.
 - **Expiries** (invites, proposals, grants, join attestations) compare against author
-  time. A backdated redemption can stretch an expiry by at most the open window, `slackMs`. Not-before
+  time. A backdated redemption can stretch an expiry only up to what the signers have closed, about a second behind while the log is in use. Not-before
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by
   `maxFutureSkewMs`.
 
@@ -825,9 +839,9 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
 | Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). While it is restored, the service checks votes with the entries they name (`RestorePage`), and nothing of it counts before the end. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
-| Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
+| Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). Nothing that is closed refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
-| Guest attestation clock | Author time in both. Expiry is bounded by the open window |
+| Guest attestation clock | Author time in both. Expiry is bounded by what is closed |
 | Notices | The service's unsigned `atMs`: a wake-up hint only |
 | Pruning | Behind a checkpoint at a final cut |
 | sql-dbsp, read views | Final view at the final cut. Provisional view as before |
@@ -1032,7 +1046,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | --- | --- | --- | --- |
 | Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Fold | Author time, with votes bounding backdating (the revocation window) |
 | Finality, `queryFinal`, settled history | `log-session.ts` | Fold boundary | The final cut from votes |
-| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and votes bound expiry stretching to `slackMs` |
+| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and votes bound expiry stretching to what isn't closed yet |
 | Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Fold | Author time in both. Votes bound expiry |
 | Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Fold | Author time with votes. Use counts are order-only |
 | Proposals (expiry, lapse) | `datalog-authority.ts` | Fold | Author time with votes |
@@ -1040,7 +1054,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Key epochs | `datalog-authority.ts` | Fold | Authored position with votes. `maxOpsPerEpoch` counts facts and needs no clock |
 | Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Fold | Author time with votes and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Fold | Author time |
-| Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Fold | Author time with votes. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
+| Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Fold | Author time with votes. A late vote can be backdated only up to what the signers have closed |
 | Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
 | Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` in the Tendriller repository | Fold | Author time (`session.nextAuthorTime`). A timer reads the process tree as the device holds it and never waits for finality |
 | Tendriller key delivery | `server/src/log-service.ts` | Local | Authority finality: a new final cut triggers it |

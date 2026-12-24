@@ -28,7 +28,7 @@ const LIST: DomainProgram = {
 }
 /** The authority domain's window: a batch settles only what the authority is final past, so the lane's own is wider. */
 const SLACK = 200
-const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const WINDOW = 1_000
 const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
 
@@ -224,7 +224,7 @@ describe('a domain its sequencer orders', () => {
     try {
       const { clock, a, q } = await sequencedLog(order === 'in authored order' ? { domain: { finality: POLICY } } : {})
       const written: string[] = []
-      // Never a pause as long as the window: whatever turns final has newer facts folded on top
+      // Never a pause as long as the window: in authored order, whatever turns final has newer facts folded on top
       for (let i = 0; i < 20; i++) {
         clock.t += SLACK / 4
         written.push(await write(a, String(i)))
@@ -232,7 +232,7 @@ describe('a domain its sequencer orders', () => {
       }
       const runs = new Map<string, number>()
       for (const [, , , ctx] of reduce.mock.calls) runs.set(ctx.factId, (runs.get(ctx.factId) ?? 0) + 1)
-      expect([finalTexts(a).length, finalTexts(q).length].every(n => n >= 10 && n < 20)).toBe(true)
+      expect([finalTexts(a).length, finalTexts(q).length].every(n => n >= 10 && (order !== 'in authored order' || n < 20))).toBe(true)
       expect(written.map(id => runs.get(id))).toEqual(written.map(() => 2))
     } finally { reduce.mockRestore() }
   }, 120_000)
