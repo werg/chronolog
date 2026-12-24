@@ -833,8 +833,9 @@ fails the `dlopen`, so a cold device records what a warm one does.
 
 ### A step pauses where it lacks content
 
-A step of a resident process that opens, looks at, lists or reads what is not loaded pauses in that
-call, and the call is made again once the content is there (`wasm-paused-reads.ts`). So a step that
+A step of a resident process that opens, looks at, lists or reads what this device has in its store
+but not in memory pauses in that call, and the call is made again once the content is loaded
+(`wasm-paused-reads.ts`). So a step that
 walks many files repeats none of its work for them. The engine keeps the stack
 (`WebAssembly.Suspending` and `promising`: Chrome 137, Firefox 153, Safari 27, Node 24), so programs
 need no other build. The step starts again from its checkpoint, as before:
@@ -843,13 +844,15 @@ need no other build. The step starts again from its checkpoint, as before:
 - for a miss in any other call (a write into a stored file, `dlopen`, `mmap`, the program of a child);
 - where a function of the host lies below the call on the stack: a constructor that `dlopen` runs, or
   calls nested deeper than one chunk ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md#calls-nested-deeply));
-- when the content cannot be loaded. The step then fails as this device's, never with an outcome.
+- for content that is not in this device's store. The session gets it from the log between two runs of
+  the step; while nobody gives it, the process stays before the step.
 
 A one-shot run always starts again.
 
 Nothing tells which of these happened: output, fuel, reads and checkpoints are the same. For that a call that may
 pause changes nothing of the host's before it has read all it reads, and what it charged is given back
-before it is made again (`wasi-proc-v3-paused-reads.test.ts`).
+before it is made again (`wasi-proc-v3-paused-reads.test.ts`, and between devices
+`paused-reads-replicas.test.ts`).
 
 ### Packages
 
