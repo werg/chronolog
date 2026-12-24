@@ -3,7 +3,7 @@
  * domain never loads this.
  */
 import { throwHostFault } from '@chronolog/crypto'
-import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, TopicPageMiss } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode, hashCasNode, plainCasTransferBody, prepareCasNode, trustedCasNodeLinks, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { lookUp } from './content-map.js'
 import type { StateKey, StateNode } from './domain-tree.js'
@@ -136,7 +136,7 @@ export class PrivateContent {
     return { nodes, absent: [...absent, ...hashes.filter(hash => !names.has(hash))] }
   }
 
-  /** Content that the log names in the clear and didn't before: what its entries and their claims declare, and what is bound. */
+  /** Content that the log names in the clear and didn't before: what its entries and their claims declare, what is bound, and what the states of public domains name. */
   *#named(): Iterable<string> {
     for (const [domain, entries] of this.#at.entries()) {
       const label = this.#at.labelOf(domain)
@@ -147,6 +147,12 @@ export class PrivateContent {
       }
     }
     for (const binding of this.#at.bindings()) if (!this.#read.has(binding)) { this.#read.add(binding); yield* contentResourceHashes([binding]) }
+    for (const states of this.#at.openStates()) for (const topic of states.keys()) {
+      let state: unknown
+      // One that nobody looked at yet named nothing to anybody here
+      try { state = states.get(topic) } catch (error) { if (error instanceof TopicPageMiss) continue; throw error }
+      if (state !== null && typeof state === 'object' && !this.#read.has(state)) { this.#read.add(state); yield* contentResourceHashes([state]) }
+    }
   }
   readonly #read = new WeakSet<object>()
 
@@ -172,13 +178,13 @@ export class PrivateContent {
 
   /**
    * Those of `hashes` whose names the service knows anyway. Asked for any other, it would learn which known content is in a private domain. It knows what stands
-   * in the clear part of an entry or in the authority, all that such content links, and what a state says lies in the clear.
+   * in the clear part of an entry, in the authority or in the state of a public domain, all that such content links, and what a private state says lies in the clear.
    */
   async askable(hashes: readonly string[]): Promise<readonly PublicName[]> {
     const left = new Set(hashes)
     for (const hash of hashes) {
-      let open = this.#at.hostHolds(hash)
-      for (const domain of this.#states.privateDomains()) open ||= await this.#placeOf(domain, hash, true) === hash
+      let open = this.#clear.has(hash) || this.#at.hostHolds(hash)
+      if (!open) for (const domain of this.#states.privateDomains()) open ||= await this.#placeOf(domain, hash, true) === hash
       if (open) left.delete(hash)
     }
     if (left.size > 0) this.hear(this.#named())
@@ -192,6 +198,14 @@ export class PrivateContent {
     }
     this.#unread.push(...away)
     return publicNames(hashes.filter(hash => !left.has(hash)))
+  }
+
+  /** Throws for one of `hashes` that this device knows from a private domain alone, when somebody reads it in a public one: the service would hear its name. */
+  async refuseForeign(hashes: readonly string[]): Promise<void> {
+    const known: ReadonlySet<string> = new Set(await this.askable(hashes)), own = await this.#own(hashes, 'private')
+    for (const [i, hash] of hashes.entries()) if (!known.has(hash) && (own[i] != null || await this.#sealedAt(hash) !== undefined)) {
+      throw Object.assign(new Error(`CONTENT_PRIVATE:${hash}: this device knows it from a private domain alone, so nothing in a public domain can read it, and the service isn't asked for it`), { code: 'CONTENT_PRIVATE' })
+    }
   }
 
   /** Where the content `hash` lies sealed that a private state names. Undefined for what is open for anyone, and for what no state here names. */

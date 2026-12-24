@@ -221,6 +221,37 @@ it('of a public domain beside a private one is asked for by name', async () => {
   await app.session.fetchContent([hash])
 })
 
+it('is refused to a read in a public domain that is told its name, and public content is not', async () => {
+  const p = await notes(EXECUTE, ['wall']), module = casRef(await p.a.cas.put(utf8(NOTES), [], 'public'))
+  expect(await p.a.session.bindTopic({ domain: 'open', topic: 'wall', module })).toMatchObject({ ok: true })
+  await p.a.sync()
+  // One stands in both domains, one in the private one alone
+  await p.say(p.a, { write: 'both', parts: 2, say: 'here and there' })
+  await p.say(p.a, { write: 'ours', parts: 40, say: 'only for us' })
+  p.clock.t += 1_000
+  await (await p.a.submit({ updates: [{ topic: 'wall', command: 'do', input: { write: 'both', parts: 2, say: 'here and there' } }] })).materialized()
+  await p.settle(p.a)
+  for (const domain of ['os', 'open']) await p.a.publishCheckpoint(domain)
+  const { ours, both } = (await p.state(p.a)).notes, app = await p.fresh(), at = p.clock.t
+  await app.sync()
+  await caught(app)
+  const mine = casRef(await app.cas.put(utf8('a text that this device alone has'), [], 'private'))
+  for (const ref of [ours!, mine]) {
+    const refused = { code: 'CONTENT_PRIVATE', message: expect.stringContaining(`CONTENT_PRIVATE:${hashOf(ref)}`) as string }
+    await expect(app.query('wall', { ref })).rejects.toMatchObject(refused)
+    await expect(app.simulate({ updates: [{ topic: 'wall', command: 'do', input: { ref } }], authorTimeMs: at })).rejects.toMatchObject(refused)
+    expect(p.asked).not.toContain(hashOf(ref))
+  }
+  // The private domain reads its own, and the public one what stands there too
+  expect(await app.query('notes', { look: 'ours' })).toBeGreaterThan(500)
+  expect(await app.query('notes', { look: 'both' })).toBeGreaterThan(10)
+  // As on a device that began at a later state, and made nothing of it itself
+  await app.cas.deleteNodes([hashOf(both!)], 'public')
+  expect(await app.query('wall', { ref: both! })).toBeGreaterThan(10)
+  expect(p.asked).toContain(hashOf(both!))
+  expect(p.asked).not.toContain(hashOf(ours!))
+})
+
 it('of a large private package is not asked about by whoever would publish it', async () => {
   const p = await notes(), all = await Promise.all(Array.from({ length: 200 }, (_, i) => p.a.cas.put(utf8(`part ${i}`), [], 'private'))), root = await p.a.cas.put(utf8('all of them'), all, 'private'), app = await p.fresh(p.owner)
   await app.cas.putManyVerified(await p.a.cas.collectSubgraph([root], { maxNodes: 1_000 }))

@@ -233,6 +233,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   content lies: when an app asked for it before the state was there, for a range or within limits, ahead of time, or when a program was told a reference. `publishContent` also asked about what
   lies under a large private root. Now a name goes to the service only if the log says it in the clear anyway: what an entry declares, what a topic runs, what a state says lies open, and all
   that such content names. For anything else the device looks for the sealed copy, then asks linked devices that read all private domains, and then ends with `CONTENT_MISSING`.
+  - A query or a trial write in a *public* domain that is told the name of content this device knows only from a private one ends with `CONTENT_PRIVATE`, and the service hears nothing.
   - `content.get` and `content.has` on a new device wait for the first sync, and then find what the state names.
   - *What to change:* an app that loads a public package before the log names it says so: `fetchContent([hash], undefined, { isPublic: true })`. A `BlobReference` says it by itself.
     `getContent`, `holdsContent` and `fetchBlob` of a `LogServiceApi` take a `PublicName`: `publicNames([hash])` where you know that the content is public, or
