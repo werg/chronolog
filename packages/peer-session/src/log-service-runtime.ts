@@ -8,7 +8,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -34,7 +34,7 @@ import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin } from '@chrono
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners, voteBefore, votedOn, voteName, votesDomain, votesRecord, votesStanding, votesTogether, type OuterEntry, signersIn } from './entry-log.js'
+import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners, votedOn, votesBehind, votesDomain, votesNames, votesRecord, votesStanding, votesTogether, type OuterEntry, signersIn } from './entry-log.js'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { hkdfSha256 } from '@chronolog/crypto'
 import { LISTED_AT_ONCE, voteOf, type Vote } from './vote-book.js'
@@ -226,6 +226,8 @@ const EntryKeys = {
   named: (logId: string, domain: string, id: string) => `${LogStoreKeys.domain(logId, domain)}/nm/${id}`,
   /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
+  /** The vote on the authority whose signature stands for this one on another domain (`Vote.signs`), by its copy. */
+  signedBy: (logId: string, by: Uint8Array, copy: string) => `${LogStoreKeys.domain(logId, votesDomain(AUTHORITY_DOMAIN))}/sb/${bytesToHex(by)}/${copy}`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
   /** The logs that owe a vote with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'vote-owed/',
@@ -1569,7 +1571,10 @@ export class LogService {
     // starting after a checkpoint's cut still gets it
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
     this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + copy, key)
-    if (domain === votesDomain(AUTHORITY_DOMAIN)) await this.#rightsSigned(logId, entry)
+    if (domain === votesDomain(AUTHORITY_DOMAIN)) {
+      await this.#rightsSigned(logId, entry)
+      if (said !== null) for (const signed of signsOf(said)) this.#put(EntryKeys.signedBy(logId, said.head.by, bytesToHex(signed)), copy)
+    }
     this.#appended.add(logId)
     const announced = this.#announce(logId)
     const tag = noticeTag(logId, domain, copy)
@@ -2219,11 +2224,19 @@ export class LogService {
       // Without it the device asks for the same, one round later
       const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
       const signed: Record<string, readonly StoredLogEntry[]> = {}
+      const told = new Map(domainResults.flatMap(({ domain, known, voted }) => (known === undefined ? [[domain, votesTogether(voted.entries)] as const] : []))), ofAuthority = told.get(AUTHORITY_DOMAIN)
+      // A vote that one on the authority is signed for comes with that one, also where the authority starts later
+      if (ofAuthority !== undefined) for (const [by, copy] of [...told.values()].flatMap(({ bare }) => bare)) {
+        const signing = await this.#getCommitted<string>(EntryKeys.signedBy(logId, by, copy))
+        if (signing === null || ofAuthority.rows.some(row => row.copy === signing)) continue
+        const key = await this.#getCommitted<string>(LogStoreKeys.fact(logId, votesDomain(AUTHORITY_DOMAIN), signing)), row = key && await this.#getCommitted<StoredLogEntry>(key)
+        if (row) { ofAuthority.rows.push(row); ofAuthority.signed.push(row) }
+      }
       for (const { domain, best, known, page, voted } of domainResults) {
         bestCheckpoints[domain] = best === null || known !== undefined ? best : checkpointBeside(best, voted.entries)
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        if (known === undefined) { ({ rows: votes[domain], signed: signed[domain] } = votesTogether(voted.entries)); voteCursors[domain] = voted.next }
+        if (known === undefined) { ({ rows: votes[domain], signed: signed[domain] } = told.get(domain)!); voteCursors[domain] = voted.next }
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null) {
@@ -2410,21 +2423,25 @@ export class LogService {
     try { outer = outerEntry(entry); ids = entrySigners([entry]).map(id => bytesToHex(id) as PrincipalId) } catch (err) { throwHostFault(err); return null }
     const beside = keysBeside(keys), left = ids.filter(id => beside(id) === null), known = left.length === 0 ? null : await this.#keysOf(logId, left)
     const keyOf: KeyOf = id => beside(id) ?? known?.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null
-    let held: boolean | undefined = outer.entry.seal !== null ? undefined : [...batch.values()].some(({ said }) => said !== null && voteBefore(said) === voteName(outer.entry.head.by, outer.id)) || await this.#followed(logId, outer)
+    let held: boolean | undefined = outer.entry.seal !== null ? undefined : [...batch.values()].some(({ said }) => said !== null && votesBehind(said).some(name => votesNames(outer).includes(name))) || await this.#followed(logId, outer)
     const holds = () => held ??= entryHolds(outer, keyOf)
     return { outer, keyOf, holds, needsKey: () => left.length > 0 && !holds() }
   }
 
   /** Whether a vote here names this one, which came without its signature: whoever gave that one signed for both (docs/ENTRY_FORMAT.md §11). */
-  async #followed(logId: string, { entry: { head }, id }: OuterEntry): Promise<boolean> {
+  async #followed(logId: string, outer: OuterEntry): Promise<boolean> {
+    const { entry: { head } } = outer, names = votesNames(outer)
     if (votedOn(head.domain) === null || head.at === null) return false
-    const name = voteName(head.by, id), prefix = EntryKeys.byTime(logId, head.domain)
+    if (await this.#signedByOther(logId, outer) !== null) return true
+    const prefix = EntryKeys.byTime(logId, head.domain)
     for await (const { value } of this.store.iteratePrefix(prefix, { after: `${prefix}${logTimeKey(head.at)}-~`, limit: FOLLOWERS_READ })) {
       const row = await this.#get<StoredLogEntry>(decodeRecord<string>(value)), vote = row?.entry === undefined ? null : outerEntry(row.entry).entry
-      if (vote !== null && 'parts' in vote && voteBefore(vote) === name) return true
+      if (vote !== null && 'parts' in vote && votesBehind(vote).some(name => names.includes(name))) return true
     }
     return false
   }
+  /** The vote on the authority that this one is signed by, where one is (`Vote.signs`): by its copy. */
+  #signedByOther(logId: string, { entry: { head }, copy }: OuterEntry): Promise<string | null> { return this.#get<string>(EntryKeys.signedBy(logId, head.by, bytesToHex(copy))) }
 
   /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. */
   #readGiven(logId: string, spec: DomainRecord, { entry }: GivenEntry, signers: GivenSigners | null): { readonly ok: false; readonly code: 'ENTRY_INVALID'; readonly reason: string } | ReadEntry {
@@ -3522,8 +3539,8 @@ export class LogService {
     const given = (votes as readonly Uint8Array[]).map(vote => { try { return entryRow(genesis.logId, records, vote) } catch (err) { throwHostFault(err); throw new Error('COPY_ENTRY_INVALID', { cause: err }) } })
     // What stands for the last of a page came with the page before
     const named = new Set<string>()
-    for (const { outer } of given) if (outer.entry.seal === null && await this.#followed(genesis.logId, outer)) named.add(voteName(outer.entry.head.by, outer.id))
-    const standing = votesStanding(given.map(({ outer }) => outer), keyOf, named)
+    for (const { outer } of given) if (outer.entry.seal === null && await this.#followed(genesis.logId, outer)) for (const name of votesNames(outer)) named.add(name)
+    const standing = votesStanding(given.map(({ outer }) => outer), keyOf, name => named.has(name))
     return {
       votes: given.map(({ row, outer }) => {
         if (!standing.has(outer)) throw new Error('COPY_ENTRY_INVALID')

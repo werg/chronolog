@@ -3,7 +3,7 @@
  * device's own chain where it is a voter. What to say is the session's business (`LogSession.publishVotes`).
  */
 import { bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
-import { entryId, type AgreementStep, type EntrySealing, type LogEntry } from '@chronolog/kernel'
+import { entryId, MAX_SIGNS, type AgreementStep, type EntrySealing, type LogEntry } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './clock.js'
@@ -97,10 +97,10 @@ export class SessionVotes {
   get votes(): boolean { return this.#error === null && this.#host.clock.now() >= this.#leftUntil }
 
   /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, another session votes for this key, this key votes no more (`error`), or the clock is behind its last vote. */
-  async vote(domain: string, say: SayVote): Promise<OwnVote | null> {
+  async vote(domain: string, say: SayVote, bare = false): Promise<OwnVote | null> {
     if (!this.votes) return null
     try {
-      return await (await this.#ownVotes(domain)).vote(say)
+      return await (await this.#ownVotes(domain)).vote(say, bare)
     } catch (err) {
       const why = err instanceof Error ? err.message : String(err)
       if (/^CONSENSUS_(FENCED|JOURNAL_RECOVERY_REQUIRED)/u.test(why)) {
@@ -116,11 +116,17 @@ export class SessionVotes {
     }
   }
 
+  /** What this session said on these domains and no signature stands for yet, to be named by a vote on the authority (`Vote.signs`); `signed` once that is given. */
+  async unsigned(domains: readonly string[]): Promise<{ readonly copies: readonly Uint8Array[]; readonly signed: () => void }> {
+    const own = await Promise.all(domains.flatMap(domain => this.#own.get(domain) ?? [])), all = own.flatMap(votes => votes.unsigned).slice(0, MAX_SIGNS)
+    return { copies: all.map(({ copy }) => copy), signed: () => { for (const votes of own) votes.signed(all) } }
+  }
   /** Have a signature stand for all that this session said on `domain` so far (`OwnVotes.show`). */
   async show(domain: string): Promise<void> {
-    const own = this.#own.get(domain)
-    if (own !== undefined && this.votes) await (await own).show()
+    if (this.votes && (this.#own.has(domain) || this.isBare(domain))) await (await this.#ownVotes(domain)).show()
   }
+  /** Whether no signature stands for the last vote of this key on `domain` yet. */
+  isBare(domain: string): boolean { const book = this.held(domain), tip = book?.tip(this.self); return tip !== undefined && book!.onlyTagged(tip.id) }
 
   /** Give these steps on a closing in one vote; its id, or null where this key can't vote now. They answer for themselves, whatever the log's last step is. */
   async agree(domain: string, agreements: readonly AgreementStep[]): Promise<string | null> {
