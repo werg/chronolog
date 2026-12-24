@@ -141,7 +141,7 @@ interface VoteDuty {
   readonly hidden: readonly (readonly [copy: string, untilMs: number])[]
   /** The dates of this domain's entries that aren't closed yet, here or in the authority, thinned out (`markDates`). */
   readonly open: readonly DateMark[]
-  /** The dates of the entries that somebody waits for (`askClosing`). */
+  /** The times that somebody waits for to be closed (`askClosing`). */
   readonly asked: readonly number[]
   /**
    * When `by` began in a log with a past. It closes nothing for a while from then (`closesFrom`), so that whoever has votes
@@ -3178,19 +3178,16 @@ export class LogService {
 
   readonly #askBudgets = new Map<string, AskBudget>()
   /**
-   * Somebody waits for the entry with this copy to be final: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
-   * Only who may write in the domain can ask, so often (`AskBudget`), for an entry that is here and not closed yet. Anything else is dropped, and nobody
-   * is told: the entry is final without it too, `intervalMs` later at most.
+   * Somebody waits until `throughMs` is closed: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
+   * It closes past that time also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more. Only who may
+   * write in the domain can ask, so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
    */
-  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly copy: string }>): Promise<void> {
+  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly throughMs: number }>): Promise<void> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId), { domain, copy } = request.body
-      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || typeof copy !== 'string' || !/^[0-9a-f]{64}$/u.test(copy)) return
+      const log = await this.#getLog(logId), { domain, throughMs } = request.body, now = this.#now()
+      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Number.isSafeInteger(throughMs) || throughMs < 0) return
       const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1)
-      if (policy === undefined || !(this.#allows(log, by, 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
-      const entry = await this.#storedCopy(logId, domain, copy)
-      if (entry === null) return
-      const now = this.#now(), t = shownAuthorTime(entry) ?? entry.at
+      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
       const budget = this.#askBudgets.get(logId) ?? new AskBudget()
       this.#askBudgets.set(logId, budget)
       if (!budget.take(log.authority.accountOf(by) ?? by, policy.intervalMs, now)) return
@@ -3198,13 +3195,15 @@ export class LogService {
       if (signs) {
         const duty = await this.#dutyOf(log, domain, this.#voterKey(log))
         // Closed already, or waited for: more of them change nothing
-        if (t > duty.closed && !duty.asked.includes(t) && duty.asked.length < MAX_ASKED) {
-          this.#put(EntryKeys.duty(logId, domain), { ...duty, asked: [...duty.asked, t] } satisfies VoteDuty)
+        if (throughMs > duty.closed && !duty.asked.includes(throughMs) && duty.asked.length < MAX_ASKED) {
+          // Where nothing here is dated at that time or later, it counts as the date of something that came now
+          const open = duty.open.some(([t]) => t >= throughMs && t <= now) ? duty.open : markDates(duty.open, [throughMs], Math.max(policy.quietMs, policy.intervalMs), now, { fromMs: now, untilMs: now })
+          this.#put(EntryKeys.duty(logId, domain), { ...duty, open, asked: [...duty.asked, throughMs] } satisfies VoteDuty)
           await this.#voteBy(logId, now)
         }
       }
       this.#appended.add(logId)
-      this.#announce(logId).asked.push([domain, copy])
+      this.#announce(logId).asked.push([domain, throughMs])
     })
   }
 
@@ -4485,7 +4484,7 @@ interface Announced {
   sealedCount: number
   lockboxes: string[] | null
   votes: boolean
-  asked: (readonly [domain: string, copy: string])[]
+  asked: (readonly [domain: string, throughMs: number])[]
 }
 
 interface SignalRing {
