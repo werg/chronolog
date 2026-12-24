@@ -74,7 +74,7 @@ async function setUp({ factFuel = 10_000_000, isPrivate = false, members = [] }:
 }
 
 it('a service with no voter there keeps nothing and says so; once one comes, it hands the payment on and takes it when a batch names it', async () => {
-  const { host, owner, app, session, stored, clock } = await setUp(), now = () => Date.now() + clock.ahead
+  const { host, owner, app, session, stored, clock } = await setUp()
   const payer = await app(createLogIdentity()), submitted = vi.spyOn(host, 'submitEntries')
   const answers = () => Promise.all(submitted.mock.results.map(r => r.value as Promise<readonly unknown[]>))
   const paid = await send(payer.session, pay('p1', 'p2', 30))

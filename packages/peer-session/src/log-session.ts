@@ -83,7 +83,7 @@ import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealing
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import type { EntryTrials } from './entry-trials.js'
+import type { LogSessionTrialsAccess, SessionTrials } from './log-session-trials.js'
 import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, expiriesBefore, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
@@ -603,6 +603,8 @@ const branches = () => import('./log-session-branches.js')
 const recovery = () => import('./log-session-recovery.js')
 /** Making batches and voting on them: loaded with an ordering key. */
 const ordering = () => import('./log-session-ordering.js')
+/** Entries of keys without a right: loaded with the first program that decides itself what a key may do. */
+const trials = () => import('./log-session-trials.js')
 /** Whether what an entry names is neither here nor at the service: a mistake of who made it, and no wait helps. */
 const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
 /** What goes between logs: loaded with the first. */
@@ -778,8 +780,6 @@ const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0
 /** How long an answer over a link is waited for before a key is asked for again. */
 const KEYS_WAIT_MS = 5_000
 
-/** Callers of the service that a device which judges tells apart at once. */
-const MAX_CALLERS = 1_024
 
 export class LogSession {
   readonly logId: string
@@ -8941,11 +8941,10 @@ export class LogSession {
     }
     if (changed.size > 0) {
       this.#emitEvidence([...changed], from)
-      // What was put to the vote is decided, or is put to it anew
-      for (const domain of changed) this.#proposedNames.delete(domain)
+      this.#trialsHere?.decided(changed)
       await this.#refold(changed)
       for (const domain of changed) this.#askAgain(domain)
-      this.#offersMeetBatch(changed)
+      this.#trialsHere?.offersMeetBatch(changed)
       if (from !== undefined) this.#linkNewsAt = Date.now()
     }
     return { accepted, rejected }
@@ -10912,7 +10911,7 @@ export class LogSession {
   }
 
   #foldedNow(domain: string, id: string): void {
-    this.#offerAgain(domain, id)
+    this.#trialsHere?.offerAgain(domain, id)
     this.#foldMoved(domain)
     this.#keptSteps.delete(id)
     this.#keptOutputs.delete(id)
@@ -12190,7 +12189,7 @@ export class LogSession {
       },
       judge: (domain, entry, epoch, source) => this.#judge(domain, entry, epoch, source),
       ready: entries => this.#readyFor(entries),
-      tried: (domain, entries, from) => this.#tried(domain, entries, from),
+      tried: async (domain, entries, from) => (await this.#trials()).tried(domain, entries, from),
       settled: (domain, copy, atMs) => this.#namedBy(domain, copy) !== null || this.#pastCut(domain, atMs),
       held: (domain, row, entry, isNew) => {
         this.#holdTag(domain, row.copy)
@@ -12276,26 +12275,31 @@ export class LogSession {
    */
   #namedBy(domain: string, name: string): 'log' | object | null {
     if (this.#laneRuntime?.runtime.names(domain, name) === true || this.#votes.held(domain)?.lists(name) === true) return 'log'
-    return this.#proposedNames.get(domain)?.get(name) ?? null
+    return this.#trialsHere?.proposedBy(domain, name) ?? null
   }
 
-  /** By domain, the entries missing here that a batch being voted on names, each with who answers for it: one object for each member. */
-  readonly #proposedNames = new Map<string, Map<string, object>>()
-  readonly #answers = new Map<string, object>()
-
-  /** A member put a batch to the vote with entries that this device doesn't hold. Perhaps it let them go because nothing came of them here. */
-  #heedProposed(domain: string, missing: readonly string[], by = ''): void {
-    const names = this.#proposedNames.get(domain) ?? new Map<string, object>(), news = missing.filter(id => !names.has(id))
-    if (news.length === 0) return
-    const name = `${domain}/${by}`, member = this.#answers.get(name) ?? {}
-    this.#answers.set(name, member)
-    for (const id of news) names.set(id, member)
-    this.#proposedNames.set(domain, names)
-    void this.#whileRunning(async () => {
-      if ((await this.#entries.takeWaiting(domain)).size > 0) await this.#rebuildDomainEngine(domain)
-      this.#askAgain(domain)
-    }).catch(() => undefined)
+  #trialsLoad: Promise<SessionTrials> | null = null
+  /** How this device takes entries of keys without a right, once loaded. */
+  #trialsHere: SessionTrials | null = null
+  #trials(): Promise<SessionTrials> {
+    return this.#trialsLoad ??= trials().then(({ SessionTrials }) => this.#trialsHere = new SessionTrials(this.#trialsAccess))
   }
+
+  /** Whether the programs of a domain decide themselves what a key may do. */
+  #anybodyWrites(domain: string): boolean {
+    return domain !== AUTHORITY_DOMAIN && this.#authorityView?.latest().registers.programsDecide(domain, null) === true
+  }
+
+  /** Ask the service for the entries that it can't judge and this device can (`LogService.takeOffers`); they come over the signal stream. `opened`: that stream is a new one. */
+  async takeOffers(opened = false): Promise<void> {
+    if (this.#trialsHere !== null || [...this.#domainSpecs.keys()].some(domain => this.#anybodyWrites(domain))) await (await this.#trials()).takeOffers(opened)
+  }
+  /** An entry the service handed on (`ENTRY_OFFER_SIGNAL`). */
+  async ingestOffer(offer: EntryOffer): Promise<void> { await (await this.#trials()).ingestOffer(offer) }
+  /** Somebody judges again what the service can't. Whether a write of this device waited for that. */
+  votersCame(): boolean { return this.#trialsHere?.votersCame() === true }
+  /** Whether a write of this device that went to voters goes again with the next sync. */
+  offersDue(): boolean { return this.#trialsHere?.offersDue() === true }
 
   /** Ask the links for what was let go here and is named since. */
   #askAgain(domain: string): void {
@@ -12303,140 +12307,6 @@ export class LogSession {
     if (copies.length > 0) for (const link of this.#committeeLinks) link.askEntries(domain, copies)
   }
 
-  /** The public domains where this device settles what comes in, and programs decide themselves what a key may do. */
-  get #judged(): string[] {
-    const registers = this.#authorityView?.latest().registers
-    return registers === undefined ? [] : [...this.#domainSpecs.values()].flatMap(({ domain }) => (domain !== AUTHORITY_DOMAIN &&
-      domainLabel(this.#domainSpecs.get(domain)) === 'public' && registers.programsDecide(domain, null) && (this.#certifies(domain) || this.#votingPolicy(domain) !== null) ? [domain] : []))
-  }
-
-  /** Who asked the service for what (`#judged`), and the callers it was asked to hold back. */
-  #offersAsked = ''
-  /** The domains that the service knows of on this signal stream. */
-  readonly #offersOpen = new Set<string>()
-  readonly #callers = new Map<string, { readonly payer: object; heldBackUntilMs: number }>()
-
-  /**
-   * Ask the service for the entries that it can't judge and this device can (`LogService.takeOffers`); they come over the signal stream.
-   * `opened`: that stream is a new one. Otherwise only where this device judges other domains than when it asked.
-   */
-  async takeOffers(opened = false): Promise<void> {
-    const { host } = this, domains = this.#judged, now = this.#now()
-    const notFrom = [...this.#callers].flatMap(([from, { heldBackUntilMs }]) => (heldBackUntilMs > now ? [[from, heldBackUntilMs] as const] : [])), asked = JSON.stringify([domains, notFrom])
-    if (host === null || !this.#online || (!opened && asked === this.#offersAsked)) return
-    this.#offersAsked = asked
-    if (opened) this.#offersOpen.clear()
-    try {
-      for (const domain of domains) {
-        const key = this.#certifies(domain) ? this.orderingKey! : this.identity
-        await this.#withHostClock(() => host.takeOffers(this.logId, signHostRequest({
-          action: 'take_offers', to: host.address, logId: this.logId, body: { domain, listener: this.identity.id, opened: !this.#offersOpen.has(domain), notFrom }, issuedAtMs: this.#hostNow(),
-          signer: { publicKey: hexToBytes(key.publicKeyHex), signingSeed: key.signingSeed },
-        })))
-        this.#offersOpen.add(domain)
-      }
-    } catch (err) {
-      this.#offersAsked = ''
-      throw err
-    }
-  }
-
-  /** An entry the service handed on (`ENTRY_OFFER_SIGNAL`): judged like one from a link, and whoever handed it in answers for it. */
-  async ingestOffer({ domain, entry, keys, from }: EntryOffer): Promise<void> {
-    if (!this.#judged.includes(domain)) return
-    let caller = from === null ? undefined : this.#callers.get(from)
-    if (from !== null && caller === undefined) {
-      if (this.#callers.size >= MAX_CALLERS) this.#callers.delete(this.#callers.keys().next().value!)
-      this.#callers.set(from, caller = { payer: {}, heldBackUntilMs: 0 })
-    }
-    await this.ingestPeerEntries(domain, [entry], { keys, ...(caller === undefined ? {} : { from: caller.payer }) })
-    const spent = caller === undefined || this.#trials === null ? 0 : (await this.#trials).spentFor(caller.payer)
-    if (spent <= 0) return
-    caller!.heldBackUntilMs = this.#now() + spent
-    await this.takeOffers()
-  }
-
-  /**
-   * Writes of this device that the service handed on to voters and doesn't keep. Each goes to it again once something changed that could have
-   * them judged otherwise: a batch or a vote names it, somebody judges again where nobody did, what it reads changed here, or
-   * batches came without it, twice as many each time.
-   */
-  readonly #offered = new Map<string, { readonly domain: string; readonly batches: number; left: number; told?: true }>()
-
-  #noteOffered(domain: string, id: string): void {
-    const batches = Math.min(64, 2 * (this.#offered.get(id)?.batches ?? 0.5))
-    this.#offered.set(id, { domain, batches, left: batches })
-  }
-  #withVoters(domain: string, id: string): boolean {
-    return (this.#offered.get(id)?.left ?? 0) > 0 && !this.#copiesOf(domain, [id]).some(copy => this.#namedBy(domain, copy) === 'log')
-  }
-  #offerAgain(domain: string, id: string): void {
-    const offered = this.#offered.get(id)
-    if (offered === undefined || offered.left === 0) return
-    offered.left = 0
-    this.#sequenceMoved(domain, 'content')
-  }
-  #offersMeetBatch(domains: ReadonlySet<string>): void {
-    for (const [id, offered] of this.#offered) {
-      if (!domains.has(offered.domain) || offered.left === 0) continue
-      if (!this.#pendingOutbox.some(item => item.factId === id)) { this.#offered.delete(id); continue }
-      if (offered.left === 1 || !this.#withVoters(offered.domain, id)) this.#offerAgain(offered.domain, id)
-      else offered.left--
-    }
-  }
-  /** Somebody judges again what the service can't. Whether a write of this device waited for that. */
-  votersCame(): boolean {
-    const waited = this.#offered.size > 0
-    this.#offered.clear()
-    return waited
-  }
-  /** Whether a write of this device that went to voters goes again with the next sync: said once for each time it goes, so a sync that can't send it asks for no other. */
-  offersDue(): boolean {
-    let due = false
-    for (const [id, offered] of this.#offered) {
-      if (offered.left > 0 || offered.told === true) continue
-      if (this.#pendingOutbox.some(item => item.factId === id)) due = offered.told = true
-      else this.#offered.delete(id)
-    }
-    return due
-  }
-
-  #trials: Promise<EntryTrials> | null = null
-
-  /** Which entries of keys without a right to take: those that something comes of, and those that a member stands for with the batch it proposed. */
-  async #tried(domain: string, entries: readonly LogEntry[], from: object | undefined): Promise<ReadonlySet<string>> {
-    const trials = await (this.#trials ??= this.#startTrials()), payers = new Map<object, LogEntry[]>(), good = new Set<string>()
-    for (const entry of entries) {
-      const by = this.#namedBy(domain, entry.id), payer = by === null || by === 'log' ? from ?? this.#nobody : by as object
-      payers.set(payer, [...payers.get(payer) ?? [], entry])
-    }
-    for (const [payer, some] of payers) {
-      const member = payer !== from && payer !== this.#nobody
-      let came: ReadonlyMap<string, boolean>
-      try { came = await trials.try(domain, some, payer, member) } catch (err) { throwHostFault(err); continue }
-      for (const { id, copy } of some) { const covered = came.get(id); if (covered === true || (member && covered === false)) good.add(copy) }
-    }
-    return good
-  }
-
-  /** Answers for entries that no link brought. */
-  readonly #nobody = {}
-
-  async #startTrials(): Promise<EntryTrials> {
-    const { EntryTrials } = await import(/*! @chronolog-lazy */ './entry-trials.js')
-    return new EntryTrials({
-      live: domain => this.#engines.get(domain),
-      begin: domain => this.#rebuildDomainEngine(domain),
-      moves: domain => this.#foldMoves.get(domain)?.count ?? 0,
-      rest: async domain => { await this.#runs.get(domain)?.over },
-      ordered: domain => this.#laneRecord(domain) !== undefined,
-      place: domain => this.#lanePositions.get(domain) ?? placeAfter(this.#checkpointBases.get(domain)),
-      mostFuel: domain => factFuelOf(this.#specOf(domain)),
-      fold: (domain, engine, rows, given, committed) => this.#foldRows(engine, domain, rows, { given, committed }),
-      passed: (domain, row, folded) => { this.#keepFolded(domain, row, folded, this.#authorityView?.version ?? -1) },
-      now: () => this.#now(),
-    })
-  }
 
   /**
    * Whether this copy is sealed under an epoch before the group's newest at its time (a rotation that removed a reader came first), or
@@ -12901,8 +12771,8 @@ export class LogSession {
       get online() { return session.#online },
       pendingOutbox: this.#pendingOutbox,
       heldBackWrites: domain => this.#heldBackWrites(domain),
-      noteOffered: (domain, id) => this.#noteOffered(domain, id),
-      withVoters: (domain, id) => this.#withVoters(domain, id),
+      noteOffered: async (domain, id) => { (await this.#trials()).noteOffered(domain, id) },
+      withVoters: (domain, id) => this.#trialsHere?.withVoters(domain, id) === true,
       handOut: (domain, factIds) => this.#handOut(domain, factIds),
       agedAt: (item, at) => this.#agedAt(item, at),
       isOrdered: (domain, factId) => this.#isOrdered(domain, factId),
@@ -13002,7 +12872,7 @@ export class LogSession {
       voidEntries: this.#voidEntries,
       checkpointBases: this.#checkpointBases,
       contentHere: (domain, entry) => this.#contentHere(domain, entry),
-      heedProposed: (domain, missing, by) => { this.#heedProposed(domain, missing, by) },
+      heedProposed: (domain, missing, by) => { if (this.#anybodyWrites(domain)) this.#trials().then(here => { here.heedProposed(domain, missing, by) }).catch(reportFault) },
       declaredContent: this.#declaredContent,
       get lanes() { return session.#lanes },
       laneRecord: domain => this.#laneRecord(domain),
@@ -13031,6 +12901,45 @@ export class LogSession {
       sequenceCertificates: domain => this.sequenceCertificates(domain),
       ingestCertificates: (certificates, from) => this.ingestCertificates(certificates, from),
       pullCertificates: domain => this.#pullCertificates(domain),
+    }
+  }
+
+  get #trialsAccess(): LogSessionTrialsAccess {
+    const session = this
+    return {
+      logId: this.logId,
+      identity: this.identity,
+      orderingKey: this.orderingKey,
+      get host() { return session.host },
+      get online() { return session.#online },
+      now: () => this.#now(),
+      hostNow: () => this.#hostNow(),
+      withHostClock: call => this.#withHostClock(call),
+      whileRunning: run => this.#whileRunning(run),
+      get authorityView() { return session.#authorityView },
+      domainSpecs: this.#domainSpecs,
+      entries: this.#entries,
+      trial: {
+        live: domain => this.#engines.get(domain),
+        begin: domain => this.#rebuildDomainEngine(domain),
+        moves: domain => this.#foldMoves.get(domain)?.count ?? 0,
+        rest: async domain => { await this.#runs.get(domain)?.over },
+        ordered: domain => this.#laneRecord(domain) !== undefined,
+        place: domain => this.#lanePositions.get(domain) ?? placeAfter(this.#checkpointBases.get(domain)),
+        mostFuel: domain => factFuelOf(this.#specOf(domain)),
+        fold: (domain, engine, rows, given, committed) => this.#foldRows(engine, domain, rows, { given, committed }),
+        passed: (domain, row, folded) => { this.#keepFolded(domain, row, folded, this.#authorityView?.version ?? -1) },
+        now: () => this.#now(),
+      },
+      certifies: domain => this.#certifies(domain),
+      votingPolicy: domain => this.#votingPolicy(domain),
+      namedBy: (domain, name) => this.#namedBy(domain, name),
+      copiesOf: (domain, ids) => this.#copiesOf(domain, ids),
+      waits: id => this.#pendingOutbox.some(item => item.factId === id),
+      askAgain: domain => { this.#askAgain(domain) },
+      rebuildDomainEngine: domain => this.#rebuildDomainEngine(domain),
+      sequenceMoved: (domain, why) => { this.#sequenceMoved(domain, why) },
+      ingestPeerEntries: (...args) => this.ingestPeerEntries(...args),
     }
   }
 

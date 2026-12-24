@@ -71,7 +71,7 @@ export interface LogSessionSyncAccess {
   publishResults(domain: string, entries: readonly LogEntry[]): void
   noteHostHolds(hashes: readonly string[]): void
   /** The service handed a write on to those who can judge it, or nobody was there, and doesn't keep it. */
-  noteOffered(domain: string, id: string): void
+  noteOffered(domain: string, id: string): Promise<void>
   /** Whether a write waits until something changes that could have the voters judge it otherwise. */
   withVoters(domain: string, id: string): boolean
   clearHostHolds(): void
@@ -111,8 +111,8 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     list.push(item)
     byDomain.set(item.domain, list)
   }
-  const refuse = (domain: string, item: PendingOutboxItem, code: string, reason?: string) => {
-    if (code === 'VOTERS_JUDGE') session.noteOffered(domain, item.factId)
+  const refuse = async (domain: string, item: PendingOutboxItem, code: string, reason?: string): Promise<void> => {
+    if (code === 'VOTERS_JUDGE') await session.noteOffered(domain, item.factId)
     rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
     if (RETRYABLE_SUBMIT_CODES.has(code)) return
     if (session.isOrdered(domain, item.factId)) { ordered = true; return }
@@ -188,7 +188,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               list.push(item)
               rewrap.set(res.currentEpoch, list)
             } else {
-              refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
+              await refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
             }
           }
           // The service only says that there is a newer one. Which it is, the log says, and the push runs before this sync's pull
@@ -199,7 +199,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               // Only a principal the log no longer lets write has lost these writes; anyone else
               // waits for a member to seal the new key to it
               if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
-                for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
+                for (const item of list) await refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })
               }
@@ -215,7 +215,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
                 rewrappedCount += 1
                 session.rewrappedTotal += 1
               } else {
-                refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
+                await refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
               }
             }
           }
