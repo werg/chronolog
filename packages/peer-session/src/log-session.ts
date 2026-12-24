@@ -5676,8 +5676,6 @@ export class LogSession {
   /** Whose keys the service has, as far as this device knows: what they signed goes to it without. */
   readonly #keysThere = new Set<string>()
   readonly #keysCame = new Set<() => void>()
-  /** Whether any reader of the log can ask for this key: the service has it, or it is a member's. */
-  readonly keyInLog = (id: string): boolean => this.#keysThere.has(id) || this.#authorityView?.latest().registers.devices.has(id as PrincipalId) === true
 
   /** `ask` is asked for keys that are missing here, until the returned function is called. */
   askForKeys(ask: (ids: readonly PrincipalId[]) => void): () => void {
@@ -12458,8 +12456,6 @@ export class LogSession {
       keyOf: this.keyOf,
       domainSpecs: this.#domainSpecs,
       now: this.#now,
-      keyOf: this.keyOf,
-      keyInLog: this.keyInLog,
       getGroupKey: (...args) => this.getGroupKey(...args),
       lowestEpochAt: (...args) => this.#lowestEpochAt(...args),
       get authorityView() { return session.#authorityView },

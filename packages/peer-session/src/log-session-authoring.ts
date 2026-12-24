@@ -42,8 +42,6 @@ export interface LogSessionAuthoringAccess {
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
-  readonly keyOf: LogSession['keyOf']
-  readonly keyInLog: LogSession['keyInLog']
   readonly service: LogServiceApi | null
   readonly online: boolean
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
