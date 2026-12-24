@@ -7,7 +7,7 @@ import type { SeatSecrets } from './seat-secrets.js'
 import type { LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
+import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
@@ -66,15 +66,15 @@ export interface LogSessionPersistenceAccess {
   watchWriter(writer: string): void
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
-  /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
-  restoreQuotaRefusal(item: StoredQuotaRefusal): void
+  /** A refusal read back from the store. */
+  restoreRefusal(item: StoredRefusal): void
   /** An entry read back from this device's store: one this device wrote is looked at once its signers decide it. */
   restoreOwnWrite(domain: string, entry: LogEntry, origin: number | null): void
   rebuildDomainEngine(domain: string): Promise<void>
   /** This device's stored writes nobody was given yet (`StoredOutboxItem`), whichever session wrote them. */
   noteUnsent(outbox: readonly StoredOutboxItem[]): void
   /** A sibling session wrote `moved.factId` again (`LogSessionStore.moveAuthored`): the new entries stand for it here too. Whether this session's state changed. */
-  takeMoved(moved: StoredQuotaRefusal, loaded: LoadedSessionState): boolean
+  takeMoved(moved: StoredRefusal, loaded: LoadedSessionState): boolean
   /** Drop a domain's kept folds, so its next rebuild folds from its base (a disproof arrived). */
   dropFolds(domain: string): void
   readonly setGroupKey: LogSession['setGroupKey']
@@ -195,7 +195,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   await takeWaiting(session, loaded.waiting)
   for (const item of loaded.outbox) queueStored(session, item)
   session.noteUnsent(loaded.outbox)
-  for (const q of loaded.quotaRefusals) if (storedEntry(q.row) !== null) session.restoreQuotaRefusal(q)
+  for (const q of loaded.refusals) if (storedEntry(q.row) !== null) session.restoreRefusal(q)
   for (const domain of session.domainSpecs.keys()) {
     if (await session.ownBaseHolds(domain)) await session.rebuildDomainEngine(domain)
     else await session.holdEarlier(domain)
@@ -255,7 +255,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     await takeWaiting(session, loaded.waiting)
     session.noteUnsent(loaded.outbox)
     const moved = new Set<string>()
-    for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
+    for (const q of loaded.refusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
     for (const domain of session.domainSpecs.keys()) {
       const added = holdStored(session, domain, loaded.domains.get(domain)?.entries ?? [])
       if (advance(domain) || added || authority || authorityAdvanced || decided.has(domain) || disproved.has(domain) || moved.has(domain)) {

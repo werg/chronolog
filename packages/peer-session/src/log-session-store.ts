@@ -79,18 +79,12 @@ export interface OwnMove {
   readonly reason: string
 }
 
-/**
- * A write of this device the service refused as past the guest limits (`quota`): kept until the
- * session signed it again in a later window (`requeued`), and after, so the write's operation still
- * finds the entry that replaced it.
- */
-export interface StoredQuotaRefusal {
+/** Why a write of this device doesn't count, kept past its entry: it was written again, or a later checkpoint took its place (`LogSession.settleOwnWrites`). */
+export interface StoredRefusal {
   readonly domain: string
   readonly factId: string
   readonly row: KeptEntry
-  readonly requeued: boolean
-  /** Another refusal than the guest limits', kept because a later checkpoint took the entry's place (`LogSession.settleOwnWrites`). */
-  readonly code?: string
+  readonly code: string
   readonly reason?: string
   /** The entries it was written again as (`LogSessionStore.moveAuthored`). */
   readonly movedTo?: readonly string[]
@@ -159,7 +153,7 @@ export interface LoadedSessionState {
   /** `putWaiting`. */
   readonly waiting: readonly KeptEntry[]
   readonly outbox: readonly StoredOutboxItem[]
-  readonly quotaRefusals: readonly StoredQuotaRefusal[]
+  readonly refusals: readonly StoredRefusal[]
   readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   readonly seatSecrets: readonly HeldSeatSecret[]
@@ -438,7 +432,7 @@ export class LogSessionStore {
 
   async #movedTo(factId: string): Promise<boolean> {
     const row = await this.#store.get(this.#prefix + `q/${factId}`)
-    return row !== null && (decodeKernelCbor(row) as StoredQuotaRefusal).movedTo !== undefined
+    return row !== null && (decodeKernelCbor(row) as StoredRefusal).movedTo !== undefined
   }
 
   /**
@@ -477,7 +471,7 @@ export class LogSessionStore {
           seqs.push(seq)
           put.push(...this.#authoredRows(item, seq, move.origin))
         }
-        const record: StoredQuotaRefusal = { domain, factId: from.id, row: move.row, requeued: true, code: move.code, reason: move.reason, movedTo: move.to.map(i => i.entry.id) }
+        const record: StoredRefusal = { domain, factId: from.id, row: move.row, code: move.code, reason: move.reason, movedTo: move.to.map(i => i.entry.id) }
         put.push({ key: this.#prefix + `q/${from.id}`, value: encodeKernelCbor(record) })
       }
       const id = `${pad(Date.now())}-${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)))}`
@@ -526,8 +520,8 @@ export class LogSessionStore {
     return null
   }
 
-  /** Record a quota refusal (written before the refused entry leaves the outbox, so a crash keeps the write). */
-  putQuotaRefusal(item: StoredQuotaRefusal): void {
+  /** Record why a write doesn't count. */
+  putRefusal(item: StoredRefusal): void {
     this.#put(`q/${item.factId}`, item)
   }
 
@@ -632,7 +626,7 @@ export class LogSessionStore {
     let addedToRestored: AddedToRestored | null = null
     const outbox: StoredOutboxItem[] = []
     const waiting: KeptEntry[] = []
-    const quotaRefusals: StoredQuotaRefusal[] = []
+    const refusals: StoredRefusal[] = []
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const seatSecrets: HeldSeatSecret[] = []
@@ -662,7 +656,7 @@ export class LogSessionStore {
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
         case 'w': waiting.push(value as KeptEntry); break
         case 'o': outbox.push(value as StoredOutboxItem); break
-        case 'q': quotaRefusals.push(value as StoredQuotaRefusal); break
+        case 'q': refusals.push(value as StoredRefusal); break
         case 'dc':
           disproofs.push(value as StoredDisproof)
           break
@@ -694,7 +688,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, addedToRestored, genesis, waiting, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, addedToRestored, genesis, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 
