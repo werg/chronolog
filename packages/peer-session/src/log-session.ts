@@ -7111,12 +7111,12 @@ export class LogSession {
     if (hashes.length > 0) await this.fetchContent(hashes, undefined, { links: false, isPublic: true }).catch(() => { perfCount('session.checkpoint.parts-missing') })
   }
 
-  /** The standard programs in this device's store: from its release, or from another log. */
+  /** The release's standard programs if this device's store has them all, else none: which ones it has would tell the service what else is used here. */
   async #standardHere(): Promise<string[]> {
     const cas = this.#modulePrograms?.options.cas, hashes = Object.values(STANDARD_MODULE_IMPORTS).map(ref => ref.slice('cas:sha256-'.length))
     if (cas === undefined) return []
     const here = await cas.getRawMany(hashes.map(hash => ({ hash, partition: 'public' })))
-    return hashes.filter((_, i) => here[i] !== null)
+    return here.includes(null) ? [] : hashes
   }
 
   /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
