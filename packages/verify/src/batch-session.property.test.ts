@@ -366,7 +366,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
 
   it('asks another module only where the author agreed to the command', async () => {
     // The program of the tests, but one that wants to have its commands approved
-    const load = Reflect.get(BatchModules.prototype, 'load') as BatchModules['load'], spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
+    const load = Reflect.get(BatchModules.prototype, 'load'), spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
       const program = await load.apply(this, args)
       if (program !== null) Object.assign(program, { about: { ...program.about, approves: true } })
       return program

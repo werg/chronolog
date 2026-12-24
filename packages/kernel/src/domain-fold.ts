@@ -1,4 +1,5 @@
 import { SharedMap, SharedSet } from './shared-map.js'
+import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
@@ -54,7 +55,7 @@ interface FactRun {
   change?: FactChange
 }
 
-/** What a fact changes in its domain: plain data, so whoever keeps it keeps nothing else of the run. A refused one changes something only where a batch program says so (a fee). */
+/** What a fact changes in its domain: plain data, so whoever keeps it keeps nothing else of the run. A refused one changes something only where a batch program says so (a fee), and what a guest has spent. */
 export interface FactChange {
   /** The fact's id and time, and the principal id of its author, whose last write it is from now on. Null: it is no accepted write. */
   readonly head: DomainAuthorHead
@@ -71,6 +72,8 @@ export interface FactChange {
   readonly results: readonly { readonly topic: string; readonly keep: number; readonly record: WriteResult }[]
   /** The family fact it takes over. */
   readonly importedId: string | null
+  /** What it changed of the counts of guests' entries, also as a refused one. Null: the row goes. */
+  readonly guests?: ReadonlyMap<string, Uint8Array | null>
 }
 
 /**
@@ -168,8 +171,8 @@ const NOTHING: ReadonlySet<string> = new Set()
 const TORN = Symbol('torn')
 /** What a topic reads as that isn't there. */
 const ABSENT = Symbol('absent')
-/** All heads, all topics' names, all their programs: what reads as a whole (`DomainRows`). */
-const HEADS = '\0heads', NAMES = '\0names', PROGRAMS = '\0programs'
+/** All heads, all topics' names, all their programs, all that guests have spent: what reads as a whole (`DomainRows`). */
+const HEADS = '\0heads', NAMES = '\0names', PROGRAMS = '\0programs', GUESTS = '\0guests'
 const headKey = (topic: string): string => `${topic}\0head`
 const programKey = (topic: string): string => `${topic}\0program`
 const authorKey = (principal: string): string => `${principal}\0author`
@@ -181,6 +184,7 @@ const keysOf = (change: FactChange | undefined): readonly string[] => change ===
   ...(change.bindings.size > 0 ? [...[...change.bindings.keys()].map(programKey), PROGRAMS] : []),
   ...(change.topics.size > 0 ? [NAMES] : []),
   ...(change.importedId !== null ? [importKey(change.importedId)] : []),
+  ...(change.guests !== undefined ? [GUESTS] : []),
 ]
 
 /**
@@ -202,14 +206,16 @@ export interface DomainRows {
   readonly authors: SharedMap<DomainAuthorHead>
   /** Ids of the family facts folded as imports: each folds once, however many imports carry it. */
   readonly imported: SharedSet
+  /** What guests have spent of their limits (`spendGuest`). */
+  readonly guests: SharedMap<Uint8Array>
   /** Each topic's newest results. */
   readonly results: SharedMap<TopicResults | TopicPage<TopicResults>>
 }
 /** The rows of a domain that begins. */
-export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), results: new SharedMap() })
+export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), results: new SharedMap() })
 const copyRows = (cut: DomainRows): DomainRows => ({
   topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
-  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), results: cut.results.copy(),
+  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), results: cut.results.copy(),
 })
 /** The state of a batch program's topic. One with nothing in it is as one that never was. */
 const treeAt = (cut: DomainRows, topic: string): TopicTree => { const state = cut.states.raw(topic); return state instanceof TopicTree ? state : EMPTY_TREE }
@@ -231,6 +237,7 @@ function applyTo(cut: DomainRows, change: FactChange): void {
   for (const t of change.written) cut.writes.set(t, change.head.opId)
   if (change.author !== null) cut.authors.set(change.author, change.head)
   if (change.importedId !== null) cut.imported.add(change.importedId)
+  for (const [who, row] of change.guests ?? []) if (row === null) cut.guests.delete(who); else cut.guests.set(who, row)
   for (const { topic, keep, record } of change.results) {
     const before = cut.results.get(topic), { first, kept } = before === undefined ? { first: 0, kept: [] } : residentValue(before)
     const all = [...kept, record], gone = Math.max(0, all.length - keep)
@@ -253,6 +260,7 @@ function valueIn(cut: DomainRows, key: string): unknown {
     case '\0import': return cut.imported.has(name)
     case HEADS: return new WholeRead([cut.writes.copy(), cut.authors.copy()])
     case NAMES: return new WholeRead([cut.topics.copy()])
+    case GUESTS: return new WholeRead([cut.guests.copy()])
     default: return new WholeRead([cut.programs.copy()])
   }
 }
@@ -490,6 +498,8 @@ export interface GuestStanding {
    * never as a guest, and programs see the words that role gives it (`ctx.can`).
    */
   readonly joins?: { readonly words: readonly string[] }
+  /** How much guests may write in this domain. Without them its entry isn't counted. */
+  readonly limits?: GuestLimits
 }
 
 export class FlowRuleViolationError extends Error {
@@ -810,6 +820,8 @@ export interface DomainFoldState {
    * folds once, however many imports carry it and whichever replica, checkpoint or reopen folds them.
    */
   readonly imported?: readonly string[]
+  /** `[who, row]`: what guests have spent (`DomainRows.guests`; absent when nothing). */
+  readonly guests?: readonly (readonly [string, Uint8Array])[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
   readonly results?: readonly (readonly [string, TopicResults])[]
   /** `[topic, state, what waits]` of batch programs' topics, by topic (absent when none has one). */
@@ -1089,6 +1101,7 @@ export class DomainFoldEngine {
       lastOps: [...this.#at.writes],
       authorLastOps: this.#authorHeadEntries(),
       ...(this.#at.imported.size > 0 ? { imported: [...this.#at.imported] } : {}),
+      ...(this.#at.guests.size > 0 ? { guests: [...this.#at.guests] } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
       ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state, tree.waiting] as const) } : {}),
     }
@@ -1106,6 +1119,11 @@ export class DomainFoldEngine {
     for (const topic of named) this.#at.topics.add(topic)
     this.broughtTo = undefined
     this.followed = new Map()
+  }
+
+  /** How many entries this guest can still write in the window of `atMs`, and when the next one begins. */
+  guestLeft(atMs: number, who: { readonly key: string; readonly account: string | null }, limits: GuestLimits): Pick<Spent, 'left' | 'again'> {
+    return guestLeft(this.#at.guests, atMs, who, limits)
   }
 
   /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
@@ -1140,6 +1158,7 @@ export class DomainFoldEngine {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
       this.#at.imported.add(id)
     }
+    for (const [who, row] of state.guests ?? []) this.#at.guests.set(who, row)
     for (const [topic, tree, waiting] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree, waiting))
     for (const [topic, factId] of state.lastOps) this.#at.writes.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
@@ -1554,11 +1573,19 @@ export class DomainFoldEngine {
       })
       if (asked.length > 1) for (const [i, bound] of command.program.bound(asked.map(a => a.input)).entries()) asked[i]!.job.bound = bound
     }
-    return this.#planOf(this.#jobs[at]!.row.entry, this.#jobs[at]!.bound)
+    const { row, bound } = this.#jobs[at]!
+    return this.#planOf(row.entry, bound, this.#guestOf(row) !== undefined)
   }
 
-  /** What `entry` says of itself, or `null` for a barrier. */
-  #planOf(entry: LogEntry, bound?: BatchCommandBound | null): FactPlan | null {
+  /** Who writes `row` as a guest that is counted, or undefined. */
+  #guestOf(row: FoldRow): (GuestStanding & { readonly limits: GuestLimits }) | undefined {
+    const writing = writingOf(row.entry), topic = writing.commands[0]?.topic
+    const standing = topic === undefined ? undefined : row.authority.guest?.(writing, topic, row.authorityPosition, timeOf(row))
+    return standing === undefined || standing.joins !== undefined || standing.limits === undefined ? undefined : { ...standing, limits: standing.limits }
+  }
+
+  /** What `entry` says of itself, or `null` for a barrier. `counted`: a guest wrote it. */
+  #planOf(entry: LogEntry, bound?: BatchCommandBound | null, counted = false): FactPlan | null {
     const batch = this.#batchOf(entry, bound)
     if (batch !== null) return batch
     if (entry.takes !== null) return null
@@ -1578,6 +1605,8 @@ export class DomainFoldEngine {
       own.push({ topic, command: `${program.hash}\0${command}` })
     }
     for (const e of entry.expects) needs.add(headKey(e.topic))
+    // Guests' entries count one after the other
+    if (counted) for (const keys of [needs, claims]) keys.add(GUESTS)
     // Who goes by a root that a record holds waits for those that bring one, and for no other reader
     for (const { of, word } of entry.shown) if (typeof of === 'string') { if (word === null) needs.add(SOURCE_TOPICS + of); else own.push({ topic: SOURCE_TOPICS + of, command: BRINGS }) }
     for (const { relation, value } of entry.says) {
@@ -1642,6 +1671,21 @@ export class DomainFoldEngine {
         if (refusal !== null) {
           for (const [index, { topic }] of (entry.wrong !== null ? [{ topic: '' }] : writing.commands).entries()) outcomes.push({ factId, index, topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 })
           return
+        }
+
+        // A guest's entry is counted before anything of it runs, by the time that counts in this domain, whatever comes of it then
+        const guestStanding = this.#guestOf(row)
+        let guests: ReadonlyMap<string, Uint8Array | null> | undefined
+        if (guestStanding !== undefined) {
+          note(GUESTS)
+          const { account, limits } = guestStanding
+          const spent = spendGuest(this.#at.guests, row.placeMs ?? effectiveTimeMs, { key: authorHex, account, bytes: encodeKernelCbor(writing.parts).length }, limits)
+          if ('refused' in spent) {
+            const reason = spent.refused === 'limit' ? `GUEST_LIMIT:${spent.again}` : `GUEST_ENTRY_TOO_LARGE:${limits.maxEntryBytes}`
+            for (const [index, { topic }] of writing.commands.entries()) outcomes.push({ factId, index, topic, status: 'rejected', reason, usage: ZERO_USAGE, totalFuel: 0 })
+            return
+          }
+          guests = spent.rows
         }
 
         // Stage all commands of an entry before committing so failure in any later one
@@ -1999,7 +2043,10 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, ...(guests === undefined ? {} : { guests }) }
+          run.writes = keysOf(run.change)
+        } else if (guests !== undefined) {
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, guests }
           run.writes = keysOf(run.change)
         }
 

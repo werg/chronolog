@@ -237,8 +237,8 @@ export interface VoteQuestion {
   /** Everything through this time is settled, by a checkpoint or a decided closing (vote-closing.ts): it is final, and listings of it block nothing. */
   readonly floor?: number
   /**
-   * Copies this replica holds but decided itself, outside `facts` (past the guest
-   * limits, log-guest-quota.ts): a voter listing one does not block the cut.
+   * Copies this replica holds but decided itself, outside `facts` (what the log
+   * withdrew): a voter listing one does not block the cut.
    */
   readonly decidedElsewhere?: ReadonlySet<string>
   /** The log's genesis: a fact authored before it is refused (`before_genesis`) whatever its votes, and a listing of one blocks nothing. */

@@ -6,7 +6,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
@@ -23,9 +23,8 @@ import {
   type TransferOutcome,
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
-import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
+import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, assertionOf, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners, type KeyLimit } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
-import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, assertionOf, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, mayRemove, viewSigners, type KeyLimit, mayRestore } from './datalog-authority.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
 import { accountSubject, can as canOn, PAGE, holdsWithin } from '@chronolog/authority'
@@ -70,8 +69,6 @@ import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
-/** A guest fact the service counts (`EntryKeys.guests`); its limits are those of the authority as it stands when it is counted. */
-type HeldGuestFact = Omit<GuestQuotaItem, 'limits' | 'decided'> & { readonly domain: string }
 
 /** A signer's key as it is stored with a log. `first`: the storage position of the first thing it signed there, null as long as that is only requests. */
 type StoredKey = readonly [scheme: string, key: Uint8Array, first: string | null]
@@ -221,8 +218,6 @@ const EntryKeys = {
   /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
   outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
-  /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
-  guests: (logId: string) => `${LogStoreKeys.log(logId)}gq/`,
   /** The latest sign-in a guest's accepted facts carried (`SignedInGuest`), by signer: who may use signals as a signed-in guest. */
   signedInGuest: (logId: string, signerHex: PrincipalId) => `${LogStoreKeys.log(logId)}sg/${signerHex}`,
 } as const
@@ -677,8 +672,8 @@ export class LogService {
   readonly #authorityChanges: [logId: string, change: AuthorityChange][] = []
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
-  /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
-  readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
+  /** What guests handed in, by log and domain (`#countGuest`). */
+  readonly #guestRows = new Map<string, Map<string, Uint8Array>>()
 
   /**
    * Run one call alone and commit its writes together. A call that throws writes nothing, and the
@@ -2379,7 +2374,7 @@ export class LogService {
    * it but what `GUEST_NOTES` names. The latest authority only narrows
    * it: a ban or a closed topic since refuses it, as it would any guest write dated back. An
    * admission since does not: its author is a member there, so no guest, yet its write, on its way
-   * when the admission folded, was a guest's at its time (specs/tla/GuestQuota.tla `NoLostWrite`).
+   * when the admission folded, was a guest's at its time.
    */
   async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, entry: LogEntry): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
     if (!opensWrites(registers)) return undefined
@@ -2414,102 +2409,25 @@ export class LogService {
   }
 
   /**
-   * Check a guest's entry against the log's guest limits as every replica counts them
-   * (log-guest-quota.ts): with the guest facts held in the window of its author time, in authored
-   * order. Refused for good (`quota`) when it would be excluded, or when the window already holds
-   * twice a limit's facts of its key, account or of all guests (an author dating facts ever earlier
-   * would otherwise have each stored while pushing a later one out). Kept with the log, so a
-   * restarted service counts the same. Taken: it joins the window's index.
+   * Count what a guest hands in, an entry or an upload: twice what a domain takes of its guests, by this service's clock and in its memory. What counts in
+   * the log every replica counts by itself (`spendGuest`); this only keeps somebody from filling the store with what counts nowhere, and with content.
+   * An upload names no domain: it goes on the count of the first one that takes one more.
    */
-  async #checkGuestQuota(log: HostLogState, row: StoredLogEntry, entry: LogEntry): Promise<SubmitEntryResult | null> {
-    const logId = log.genesis.logId, { domain, at: t, copy: factId } = row
-    const item = await this.#guestQuotaItemAt(log, row, entry)
-    // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each of them
-    // names a command of the same guest, which was (`#guestOf`), so the commands bound them
-    if (item === null && commandTopics(entry).length === 0) return null
-    if (item === null) return { ok: false, code: 'UNAUTHORIZED', reason: 'no guest standing at the entry\'s date' }
-    const { from, to } = guestQuotaWindow(t, item.limits)
-    const held: GuestQuotaItem[] = []
-    const prefix = EntryKeys.guests(logId)
-    // The window, and before it the look back that says whether a key is new (counted as they stand)
-    const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
-    for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
-      const c = decodeRecord<HeldGuestFact>(row.value)
-      if (c.id === factId || log.authority.withdrawn.has(domainFactKey(c.domain, c.id))) continue
-      const regs = await this.#registersBefore(log, c.t)
-      if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits), ...(c.t < from ? { decided: true as const } : {}) })
-    }
-    const l = item.limits
-    const inWindow = held.filter(h => h.t >= from)
-    const crowded = inWindow.length >= 2 * l.perLog || inWindow.filter(h => h.key === item.key).length >= 2 * l.perKey ||
-      (item.account !== null && inWindow.filter(h => h.account === item.account).length >= 2 * l.perAccount)
-    if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
-      return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
-    }
-    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, domain, t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
-    return null
-  }
-
-  /** `entry` as the guest limits count it, under the authority through its date (as replicas fold it). */
-  async #guestQuotaItemAt(log: HostLogState, row: StoredLogEntry, entry: LogEntry): Promise<GuestQuotaItem | null> {
-    return guestQuotaItem(entry, row.entry!.length, authorityGenesisOf(log.genesis), await this.#registersBefore(log, row.at))
-  }
-
-  /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
-  async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
-    const out = new Map<string, Uint8Array>()
-    for await (const row of this.store.iteratePrefix(prefix, { after: prefix + from, before: prefix + to })) {
-      const rest = row.key.slice(prefix.length)
-      if (rest < from) continue
-      if (rest >= to) break
-      out.set(row.key, row.value)
-    }
-    for (const [key, value] of this.#tx ?? []) {
-      if (!key.startsWith(prefix)) continue
-      const rest = key.slice(prefix.length)
-      if (rest < from || rest >= to) continue
-      if (value === null) out.delete(key)
-      else out.set(key, value)
-    }
-    return [...out].map(([key, value]) => ({ key, value }))
-  }
-
-  /**
-   * Count a guest's content upload (`putContent` batch) against the log's guest limits, in the
-   * current window of this service's clock: with the guest facts the log holds in that window (by
-   * author time) and the uploads it took in it, per key, per account and for all guests. Uploads are
-   * no part of the log, so they never count against facts (replicas could not count them); facts
-   * count against uploads. Uploads are counted in memory.
-   */
-  async #countGuestUpload(log: HostLogState, keyHex: string, guest: { readonly account: string | null }, nowMs: number): Promise<SubmitEntryResult | null> {
-    const limits = guestLimitsOf(log.authority.guestLimits)
-    const bucket = Math.floor(nowMs / limits.windowMs)
-    let w = this.#guestWindows.get(log.genesis.logId)
-    if (w === undefined || w.bucket !== bucket || w.windowMs !== limits.windowMs) {
-      w = { bucket, windowMs: limits.windowMs, counts: new Map() }
-      this.#guestWindows.set(log.genesis.logId, w)
-    }
-    const facts = new Map<string, number>()
-    const from = bucket * limits.windowMs
-    const own: number[] = []
-    const since = Math.max(0, Math.min(from, nowMs - guestQuotaLookBackMs(limits)))
-    for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(since), logTimeKey(from + limits.windowMs))) {
-      const c = decodeRecord<HeldGuestFact>(row.value)
-      if (c.key === keyHex) own.push(c.t)
-      if (c.t < from) continue
-      for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
-    }
-    // A new key uploads at its newcomer rate too
-    const perKey = guestQuotaNewKey(own, nowMs, limits) ? Math.min(limits.perKey, limits.perNewKey) : limits.perKey
-    const counted: [string, number][] = [['log', limits.perLog], [`key:${keyHex}`, perKey]]
-    if (guest.account !== null) counted.push([`account:${guest.account}`, limits.perAccount])
-    for (const [who, max] of counted) {
-      if ((w.counts.get(who) ?? 0) + (facts.get(who) ?? 0) >= max) {
-        return { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: who === 'log' ? 'guests' : who, bucket: BigInt(bucket) }
+  #countGuest(log: HostLogState, domains: readonly string[], guest: { readonly key: string; readonly account: string | null; readonly bytes: number }): SubmitEntryResult | null {
+    const { logId } = log.genesis, nowMs = this.#now()
+    let refused: SubmitEntryResult = { ok: false, code: 'UNAUTHORIZED', reason: 'no domain takes anything of guests' }
+    for (const domain of domains) {
+      const limits = guestLimitsOf(log.authority, domain), at = `${logId}/${domain}`, held = this.#guestRows.get(at) ?? new Map<string, Uint8Array>()
+      const spent = spendGuest(held, nowMs, guest, { ...limits, perKey: 2 * limits.perKey, perNewKey: 2 * limits.perNewKey, perAccount: 2 * limits.perAccount, perDomain: 2 * limits.perDomain })
+      if ('rows' in spent) {
+        for (const [who, row] of spent.rows) if (row === null) held.delete(who); else held.set(who, row)
+        this.#guestRows.set(at, held)
+        return null
       }
+      if (spent.refused === 'too_large') return { ok: false, code: 'ENTRY_INVALID', reason: `GUEST_ENTRY_TOO_LARGE:${limits.maxEntryBytes}` }
+      refused = { ok: false, code: 'INGRESS_RATE_LIMITED', principalHex: guest.key, bucket: BigInt(Math.floor(nowMs / limits.windowMs)) }
     }
-    for (const [who] of counted) w.counts.set(who, (w.counts.get(who) ?? 0) + 1)
-    return null
+    return refused
   }
 
   /** Whether a private log has never heard of `id`, nor lets such keys write: it is told nothing else, whatever it sent. */
@@ -2590,14 +2508,14 @@ export class LogService {
     // Named senders need write at the entry's date (the authored-order authority fold before
     // it). A key that has not joined is judged by the grants, as replicas judge it from the entry itself
     // (`guestStanding`): on a page open to it its write joins the page (a member's write under its role, no
-    // guest budget); where only a topic is open it writes as a guest, counted against the log's guest limits.
+    // guest budget); where only a topic is open it writes as a guest, within the domain's limits for guests.
     // Either way its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
     if (on !== null) {
       if (!await this.#mayVote(log, on, by)) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
     } else if (!hidden) {
       // One that takes another over: its importer writes as a member. The command's author is judged as if it
-      // wrote here at that time: a member's write, or a guest's counted against the limits
+      // wrote here at that time: a member's write, or a guest's
       const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
       // For a batch program: it decides itself who may do what, and whoever hasn't joined says nothing beside it
@@ -2619,8 +2537,9 @@ export class LogService {
     const absent = await this.#absentContent(logId, contentOf(row))
     if (absent !== null) return this.#contentUnavailable(row.id, absent)
 
-    if (guest !== undefined) {
-      const refused = await this.#checkGuestQuota(log, row, said!)
+    // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each names a command of the same guest, which was
+    if (guest !== undefined && commandTopics(said!).length > 0) {
+      const { by: key, parts } = writingOf(said!), refused = this.#countGuest(log, [domain], { key, account: guest.account, bytes: encodeKernelCbor(parts).length })
       if (refused !== null) return refused
     }
 
@@ -3715,7 +3634,7 @@ export class LogService {
         if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
         return entry
       })
-      for (const entry of await this.#storeRestored(genesis, bare)) await this.#countGuest(log, entry)
+      for (const entry of await this.#storeRestored(genesis, bare)) await this.#noteGuest(log, entry)
     }
     const added = await this.#storeRestored(genesis, votes), key = this.#voterKey(log)
     if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
@@ -3743,14 +3662,14 @@ export class LogService {
     }
   }
 
-  /** Index a guest's entry that came with a restore: the limits count it (log-guest-quota.ts), and it may carry a sign-in (signals). */
-  async #countGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
-    const { genesis } = log, { logId } = genesis, { domain, copy: id } = row, spec = genesisRecordOf(genesis, domain)
+  /** Note the sign-in that a guest's entry from a restore carries (signals). */
+  async #noteGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
+    const { genesis } = log, { logId } = genesis, spec = genesisRecordOf(genesis, row.domain)
     if (row.entry === undefined || spec === undefined || domainLabel(spec) !== 'public') return
-    const entry = readEntry(decodeEntry(row.entry)), item = await this.#guestQuotaItemAt(log, row, entry)
-    if (item === null) return
-    this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, domain, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
-    const signedIn = item.account != null ? signedInGuestOf(entry) : null
+    const entry = readEntry(decodeEntry(row.entry)), registers = await this.#registersBefore(log, row.at), topic = entry.commands[0]?.topic
+    if (topic === undefined || isJoined(registers, entry.by)) return
+    const guest = guestStanding(authorityGenesisOf(genesis), registers, entry, topic, row.at)
+    const signedIn = guest !== undefined && guest.joins === undefined && guest.account !== null ? signedInGuestOf(entry) : null
     if (signedIn === null) return
     const key = EntryKeys.signedInGuest(logId, entry.by)
     this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
@@ -3797,7 +3716,7 @@ export class LogService {
       restored.sealed = null
       const log = await this.#getLog(logId)
       for (const spec of genesis.domains) {
-        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#countGuest(log, decodeRecord<StoredLogEntry>(row.value))
+        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#noteGuest(log, decodeRecord<StoredLogEntry>(row.value))
       }
       return genesis
     })
@@ -4042,10 +3961,8 @@ export class LogService {
     const body: unknown = request.body
     const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
     let guest: { readonly account: string | null } | undefined
-    let guestNowMs = 0
     if (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex)) {
-      guestNowMs = this.#now()
-      guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
+      guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, this.#now())
       if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
     }
     const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
@@ -4078,10 +3995,10 @@ export class LogService {
       if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
       rootHashes.push(r)
     }
-    // A guest's upload counts against the log's guest limits like a guest's fact: without it,
-    // anyone a log lets write as a guest could store and retain content without bound
+    // A guest's upload counts like a guest's entry: without it, anyone a log lets write as a guest could store and retain content without bound
     if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
-      const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
+      const domains = log.genesis.domains.filter(d => domainLabel(d) === 'public').map(d => d.domain)
+      const refused = this.#countGuest(log, domains, { key: checked.signerHex, account: guest.account, bytes: 0 })
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
     const uploadedLinks = new Map(nodes.map(n => [n.hash, decodeCasNode(n.encoded).links] as const))

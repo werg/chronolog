@@ -1,0 +1,266 @@
+{
+ "cases": [
+  {
+   "name": "the first use",
+   "row": null,
+   "at": 1798074813436,
+   "units": 3,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000000300000000000000",
+    "free": 3,
+    "left": 97,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "another in the same window",
+   "row": "b5020000000000000300000000000000",
+   "at": 1798074813436,
+   "units": 4,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000000700000000000000",
+    "free": 4,
+    "left": 93,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "the last that are free",
+   "row": "b5020000000000006100000000000000",
+   "at": 1798074813436,
+   "units": 3,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000006400000000000000",
+    "free": 3,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "some of them are free",
+   "row": "b5020000000000006100000000000000",
+   "at": 1798074813436,
+   "units": 10,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000006400000000000000",
+    "free": 3,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "none is left",
+   "row": "b5020000000000006400000000000000",
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000006400000000000000",
+    "free": 0,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "only asked",
+   "row": "b5020000000000002800000000000000",
+   "at": 1798074813436,
+   "units": 0,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000002800000000000000",
+    "free": 0,
+    "left": 60,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "asked by somebody who never spent",
+   "row": null,
+   "at": 1798074813436,
+   "units": 0,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": null,
+    "free": 0,
+    "left": 100,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "the window before is over",
+   "row": "b4020000000000006400000000000000",
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000000100000000000000",
+    "free": 1,
+    "left": 99,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "only asked, with the window before in the row",
+   "row": "b4020000000000006400000000000000",
+   "at": 1798074813436,
+   "units": 0,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b4020000000000006400000000000000",
+    "free": 0,
+    "left": 100,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "a row of another length of window",
+   "row": "4b510000000000006400000000000000",
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000000100000000000000",
+    "free": 1,
+    "left": 99,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "the first moment of a window",
+   "row": "b5020000000000006400000000000000",
+   "at": 1798848000000,
+   "units": 2,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b6020000000000000200000000000000",
+    "free": 2,
+    "left": 98,
+    "again": 1801440000000
+   }
+  },
+  {
+   "name": "the last moment of a window",
+   "row": "b5020000000000006400000000000000",
+   "at": 1798847999999,
+   "units": 2,
+   "windowMs": 2592000000,
+   "most": 100,
+   "then": {
+    "row": "b5020000000000006400000000000000",
+    "free": 0,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "less is free than was spent",
+   "row": "b5020000000000006400000000000000",
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 2592000000,
+   "most": 60,
+   "then": {
+    "row": "b5020000000000006400000000000000",
+    "free": 0,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "more is free than before",
+   "row": "b5020000000000006400000000000000",
+   "at": 1798074813436,
+   "units": 7,
+   "windowMs": 2592000000,
+   "most": 105,
+   "then": {
+    "row": "b5020000000000006900000000000000",
+    "free": 5,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "nothing is ever free",
+   "row": null,
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 2592000000,
+   "most": 0,
+   "then": {
+    "row": null,
+    "free": 0,
+    "left": 0,
+    "again": 1798848000000
+   }
+  },
+  {
+   "name": "time zero",
+   "row": null,
+   "at": 0,
+   "units": 1,
+   "windowMs": 1,
+   "most": 1,
+   "then": {
+    "row": "00000000000000000100000000000000",
+    "free": 1,
+    "left": 0,
+    "again": 1
+   }
+  },
+  {
+   "name": "the largest numbers",
+   "row": null,
+   "at": 8640000000000000,
+   "units": 9007199254740991,
+   "windowMs": 31622400000,
+   "most": 9007199254740991,
+   "then": {
+    "row": "482b040000000000ffffffffffff1f00",
+    "free": 9007199254740991,
+    "left": 0,
+    "again": 8640030240000000
+   }
+  },
+  {
+   "name": "no window",
+   "row": null,
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 0,
+   "most": 1
+  },
+  {
+   "name": "too long a window",
+   "row": null,
+   "at": 1798074813436,
+   "units": 1,
+   "windowMs": 31622400001,
+   "most": 1
+  },
+  {
+   "name": "after the last date",
+   "row": null,
+   "at": 8640000000000001,
+   "units": 1,
+   "windowMs": 86400000,
+   "most": 1
+  }
+ ]
+}

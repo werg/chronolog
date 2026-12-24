@@ -221,7 +221,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   admission_mode: { atOnce: by(owner, { relation: 'admission_mode', mode: 'approval' }) },
   approval_scope: { atOnce: by(owner, { relation: 'approval_scope', scope: 'every' }) },
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
-  guest_limits: { atOnce: by(owner, { relation: 'guest_limits', limits: { perKey: 1 } }) },
+  domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
   recovery_share: { atOnce: after(asksBack, share) },
   cancel_recovery: { atOnce: after(asksBack, by(owner, { relation: 'cancel_recovery', principalHex: phone.id })) },

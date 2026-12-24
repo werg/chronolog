@@ -83,7 +83,8 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | `write` | By topic, 72 bytes: id of the last accepted write, the running digest over the topic's places, and their number |
 | `results` | By topic: the results it keeps, by their numbers |
 | `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
-| `last`, `quota` | By author: the last accepted write; what a guest used up |
+| `last` | By author: the last accepted write |
+| `guests` | What guests used up in the current window: `all`, `key:<id>`, `account:<name>` ([guest limits](FINALITY.md#guest-limits)) |
 | `once` | Marks of requests that count once, by the day after which nothing with that date can come in any more; then the whole day goes with one edit. Beside them those kept for good |
 | `used` | By source: entries of another log that were taken. They never go |
 | `out` | By receiver and id: messages to another log or to the world, until the receiver has them |

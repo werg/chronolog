@@ -5,6 +5,7 @@ export { alongMessage, approvalOf, copiesRoot, copiesRootBy, copyBySealing, copy
 export { idOfKey, keysBeside, wholeKeys, type KeyOf, type WholeKey } from './keys.js'
 export { draftParts, MAX_ENTRY_CONTENT, MAX_ENTRY_EXPECTATIONS, readEntry, signDrafts, writingOf, type EntryCommand, type EntryDraft, type EntryExpectation, type EntryStatement, type LogEntry } from './log-entry.js'
 export { byStep, closingDigest, closingHolds, HISTORY_START, historyAfter, MAX_SEEN, overClosing, readVote, readVoteRoot, STEPS_TOPIC, voteParts, type AgreementStep, type ClosingSpan, type RootAt, type TopicPlace, type Vote, type VoteListing, type VoteQuestion, type VoteRoot } from './vote.js'
+export { ALLOWANCE_BYTES, guestLeft, MAX_WINDOW_MS, spend, spendGuest, type Allowance, type GuestLimits, type GuestSpent, type Spent } from './allowance.js'
 export * from './contracts.js'
 export * from './fuel.js'
 export * from './negentropy.js'

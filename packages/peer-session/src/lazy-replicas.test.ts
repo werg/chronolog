@@ -572,7 +572,7 @@ describe('lazy against eager replicas', () => {
     const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
     context.onTestFinished(() => reopened.close())
     await reopened.caughtUp()
-    await reopened.session.requeueQuotaWrites()
+    await reopened.session.writeLateAgain()
     expect(await reopened.query('notes', null)).toEqual(notes)
   }, 60_000)
 

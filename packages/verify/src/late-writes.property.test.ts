@@ -71,7 +71,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   const open = (by: 0 | 1) => LogApplicationSession.open({ genesis, identity: people[by], host: wire, store: stores[by], syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
   const apps = [await open(0), await open(1)]
   const on = [true, true]
-  const sync = async (app: LogApplicationSession) => { await app.sync(); await app.session.requeueQuotaWrites() }
+  const sync = async (app: LogApplicationSession) => { await app.sync(); await app.session.writeLateAgain() }
   const written: { readonly text: string; readonly by: 0 | 1; readonly topics: readonly string[]; readonly dated: boolean }[] = []
   const lists = async (app: LogApplicationSession) => Object.fromEntries(await Promise.all(TOPICS.map(async t => [t, await app.query<string[]>(t, null)] as const)))
   const replay = async () => {

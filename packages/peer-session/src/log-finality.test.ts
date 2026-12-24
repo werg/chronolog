@@ -267,12 +267,12 @@ describe('finality with no service', () => {
     await settle(clock, 10, a, w)
     expect(w.refusalOf(away)?.code).toBe('late')
     // Written again, once, in the open window, by itself: the same command, a new fact
-    await w.requeueQuotaWrites()
+    await w.writeLateAgain()
     const again = w.revisedWrite(away)!
     expect(again).toBeDefined()
     expect(w.requeuePending(away)).toBe(false)
     expect(w.knownFact('notes', again)?.request!.id).toBe(w.knownFact('notes', away)!.request!.id)
-    expect(await w.requeueQuotaWrites()).toBe(0)
+    expect(await w.writeLateAgain()).toBe(0)
     await gossip(a, w)
     await settle(clock, 10, a, w)
     await settle(clock, SLACK + 10, a, w)
@@ -287,7 +287,7 @@ describe('finality with no service', () => {
     await settle(clock, 10, a, w)
     expect(w.refusalOf(backdated)?.code).toBe('late')
     expect(w.requeuePending(backdated)).toBe(false)
-    expect(await w.requeueQuotaWrites()).toBe(0)
+    expect(await w.writeLateAgain()).toBe(0)
     expect(finalTexts(w)).toEqual(['while away'])
     expect(perfCounters()['session.ownWrite.refused:late']).toBe(1)
   }, 60_000)
@@ -309,13 +309,13 @@ describe('finality with no service', () => {
     await give(w, 'authority', [withdraw])
     await pass()
     expect(w.refusalOf(away)?.code).toBe('late')
-    expect([await w.requeueQuotaWrites(), w.requeuePending(away)]).toEqual([0, true])
+    expect([await w.writeLateAgain(), w.requeuePending(away)]).toEqual([0, true])
     if (outcome === 'taken') await give(a, 'authority', [withdraw])
     // Something of its own to sign for, so its cut goes on
     await write(a, 'after')
     for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
     await pass()
-    await w.requeueQuotaWrites()
+    await w.writeLateAgain()
     expect(w.authority!.latest().registers.withdrawn.has(domainFactKey('notes', away))).toBe(outcome === 'taken')
     expect(w.revisedWrite(away) !== undefined).toBe(outcome === 'refused')
     expect(w.requeuePending(away)).toBe(false)
@@ -832,7 +832,7 @@ describe('the cut and equivocating signers', () => {
     expect([a.factStatus('notes', id), a.factStatus('notes', y)]).toEqual(['refused', 'final'])
     expect(a.finality('notes').finalThroughMs!).toBeGreaterThan(t)
     // Refused as late as well, it is not written again: it was withdrawn
-    expect([liveState(a), await a.requeueQuotaWrites(), a.revisedWrite(id)]).toEqual([['y'], 0, undefined])
+    expect([liveState(a), await a.writeLateAgain(), a.revisedWrite(id)]).toEqual([['y'], 0, undefined])
   }, 60_000)
 })
 
