@@ -3313,9 +3313,12 @@ function inlineBodyRefusal(ref: string, bytes: Uint8Array, maxBytes: number): Au
  * capability on the page (the approvers together act as one holder of them).
  */
 function withQuorumCaps(state: AuthorityState, author: string, gated: readonly string[]): AuthorityState {
-  const who = actsAs(state, author)
+  const who = actsAs(state, author), held = state.withheld(author)
+  const rest = held === null ? null : new Set([...held].filter(cap => !gated.includes(cap)))
+  const withheld = rest !== null && rest.size > 0 ? rest : null
   return {
     ...state,
+    withheld: d => (d === author ? withheld : state.withheld(d)),
     directOf: w => (w === who ? [...state.directOf(w), [QUORUM, NEVER] as const] : state.directOf(w)),
     subjectCap: (s, cap, t) => (s === QUORUM ? (t === PAGE && gated.includes(cap) ? [NEVER] : []) : state.subjectCap(s, cap, t)),
     subjectCapsOn: (s, t) => (s === QUORUM ? (t === PAGE ? gated.map(c => [c, NEVER] as const) : []) : state.subjectCapsOn(s, t)),

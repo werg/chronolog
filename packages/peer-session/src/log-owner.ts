@@ -222,19 +222,19 @@ export function serveLogApplication(
     }
   }
   const wire = (op: WireOperation | null): WireOperation | null => (op === null ? null : { id: op.id, operationId: op.operationId, commandIds: op.commandIds })
-  const subscriptions = new Map<number, AbortController>()
+  const subscriptions = new Map<number, { readonly stop: AbortController; readonly done: Promise<void> }>()
   /** Sends the client what `source` gives, one after the other, until it says `unsubscribe`. */
   const sendEach = (subscription: number, source: (signal: AbortSignal) => AsyncIterable<unknown>): void => {
     if (!Number.isSafeInteger(subscription) || subscriptions.has(subscription)) throw Object.assign(new Error('LOG_SUBSCRIPTION_INVALID'), { code: 'LOG_SUBSCRIPTION_INVALID' })
     const stop = new AbortController()
-    subscriptions.set(subscription, stop)
-    void (async () => {
+    const done = (async () => {
       try {
         for await (const value of source(stop.signal)) post({ protocol: LOG_OWNER_PROTOCOL, event: 'next', subscription, value })
       } catch (error) {
         post({ protocol: LOG_OWNER_PROTOCOL, event: 'broke', subscription, code: codeOf(error), message: error instanceof Error ? error.message : String(error) })
       } finally { subscriptions.delete(subscription) }
     })()
+    subscriptions.set(subscription, { stop, done })
   }
   /** Topics this attachment joined (released when it detaches). */
   const joins = new Map<string, number>()
@@ -581,8 +581,9 @@ export function serveLogApplication(
     answerSigners: (ask: string, how: SignersBy & { readonly no?: boolean } = {}) => session.answerSigners(ask, { with: signersOf(session, how), ...(how.no === undefined ? {} : { no: how.no }) }),
     branchPolicies: () => session.branchPolicies(),
     setBranchPolicy: (branch: string, policy: Parameters<LogApplicationSession['setBranchPolicy']>[1]) => session.setBranchPolicy(branch, policy),
-    unsubscribe: (subscription: number) => {
-      subscriptions.get(subscription)?.abort()
+    unsubscribe: async (subscription: number) => {
+      const sub = subscriptions.get(subscription)
+      if (sub !== undefined) { sub.stop.abort(); await sub.done }
       return true
     },
     'signals.join': (topic: string) => {
@@ -703,7 +704,7 @@ export function serveLogApplication(
     interestJoins.clear()
     for (const controller of aborts.values()) controller.abort()
     aborts.clear()
-    for (const stop of subscriptions.values()) stop.abort()
+    for (const { stop } of subscriptions.values()) stop.abort()
     subscriptions.clear()
     for (const view of openViews.values()) view.release()
     openViews.clear()
@@ -1096,7 +1097,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       subscriptions.delete(id)
       signal?.removeEventListener('abort', end)
       lifetime.signal.removeEventListener('abort', end)
-      void call('unsubscribe', id).catch(() => {})
+      if (!lifetime.signal.aborted) await call('unsubscribe', id).catch(() => {})
     }
   }
 

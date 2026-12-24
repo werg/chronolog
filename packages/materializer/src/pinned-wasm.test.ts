@@ -112,7 +112,11 @@ describe('pinned WASM programs (authority hooks and finality verifiers)', () => 
     const device = await import('./pinned-wasm.js')
     const asks = () => device.compiledPinnedWasm(ref(9), PROGRAM, { ...OPTIONS, exports: ['sum'] })
     expect(asks).toThrow('HOST_FAULT')
-    await device.loadPinnedCompiler()
+    const [a, b] = await Promise.all([
+      device.compilePinnedWasmAsync(ref(10), PROGRAM, { ...OPTIONS, exports: ['sum'] }),
+      device.compilePinnedWasmAsync(ref(11), PROGRAM, { ...OPTIONS, exports: ['sum'] }),
+    ])
+    expect([a.ref, b.ref]).toEqual([ref(10), ref(11)])
     expect(asks()).toMatchObject({ ref: ref(9) })
   })
 })

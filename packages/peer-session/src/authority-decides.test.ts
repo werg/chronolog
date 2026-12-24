@@ -438,10 +438,14 @@ describe('who has a voice', () => {
     expect(Object.keys(log.regs.proposals.get(id)!.voices)).toEqual(['acct:fay'])
     // One who holds no `bind` proposes a program all the same: it is the decision that changes it, and told so where they try it alone
     expect(log.say(fay, [log.fee(5)])).toBe('AUTHORITY_QUORUM_REQUIRED')
-    for (const who of [ann, ben, cem]) log.voice(who, id)
+    for (const who of [ann, ben, cem]) expect(log.voice(who, id)).toBe('ok')
     expect(log.regs.proposals.get(id)!.passed).toBeDefined()
     log.wait(DAY)
     expect([log.carryOut(gus, id), log.fees]).toEqual(['ok', 4])
+    // A capability the quorum does not decide stays withheld from a device that only signed in
+    const ungated = log.propose(fay, [{ relation: 'grant', subject: 'acct:gus', role: 'writer', target: PAGE }])
+    for (const who of [ann, ben]) expect(log.voice(who, ungated)).toBe('ok')
+    expect(log.voice(cem, ungated)).toBe('AUTHORITY_UNAUTHORIZED')
     log.replays()
   })
 })

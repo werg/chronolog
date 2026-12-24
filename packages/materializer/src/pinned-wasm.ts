@@ -131,8 +131,11 @@ export function admitPinned(key: string, ref: string, module: WebAssembly.Module
 
 /** What compiles a module, once this device had one to compile. A page without pinned programs of its own loads none of it. */
 let compiler: typeof Compiler | undefined
+let loadingCompiler: Promise<typeof Compiler> | undefined
 /** Load it. `compiledPinnedWasm` needs that before a fold, which can't wait. */
-export const loadPinnedCompiler = async (): Promise<typeof Compiler> => (compiler ??= await import('./pinned-wasm-compile.js'))
+export const loadPinnedCompiler = (): Promise<typeof Compiler> =>
+  compiler !== undefined ? Promise.resolve(compiler)
+    : (loadingCompiler ??= import('./pinned-wasm-compile.js').then(m => (compiler = m), err => { loadingCompiler = undefined; throw err }))
 
 /** The compiled program, now: `compilePinnedWasm`, on a device that has loaded the compiler or has compiled this one already. Otherwise it fails as the host, never as the program. */
 export function compiledPinnedWasm(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): PinnedWasm {
