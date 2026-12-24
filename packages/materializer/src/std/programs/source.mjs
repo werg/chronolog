@@ -1,6 +1,7 @@
 import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
 import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
 import { KEY_ID, WHOLE_KEY, idOf } from './shared/key-id.mjs';
+import { nameContent } from './shared/content-map.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 
 /**
@@ -14,7 +15,8 @@ import { withDb } from './shared/sqlite-db.mjs';
  *
  * File bytes never enter the log: a commit names its root directory (`treeRef`, `cas:sha256-…`), a
  * content list, as each directory below it is. The list links all it names, so a commit is taken
- * only once all its files are stored. Readers verify each directory and file against the Git SHAs in
+ * only once all its files are stored. The state names the directories of all commits (`content`), so
+ * whoever has it finds all files without looking into tables. Readers verify each directory and file against the Git SHAs in
  * the commit, so the reducer only bounds the declared tree size.
  *
  * A push always stores its commits; only the ref moves. When a ref moved since the pusher read it
@@ -28,7 +30,7 @@ import { withDb } from './shared/sqlite-db.mjs';
  * administrator; the mirror setting needs a publisher.
  */
 
-const FORMAT = 'chronolog-source/v3';
+const FORMAT = 'chronolog-source/v4';
 const SHA1_HEX = /^[0-9a-f]{40}$/;
 const LIST_REF = /^cas:sha256-([0-9a-f]{64})$/;
 const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -255,7 +257,6 @@ function ensureSchema(db) {
       raw TEXT NOT NULL,
       tree_sha TEXT NOT NULL,
       tree_ref TEXT NOT NULL,
-      tree_hash TEXT NOT NULL,
       files INTEGER NOT NULL,
       bytes INTEGER NOT NULL,
       committed_at INTEGER NOT NULL,
@@ -353,10 +354,10 @@ function resolve(db, ctx, name, peel) {
   return peel ? peelToCommit(db, sha) : sha;
 }
 
-const COMMIT_COLUMNS = 'c.sha, c.raw, c.tree_sha, c.tree_ref, c.tree_hash, c.files, c.bytes, c.committed_at, c.generation';
+const COMMIT_COLUMNS = 'c.sha, c.raw, c.tree_sha, c.tree_ref, c.files, c.bytes, c.committed_at, c.generation';
 function commitRow(db, row) {
   const parents = db.query('SELECT parent FROM parents WHERE child = ? ORDER BY idx', [row[0]]).rows.map(r => r[0]);
-  return { sha: row[0], raw: row[1], treeSha: row[2], treeRef: JSON.parse(row[3]), treeHash: row[4], files: row[5], bytes: row[6], committedAt: row[7], generation: row[8], parents };
+  return { sha: row[0], raw: row[1], treeSha: row[2], treeRef: row[3], treeHash: row[3].slice('cas:sha256-'.length), files: row[4], bytes: row[5], committedAt: row[6], generation: row[7], parents };
 }
 
 function boundedLimit(value, fallback) {
@@ -366,7 +367,7 @@ function boundedLimit(value, fallback) {
 function push(db, ctx, tx, input) {
   const batch = input.commits === undefined ? [] : input.commits;
   if (!Array.isArray(batch) || batch.length > MAX_COMMITS_PER_PUSH) return { ok: false, code: 'source:batch_too_large' };
-  const added = [];
+  const added = [], trees = [];
   for (const item of batch) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return { ok: false, code: 'source:invalid_commit' };
     const raw = base64Bytes(item.raw);
@@ -389,10 +390,11 @@ function push(db, ctx, tx, input) {
       generation = Math.max(generation, row[0] + 1);
       listedAt = Math.max(listedAt, row[1] + 1);
     }
-    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, listed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(item.treeRef), tree[1], item.files, item.bytes, parsed.committedAt, listedAt, generation, tx.opId], { mode: 'admin' });
+    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, files, bytes, committed_at, listed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [parsed.sha, item.raw, parsed.treeSha, item.treeRef, item.files, item.bytes, parsed.committedAt, listedAt, generation, tx.opId], { mode: 'admin' });
     parsed.parents.forEach((p, idx) => db.exec('INSERT INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
     added.push(parsed.sha);
+    trees.push(['commits', 1, item.treeRef]);
   }
 
   const tagBatch = input.tags === undefined ? [] : input.tags;
@@ -416,7 +418,7 @@ function push(db, ctx, tx, input) {
     added.push(parsed.sha);
   }
 
-  if (input.ref === undefined) return { ok: true, ref: null, sha: null, outcome: 'stored', conflictRef: null, oldSha: null, added };
+  if (input.ref === undefined) return { ok: true, ref: null, sha: null, outcome: 'stored', conflictRef: null, oldSha: null, added, trees };
 
   const ref = input.ref;
   if (!validRefName(ref) || ref.startsWith(CONFLICT_PREFIX)) return { ok: false, code: 'source:invalid_ref' };
@@ -460,7 +462,7 @@ function push(db, ctx, tx, input) {
       db.exec('INSERT INTO refs(name, sha, op_id) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET sha = excluded.sha, op_id = excluded.op_id', [target, newSha, tx.opId], { mode: 'admin' });
     }
   }
-  return { ok: true, ref, sha: newSha, outcome, conflictRef, oldSha: current, added };
+  return { ok: true, ref, sha: newSha, outcome, conflictRef, oldSha: current, added, trees };
 }
 
 /** The recorded request `(author, operationId)`, if any. */
@@ -511,11 +513,12 @@ function mergeReview(db, ctx, policy, topic, from, author) {
   const source = tip(from);
   const target = tip(MAIN);
   if (!source || (target && (source[0] === target[0] || !isAncestor(db, target[0], source[0])))) return null;
-  const tree = one(db, 'SELECT tree_hash, tree_ref FROM commits WHERE sha = ?', [source[0]]);
-  if (!tree) return null;
-  const body = { log: ctx.logId, topic, from, source, target, to: MAIN, treeHash: tree[0],
-    content: sha256(tree[1]), author, mode: policy.mode, revision: policy.revision, server: idOf(policy.server) };
-  return { from, head: source[0], base: target?.[0] ?? null, treeHash: tree[0], mode: policy.mode,
+  const treeRef = one(db, 'SELECT tree_ref FROM commits WHERE sha = ?', [source[0]])?.[0];
+  if (!treeRef) return null;
+  const treeHash = treeRef.slice('cas:sha256-'.length);
+  const body = { log: ctx.logId, topic, from, source, target, to: MAIN, treeHash,
+    content: sha256(JSON.stringify(treeRef)), author, mode: policy.mode, revision: policy.revision, server: idOf(policy.server) };
+  return { from, head: source[0], base: target?.[0] ?? null, treeHash, mode: policy.mode,
     server: policy.server, body, message: 'chronolog/source/merge/v1:' + sha256(canonicalJson(body)) };
 }
 
@@ -574,8 +577,8 @@ export const sourceRepo = {
         return { ok: true, state };
       }
       let events;
-      // The directories of the commits pushed: what an answer names, the write has to declare
-      let content = [];
+      // The directories of the commits pushed
+      let trees = [];
       const policy = protection(db);
       if (policy && (action === 'setDefaultBranch' || ((action === 'push' || action === 'deleteRef') && input.ref === MAIN))) {
         return { ok: false, code: 'source:approval_required' };
@@ -604,7 +607,7 @@ export const sourceRepo = {
         if (!result.ok) return result;
         if (byRelease(ctx, tx) && result.outcome === 'conflict') return { ok: false, code: 'source:release_conflict' };
         recordRequest(db, tx, result);
-        content = (input.commits ?? []).map(commit => commit.treeRef);
+        trees = result.trees;
         events = [{ topic: 'source.push', payload: { ref: result.ref, oldSha: result.oldSha, newSha: result.sha, outcome: result.outcome, conflictRef: result.conflictRef, added: result.added.length } }];
       } else if (action === 'deleteRef') {
         const ref = input.ref;
@@ -632,7 +635,8 @@ export const sourceRepo = {
         } else db.exec('DELETE FROM settings WHERE key = ?', ['mirror'], { mode: 'admin' });
         events = [{ topic: 'source.mirror', payload: mirror }];
       }
-      return { ok: true, state: { format: FORMAT, dbRoot: db.commit() }, events, content };
+      const content = nameContent(rootOf(state) === null ? null : state.content ?? null, trees, input);
+      return { ok: true, state: { format: FORMAT, dbRoot: db.commit(), ...(content === null ? {} : { content }) }, events };
     });
   },
 
@@ -709,7 +713,7 @@ export const sourceRepo = {
           cursor ? [head, Number(cursor[0]), Number(cursor[0]), cursor[1], limit + 1] : [head, limit + 1]).rows;
         const page = rows.slice(0, limit).map(row => commitRow(db, row));
         const last = rows[page.length - 1];
-        return { head, commits: page, cursor: rows.length > limit ? last[9] + ':' + last[0] : null };
+        return { head, commits: page, cursor: rows.length > limit ? last[8] + ':' + last[0] : null };
       }
       if (kind === 'ancestry') {
         const ancestor = resolve(db, ctx, q.ancestor, true), descendant = resolve(db, ctx, q.descendant, true);

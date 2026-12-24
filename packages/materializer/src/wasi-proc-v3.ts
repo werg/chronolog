@@ -1377,8 +1377,8 @@ export class DemandVfs {
     return this.#chronologFs
   }
 
-  async flushChronologWrites(blobs: StagedContent[]): Promise<void> {
-    await this.#chronologFs?.flushWrites(blobs)
+  flushChronologWrites(blobs: StagedContent[]): void {
+    this.#chronologFs?.flushWrites(blobs)
   }
 
   /** The path to what the run writes at `sub`: the drive's are kept without `/mnt`. */
@@ -2387,7 +2387,7 @@ function recordableQuery(topic: string, query: JsonValue): string {
 function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
   if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
   if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
-  // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+  // The sealed content of a private domain is for `/src` to read (`RunContent`)
   if (topic === '$content' && shared.content !== undefined) return { error: 'content:unavailable' }
   const key = recordableQuery(topic, query)
   shared.queries.ask(key)
@@ -3897,7 +3897,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const blobs: StagedContent[] = []
           let drive: StagedContent[] = []
           const commands = vfs.stagedVfsCommands(drive)
-          await vfs.flushChronologWrites(blobs)
+          vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
           const cwdFile = vfs.tmpNodes.get('/tmp/.chronolog_cwd')?.file
           // A path is short (PATH_MAX)

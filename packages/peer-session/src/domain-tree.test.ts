@@ -5,8 +5,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
+import { ContentPlaces } from './log-sealed-content.js'
 import { DomainStates } from './log-session-states.js'
-import { TopicNodes } from './topic-nodes.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 const AUTHOR = id(0xa)
@@ -199,17 +199,17 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     }
   })
 
-  it('forgets where content lies with the parts that named it, but not what it was told since', () => {
-    const tree = new DomainTree(key), topics = new TopicNodes(), content = id(0xc0), sealed = id(0xc1)
-    for (const places of [tree, topics]) {
-      places.tell([[content, sealed]])
-      const stayed = places.onlyKept([])
-      places.tell([[content, sealed]])
-      stayed(new Set())
-      expect(places.placeOf(content)).toBe(sealed)
-      places.onlyKept([])(new Set())
-      expect(places.placeOf(content)).toBeUndefined()
-    }
+  it('forgets where content lies with the copies, but not what it was told since', () => {
+    const places = new ContentPlaces(), content = id(0xc0), sealed = id(0xc1)
+    places.tell([[content, sealed]])
+    const stayed = places.onlyKept()
+    places.tell([[content, sealed]])
+    stayed(new Set())
+    expect(places.find(content)).toBe(sealed)
+    places.onlyKept()(new Set())
+    expect(places.find(content)).toBeUndefined()
+    // Whoever wrote it may still name it so
+    expect(places.before(content)).toBe(sealed)
   })
 })
 
@@ -274,7 +274,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     expect([...lacking].sort()).toEqual(names)
     expect(tree.owes).toBe(true)
     // One of them lies open for anyone
-    tree.tell(lacking.map(hash => [hash, hash === names[7] ? hash : sealedAt(hash)]))
+    tree.places.tell(lacking.map(hash => [hash, hash === names[7] ? hash : sealedAt(hash)]))
     return { tree, saved: tree.save(rows) }
   }
   const places = [...names.map(hash => key === undefined || hash === names[7] ? hash : sealedAt(hash)), own.id].sort()
@@ -292,7 +292,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     kept.keep(nodes)
     const opened = (await reader.open(ref)).rows
     await (opened.states.raw('files') as TopicPage).hydrate()
-    if (key !== undefined) for (const hash of names) expect(reader.placeOf(hash)).toBe(hash === names[7] ? hash : sealedAt(hash))
+    if (key !== undefined) for (const hash of names) expect(reader.places.sure(hash)).toBe(hash === names[7] ? hash : sealedAt(hash))
     // It goes on without asking where they lie
     const topics = opened.states.snapshot()
     topics.set('files', { ...opened.states.get('files') as object, more: file(12) })
@@ -321,7 +321,7 @@ it('a private part is sealed under another key when its content lies elsewhere',
   const key = stateKeyOf(new Uint8Array(32).fill(7), 3, id(1), 'app'), rows = rowsOf({ files: { at: `cas:sha256-${id(0xf000)}`, says: 'x'.repeat(200) } })
   const sealed = [id(0xf000), id(0xf001)].map(at => {
     const tree = new DomainTree(key)
-    tree.tell([[id(0xf000), at]])
+    tree.places.tell([[id(0xf000), at]])
     const node = tree.save(rows).nodes.find(node => decodeStateNode(node)!.content.length > 0)!
     tree.close()
     return decodeStateNode(node)!.bytes
@@ -332,7 +332,7 @@ it('a private part is sealed under another key when its content lies elsewhere',
 })
 
 it('a state is still written under the key before, after two newer ones', () => {
-  const states = new DomainStates({ logId: () => id(1), keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochs: () => [1, 2, 3], epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, placeContent: async () => { throw new Error('nothing to place') } })
+  const states = new DomainStates({ logId: () => id(1), keptParts: () => undefined, epochAt: (_domain, atMs) => atMs, epochs: () => new Map([1, 2, 3].map(epoch => [`epoch ${epoch}`, epoch])), epochKey: (_domain, epoch) => new Uint8Array(32).fill(epoch), fetchNodes: async () => { throw new Error('nobody has it') }, cas: () => undefined, hostHolds: () => false, fetchContent: async () => {} })
   const final = rowsOf({ small: { n: 1 } }), shown = rowsOf({ small: { n: 2 } })
   const refs = [1, 2, 3].map(epoch => states.save('app', final, epoch))
   states.save('app', shown, 3)

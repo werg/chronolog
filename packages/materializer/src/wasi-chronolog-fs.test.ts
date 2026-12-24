@@ -86,7 +86,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(fs.writeFile('/src/index.mjs', utf8('import { x } from "./lib/util.mjs"; console.log(x);\n'))).toBe(0)
 
     const blobs: StagedContent[] = []
-    await fs.flushWrites(blobs)
+    fs.flushWrites(blobs)
     expect(staged['source']?.length).toBe(1)
     const push = staged['source']![0]!
     expect(push.command).toBe('push')
@@ -269,7 +269,7 @@ describe('a repository in /src', () => {
     /** The commit of what was written: its totals, and the entries of each of its directories that is a tree. */
     const commit = async () => {
       const blobs: StagedContent[] = []
-      await fs.flushWrites(blobs)
+      fs.flushWrites(blobs)
       for (const blob of blobs) await putStagedContent(cas, blob, 'public')
       const made = pushes.pop()?.commits[0]
       if (made === undefined) return undefined
@@ -364,7 +364,7 @@ describe('a repository in /src', () => {
     expect(fs.stat('/src')?.kind).toBe('dir')
     expect(() => fs.readdir('/src')).toThrow(CasContentInvalidError)
     expect(() => fs.writeFile('/src/new', utf8('x'))).toThrow(CasContentInvalidError)
-    await fs.flushWrites([])
+    fs.flushWrites([])
     expect(pushed).toEqual([])
   })
 

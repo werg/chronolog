@@ -27,6 +27,7 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
+  lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
   readonly keys: LogKeys
   readonly checkpointBases: Map<string, LogBase>
@@ -316,7 +317,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   options?: {
     /**
      * Domains to start again from the checkpoint though they hold history: ones the service's
-     * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
+     * kept history moved past (`prunedBehind`), or whose state's content is gone (`lacksContent`). The checkpoint must reach past the domain's cursor;
      * the history before it is left behind (and this device no longer restores the service).
      */
     readonly rebase?: ReadonlySet<string>
@@ -337,7 +338,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       }
       const checked = await checkCovered(session, candidate), { throughMs } = checked.named.cut
       if (rebase.has(domain)) {
-        if (!session.prunedBehind.has(domain) || throughMs <= (session.checkpointBases.get(domain)?.cut.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+        if (!session.prunedBehind.has(domain) && !session.lacksContent(domain) || throughMs <= (session.checkpointBases.get(domain)?.cut.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
       } else if (session.checkpointBases.has(domain)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
       const base = await takeChecked(session, candidate, checked, session.baseSince(domain)), decided = ({ head }: LogEntry): boolean => head.at! <= base.throughMs
       if (rebase.has(domain)) {

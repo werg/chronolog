@@ -511,8 +511,7 @@ export default {
     expect((await seedOp.materialized()).outcome).toBe('accepted')
 
     // 1. Ephemeral simulate in private domain commits nothing
-    // Of another input than the run below, which so is a run of its own
-    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: { preview: true } }] })
+    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
     expect(sim.outcomes[0]!.outcome).toBe('accepted')
     expect((sim.states.tool as { runs: { stdout: string }[] }).runs[0]!.stdout).toBe(secretInput)
     expect(await writer.query('tool', null)).toBeNull()

@@ -10,6 +10,8 @@ import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateN
 import { KeptParts } from './kept-parts.js'
 import { TopicNodes } from './topic-nodes.js'
 
+const storeOf = (nodes: TopicNodes) => ({ places: nodes.places, nodes, ready: () => Promise.resolve() })
+
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 
 /** Makes states of topics as a batch program does: a tree of its own for each, and with a change only its new nodes. */
@@ -74,7 +76,7 @@ function device() {
   const parts = new KeptParts(new MemoryBytesStore(), id(1), 'app', { write: op => { last = last.then(op) }, written: () => last })
   const nodes = new TopicNodes()
   const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map((node, i) => { if (node === null) throw new Error(`gone ${hashes[i]!}`); return node })
-  const tree = () => new DomainTree(undefined, { all: read, here: hashes => parts.read(hashes), bad: hash => { parts.bad(hash) } }, nodes)
+  const tree = () => new DomainTree(undefined, { all: read, here: hashes => parts.read(hashes), bad: hash => { parts.bad(hash) } }, storeOf(nodes))
   /** All under `hash`, or the first that is missing. */
   const under = async (hash: string): Promise<Set<string>> => {
     const out = new Set<string>(), way = [hash]
@@ -95,7 +97,7 @@ it('a batch program\'s topic stands under a member of its own, and what waits be
   parts.put(written)
   expect(await under(ref.hash)).toEqual(there)
   // Another device finds it all again
-  const elsewhere = new TopicNodes(), reader = new DomainTree(undefined, { all: async hashes => (await parts.read(hashes)).map(node => node!), here: hashes => parts.read(hashes), bad: () => undefined }, elsewhere)
+  const elsewhere = new TopicNodes(), reader = new DomainTree(undefined, { all: async hashes => (await parts.read(hashes)).map(node => node!), here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(elsewhere))
   const opened = (await reader.open(ref)).rows
   for (const topic of ['account/1', 'account/2', 'account/3']) expect(seen(opened, topic)).toEqual(seen(rows, topic))
   expect([...opened.states.keys()].sort()).toEqual([...rows.states.keys()].sort())
@@ -111,7 +113,7 @@ it('gives a witness for a row in a batch program\'s topic, with only the parts o
   const { ref, nodes: written } = writer.save(rowsOf({ page: { n: 1 }, 'account/1': new TopicTree(state), 'account/2': new TopicTree(small) }))
   parts.put(written)
   let loaded = 0
-  const reader = new DomainTree(undefined, { all: hashes => { loaded += hashes.length; return read(hashes) }, here: hashes => parts.read(hashes), bad: () => undefined }, nodes, [])
+  const reader = new DomainTree(undefined, { all: hashes => { loaded += hashes.length; return read(hashes) }, here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(nodes), [])
   const row = ['account/1', 'rows', 'k7', 'n'], { root, witness } = await reader.proveTopics(ref, row)
   expect(check(root, row, witness!)).toMatchObject({ found: 'value', value: 7 })
   expect(loaded).toBeLessThan((await under(ref.hash)).size / 4)
@@ -200,18 +202,21 @@ it('writes what a kept state needs and nothing of those in between, and throws a
 })
 
 it('in a private domain a topic lies sealed, with places from several epochs, and gives its witnesses all the same', async () => {
-  const { parts, read } = device(), keys = [1, 2, 3].map(epoch => stateKeyOf(new Uint8Array(32).fill(epoch), epoch, id(1), 'app')), had = (until: number) => (epoch: number): StateKey => {
-    if (epoch > until) throw new Error(`no key ${epoch}`)
-    return keys[epoch - 1]!
+  const { parts, read } = device(), keys = [1, 2, 3].map(epoch => stateKeyOf(new Uint8Array(32).fill(epoch), epoch, id(1), 'app')), had = (until: number) => {
+    const of = (epoch: number): StateKey => {
+      if (epoch > until) throw new Error(`no key ${epoch}`)
+      return keys[epoch - 1]!
+    }
+    return { of, named: (name: string) => of(keys.findIndex(key => key.name === name) + 1) }
   }
   const own = (topic: string, until: number): StateKey[] => Tree.of({ tree: {} }, keys.slice(0, until)).keysAt(['tree', topic]).map((key, i) => ({ ...keys[i]!, ...key }))
-  const nodes = new TopicNodes(had(2)), tree = (epoch: number, of = nodes, proofs: false | readonly StateKey[] = false) => new DomainTree(keys[epoch - 1], { all: read, here: hashes => parts.read(hashes), bad: () => undefined }, of, proofs)
+  const nodes = new TopicNodes(had(2)), tree = (epoch: number, of = nodes, proofs: false | readonly StateKey[] = false) => new DomainTree(keys[epoch - 1], { all: read, here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(of), proofs)
   // Two names of one content: its own hash, and that of the copy sealed for the readers
   const file = id(0xf01), copy = id(0xf02), before = new Maker(nodes, own('account/1', 1), [file, copy]), after = new Maker(nodes, own('account/1', 2))
   const [was, first] = before.begin({ rows: many(500) }), one = tree(1), two = tree(2)
   const rows = rowsOf({ page: { n: 1 }, 'account/1': new TopicTree(first) })
   expect(() => one.save(rows)).toThrow(ContentPlaceMissing)
-  nodes.tell([[file, copy], [copy, copy]])
+  nodes.places.tell([[file, copy], [copy, copy]])
   const begun = one.save(rows)
   parts.put(begun.nodes)
   const [, second] = after.change(after.after(before, was), 'more', { n: 7 }), next = withTopic(rows, 'account/1', new TopicTree(second)), saved = two.save(next)
@@ -228,7 +233,7 @@ it('in a private domain a topic lies sealed, with places from several epochs, an
   await expect(reader.proveTopics(saved.ref, ['account/1', 'none'])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
   const none = await reader.proveTopics(saved.ref, ['account/1', 'none'], { neighbours: true })
   expect(check(none.root, ['account/1', 'none'], none.witness!)).toEqual({ found: false })
-  expect([elsewhere.placeOf(file), elsewhere.placeOf(copy)]).toEqual([copy, copy])
+  expect([elsewhere.places.sure(file), elsewhere.places.sure(copy)]).toEqual([copy, copy])
   // One who left before the second epoch reads the first state, and nothing of the second
   const left = new TopicNodes(had(1))
   expect((await tree(1, left, keys.slice(0, 1)).proveTopics(begun.ref, ['account/1', 'rows', 'k7', 'n'])).witness).not.toBeNull()

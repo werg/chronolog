@@ -5,6 +5,7 @@ import {
   compareBytes,
   copyBytes,
   createSha256,
+  decodeUtf8,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   hashDomainSync,
@@ -13,7 +14,7 @@ import {
   utf8,
 } from '@chronolog/canonical'
 import type { CborMapKey, CborValue } from '@chronolog/canonical'
-import { CasContentInvalidError } from '@chronolog/records'
+import { CasContentInvalidError, contentResourceHashes } from '@chronolog/records'
 
 export const PROLLY_NODE_FORMAT = 'chronolog-prolly-node/v1' as const
 
@@ -338,6 +339,13 @@ export function computeCasHashPure(bytes: Uint8Array, links: readonly string[] =
 
 /** ASCII `cas:sha256-`, the prefix of a CAS reference (`casRef`). */
 const CAS_REF_PREFIX = Uint8Array.from('cas:sha256-', c => c.charCodeAt(0))
+/** In JSON, how a description of a file begins that names it by its hash or id alone. */
+const PROFILE = Uint8Array.from('"profile"', c => c.charCodeAt(0))
+
+function indexOfBytes(bytes: Uint8Array, part: Uint8Array): number {
+  for (let at = bytes.indexOf(part[0]!); at >= 0; at = bytes.indexOf(part[0]!, at + 1)) if (part.every((b, i) => bytes[at + i] === b)) return at
+  return -1
+}
 
 function lowerHexAt(bytes: Uint8Array, start: number): boolean {
   if (start + 64 > bytes.length) return false
@@ -366,8 +374,8 @@ function collectCasRefs(item: CborValue, found: Set<string>): void {
 }
 
 /**
- * CAS links of a value blob: ASCII `cas:sha256-<64 lowercase hex>` and canonical CBOR
- * `['cas', bstr(32)]` references, sorted and unique. A value naming a CAS root therefore links it,
+ * CAS links of a value blob: ASCII `cas:sha256-<64 lowercase hex>`, canonical CBOR
+ * `['cas', bstr(32)]` references and what descriptions of files in JSON name, sorted and unique. A value naming a CAS root therefore links it,
  * so the closure of a tree root (GC, export, sync) holds everything its values reference. A pure
  * function of the value bytes: a value's CAS hash is `computeCasHash(value, prollyValueLinks(value))`.
  */
@@ -392,6 +400,11 @@ export function prollyValueLinks(value: Uint8Array): readonly string[] {
     for (let k = start; k < start + 64; k++) hex += String.fromCharCode(value[k]!)
     found.add(hex)
     i = start + 63
+  }
+  if ((value[0] === 0x7b || value[0] === 0x5b) && indexOfBytes(value, PROFILE) >= 0) {
+    try {
+      for (const hash of contentResourceHashes([JSON.parse(decodeUtf8(value))])) found.add(hash)
+    } catch { /* no JSON */ }
   }
   if (binary) {
     try {

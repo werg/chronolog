@@ -499,3 +499,10 @@ export function reconstructCleanForkDb(
     }
   }
 }
+
+/** What a claim of a private domain names beside its run (`context.sealed`): the hashes of the copies that its readers can open. */
+export type SealedClaim = readonly [output: string, reads: string]
+/** The two hashes a claim of a private domain names beside its run, or none if it says something else. */
+export function sealedClaim(value: unknown): SealedClaim | undefined {
+  return Array.isArray(value) && value.length === 2 && value.every(at => typeof at === 'string' && /^[0-9a-f]{64}$/u.test(at)) ? value as unknown as SealedClaim : undefined
+}

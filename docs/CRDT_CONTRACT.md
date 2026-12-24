@@ -164,6 +164,15 @@ The SQL execution profile provides:
 - `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can()`, `chronolog_topic()`, `chronolog_topic_last_op()`, `chronolog_author_last_op()`, and `chronolog_topic_query()` plus read-only eponymous virtual tables `chronolog_tx` and `chronolog_topics` read the explicit invocation inputs. The last-write scalars answer as `ctx` does. SQL `_last_op_id` columns, conflict tables and application audit tables remain ordinary copied database state.
 - `random()` and `randomblob()` are disabled; `datetime('now')` and `localtime` modifiers resolve deterministically to UTC `op_time()`; `changes()` and `last_insert_rowid()` reset at every `openDb()` boundary.
 - `PRAGMA recursive_triggers = ON` is always active.
+- **Content that rows name.** The log keeps the content that a topic's state names, and it doesn't look into tables. So say which columns hold references, and what stands in them is kept as
+  long as a row names it:
+  - `chronolog/sql`: `migrate` with `content: { photos: ['image'] }`. `null` for a table ends it. `exec` takes the same for a person's own tables.
+  - `defineSqlReducer({ content: { photos: ['image'] }, … })` for a program of your own, or `withContent(db, state, columns, input)` before its `db.commit()`.
+  - A cell holds a `cas:sha256-…` reference, a description of a file as JSON, or any text or JSON with such in it.
+  - Content that is new there has to be declared by the write, so that everybody can get it: in a public domain what the input names is, in a private one name it in
+    `submit({ updates, content: [id] })`. Otherwise the write ends as `content:undeclared`.
+  - Give a renamed table its new name in `content` (`CONTENT_TABLE_RENAMED`). A table that is dropped lets go of its content.
+  - **What stands in any other column is a text like any other, and the log doesn't keep the content for it.**
 - Three execution modes enforced by SQLite's C authorizer:
   - `mode: 'admin'` — DDL, DML, and trigger management (trusted reducer logic).
   - `mode: 'user'` — DML (`INSERT`/`UPDATE`/`DELETE`/`SELECT`) plus optional `ddl` allowlist (`createTable`, `alterTable`, `dropTable`, `indexOn`, `createView`, `dropView`). Never allowed to touch `_*` internal tables or `_rls_*` triggers.

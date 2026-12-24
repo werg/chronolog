@@ -1,6 +1,7 @@
 import { componentProgram } from 'chronolog/reducer';
 import { sha256 } from 'chronolog:crypto';
 import { openDb } from 'chronolog:sqlite';
+import { contentColumns, withContent } from './shared/content-map.mjs';
 import { rowsToObjects } from './shared/sqlite-db.mjs';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
@@ -27,7 +28,22 @@ function normalizeSqlState(state, config) {
     schemaVersion: Number.isSafeInteger(s.schemaVersion) ? s.schemaVersion : 0,
     policies: s.policies && typeof s.policies === 'object' && !Array.isArray(s.policies) ? { ...s.policies } : {},
     allowUserDdl: s.allowUserDdl !== undefined ? Boolean(s.allowUserDdl) : cfg.allowUserDdl !== false,
+    ...(s.contentColumns ? { contentColumns: s.contentColumns } : {}),
+    ...(s.content ? { content: s.content } : {}),
   };
+}
+
+/** The columns that name content after a write that says `input` about them (null for a table: none any more), or null if it says it wrongly. */
+function wantedColumns(cur, input) {
+  const wanted = { ...cur.contentColumns, ...input };
+  for (const table of Object.keys(wanted)) if (wanted[table] === null) delete wanted[table];
+  return contentColumns(wanted);
+}
+
+/** `cur` after a write to `db`. */
+function written(db, cur, columns, input) {
+  const next = withContent(db, cur, columns, input);
+  return { ...next, dbRoot: db.commit() };
 }
 
 function normalizeStatement(stmt) {
@@ -227,6 +243,7 @@ function mergeRlsPolicies(existing, incoming) {
  * First-class deterministic Merkle-paged SQLite topic reducer.
  * - Declarative SQL transactions with atomic preconditions, postconditions, and automatic rollback on failure
  * - Postgres-style write RLS policies (chronolog/rls) + host-bound actor()/op_id()/op_time()
+ * - Columns that name content (`content`): it is kept as long as a row names it, also for whoever starts from a checkpoint
  * - Admin DDL (mode:'admin') and non-admin user-owned dynamic table & view DDL (mode:'user')
  * - Multiple topics in one chain can each bind chronolog/sql for independent hash-addressed databases
  */
@@ -312,12 +329,13 @@ export const sqlDatabaseComponent = {
         }
         const postCheck = checkPreconditions(db, input.postconditions);
         if (!postCheck.ok) return postCheck;
-        const dbRoot = db.commit();
+        const columns = wantedColumns(cur, input.content);
+        if (columns === null) return { ok: false, code: 'sql:invalid_content' };
         const schemaVersion = Number.isSafeInteger(input.schemaVersion) ? input.schemaVersion : cur.schemaVersion + 1;
         const allowUserDdl = input.allowUserDdl === undefined ? cur.allowUserDdl : Boolean(input.allowUserDdl);
         return {
           ok: true,
-          state: { ...cur, dbRoot, schemaVersion, policies: nextPolicies, allowUserDdl },
+          state: { ...written(db, cur, columns, input), schemaVersion, policies: nextPolicies, allowUserDdl },
           events: normalizeEvents(input.events).concat([{ topic: 'sql.migrated', payload: { schemaVersion } }]),
         };
       } catch (err) {
@@ -413,17 +431,16 @@ export const sqlDatabaseComponent = {
         const postCheck = checkPreconditions(db, input.postconditions);
         if (!postCheck.ok) return postCheck;
 
-        const dbRoot = db.commit();
+        // A person says it of tables of their own
+        const columns = wantedColumns(cur, input.content);
+        if (columns === null || (mode === 'user' && Object.keys(input.content ?? {}).some(table => !owned?.includes(table)))) return { ok: false, code: 'sql:invalid_content' };
+        const next = written(db, cur, columns, input), { dbRoot } = next;
         const touchedTables = Array.from(touchedSet).sort();
         const baseEvents = normalizeEvents(input.events);
         const events = touchedTables.length > 0
           ? baseEvents.concat([{ topic: 'sql.tables_changed', payload: { tables: touchedTables, dbRoot } }])
           : baseEvents;
-        return {
-          ok: true,
-          state: { ...cur, dbRoot },
-          events,
-        };
+        return { ok: true, state: next, events };
       } catch (err) {
         return { ok: false, code: extractSqlErrorCode(err), detail: String(err && err.message ? err.message : err) };
       } finally {
@@ -564,6 +581,7 @@ export const sqlDatabaseComponent = {
           dbRoot: cur.dbRoot,
           schemaVersion: cur.schemaVersion,
           policies: cur.policies,
+          content: cur.contentColumns ?? {},
           allowUserDdl: cur.allowUserDdl,
           userOwnedObjects: owners,
           tables,
@@ -594,6 +612,7 @@ export const sqlDatabaseComponent = {
     const params = array(scalar);
     const statements = array({ anyOf: [text, object({ sql: text, params }, ['sql'])] });
     const events = array(object({ topic: text, payload: true }, ['topic']));
+    const content = { ...object({}), description: 'By table, the columns whose values name content, which is kept as long as a row names it; null: none any more.', additionalProperties: { anyOf: [array(text), { type: 'null' }] } };
     const policies = { ...object({}), additionalProperties: { anyOf: [
       object({ insert: nullableText, update: nullableText, delete: nullableText }), { type: 'null' },
     ] } };
@@ -608,9 +627,9 @@ export const sqlDatabaseComponent = {
     return {
       commands: [
         { name: 'exec', description: 'Execute a deterministic SQL transaction with atomic guards and write RLS.',
-          input: object({ ...transaction, mode: { type: 'string', enum: ['user', 'admin'] }, sql: text, params, requiredScope: text }) },
+          input: object({ ...transaction, mode: { type: 'string', enum: ['user', 'admin'] }, sql: text, params, requiredScope: text, content }) },
         { name: 'migrate', description: 'Run administrator DDL, RLS policy, audit and row-stamp migrations atomically.',
-          input: object({ ...transaction, policies, schemaVersion: integer, allowUserDdl: boolean, stampTables: array(text), stampUpdatedAt: boolean, auditTables: array(text) }) },
+          input: object({ ...transaction, policies, schemaVersion: integer, allowUserDdl: boolean, stampTables: array(text), stampUpdatedAt: boolean, auditTables: array(text), content }) },
         { name: 'setRls', description: 'Update table write policies as an administrator.', input: object({ policies, events }, ['policies']) },
         { name: 'setConfig', description: 'Update SQL topic configuration as an administrator.', input: object({ allowUserDdl: boolean, events }) },
         { name: 'resolveConflict', description: 'Resolve a recorded conflict as its author or an administrator.', input: object({ opId: hash, resolution: text, events }, ['opId']) },
