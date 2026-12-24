@@ -1,6 +1,6 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, DomainFoldState, EntryExpectation, TopicCommands } from '@chronolog/kernel'
 import type { DomainLogGenesis } from './log-session.js'
 import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
 
@@ -14,6 +14,11 @@ export interface LogBranchOutcome {
   readonly fuel: number
   /** What the command returned as its `result`, while its topic keeps it. */
   readonly result?: unknown
+  /**
+   * What its program sent to other topics, as the fold handed it on. A simulation and a local branch's `submit` say it. Nothing keeps it, so
+   * a write in a log (a shared branch has one too) and a branch's `pending` don't have it.
+   */
+  readonly applies?: readonly TopicCommands[]
 }
 
 /** One submission accepted on a branch and not yet published back onto the parent log. */
@@ -213,6 +218,7 @@ export function mapBranchOutcomes(
     reason: o.status === 'accepted' ? null : (o.reason ?? o.status),
     fuel: o.totalFuel,
     ...(o.result !== undefined ? { result: o.result } : {}),
+    ...(o.applies !== undefined ? { applies: o.applies } : {}),
   }))
 }
 

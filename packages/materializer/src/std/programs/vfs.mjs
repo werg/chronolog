@@ -9,6 +9,7 @@ import {
 } from 'chronolog:prolly';
 import { sha256 } from 'chronolog:crypto';
 import { componentProgram } from 'chronolog/reducer';
+import { causeOf } from './shared/cause.mjs';
 
 const VFS_FORMAT = 'chronolog-vfs/v2';
 const VFS_PROLLY_DOMAIN = 'chronolog/vfs/dentry/v1';
@@ -386,7 +387,7 @@ export const vfsComponent = {
         tree: input.tree,
         nextIno: cur.nextIno,
         author: tx.author,
-        opId: tx.opId,
+        opId: causeOf(tx),
         nowMs,
         ...(policy.max !== undefined ? { maxFileBytes: policy.max } : {}),
         ...(adminPrefixes.length > 0 ? { adminPrefixes } : {}),
@@ -537,7 +538,7 @@ export const vfsComponent = {
         label: typeof input.label === 'string' ? input.label : (baseEntry?.label ?? null),
         mediaType: typeof input.mediaType === 'string' ? input.mediaType : (baseEntry?.mediaType ?? 'application/octet-stream'),
         version: nextVersion,
-        opId: tx.opId,
+        opId: causeOf(tx),
         createdBy: baseEntry ? baseEntry.createdBy : tx.author,
         createdAtMs: baseEntry ? baseEntry.createdAtMs : nowMs,
         updatedBy: tx.author,
@@ -575,7 +576,7 @@ export const vfsComponent = {
           target,
           mode: 0o777,
           version: (existing ? Number(existing.version) || 0 : 0) + 1,
-          opId: tx.opId,
+          opId: causeOf(tx),
           createdBy: existing ? existing.createdBy : tx.author,
           createdAtMs: existing ? existing.createdAtMs : nowMs,
           updatedBy: tx.author,
@@ -718,7 +719,7 @@ export const vfsComponent = {
         ops.push({
           type: 'set',
           key: originalPath,
-          value: JSON.stringify({ ...clean, path: originalPath, version: nextVersion, opId: tx.opId, updatedBy: tx.author, updatedAtMs: nowMs }),
+          value: JSON.stringify({ ...clean, path: originalPath, version: nextVersion, opId: causeOf(tx), updatedBy: tx.author, updatedAtMs: nowMs }),
         });
       } else if (strategy === 'keep_both') {
         const { conflictOf: _drop, ...clean } = conflictEntry;
