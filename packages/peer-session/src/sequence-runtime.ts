@@ -252,6 +252,8 @@ interface Entry {
   bindingRef: string | null
   /** By height: every valid certificate held, by digest. */
   readonly certificates: Map<number, Map<string, Held>>
+  /** The entries that these name; null: not asked for since the last of them went. */
+  named: Set<string> | null
   /** The first batch held under each step, by the step's hash: the one that goes on from another step's. */
   readonly firsts: Map<string, Held>
   /** The highest batch held under each step, by the step's hash. */
@@ -349,6 +351,14 @@ export class SequenceRuntime {
     const e = this.#entry(c.domain)
     if (by.length === 0) { e.unjudged.push(c); return }
     if (c.batch.height > e.base.chain.height) this.#hold(c.domain, e, { certificate: c, digest: sequenceBatchDigest(c.logId, c.domain, c.batch), by })
+  }
+
+  /** Whether a certificate held here names `id`. */
+  names(domain: string, id: string): boolean {
+    const e = this.#domains.get(domain)
+    if (e === undefined) return false
+    e.named ??= new Set([...e.certificates.values()].flatMap(at => [...at.values()].flatMap(h => h.certificate.batch.ids)))
+    return e.named.has(id)
   }
 
   /** Whether certificates wait here for a binding that certifies them. */
@@ -546,6 +556,7 @@ export class SequenceRuntime {
     // Two batches one binding's members certified at one height: they broke their fault bound
     const other = [...at.values()].find(o => o.by.some(ref => h.by.includes(ref)))
     at.set(h.digest, h)
+    if (e.named !== null) for (const id of h.certificate.batch.ids) e.named.add(id)
     if (height > (e.tips.get(h.certificate.batch.step.hash)?.certificate.batch.height ?? -1)) e.tips.set(h.certificate.batch.step.hash, h)
     e.record = null
     if (other !== undefined) this.#conflict(domain, e, height, other.certificate, h.certificate, other.by.filter(ref => h.by.includes(ref)))
@@ -559,6 +570,7 @@ export class SequenceRuntime {
   #drop(e: Entry, h: Held): void {
     const { height, step } = h.certificate.batch
     e.certificates.get(height)!.delete(h.digest)
+    e.named = null
     if (e.firsts.get(step.hash)?.digest === h.digest) e.firsts.delete(step.hash)
     if (e.tips.get(step.hash)?.digest !== h.digest) return
     e.tips.delete(step.hash)
@@ -918,7 +930,7 @@ export async function checkSequenceHeader(check: HeaderCheck, program: SequenceP
 
 function freshEntry(base: SequenceBase): Entry {
   return {
-    base, chain: base.chain, bindingRef: base.bindingRef, certificates: new Map(), firsts: new Map(), tips: new Map(), heads: new Map(), batches: [], followed: null, outdated: false, under: null, order: [], cuts: [], times: [], floors: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
+    base, chain: base.chain, bindingRef: base.bindingRef, certificates: new Map(), named: null, firsts: new Map(), tips: new Map(), heads: new Map(), batches: [], followed: null, outdated: false, under: null, order: [], cuts: [], times: [], floors: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
     active: null, last: null, unjudged: [], restored: new Map(), lateKey: '', ends: new Map(), record: null,
   }
 }

@@ -2,6 +2,7 @@ import { bytesToHex, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/
 import type { DelegationGrant, DelegationViewChanges } from './datalog-authority.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogService } from './log-service-runtime.js'
+import type { GivenEntry } from './log-session-types.js'
 import type { GroupLockbox } from './log-session-identity.js'
 
 export function errorMessage(err: unknown): string {
@@ -115,6 +116,10 @@ export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewC
 /** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
 export const LOG_CHANGED_SIGNAL = '$log'
+/** The topic of an entry that the service hands on to a voter (`LogService.takeOffers`); its payload is an `EntryOffer`. */
+export const ENTRY_OFFER_SIGNAL = '$offer'
+/** An entry of a key without a right in `domain`, as somebody handed it in. `from`: a name for the caller, or null where the host doesn't tell callers apart. */
+export interface EntryOffer extends GivenEntry { readonly domain: string; readonly from: string | null }
 /** Entries one change notice names at most, per part; past this a part names none (`null`) and listeners sync. */
 export const NOTICE_MAX_ENTRIES = 32
 
@@ -178,11 +183,13 @@ export interface LogChangeNotice {
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: true
   readonly votes?: true
+  /** Somebody listens again who judges entries of keys without a right (`LogService.takeOffers`). */
+  readonly voters?: true
 }
 
 /** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`. */
 export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
-  return { mark: notice.mark, entries: notice.entries, ...(notice.votes === true ? { votes: true } : {}) }
+  return { mark: notice.mark, entries: notice.entries, ...(notice.votes === true ? { votes: true } : {}), ...(notice.voters === true ? { voters: true } : {}) }
 }
 
 /**
@@ -208,6 +215,7 @@ export const LOG_SERVICE_METHODS = [
   'pullAfter',
   'certificatesAfter',
   'putCertificates',
+  'takeOffers',
   'submitEntries',
   'submitTogether',
   'reconcileUnsequenced',

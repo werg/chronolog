@@ -15,7 +15,7 @@ import type { LogSession } from './log-session.js'
 // A write dated ahead of the service's clock (FACT_FROM_FUTURE) stays queued: it goes out once due
 // EPOCH_EXPIRED: kept until the application layer starts the group's next epoch (`#rotateStale`
 // after a sync), then sealed under the new key
-const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED'])
+const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED', 'VOTERS_JUDGE'])
 
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {
@@ -65,6 +65,10 @@ export interface LogSessionSyncAccess {
     | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }
   >
   noteHostHolds(hashes: readonly string[]): void
+  /** The service handed a write on to those who can judge it, or nobody was there, and doesn't keep it. */
+  noteOffered(domain: string, id: string): void
+  /** Whether a write waits until something changes that could have the voters judge it otherwise. */
+  withVoters(domain: string, id: string): boolean
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
   refreshAuthority(): Promise<boolean>
@@ -102,6 +106,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     byDomain.set(item.domain, list)
   }
   const refuse = (domain: string, item: PendingOutboxItem, code: string, reason?: string) => {
+    if (code === 'VOTERS_JUDGE') session.noteOffered(domain, item.factId)
     rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
     if (RETRYABLE_SUBMIT_CODES.has(code)) return
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
@@ -129,7 +134,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           let bytes = 0
           for (; at < items.length && batch.length < SUBMIT_BATCH_ENTRIES; at++) {
             const item = items[at]!
-            if (heldBack.has(item.factId)) continue
+            if (heldBack.has(item.factId) || session.withVoters(domain, item.factId)) continue
             if (session.agedAt(item, now) && !session.agedAt(item, checkedAt)) { agedMeanwhile = true; break }
             // A batch stays well inside a request body: a large entry goes in a batch of its own
             const size = (item.row.entry ?? item.row.unsealed!).length

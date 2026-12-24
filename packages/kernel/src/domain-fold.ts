@@ -1233,9 +1233,17 @@ export class DomainFoldEngine {
    * says so itself.
    */
   trial(): DomainFoldEngine {
-    const copy = this.ahead.clone()
+    const copy = this.ahead.#copy()
     copy.#missing = this.#open
     return copy
+  }
+
+  /** The work that batch programs say these entries may cost at most, in fuel: 0 for one that is refused before it runs. */
+  announced(entries: readonly LogEntry[]): number[] {
+    const commands = entries.map(entry => this.#batchCommand(entry)), asked = new Map<BatchDomainProgram, Uint8Array[]>()
+    for (const c of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], c.input])
+    const answers = new Map([...asked].map(([program, inputs]) => [program, program.bound(inputs)[Symbol.iterator]()]))
+    return commands.map(c => c?.input instanceof Uint8Array ? answers.get(c.program)!.next().value?.fuel ?? 0 : 0)
   }
 
   /** Whether `entry` says of itself that it rests on a fact that is not folded yet (what its programs read besides shows when they run). */

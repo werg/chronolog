@@ -5645,6 +5645,7 @@ export type HostRequestAction =
   | 'restore_log'
   | 'put_content'
   | 'signal_poll'
+  | 'take_offers'
   | 'fetch_lockbox'
   | 'list_lockboxes'
   | 'lockbox_presence'

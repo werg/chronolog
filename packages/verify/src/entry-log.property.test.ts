@@ -27,7 +27,7 @@ function device() {
       logId: LOG, record: () => record, learn: () => undefined, again: () => undefined, held: () => undefined, unreadable: () => undefined, coming: () => Promise.resolve(), judge: () => Promise.resolve('take'), ready: () => Promise.resolve(), behind: () => false, settled: () => false,
       keyOf: by => authors.find((a, i) => known.has(i) && bytesToHex(principalIdSync(a.key)) === (typeof by === 'string' ? by : bytesToHex(by)))?.key ?? null,
       seedOf: () => null, groupKey: () => Promise.resolve(state.key ? KEY : null), newestKey: () => null, isFuture: (_, at) => at > state.now,
-      keep: row => { store.set(row.copy, row) }, drop: row => { store.delete(row.copy) }, stored: () => Promise.resolve(), taken: () => Promise.resolve(),
+      keep: row => { store.set(row.copy, row) }, drop: row => { store.delete(row.copy) }, tried: () => Promise.resolve(new Set<string>()), stored: () => Promise.resolve(), taken: () => Promise.resolve(),
     })
     logs.on((_, entries) => { told.push(...entries.map(e => e.id)) })
     return logs

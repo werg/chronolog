@@ -819,6 +819,12 @@ export class PeerFactLink {
     this.#send({ t: 'committee', d: domain, frame })
   }
 
+  /** Ask the peer for these copies of entries. */
+  askEntries(domain: string, copies: readonly string[]): void {
+    if (this.#closed || !this.#accepts(domain)) return
+    for (let at = 0; at < copies.length; at += MAX_WANT_IDS) this.#send({ t: 'want', d: domain, s: 'f', ids: copies.slice(at, at + MAX_WANT_IDS) })
+  }
+
   /** Start reconciling `domain` (the initiator calls it on open; either side may call it again). */
   reconcile(domain: string): void {
     if (!this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
@@ -1226,8 +1232,7 @@ export class PeerFactLink {
         this.#noteKeys(message.keys)
         const result = await session.ingestPeerVotes(message.d, message.votes, { from: this, ...(message.keys === undefined ? {} : { keys: message.keys }) })
         for (const copy of result.accepted) this.#peerHas.add(`v:${copy}`)
-        const again = session.peerListedAgain(message.d)
-        if (again.length > 0) this.#send({ t: 'want', d: message.d, s: 'f', ids: again })
+        this.askEntries(message.d, session.peerListedAgain(message.d))
         this.#reject(result.rejected)
         return
       }

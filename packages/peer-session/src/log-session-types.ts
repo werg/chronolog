@@ -394,6 +394,11 @@ export type SubmitEntryResult =
     }
   | ContentUnavailable
   /**
+   * Its author's key has no right in a domain whose programs decide themselves what a key may do. The service runs none and keeps no such entry
+   * by itself: it handed it on to so many voters, and takes it once one of them names it. The author's session keeps it queued.
+   */
+  | { readonly ok: false; readonly code: 'VOTERS_JUDGE'; readonly voters: number; readonly reason: string }
+  /**
    * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
    * entry: replicas hold it until due, and the author's session keeps it queued and sends it again.
    */
