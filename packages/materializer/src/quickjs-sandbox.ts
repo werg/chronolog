@@ -20,6 +20,7 @@ import {
   canonicalEventPayload,
   canonicalJson,
   DEFAULT_RUNTIME_MANIFEST,
+  JSON_VALUE_LIMITS,
   normalizeJsonValue,
   type JsonValue,
 } from '@chronolog/protocol'
@@ -2836,7 +2837,10 @@ export class QuickJsSandbox {
               // What the answer names (machine checkpoints) is readable: its claim or its run published it.
               // A read set names content of the request's drive, which the request was admitted to read.
               if (contentScope !== undefined) for (const hash of contentResourceHashes([answer.output, request.reads === true ? answer.reads ?? null : null])) linkedContent.add(hash)
-              const out = canonicalJson(request.reads === true ? { output: answer.output, reads: (answer.reads ?? null) as JsonValue } : answer.output)
+              // The output keeps to its own limits. What the run read comes on top, and names each file with its size and hash
+              const out = request.reads === true
+                ? canonicalJson({ output: answer.output, reads: (answer.reads ?? null) as JsonValue }, JSON_VALUE_LIMITS)
+                : canonicalJson(answer.output)
               chargeBytes(utf8(out).length)
               return ctx.newString(out)
             })

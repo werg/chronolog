@@ -441,6 +441,23 @@ describe('chronolog:derive reading the log', () => {
     } finally { sandbox.dispose() }
   })
 
+  it('answers with a read set of a thousand files, and still refuses an output over its limit', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    // Under 64 KiB as it is stored, and more than that with each file's hash and size
+    const entries = Object.fromEntries(Array.from({ length: 1000 }, (_, i) => [`/src/file-${i}`, { kind: 'file' as const, contentRef: `cas:sha256-${ALICE}`, size: i }]))
+    const reads = { entries, pure: false }
+    const req = { fn: env.fn, inputs: null, context: null, reads: true }
+    const answering = (output: JsonValue) => sandbox.invoke(call(env, { answer: () => ({ output, reads }) } as unknown as DerivationTable, { req }))
+    try {
+      const { output, reads: got } = value(await answering({ stdout: 'x'.repeat(60_000) })).out as { output: { stdout: string }; reads: typeof reads }
+      expect(output.stdout.length).toBe(60_000)
+      expect(got).toEqual(reads)
+      const plain = await sandbox.invoke(call(env, { answer: () => ({ output: 'x'.repeat(70_000) }) } as unknown as DerivationTable, { req: { ...req, reads: false } }))
+      expect(plain).toMatchObject({ ok: false, detail: expect.stringContaining('JSON payload is too large') as string })
+    } finally { sandbox.dispose() }
+  })
+
   it('checks a changed query program even when the topics object is unchanged', async () => {
     const { env, at } = await logSetup(true)
     const sandbox = new QuickJsSandbox()
