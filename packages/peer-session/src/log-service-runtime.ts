@@ -2398,7 +2398,7 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
     for (const entry of pending) entries.push(await this.#storeEntry(logId, entry, skew))
-    if (on === null) await this.#cameNow(log)
+    if (on === null) { this.#askBudget(logId).came(domain, pending.length); await this.#cameNow(log) }
     const by = this.#dutyPolicy(log, domain) === null ? {} : { by: this.identity.id }, at = this.#now()
     return admitted.map(a => {
       if (!('pendingIndex' in a)) return a
@@ -3257,9 +3257,14 @@ export class LogService {
   }
 
   readonly #askBudgets = new Map<string, AskBudget>()
+  #askBudget(logId: string): AskBudget {
+    let budget = this.#askBudgets.get(logId)
+    if (budget === undefined) this.#askBudgets.set(logId, budget = new AskBudget())
+    return budget
+  }
   /**
    * Somebody waits until `times` are closed. For those that have come this service votes soon where it is a voter, and tells the others who listen
-   * (`LogChangeNotice.asked`), so often for each person (`AskBudget`). A time to come is a deadline: it closes past that once it has passed, also when nobody is
+   * (`LogChangeNotice.asked`), as often as entries come and a little more (`AskBudget`). A time to come is a deadline: it closes past that once it has passed, also when nobody is
    * there any more (`keepDeadlines`). It closes past each also where nothing is dated there. Only who may write in the domain can ask, and for the authority who may read the log, which whoever orders a domain waits for. Anything else is dropped, and nobody is told.
    */
   askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly times: readonly number[] }>): Promise<void> {
@@ -3277,9 +3282,7 @@ export class LogService {
         duty = this.#deadlinesLeft(logId, domain, duty, told, duty.closed)
       }
       if (Number.isFinite(come)) {
-        const budget = this.#askBudgets.get(logId) ?? new AskBudget()
-        this.#askBudgets.set(logId, budget)
-        if (budget.take(person === '' ? by : person, policy.intervalMs, now)) {
+        if (this.#askBudget(logId).take(domain, person === '' ? by : person, policy.intervalMs, now)) {
           // Closed already, or waited for: more of them change nothing
           if (duty !== null && come <= now && come > duty.closed && !duty.asked.includes(come) && duty.asked.length < MAX_ASKED) {
             // Where nothing here is dated at that time or later, it counts as the date of something that came now

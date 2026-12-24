@@ -105,13 +105,21 @@ export function deadlineDates(times: readonly number[], manyUntilMs: number | un
   return [passed, next].flatMap(t => (Number.isFinite(t) && t > closed ? [{ t, knownMs: t, unlisted: false, asked: true }] : []))
 }
 
-/** How often one person may have a voter vote sooner than it would: so many times at once, and once more each `intervalMs`. */
-const ASKS_AT_ONCE = 8
-/** What each person has asked of the voters of a log. Whoever asks without pause at most doubles how often they vote. */
+/** So many entries that came are kept in mind for whoever asks, and so often one person may ask beyond that at once, and once more each `intervalMs`. */
+const ASKS_OF_ENTRIES = 256, ASKS_AT_ONCE = 8
+/**
+ * What a log's voters were asked. Each entry that comes to a domain lets somebody ask once, so a busy domain has at most as many votes as if each of
+ * its entries had come alone, and whoever writes one thing after the other never waits longer for the tenth than for the first. Only who asks more than that uses up a budget of their own.
+ */
 export class AskBudget {
+  readonly #came = new Map<string, number>()
   readonly #used = new Map<string, { readonly count: number; readonly atMs: number }>()
-  /** Whether `by` may ask once more now. */
-  take(by: string, intervalMs: number, nowMs: number): boolean {
+  /** `count` entries came to `domain`. */
+  came(domain: string, count = 1): void { this.#came.set(domain, Math.min(ASKS_OF_ENTRIES, (this.#came.get(domain) ?? 0) + count)) }
+  /** Whether `by` may ask about `domain` once more now. */
+  take(domain: string, by: string, intervalMs: number, nowMs: number): boolean {
+    const came = this.#came.get(domain) ?? 0
+    if (came > 0) { this.#came.set(domain, came - 1); return true }
     const used = this.#used.get(by), left = used === undefined ? 0 : Math.max(0, used.count - Math.max(0, nowMs - used.atMs) / Math.max(1, intervalMs))
     if (left > ASKS_AT_ONCE - 1) return false
     if (this.#used.size >= 1_024) this.#used.delete(this.#used.keys().next().value!)

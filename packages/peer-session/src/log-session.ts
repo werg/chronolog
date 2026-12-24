@@ -9923,6 +9923,7 @@ export class LogSession {
     if (known.has(id)) return
     if (known.size >= MAX_KNOWN_SINCE) for (const old of [...known.keys()].slice(0, MAX_KNOWN_SINCE / 2)) known.delete(old)
     known.set(id, this.#now())
+    this.#askBudget.came(domain)
   }
 
   /** The times that somebody waits for to be closed (`askClosing`), by domain, and when this device heard it. `sent`: one of its own, and the service has it. */
@@ -10216,7 +10217,7 @@ export class LogSession {
     if (by !== null) {
       const registers = this.#authorityView?.latest().registers
       if (registers === undefined || !(this.#authorityView!.can(by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', this.logId, now) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
-      if (!this.#askBudget.take(registers.accountOf(by) ?? by, policy.intervalMs, now)) return
+      if (!this.#askBudget.take(domain, registers.accountOf(by) ?? by, policy.intervalMs, now)) return
     }
     if (asks.length >= MAX_ASKED) asks.shift()
     asks.push({ throughMs, heardMs: now, own, sent: false })

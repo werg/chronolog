@@ -127,13 +127,33 @@ it('a device that votes closes such a time too, asked over a link', async () => 
   expect(voter.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(at)
 }, 120_000)
 
-it('one person who asks without a pause at most doubles how often the voter votes, and many never have it vote twice within half a second', async () => {
+it('whoever writes one thing after the other and waits for each has every one of them soon', async () => {
+  const p = await page(), took: number[] = []
+  for (let i = 0; i < 30; i++) {
+    const id = await p.write(), from = p.clock.t
+    p.apps.one.session.askClosing('app', id)
+    // It goes out by itself
+    await expect.poll(() => p.heard.some(([, at]) => at === p.dateOf(id))).toBe(true)
+    while (!await p.isFinal(id)) await p.run(100, false)
+    took.push(p.clock.t - from)
+  }
+  expect(Math.max(...took)).toBeLessThanOrEqual(QUIET + 200)
+}, 240_000)
+
+it('one person who asks without a pause and writes nothing at most doubles how often the voter votes, and many never have it vote twice within half a second', async () => {
   const p = await page(), all: number[] = []
-  // Past what may come at once
-  for (let i = 0; i < 12; i++) await p.ask(p.one, p.dateOf(await p.write()))
-  expect(p.heard).toHaveLength(8)
-  await p.run(2_000)
-  for (let i = 0; i < 100; i++) { await p.ask(p.one, p.dateOf(await p.write())); all.push(...await p.run(600)) }
-  expect(all.length).toBeLessThanOrEqual(2 * 60_000 / INTERVAL + 1)
-  expect(all.every((at, i) => i === 0 || at - all[i - 1]! >= QUIET)).toBe(true)
+  await p.run(12_000, false)
+  p.heard.length = 0
+  // What came before lets somebody ask once for each, and then there is what one person may ask at once
+  for (let i = 0; i < 40; i++) { p.clock.t++; await p.ask(p.one, p.clock.t) }
+  expect(p.heard.length).toBeGreaterThanOrEqual(8)
+  expect(p.heard.length).toBeLessThan(20)
+  await p.run(2_000, false)
+  for (let i = 0; i < 100; i++) { await p.ask(p.one, p.clock.t); all.push(...await p.run(600, false)) }
+  expect(all.length).toBeLessThanOrEqual(60_000 / INTERVAL + 1)
+  // Many at a time, while others write all the time
+  const many: number[] = []
+  for (let i = 0; i < 40; i++) { for (const who of [p.one, p.two]) await p.ask(who, p.clock.t); many.push(...await p.run(200)) }
+  expect(many.every((at, i) => i === 0 || at - many[i - 1]! >= QUIET)).toBe(true)
+  expect(many.length).toBeGreaterThan(5)
 }, 240_000)

@@ -148,9 +148,9 @@ A signer closes that time also where it holds nothing dated then. So a device le
 also where nobody else writes ([the wait](#late-writes-keep-their-order)).
 
 Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it. A time still to come is a [deadline](#deadlines). A signer votes at most once each `quietMs`, whoever
-asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
-how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
-well by writing.
+asks. Each entry that comes lets somebody ask once (`AskBudget`), so whoever writes one thing after the other and waits for each has the tenth final as soon as the first.
+A busy domain then has at most as many votes as if each of its entries had come alone, and never more than two a second. Beyond that one person can ask eight times at once
+and then once more each `intervalMs`, so whoever only asks and writes nothing at most doubles how often the signers vote.
 
 #### Deadlines
 
