@@ -54,7 +54,7 @@ import { openCell, sealCell } from './sealed-cell.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
 import { ANYONE, PAGE, type RoleDefinition, type SignerChange, accountSubject, fromOf, subjectKind } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
-import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
+import type { LogSqlBranch } from './log-sql-branch.js'
 import {
   commandOfUpdate,
   forkStateDigest,
@@ -66,7 +66,8 @@ import {
   type LogBranchSubmitResult,
   type PersistedBranchSummary,
 } from './log-branch.js'
-import { createGuardians, RecoveryNumbers, type RecoveryGuardianSpec, type RecoveryNumber } from './log-recovery.js'
+import { RecoveryNumbers, type RecoveryNumber } from './log-recovery.js'
+import type { RecoveryGuardianSpec } from './recovery-shares.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
 import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
@@ -930,7 +931,7 @@ const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
-  'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
+  'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
@@ -1492,7 +1493,15 @@ export class LogApplicationSession {
       },
       get: async (target, getOptions) => {
         if (target && typeof target === 'object' && !('id' in target) && (target as { visibility?: unknown }).visibility === 'private' && typeof (target as { hash?: unknown }).hash === 'string') {
-          return readBlobDag(cas, (target as { hash: string }).hash, 'private')
+          // What a program of a private domain wrote: its states say where that lies for their readers
+          const { hash } = target as { hash: string }
+          const cut = (bytes: Uint8Array) => bytes.subarray(getOptions?.offset ?? 0, getOptions?.length === undefined ? undefined : (getOptions.offset ?? 0) + getOptions.length)
+          const local = await readBlobDag(cas, hash, 'private').catch((error: unknown) => { throwHostFault(error); return null })
+          if (local !== null) return cut(local)
+          if (getOptions?.localOnly === true) return null
+          await this.session.fetchContent([hash])
+          const read = await readBlobDag(cas, hash, 'private')
+          return read === null ? null : cut(read)
         }
         if (getOptions?.offset !== undefined || getOptions?.length !== undefined) {
           if (isPrivateContentReference(target)) throw new Error('CONTENT_RANGE_PUBLIC_ONLY')
@@ -1552,21 +1561,6 @@ export class LogApplicationSession {
         // Nothing a reference can be: the same on every device
         if (target === null || typeof target !== 'object' || !/^[0-9a-f]{64}$/u.test(String(rootOf(target)))) throw new ContentBrokenError(new Error('CONTENT_REFERENCE_INVALID'))
         return this.content.get(target)
-      },
-      seal: async (bytes, mediaType, group, epoch) => {
-        const ref = await this.content.put(bytes, {
-          visibility: 'private',
-          deduplicate: true,
-          mediaType,
-          ...(group !== undefined && group !== 'public' ? { group } : {}),
-          ...(epoch !== undefined ? { epoch } : {}),
-        })
-        return JSON.parse(JSON.stringify(ref)) as JsonValue
-      },
-      putList: async nodes => {
-        let root = ''
-        for (const { bytes, links } of nodes) root = await cas.put(bytes, links, 'public')
-        await publish(root)
       },
     })
     this.genesis = options.genesis
@@ -2586,6 +2580,7 @@ export class LogApplicationSession {
       throw Object.assign(new Error(`SQL_BRANCH_UNSUPPORTED:${topic}`), { code: 'SQL_BRANCH_UNSUPPORTED' })
     }
     const own = binding.module === sql && binding.exportName === 'default'
+    const { openLogSqlBranch } = await import('./log-sql-branch.js')
     const candidate = await this.session.openCandidate(domain, own ? {} : {
       programs: { [topic]: { module: sql, exportName: 'default', imports: binding.imports, builtins: binding.builtins, config: binding.config } },
     })
@@ -4249,6 +4244,7 @@ export class LogApplicationSession {
     if (setup === null) {
       assertion = { relation: 'guardians', guardians: null }
     } else {
+      const { createGuardians } = await import('./recovery-shares.js')
       assertion = { relation: 'guardians', guardians: await createGuardians({ logId: this.logId, guardians: setup.guardians, threshold: setup.threshold, delayMs: setup.delayMs ?? DEFAULT_RECOVERY_DELAY_MS }) }
     }
     try {
@@ -5987,8 +5983,8 @@ export class LogApplicationSession {
       let res = await this.session.syncWithHost(afterBoot)
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
-      // domains again from the newest checkpoint, then go on from there
-      const behind = this.session.prunedBehind()
+      // domains again from the newest checkpoint, then go on from there. So with those that lack content
+      const behind = [...new Set([...this.session.prunedBehind(), ...this.session.domains.flatMap(({ domain }) => this.session.lacksContent(domain) ? [domain] : [])])]
       if (behind.length > 0 && this.#checkpointTrust !== 'none') {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
         res = await this.session.syncWithHost(response)
@@ -6233,6 +6229,7 @@ export class LogApplicationSession {
       if (cp === null || cp.bundle === undefined) return
       // A held domain starts from it though it holds what this device wrote while it waited
       if (rebase !== undefined ? !rebase.has(domain) : ((this.session.holdsFacts(domain) && !this.session.heldForCheckpoint(domain)) || this.session.checkpointBaseOf(domain) !== undefined)) return
+      if (rebase !== undefined && cp.throughMs <= (this.session.checkpointBaseOf(domain)?.throughMs ?? -1)) return
       try {
         const bundle = await perfTimeAsync('session.checkpoint.read', () => this.#readBundle(cp, false))
         if (bundle === null) throw new Error('CHECKPOINT_BUNDLE_UNAVAILABLE')

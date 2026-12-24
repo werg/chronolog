@@ -239,6 +239,13 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
 - **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. The input is the source commit tree, salted when the source is private.
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
 - **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). A claim about what a write ran stands in the write's own entry; another device's stands in an entry of its own.
+  - **When a write claims.** With `modules.derive.attest` a write says what its runs came to, wherever bringing that costs the others less than running it: what is new in it may
+    hold 64 KB, and 64 bytes more for each unit of fuel the runs took. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
+    themselves (claims-only). Where nothing is claimed the others run it.
+  - **When its content is sent.** The claim only names things. If all of it is small (64 KB) it goes with the write in one request. Otherwise it goes after the write has landed, and nobody waits:
+    whoever finds a claim without its content looks for it once and then runs the step. So it's no harm if the author leaves before it was sent.
+  - **In a private domain** a run comes to the same as in a public one: it names the files and lists it writes by their own hashes, and nothing in its record depends on the group's key.
+    The claim also says where the sealed copies lie (`context.sealed`), for the readers of the domain alone, since the claim is sealed too.
 
 ## Verification policy
 

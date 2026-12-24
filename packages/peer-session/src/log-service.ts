@@ -124,7 +124,8 @@ export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterm
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
-export { deriveRecoveryKeyring, RECOVERY_KEYRING_INFO, recoveryCode, RecoveryNumbers, recoveryTopic, type RecoveryGuardianSpec, type RecoveryNumber } from './log-recovery.js'
+export { recoveryCode, RecoveryNumbers, recoveryTopic, type RecoveryNumber } from './log-recovery.js'
+export type { RecoveryGuardianSpec } from './recovery-shares.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)

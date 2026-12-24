@@ -1,6 +1,6 @@
-import { base64ToBytes, bytesToBase64, CanonicalError, decodeUtf8 } from '@chronolog/canonical'
+import { base64ToBytes, CanonicalError, decodeUtf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { CasContentInvalidError, casRef, contentHash, contentListNodes, contentListText, tryParseCasRef, type ContentAddressedStore } from '@chronolog/records'
+import { CasContentInvalidError, contentHash, contentListText, tryParseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { parseJson } from './guest-memory.js'
 import { digestStr } from './wasi-proc-v3-vfs.js'
 import type { RepeatedQueries } from './repeated-queries.js'
@@ -9,12 +9,8 @@ import { PendingProcQueryError } from './wasi-chronolog-device.js'
 
 export const SOURCE_TREE_FORMAT = 'chronolog-source-tree/v2'
 
-/**
- * What `/src` of a private domain asks: sealed content by reference, bytes of the run sealed, or the
- * nodes of a content list stored, which are in clear and link sealed content.
- */
-export type ContentQuery = { readonly action: 'get'; readonly ref: JsonValue } | { readonly action: 'seal'; readonly base64: string; readonly mediaType: string } |
-  { readonly action: 'list'; readonly nodes: readonly { readonly base64: string; readonly links: readonly string[] }[] }
+/** What `/src` of a private domain asks of its host: content that somebody sealed, by reference. */
+export type ContentQuery = { readonly action: 'get'; readonly ref: JsonValue }
 
 /** The id of the sealed content a reference is for. */
 export function sealedContentId(ref: JsonValue | undefined): string | undefined {
@@ -217,21 +213,5 @@ export class RunContent {
     if (held === undefined) throw new PendingContentError(ref, () => this.ahead.fetch(ref, id, this.#names, this.query))
     this.#names.add(this.ahead.refsOf(key, held), id)
     return held
-  }
-
-  /** The reference `bytes` have sealed. For what a run wrote, once it has ended: it is not run again for it. */
-  async seal(bytes: Uint8Array, mediaType: string): Promise<JsonValue> {
-    const { value, error } = await this.query({ action: 'seal', base64: bytesToBase64(bytes), mediaType })
-    if (value === undefined) throw new Error(`PRIVATE_CONTENT_SEAL:${error}`)
-    this.named(value)
-    return value
-  }
-
-  /** The content list with `text`, the JSON of `value`, sealed. */
-  async sealList(text: Uint8Array, value: JsonValue, mediaType: string): Promise<string> {
-    const { root, nodes } = contentListNodes(await this.seal(text, mediaType), value)
-    const { error } = await this.query({ action: 'list', nodes: nodes.map(({ bytes, links }) => ({ base64: bytesToBase64(bytes), links })) })
-    if (error !== undefined) throw new Error(`PRIVATE_CONTENT_LIST:${error}`)
-    return casRef(root)
   }
 }

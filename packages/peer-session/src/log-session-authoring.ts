@@ -16,9 +16,8 @@ import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
 import type { ApprovedSigner, Approver } from './log-approver.js'
-import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
-import { claimNote } from '@chronolog/derivations'
-import { claimContext, commandTopics } from './log-session-derivations.js'
+import type { ActUntil, AttestedFold, LogSessionDerivationsAccess, OwnDraft, PreparedFold } from './log-session-derivations.js'
+import { claimsFor, commandTopics } from './log-session-derivations.js'
 import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
@@ -110,6 +109,8 @@ export interface LogSessionAuthoringAccess {
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
+  readonly claimed: LogSessionDerivationsAccess['claimed']
+  readonly claimAnySize: boolean
 }
 
 /**
@@ -487,21 +488,16 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly row: KeptEntry }
   try {
     if (attesting) {
-      // In a private domain only runs whose output and reads are sealed content of their own
-      const publishable = (answers: AttestedFold['answers']) => new Map([...answers].filter(([, a]) => label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)))
-      const claimsOf = (answers: AttestedFold['answers']) => [...answers.values()].map(a => claimNote({
-        kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, context: claimContext(a),
-      }))
       const initial = await attest(entry)
-      let executions = publishable(initial.answers)
+      let executions = initial.answers, claims = await claimsFor(session, domain, executions, draft.at)
       prepared = initial.prepared
       // Its id changes with the claims in it, and a program may read that: checked with them before anybody gets it.
       // A run that goes by the request finds its answer.
-      if (entry.family !== null) separateClaims = claimsOf(executions)
-      else for (let tries = 0; executions.size > 0; tries++) {
-        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claimsOf(executions)] })
+      if (entry.family !== null) separateClaims = claims
+      else for (let tries = 0; claims.length > 0; tries++) {
+        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claims] })
         const final = await attest(claiming.entry)
-        const confirmed = publishable(final.answers)
+        const confirmed = final.answers
         if (executions.size === confirmed.size && [...executions].every(([key, a]) => {
           const b = confirmed.get(key)
           return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot
@@ -515,10 +511,11 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
         if (now === movedAt) throw new Error('ATTESTATION_REQUEST_CHANGED')
         movedAt = now
         executions = confirmed
+        claims = await claimsFor(session, domain, executions, draft.at)
         prepared = undefined
         if (tries === ATTEST_TRIES) {
           // They keep coming: its claims follow it, as true wherever it folds
-          separateClaims = claimsOf(executions)
+          separateClaims = claims
           break
         }
       }
