@@ -834,7 +834,7 @@ class RunBuilds {
  * nothing here (the run builds what it needs). Kept per descriptor once every root was read: a
  * descriptor names its packages by content, so its pins never change.
  */
-async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition | 'any'): Promise<ReadonlyMap<string, string>> {
+export async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition | 'any'): Promise<ReadonlyMap<string, string>> {
   const id = JSON.stringify([descriptor.program, descriptor.image ?? null, descriptor.packages ?? {}])
   const known = descriptorPinsCache.get(id)
   if (known !== undefined) return known
@@ -1440,14 +1440,14 @@ export class DemandVfs {
     if (s.ns === 'bin') {
       if (s.sub === '/') return { kind: 'dir', ino: 22, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
       const command = this.#pkg.command(s.sub.slice(1))
-      return command === null ? null : { kind: 'file', ino: command.ino, size: command.reader.byteLength, mode: 0o555, updatedAtMs: 0, readOnly: true }
+      return command === null ? null : { kind: 'file', ino: command.ino, size: command.size, mode: 0o555, updatedAtMs: 0, readOnly: true }
     }
     if (s.ns === 'pkg') {
       const node = this.#pkg.stat(s.sub)
       if (node === null) return null
       return node.kind === 'dir'
         ? { kind: 'dir', ino: node.ino, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-        : { kind: 'file', ino: node.ino, size: node.reader.byteLength, mode: 0o444, updatedAtMs: 0, readOnly: true }
+        : { kind: 'file', ino: node.ino, size: node.size, mode: 0o444, updatedAtMs: 0, readOnly: true }
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
@@ -3585,6 +3585,8 @@ type WasiProcV3RunResult = {
   readonly reads: WasiProcV3Reads
   /** For a quantum of a resident program: the memory pages it touched (advice, never in the output). */
   readonly workingSet?: QuantumWorkingSet
+  /** For a quantum: the libraries it put on its drive (advice, never in the output). */
+  readonly libraries?: readonly string[]
 }
 
 async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
