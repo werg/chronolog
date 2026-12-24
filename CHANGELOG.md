@@ -238,6 +238,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   names of the copies only. What a device has as public stays open, as before.
   - *In a public domain* a write or a binding that names something the device keeps as private is refused at once with `CONTENT_UNAVAILABLE:<hash>`, and nothing is recorded. In a private one so is
     a root that this device doesn't have, with `CONTENT_MISSING:<hash>`, and a first state (`initialState`) that names private content, since anybody may read it.
+  - *Public content with something private below it* is refused in the same way where it is named, in any domain, with the hash of the private one. Until now the service refused it later. A `bind`
+    handed to `submitAuthority` itself that has the plain name of private content ends with `CONTENT_PRIVATE`, since anybody may read it: use `bindTopic`.
   - *A large package comes in with a few requests*, however many files it has. A device that started from a checkpoint asked for 64 files at a time.
 - **A new key seals and sends nothing again.** Every new key of a group had all content of a private state sealed and uploaded once more.
 - **The service doesn't learn which files a private domain holds.** Until now a device asked it for some of them by the hash of their plain content, so the service could recognise a known file by it.

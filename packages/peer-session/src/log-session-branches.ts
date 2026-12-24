@@ -45,6 +45,7 @@ import type {
 import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import { openOwn, refusePrivate } from './log-session-authoring.js'
+import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 import type { BlobAsked } from './process-prefetch.js'
@@ -65,7 +66,7 @@ export interface LogSessionBranchesAccess {
   readonly authorityView: LogAuthorityView | null
   readonly privateContentBridge: LogSession['privateContentBridge']
   readonly logId: LogSession['logId']
-  readonly hostHolds: Set<string>
+  readonly claimed: LogSessionDerivationsAccess['claimed']
   /** What a write of a private domain declares that stays on this device and runs with `cas` (`OwnContent.tried`). */
   triedContent(cas: ContentAddressedStore, domain: string, hashes: readonly string[]): Promise<readonly string[]>
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
@@ -145,7 +146,7 @@ async function foldIsolated(
   const isPublic = domainLabel(spec) === 'public', cas = scratch?.cas ?? session.modulePrograms?.options.cas
   if (!isPublic && cas !== undefined && options.content !== undefined && options.content.length > 0) options = { ...options, content: await session.triedContent(cas, spec.domain, options.content) }
   const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
-  if (isPublic && scratch === undefined) await refusePrivate(session, declaredContent(entry, 'public'))
+  if (isPublic && scratch === undefined) await refusePrivate(session.claimed, declaredContent(entry, 'public'))
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++

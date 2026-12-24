@@ -205,11 +205,21 @@ export class PrivateContent {
 
   /** Throws for one of `hashes` that this device knows from a private domain alone, when somebody reads it in a public one: the service would hear its name. */
   async refuseForeign(hashes: readonly string[]): Promise<void> {
-    const known: ReadonlySet<string> = new Set(await this.askable(hashes)), own = await this.#own(hashes, 'private')
-    for (const [i, hash] of hashes.entries()) if (!known.has(hash) && (own[i] != null || await this.#sealedAt(hash) !== undefined)) {
+    const hash = await this.foreign(hashes)
+    if (hash !== undefined) {
       throw Object.assign(new Error(`CONTENT_PRIVATE:${hash}: this device knows it from a private domain alone, so nothing in a public domain can read it, and the service isn't asked for it`), { code: 'CONTENT_PRIVATE' })
     }
   }
+
+  /** The first of `hashes` that this device knows as private alone. */
+  async foreign(hashes: readonly string[]): Promise<string | undefined> {
+    const known: ReadonlySet<string> = new Set(await this.askable(hashes)), own = await this.#own(hashes, 'private')
+    for (const [i, hash] of hashes.entries()) if (!known.has(hash) && (own[i] != null || await this.#sealedAt(hash) !== undefined)) return hash
+    return undefined
+  }
+
+  /** What the log names in the clear, as far as this device looked at it. All below that is open too. */
+  named(): ReadonlySet<string> { this.hear(this.#named()); return this.#clear }
 
   /** Where the content `hash` lies sealed that a private state names. Undefined for what is open for anyone, and for what no state here names. */
   async #sealedAt(hash: string): Promise<{ readonly domain: string; readonly at: string } | undefined> {

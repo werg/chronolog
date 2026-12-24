@@ -21,6 +21,8 @@ export interface OwnContentAccess {
   fetchContent(hashes: readonly string[]): Promise<unknown>
   /** Nodes that the service may know by these names; without `links` they alone. */
   fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<unknown>
+  /** Throws where something of `hashes` or below it can't go out openly, as `refusePrivate` does. */
+  refusePrivate(hashes: readonly string[]): Promise<void>
   /** What the writes of `domain` declare that come after `atMs`. */
   declaredAfter(domain: string, atMs: number): readonly string[]
 }
@@ -52,9 +54,11 @@ export class OwnContent {
     try { key = states.key(domain, states.epochOf(domain, atMs)!) } catch (error) {
       // A device that hasn't the group's key yet can name what is public all the same
       if (all || (await Promise.all(hashes.map(async hash => await cas.getRaw(hash, 'private') === null && await cas.getRaw(hash, 'public') !== null))).includes(false)) throw error
+      await this.access.refusePrivate(hashes)
       return hashes
     }
     const { places, nodes } = await (all ? states.sealContent(domain, key, hashes) : (await states.content()).sealNamed(domain, key, hashes))
+    if (!all) await this.access.refusePrivate([...places].flatMap(([hash, at]) => hash === at ? [hash] : []))
     await this.#store(nodes)
     states.places(domain).tell(places)
     const names = hashes.map(hash => places.get(hash)!)
