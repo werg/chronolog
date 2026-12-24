@@ -205,14 +205,14 @@ describe('what a peer sends', () => {
     expect(await give(b.session, 'feed', facts)).toMatchObject({ accepted: ids, rejected: 0 })
     expect(held()).toBe(3)
 
-    // Votes: one after the other
+    // Votes: the last one's signature stands for all of them, so none counts before that one is checked
     const votes: Awaited<ReturnType<typeof signedVote>>[] = []
     const before = votesBy(b.session, 'feed', a.publicKeyHex), at = Date.now()
     for (let i = 0; i < 3; i++) votes.push(await signedVote(a.identity, { logId: a.logId, domain: 'feed', at: at + i, after: (votes.at(-1) ?? before.at(-1))?.id }))
     const count = (): number => votesBy(b.session, 'feed', a.publicKeyHex).length - before.length, entries = votes.map(v => v.entry)
-    failAfter(2)
+    failAfter(0)
     await expect(b.session.ingestPeerVotes('feed', entries)).rejects.toThrow(HostFaultError)
-    expect(count()).toBe(2)
+    expect(count()).toBe(0)
     recover()
     expect(await b.session.ingestPeerVotes('feed', entries)).toMatchObject({ rejected: 0 })
     expect(count()).toBe(3)

@@ -162,25 +162,26 @@ it fixes every byte of the ciphertext.
 | Hidden author | The same by the inner id, which all members see |
 
 **An entry's author stands for it by their own signature, or by that under a later entry of theirs which names it by `after`, directly or through others**
-(`stoodFor`). The id in `after` covers everything in the earlier one. So a new device checks one signature for each author and not one for each entry, and
-gets the entries before it without theirs:
+(`stoodFor`). The id in `after` covers everything in the earlier one, so the earlier one can go out with `null` for its seal beside the later one.
 
-```
-run = [ entry, … ]     by one author in one domain, the earlier first; the last has its seal, the others may have null
-```
+**Only votes travel that way.** They are many, nearly all of their bytes are the signature (3.3 KB, which doesn't compress), and nobody needs most of them
+alone: a new device checks one signature for each voter and not one for each vote. Any other entry keeps its own, since it is also shown alone (to another
+log, in a link, to whoever takes it over). An answer leaves out a vote's signature where a later vote in the same answer names it and both are in clear
+(`votesTogether`). A vote with a `root` keeps its own, since a checkpoint shows it alone. Whoever needs the signature of one vote, to prove a lie to
+somebody who has nothing else, asks the service for that vote by name (`entriesNamed`) and gets it whole.
 
 - **One without either isn't none, it is not there yet.** It counts as soon as such a later one arrives, or a right signature of its own. So the rule is
   the same for everybody, whatever came first.
 - **The later entry only has to be signed.** It may be refused, late or withdrawn itself, or what counts would depend on its outcome.
 - Both have the same log, domain and author. Somebody else's entry never stands for one.
 - Validators list only what they could check in one of the two ways.
-- Outside a run an entry with `null` for its seal is none. The service answers a request with one run for each author.
-- **Those who sign along** are checked for each entry, so one with the part `with` keeps its whole seal in a run.
+- **Those who sign along** are checked for each entry, so one with the part `with` always keeps its seal.
 - **A hidden author:** the inner `after` counts. The entry outside has none, or it would tie the pseudonyms together.
 - **Contents taken back** end the chain: nobody can go on behind an entry whose contents were taken back, so the one before it needs its own signature.
-- **A run may have gaps.** In a private domain `after` is sealed like any part, so the service can't tell whether a run hangs together: it only leaves out
-  signatures. The device finds the gaps (contents taken back, two tabs, an entry it lacks) and asks for the signatures of those entries. Until then they
-  are missing.
+- **A sealed vote doesn't show whom it names,** so the service can't tell what it stands for and leaves nothing out. Voters that lack the group's key
+  vote in clear (section 11), the service among them, and on most pages it is the one that votes.
+- **A device keeps a vote as it came.** One that came without its signature gets it as soon as somebody sends the vote whole. Whoever passes such votes on
+  sends the newest first, or in one lot with the one that stands for them.
 
 **Several signers.** `with` names those who sign along. Each of them signs `chronolog/entry-with/v2 ‖ id`, in a private domain too: only the author
 covers the sealing, so a new sealing needs nobody else again. `signatures` has the author's first and then theirs in the order of `with`. If one is
@@ -464,7 +465,7 @@ Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts
 
 **One signature stands for a voter's whole chain,** as for all entries (section 3): a vote counts if it is signed, or if a later signed one of the same
 voter names it by `after`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
-by `also`. Whoever passes on votes without their signatures sends the signed one along.
+by `also`. Whoever passes on votes without their signatures sends the signed one along (section 3).
 
 **`under`, the step a vote is given under.** A step changes who decides in the log or orders it. Steps count from 1, and each names the one before it.
 This part goes for the whole vote:

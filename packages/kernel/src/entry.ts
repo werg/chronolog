@@ -390,12 +390,15 @@ export interface Entry {
   readonly seal: EntrySeal
 }
 
+/** An entry whose signature may have been left out, since a later one of its author's stands for it (`null`). */
+export type MaybeSealed<T extends { readonly seal: EntrySeal }> = Omit<T, 'seal'> & { readonly seal: EntrySeal | null }
+
 function entryValue(entry: Omit<Entry, 'seal'>, seal: EntrySeal | null): unknown[] {
   assertOpen(entry.seed, entry.parts)
   return [headValues(entry.head), entry.seed, entry.parts, seal === null ? null : sealValues(seal)]
 }
 
-export function encodeEntry(entry: Entry): Uint8Array { return encodeKernelCbor(entryValue(entry, entry.seal)) }
+export function encodeEntry(entry: MaybeSealed<Entry>): Uint8Array { return encodeKernelCbor(entryValue(entry, entry.seal)) }
 
 /** Only canonical bytes are read, so an entry has one encoding. */
 export function decodeEntry(bytes: Uint8Array): Entry {
@@ -485,7 +488,7 @@ function sentValue(sent: Omit<SentEntry, 'seal'>, seal: EntrySeal | null): unkno
   return [headValues(sent.head), sent.root, open === null ? null : [open.part, open.salt, open.place, open.way], sealingValues(sent.sealing), seal === null ? null : sealValues(seal)]
 }
 
-export function encodeSentEntry(sent: SentEntry): Uint8Array { return encodeKernelCbor(sentValue(sent, sent.seal)) }
+export function encodeSentEntry(sent: MaybeSealed<SentEntry>): Uint8Array { return encodeKernelCbor(sentValue(sent, sent.seal)) }
 
 export function decodeSentEntry(bytes: Uint8Array): SentEntry {
   const value = decodeKernelCbor(bytes)
@@ -510,34 +513,29 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
   return { head, root, content, sealing: sealed }
 }
 
-/** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`). */
-export function decodeAnyEntry(bytes: Uint8Array): Entry | SentEntry {
-  const value = decodeKernelCbor(bytes), open = !Array.isArray(value) || value.length !== 5
-  return { ...open ? entryOf(value) : sentOf(value), seal: sealOf((value as unknown[]).at(-1)) }
+/** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`), and maybe without its signature. */
+export function decodeAnyEntry(bytes: Uint8Array): MaybeSealed<Entry> | MaybeSealed<SentEntry> {
+  const value = decodeKernelCbor(bytes), open = !Array.isArray(value) || value.length !== 5, entry = open ? entryOf(value) : sentOf(value), seal = (value as unknown[]).at(-1)
+  return { ...entry, seal: seal === null ? null : sealOf(seal) }
 }
 
-// ── Runs: one signature for many of one author's entries ──
-
-/** An entry in a run: `null` where a later one's seal stands for it. One that others signed along has its whole seal. */
-export type RunEntry = (Omit<Entry, 'seal'> | Omit<SentEntry, 'seal'>) & { readonly seal: EntrySeal | null }
-
-/** One author's entries in one domain, the earlier first. The last has its seal. Whether each is named by a later one shows once they are open (`stoodFor`). */
-export function encodeRun(run: readonly RunEntry[]): Uint8Array {
-  return encodeKernelCbor(run.map(entry => 'parts' in entry ? entryValue(entry, entry.seal) : sentValue(entry, entry.seal)))
+/** The bytes of an entry without its signature, for whoever gets a later one beside it that names it (`after`). */
+export function withoutSeal(bytes: Uint8Array, seal = decodeAnyEntry(bytes).seal): Uint8Array {
+  if (seal === null) return bytes
+  // It is the last there is in them
+  const out = bytes.slice(0, bytes.length - sealLength(seal) + 1)
+  out[out.length - 1] = 0xf6
+  return out
 }
 
-export function decodeRun(bytes: Uint8Array): RunEntry[] {
-  const value = decodeKernelCbor(bytes)
-  if (!Array.isArray(value) || value.length === 0) throw bad('a run is a list of entries')
-  const run = (value as unknown[]).map((entry): RunEntry => {
-    const seal: unknown = Array.isArray(entry) ? entry.at(-1) : undefined
-    return { ...Array.isArray(entry) && entry.length === 5 ? sentOf(entry) : entryOf(entry), seal: seal === null ? null : sealOf(seal) }
-  })
-  const { log, domain, by } = run[0]!.head
-  if (run.at(-1)!.seal === null) throw bad('the last entry of a run has a seal')
-  if (run.some(({ head }) => head.domain !== domain || compareBytes(head.by, by) !== 0 || compareBytes(head.log, log) !== 0)) throw bad('a run is by one author, in one domain')
-  return run
+/** How many bytes a seal takes: nothing is encoded for it. */
+function sealLength({ signatures, together }: EntrySeal): number {
+  const number = (n: number): number => n < 24 ? 1 : n < 256 ? 2 : 3
+  return 1 + number(signatures.length) + signatures.length * (3 + SIGNATURE) +
+    (together === undefined ? 0 : number(together.count) + number(together.index) + number(together.path.length) + together.path.length * (2 + 32))
 }
+
+// ── One signature for many of one author's entries ──
 
 /**
  * The entries their author stands for, by id: one whose own signature is right (`signed`), and each

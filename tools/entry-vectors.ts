@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, KEY_SCHEME } from '@chronolog/canonical'
 import { encryptEpochPayload, epochKeyCommitment, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase, historyClosed, NEXT_CLOSING, settlementDigest, type Settles } from '@chronolog/kernel'
+import { alongMessage, closingDigest, copyPath, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase, historyClosed, NEXT_CLOSING, settlementDigest, type Settles, withoutSeal } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -129,7 +129,7 @@ const unsigned = async (name: string, domain: string, author: typeof ada, first:
   const five = await entry('5', h5, fill(0xc5), parts5, [null]), six = await entry('6', h6, fill(0xc6), parts6, [null], [], author)
   const broken = encodeEntry({ head: h5, seed: fill(0xc5), parts: parts5, seal: { signatures: [fill(0x99, 3309)] } })
   return { name, author: author.name, five: { id: five.id, bytes: hex(broken) }, six: { id: six.id, bytes: six.copies[0]!.bytes }, fiveCounts: author === ada,
-    ...(author === ada ? { run: hex(encodeRun([{ ...decodeEntry(broken), seal: null }, decodeEntry(hexToBytes(six.copies[0]!.bytes))])) } : {}) }
+    ...(author === ada ? { run: hex(encodeKernelCbor([withoutSeal(broken), hexToBytes(six.copies[0]!.bytes)].map(bytes => decodeKernelCbor(bytes)))) } : {}) }
 }
 const standsFor = [
   await unsigned('votes of one voter', 'votes/ledger', ada, [['after', before]]), await unsigned('votes of two voters', 'votes/ledger', ben, [['after', before]]),
