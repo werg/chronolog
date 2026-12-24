@@ -193,7 +193,7 @@ describe('calls nested deeply in a program that can be stopped', () => {
         from = { checkpointRoot: output.checkpointRoot }
       }
     }
-    const whole = await run(300, 1e8), parts = await run(300, 100_000)
+    const whole = await run(300, 1e8), parts = await run(300, 10_000)
     expect(whole).toMatchObject({ steps: 1, exitCode: 1 })
     expect(parts.steps).toBeGreaterThan(5)
     expect({ ...parts, steps: 1 }).toEqual(whole)

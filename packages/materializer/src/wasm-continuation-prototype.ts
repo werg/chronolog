@@ -15,9 +15,9 @@ import {
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import {
-  openPausing, PAUSE_ABSENT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE,
+  openPausing, PAUSE_ABSENT, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_MOST_FRAME_BYTES, PAUSE_SLICE, pauseDeep,
 } from './wasm-pausing.js'
-import { StoppableCalls, StoppableProgram } from './wasm-stoppable-calls.js'
+import { StoppableCalls, StoppableInstances, StoppableProgram } from './wasm-stoppable-calls.js'
 import {
   completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, isModuleRefusal,
   type DynamicLinkHost, type DynamicLinkState, type LinkedModule, type SideModule, MAX_CACHED_LIBRARIES,
@@ -522,9 +522,8 @@ interface WarmContinuationInstance {
   readonly snapshotMemory?: Uint8Array
   /** True when `instance` runs the form without page checks. */
   readonly unguarded: boolean
-  readonly imports: WebAssembly.Imports
-  /** The functions whose resumed form is in the instance. */
-  readonly loaded: Set<number>
+  /** With the resumed forms that have been needed. */
+  readonly modules: StoppableInstances
   readonly imageBytes: number
   readonly accountingBytes: number
   readonly slot: WarmHostSlot
@@ -1270,13 +1269,13 @@ export async function runContinuationParts(
   let slot: WarmHostSlot | undefined
   let dl: ReturnType<typeof deferredDynamicLinkImports>
   let instance: WebAssembly.Instance
-  let imports: WebAssembly.Imports
-  let loaded = new Set<number>()
+  let modules: StoppableInstances
   if (warmHit !== undefined && promotedFromWarm === undefined) {
-    ({ slot, dl, instance, imports, loaded } = warmHit)
+    ({ slot, dl, instance, modules } = warmHit)
     slot.current = host
   } else {
     dl = deferredDynamicLinkImports()
+    let imports: WebAssembly.Imports
     if (canUseWarmCache) {
       slot = { current: host }
       imports = buildSlotImports(inspectModuleImports(activeModule), slot, dl)
@@ -1290,13 +1289,13 @@ export async function runContinuationParts(
       assertImportsGiven(activeModule, imports)
     }
     instance = instantiateAdmitted(activeModule, imports)
+    modules = new StoppableInstances(stoppableProgram(program, residentProgram && !isUnguarded), instance.exports, imports, linking !== undefined)
   }
   const memory = memoryExport(instance, PAUSE_MEMORY)
   // The kept ones and this one together stay within the bound, or this one is alone
   if (canUseWarmCache && (warmHit === undefined || promotedFromWarm !== undefined)) shrinkWarmInstances(MAX_WARM_INSTANCES, Math.max(0, MAX_WARM_MEMORY_BYTES - Math.max(imageBytes, memory.buffer.byteLength)))
   const fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
-  const stoppableForm = stoppableProgram(program, residentProgram && !isUnguarded)
-  const calls = new StoppableCalls({ exports: instance.exports, imports, program: stoppableForm, loaded }, linking !== undefined)
+  const calls = new StoppableCalls(modules)
 
   let value: number | bigint | (number | bigint)[] | undefined
   /** The frames of the program where it stopped. */
@@ -1386,6 +1385,10 @@ export async function runContinuationParts(
           return compileSide(sideProgram(side.hash, built))
         },
         compiled: hash => compileSide(sideOf(hash)),
+        stoppable: {
+          deep: pauseDeep, imports: () => ({ [PAUSE_MODULE]: modules.nextImports() }),
+          loaded: (hash, { exports }, imports) => { modules.add(stoppableProgram(sideOf(hash), residentProgram), exports, imports) },
+        },
         ...(residency !== undefined ? { touch: residency.touch } : {}),
         callGuest: call => {
           nested++
@@ -1417,15 +1420,19 @@ export async function runContinuationParts(
     slice.value = program.profile?.polls === 'io' || threshold < -1n ? -1n : threshold
     let from: Parameters<StoppableCalls['run']>[0] = { entry: functionExport(instance, entryName), args: decodeArgs(entry.params, argsImage) }
     if (previous !== undefined) {
-      const { code } = stoppableForm
-      from = code.unpackFrames(previous.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
+      const { frames } = modules
+      from = frames.unpackFrames(previous.frames, entryName)?.bytes ?? fail('CHECKPOINT_STACK')
       // Its queued signals come first where it goes on between two instructions: where it waits, it asks by itself
-      if (importInfo.raises) from = code.unpackFrames(code.withSignals(previous.frames), entryName)!.bytes
+      if (importInfo.raises) from = frames.unpackFrames(frames.withSignals(previous.frames), entryName)!.bytes
     }
     try {
       if (previous !== undefined) boundary()
       const result = await calls.run(from, entry => pausing ? pausable(entry) : entry)
-      if ('frames' in result) stopped = result.frames
+      if ('frames' in result) {
+        stopped = result.frames
+        // The program's depth is measured by its own functions. A library may have larger frames
+        if (stopped.length > maxFrameBytes(program)) return fail('DEPTH_EXHAUSTED')
+      }
       else value = result.value
     } catch (error) {
       // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have
@@ -1435,7 +1442,7 @@ export async function runContinuationParts(
         signal = error.signal
       } else {
         if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
-        if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > stoppableForm.code.maxDepth) return fail('DEPTH_EXHAUSTED')
+        if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > modules.main.code.maxDepth) return fail('DEPTH_EXHAUSTED')
         // The engine's stack or memory, not the program: never an outcome (the host rethrows it as a device fault)
         if (!(error instanceof WebAssembly.RuntimeError)) throw error
         return fail('GUEST_TRAP')
@@ -1513,8 +1520,7 @@ export async function runContinuationParts(
       fuelPolicy,
       maxFuel,
       instance,
-      imports,
-      loaded,
+      modules,
       memory,
       residentPages: nextResident,
       ...(validSnapshot !== undefined ? { snapshotMemory: validSnapshot } : {}),

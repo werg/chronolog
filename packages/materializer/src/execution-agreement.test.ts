@@ -3,7 +3,7 @@ import { bytesToHex, concatBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson } from '@chronolog/protocol'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { runWasmContinuationQuantum } from './wasm-continuation-prototype.js'
-import { instrumentWasmModule } from './wasm-instrumentation.js'
+import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import { assemble, PROGRAM } from './wasm-deep-calls-test-programs.js'
 import { device } from './wasi-proc-v3-test-fixture.js'
 
@@ -15,9 +15,9 @@ import { device } from './wasi-proc-v3-test-fixture.js'
  * change here.
  */
 const RECORDED = {
-  metered: 'd7543aaacaec37a7', io: '', slices: '', resident: '8c4a7754f134174d',
-  library: '7f66932da0d95833',
-  deep: { value: 450241.5000336001, fuel: 553_622n, saved: ['eba054a181163edf', 'e84c82b17da74dc6', '733d28cb1cb503fd'] },
+  metered: 'd7543aaacaec37a7', io: 'f4ed13404ead5692', slices: 'f4ed13404ead5692', resident: 'f8164e1ef7605dce',
+  library: 'abe262419d8b591e',
+  deep: { value: 450241.5000336001, fuel: 37_526n, saved: ['3e60766f7dab64e2', 'a6503a882a9dc187', '540c742ad316654e'] },
   command: '44eb14073bf75f0a',
 }
 
@@ -43,9 +43,14 @@ it('programs are compiled, run, charged and saved as in every patch of this vers
 
   // Calls deeper than the engine's stack holds, stopped on the way
   const program = await compileWasmContinuation(source, { maxMemoryBytes: 10 * PAGE, polls: 'io+fuel' })
+  // The fuel is that of the metered module, here at a depth that this one reaches too
+  const { ping, [WASM_FUEL_GLOBAL_EXPORT]: fuel } = new WebAssembly.Instance(new WebAssembly.Module(instrumentWasmModule(source, { memoryMaxBytes: 10 * PAGE }).bytes)).exports as { ping: (n: number, a: number, b: number) => number; [WASM_FUEL_GLOBAL_EXPORT]: WebAssembly.Global }
+  fuel.value = 1_000_000n
+  const value = ping(400, 1.5, 0.5), used = 1_000_000n - (fuel.value as bigint)
+  expect(await runWasmContinuationQuantum(program, { entry: 'ping', args: [400, 1.5, 0.5], fuelPolicy: 'lifetime', maxFuel: 1e9, quantumFuel: 1e9 })).toMatchObject({ status: 'returned', value, cumulativeFuelUsed: used })
   const saved: string[] = []
   for (let checkpoint: Uint8Array | undefined; ;) {
-    const step = await runWasmContinuationQuantum(program, { entry: 'ping', args: [1_340, 1.5, 0.5], fuelPolicy: 'lifetime', maxFuel: 1e9, quantumFuel: 20_000 }, checkpoint)
+    const step = await runWasmContinuationQuantum(program, { entry: 'ping', args: [1_340, 1.5, 0.5], fuelPolicy: 'lifetime', maxFuel: 1e9, quantumFuel: 10_000 }, checkpoint)
     if (step.status === 'returned') { found.deep = { value: step.value, fuel: step.cumulativeFuelUsed, saved }; break }
     checkpoint = step.checkpoint
     saved.push(digest(checkpoint))

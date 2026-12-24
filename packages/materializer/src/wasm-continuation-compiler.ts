@@ -6,7 +6,7 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { F32, F64, I32, I64, type NumericType } from './wasm-body-walk.js'
-import { isDynamicMain } from './wasm-dynamic-linking.js'
+import { isDynamicMain, parseSideModule } from './wasm-dynamic-linking.js'
 import { compilePausing, pauseGlobal, pauseGlobalBits } from './wasm-pausing.js'
 import {
   WASM_CONTINUATION_COMPILER, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_TRANSFORM,
@@ -95,12 +95,11 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
   }
   if (polls !== 'io' && polls !== 'io+fuel') throw new Error('WASM_CONTINUATION_POLLS_INVALID')
   if (typeof residency !== 'boolean') throw new Error('WASM_CONTINUATION_RESIDENCY_INVALID')
-  if (side) throw new Error('WASM_CONTINUATION_SIDE_MODULES_NOT_BUILT_YET')
-  const dynamic = isDynamicMain(raw)
-  const program = compilePausing(lowerWasmExceptions(raw, dynamic ? 'main' : 'static'), {
+  const linking = side ? 'side' as const : isDynamicMain(raw) ? 'main' as const : undefined
+  const program = compilePausing(lowerWasmExceptions(side ? parseSideModule(raw).prepared : raw, linking ?? 'static'), {
     memoryMaxBytes: maxMemoryBytes, stackBytes: stackMemoryBytes,
-    ...(allowWasi ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
-    ...(dynamic ? { linking: 'main' as const } : {}),
+    ...(allowWasi && !side ? { allowWasiImports: true, allowProcImports: true, allowHttpWait: true } : {}),
+    ...(linking === undefined ? {} : { linking }),
     ...(residency ? { pages: 'checked' as const } : {}),
   })
   return {

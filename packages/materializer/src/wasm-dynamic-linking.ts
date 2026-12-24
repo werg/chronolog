@@ -27,9 +27,9 @@ const RTLD_KNOWN = RTLD_LAZY | RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL | RTLD_GLOBAL
 const MAIN_HANDLE = 1
 
 /** Names only the host and its instrumentation may bind: a side module may not import them. */
-const RESERVED_IMPORT = /^(__chronolog_|__asyncify_|asyncify_)/u
-/** Process-wide names a compiled side module imports from the main: counters, exception, Asyncify. */
-const SHARED_IMPORT = /^(__chronolog_|__asyncify_)/u
+const RESERVED_IMPORT = /^__chronolog_/u
+/** Process-wide names a compiled side module imports from the main: counters, exception. */
+const SHARED_IMPORT = RESERVED_IMPORT
 /** The binding of a side module's dl call to the host's loader, as for the main: one per process. */
 const HOST_PROVIDER = -2
 const MAX_NEEDED = 64
@@ -228,16 +228,25 @@ function functionTypes(body: Uint8Array | undefined): Uint8Array[] {
   return out
 }
 
+/** A function type, as its type section encodes it, with an `i32` as its last parameter. */
+function withDepth(type: Uint8Array): number[] {
+  const r = new WasmReader(type)
+  r.pos = 1
+  const n = r.u32(), from = r.pos
+  for (let k = n; k > 0; k--) { const valtype = r.byte(); if (valtype === 0x63 || valtype === 0x64) r.u32() }
+  return [0x60, ...encodeU32(n + 1), ...type.subarray(from, r.pos), 0x7f, ...type.subarray(r.pos)]
+}
+
 /**
  * The first function import a provider gives with another type than the module declares, found by
  * instantiating a module that imports only that function with the declared type: what the engine
  * refuses is the same on every device, so the error a guest sees is.
  */
-function wrongTypeImport(imports: readonly SideImport[], env: Readonly<Record<string, unknown>>): string | undefined {
+function wrongTypeImport(imports: readonly SideImport[], env: Readonly<Record<string, unknown>>, deep: boolean): string | undefined {
   for (const imp of imports) {
     const value = env[imp.name]
     if (imp.module !== 'env' || imp.kind !== 'function' || imp.type === undefined || typeof value !== 'function') continue
-    const typeSection = [...encodeU32(1), ...imp.type]
+    const typeSection = [...encodeU32(1), ...(deep && !Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, imp.name) ? withDepth(imp.type) : imp.type)]
     const importSection = [1, 1, 0x65, 1, 0x66, 0, 0]
     const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
       1, ...encodeU32(typeSection.length), ...typeSection, 2, ...encodeU32(importSection.length), ...importSection])
@@ -563,8 +572,15 @@ export interface DynamicLinkHost {
   readonly compile: (side: SideModule) => WebAssembly.Module
   /** The runnable form of a loaded module, by content hash, when a process resumes. */
   readonly compiled: (hash: string) => WebAssembly.Module
-  /** Imports the host adds to every side module (a resident process's poll). */
-  readonly extraImports?: (side: number) => WebAssembly.Imports
+  /** The modules of a program that can be stopped (docs/OWN_PAUSING.md). */
+  readonly stoppable?: {
+    /** The export by which the others call a module's function `name`: with the depth as one more parameter, an `i32`. */
+    readonly deep: (name: string) => string
+    /** What the library that is instantiated next imports beside its own. */
+    readonly imports: () => WebAssembly.Imports
+    /** The library with the content hash `hash` is instantiated: none of it has run. */
+    readonly loaded: (hash: string, instance: WebAssembly.Instance, imports: WebAssembly.Imports) => void
+  }
   /** Run guest code from inside a host call: allocation, relocations, constructors. */
   readonly callGuest: <T>(call: () => T) => T
   /**
@@ -906,7 +922,7 @@ export class DynamicLinker {
         // dlopen resolved every import before it changed anything; a restore replays those bindings.
         if (provider === undefined) throw new Error('WASM_DYNAMIC_LINK_BINDING')
         env[imp.name] = provider === HOST_PROVIDER ? this.imports()[imp.name]
-          : provider === -1 ? this.#main[imp.name] : this.#instances[provider]!.exports[imp.name]
+          : (provider === -1 ? this.#main : this.#instances[provider]!.exports)[imp.kind === 'function' ? this.#shared(imp.name) : imp.name]
       } else if (imp.module === 'GOT.mem' || imp.module === 'GOT.func') {
         const value = got === undefined ? bindings.get(key) ?? 0 : 0
         const g = new WebAssembly.Global({ value: 'i32', mutable: true }, value)
@@ -914,7 +930,7 @@ export class DynamicLinker {
         ;(imp.module === 'GOT.mem' ? gotMem : gotFunc)[imp.name] = g
       }
     }
-    const imports: WebAssembly.Imports = { ...this.#host.extraImports?.(this.#instances.length), env: env as WebAssembly.ModuleImports }
+    const imports: WebAssembly.Imports = { ...this.#host.stoppable?.imports(), env: env as WebAssembly.ModuleImports }
     if (Object.keys(gotMem).length > 0) imports['GOT.mem'] = gotMem
     if (Object.keys(gotFunc).length > 0) imports['GOT.func'] = gotFunc
     // Asked of the module, never of the engine: what traps below is this device's
@@ -926,12 +942,14 @@ export class DynamicLinker {
       },
     })) throw new DynamicLinkError(`${record.path}: a segment is out of bounds`)
     try {
-      return instantiateWasm(module, imports)
+      const instance = instantiateWasm(module, imports)
+      this.#host.stoppable?.loaded(record.hash, instance, imports)
+      return instance
     } catch (error) {
       // Nothing of the library runs here: the host ran out of something
       if (error instanceof WebAssembly.RuntimeError || error instanceof RangeError) throw new HostFaultError('wasi: the engine could not instantiate a library', { cause: error })
       if (error instanceof WebAssembly.LinkError) {
-        const name = side === undefined ? undefined : wrongTypeImport(side.imports, env)
+        const name = side === undefined ? undefined : wrongTypeImport(side.imports, env, this.#host.stoppable !== undefined)
         throw new DynamicLinkError(`${record.path}: ${name === undefined ? 'an import has the wrong type' : `symbol of another type: ${name}`}`)
       }
       throw error
@@ -944,8 +962,12 @@ export class DynamicLinker {
     return kind === 'function' ? isFunction(value) : value instanceof WebAssembly.Global
   }
 
+  /** The export by which the modules call each other's function `name`. */
+  #shared(name: string): string { return this.#host.stoppable?.deep(name) ?? name }
+
+  /** A function as the table has it. */
   #function(provider: number, name: string): GuestFunction {
-    const value = provider === -1 ? this.#main[name] : this.#instances[provider]?.exports[name]
+    const value = (provider === -1 ? this.#main : this.#instances[provider]?.exports)?.[this.#shared(name)]
     if (!isFunction(value) || (provider === -1 && RESERVED_IMPORT.test(name))) throw new DynamicLinkError(`symbol not found: ${name}`)
     return value
   }
