@@ -20,13 +20,13 @@
  * anything uses them, and a wrong body is a violation.
  *
  * Checkpoints (docs/FINALITY.md, "Checkpoints from peers"): a device that holds nothing of a domain
- * asks a linked peer for the checkpoint it offers (`ckpt-want`); the peer answers with the signed
- * claim and where its bundle is (`ckpt`), then every content node the bundle's parts reach, in
+ * asks a linked peer for the checkpoint it offers (`ckpt-want`); the peer answers with the claim, the
+ * signers' votes for its root and where its bundle is (`ckpt`), then every content node the bundle's parts reach, in
  * slices (`ckpt-nodes`: a private domain's bundle as the ciphertext the service holds), or that it
  * offers none (`ckpt-none`). The asker stores each node only if it hashes to its name, reads the
  * bundle from its own store and installs it through the same checks as one from the service
- * (`LogSession.installCheckpoints`): the claim's signature, its cut inside the authority's final
- * prefix, the claimer an owner or admin there, and the bundle hashing to the claimed root. A peer
+ * (`LogSession.installCheckpoints`): votes for its root by enough of
+ * those who sign the log's states, and the bundle hashing to it. A peer
  * is asked only for a domain both may read, and serves only a checkpoint it installed or published.
  *
  * Entries of a public domain can come with cached nodes they declare and immediate children. The receiver checks the

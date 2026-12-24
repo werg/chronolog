@@ -104,7 +104,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `bind` | page, domain, topic | `bind`, `release`, `unrelease`, `import` | action `bind` |
 | `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
-| `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
+| `anchor` | domain | voting: finality, and the roots of checkpoints. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
 | `moderate` | page, domain | `ban`, `withdraw`, `hide` | `has('admin')` on these |
 
@@ -1060,15 +1060,13 @@ two causes:
   loads it instead of refolding.
 - **What an authority checkpoint is trusted for.** A device takes a page-log authority checkpoint
   (`installCheckpoints`, the `authority` domain's registers at its cut) at once, as a checked trust
-  shortcut. It is refused unless its signer anchors the page (owner or admin) in the registers it
-  signs and in any later authority the device already holds; a `trustedClaimers` list narrows the
-  signers further. In the background the device still reads the authority history through the cut
-  and folds it, signatures checked (`LogSession.authorityCheckpointChecked`). Registers that the
-  history does not fold to (a forged snapshot, a removed key readmitting itself) drop the
-  checkpoint and every domain checkpoint taken under it, and the device replays them from the
-  history (`LogSession.authorityCheckpointWarnings` names why). Until that check ends, the device
-  trusts the signer's snapshot, and only for the time from its cut on: a domain it holds from
-  before the cut waits for the history ([statements from a checkpoint](FINALITY.md#statements-from-a-checkpoint)).
+  shortcut. It is refused unless enough of the log's signers gave its root in their votes. In the
+  background the device still reads the authority history through the cut and folds it, signatures
+  checked. A history that the registers do not come from (a forged snapshot, a removed key
+  readmitting itself) drops the checkpoint and every domain checkpoint taken under it, and the
+  device replays the log. Until that check ends, the device trusts the signers' snapshot, and only
+  for the time from its cut on: a domain it holds from before the cut waits for the history
+  ([votes from a checkpoint](FINALITY.md#votes-from-a-checkpoint)).
 
 **Counters, asserted exactly in tests** at 1k and 10k members:
 

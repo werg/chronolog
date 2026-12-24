@@ -222,7 +222,7 @@ export function commandOfUpdate(u: LogBranchUpdate): string {
   return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
 }
 
-/** sha256 over a fork base's tail fact ids, in authored order (`ForkBase.tailDigest`). */
+/** sha256 over a fork base's tail entry ids, in authored order (`ForkBase.tailDigest`). */
 export function forkBaseTailDigest(factIds: readonly string[]): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/fork-base-tail/v1\n${factIds.join('\n')}`)))
 }

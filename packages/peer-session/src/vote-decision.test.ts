@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { resolveSettlement } from './log-anchors.js'
-import type { Listing } from './vote-decision.js'
+import { mayLie, voteWeights, type Listing } from './vote-decision.js'
 import { VoteBook, type Vote } from './vote-book.js'
 import { alice, bob, carol, decide, fact, history as closing, id, one } from './vote-history.fixture.js'
 
@@ -12,6 +12,22 @@ const history = (by: string) => {
 }
 
 describe('what votes decide', () => {
+  it('what accepts and what refuses together weigh more than all and three times what may lie, and both can be reached', () => {
+    for (let w = 1; w <= 60; w++) for (let states = 0; states <= 20; states++) for (const quorum of ['any', 'majority', 'all', Math.ceil(w / 3)] as const) {
+      // One heavy voter and light ones: only the sum counts
+      const heavy = Math.ceil(w / 4), seg = { from: 0, signers: Array.from({ length: w - heavy + 1 }, (_, i) => id(i)), weights: [heavy, ...Array.from({ length: w - heavy }, () => 1)] }
+      const by = { quorum, equivocators: states } as const, e = mayLie(by, seg), { accept, refuse } = voteWeights(by, seg)
+      expect(e).toBe(Math.min(states, Math.floor((w - 1) / 3)))
+      expect(accept + refuse).toBeGreaterThan(w + 3 * e)
+      expect(refuse).toBeLessThanOrEqual(w)
+      expect(accept).toBeLessThanOrEqual(w)
+      // Of `away` no vote is held, and `e` may have said something else to others. One of the two is still impossible for everybody
+      let both = 0
+      for (let away = 0; away <= e; away++) for (let yes = 0; yes <= w - away; yes++) if (yes + away + e >= accept && w - yes + e >= refuse) both++
+      expect(both).toBe(0)
+    }
+  })
+
   it('a majority accepts, a majority refuses, and the cut stops before an undecided fact', () => {
     const book = new VoteBook()
     const [a, b, c] = [history(alice), history(bob), history(carol)]

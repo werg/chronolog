@@ -98,11 +98,11 @@ describe('vectors/entry-v2.json', () => {
     expect(first.under).toEqual(NO_STEP)
     expect(first.agreements.map(a => [a.topic, hex(a.after), a.from, a.try, a.step, a.answer === null ? null : hex(a.answer)])).toEqual([
       ['steps', zeros, 0, 0, 'prevote', null], ['steps', zeros, 0, 1, 'propose', hash], ['steps', zeros, 0, 1, 'prevote', hash], ['steps', zeros, 0, 1, 'precommit', hash]])
-    expect(first.agreements[1]).toMatchObject({ backed: null, votes: [], throughMs: null })
+    expect(first.agreements[1]).toMatchObject({ backed: null, votes: [], span: null })
     expect(second.under).toEqual({ number: 1, hash })
     expect(second.agreements).toMatchObject([{ after: hexToBytes(hash), from: 0, answer: new Uint8Array(32).fill(0x9c) }])
     for (const [said, parts] of [[first, one], [second, two]] as const) expect(voteParts(said).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
-    expect(file.votes.sayNothing.length).toBe(53)
+    expect(file.votes.sayNothing.length).toBe(55)
     for (const r of file.votes.sayNothing) {
       expect(hex(encodeKernelCbor(read(r.json))), r.name).toBe(r.cbor)
       expect(readVote({ domain: r.domain, at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
@@ -134,16 +134,17 @@ describe('vectors/entry-v2.json', () => {
     expect(file.votes.closings.map(c => c.copies.length)).toEqual([0, 1, 5])
     for (const c of file.votes.closings) {
       const copies = c.copies.map(hexToBytes), count = copies.length
-      const digest = keyed('closing', blake3(encodeKernelCbor([c.throughMs, count])), count === 0 ? new Uint8Array(32) : tree(copies))
+      const digest = keyed('closing', blake3(encodeKernelCbor([c.afterMs, c.throughMs, count])), count === 0 ? new Uint8Array(32) : tree(copies))
       expect(hex(digest)).toBe(c.digest)
-      expect(hex(closingDigest(c.throughMs, copies))).toBe(c.digest)
+      expect(hex(closingDigest(c, copies))).toBe(c.digest)
       for (const [index, copy] of copies.entries()) {
         const place = { count, index, path: c.paths[index]!.map(hexToBytes) }
-        expect(closingHolds(digest, c.throughMs, copy, place)).toBe(true)
-        expect(closingHolds(digest, c.throughMs + 1, copy, place)).toBe(false)
-        expect(closingHolds(digest, c.throughMs, new Uint8Array(32), place)).toBe(false)
-        expect(closingHolds(digest, c.throughMs, copy, { ...place, count: count + 1 })).toBe(false)
-        if (count > 1) expect(closingHolds(digest, c.throughMs, copy, { ...place, index: (index + 1) % count })).toBe(false)
+        expect(closingHolds(digest, c, copy, place)).toBe(true)
+        expect(closingHolds(digest, { ...c, throughMs: c.throughMs + 1 }, copy, place)).toBe(false)
+        expect(closingHolds(digest, { ...c, afterMs: c.afterMs - 1 }, copy, place)).toBe(false)
+        expect(closingHolds(digest, c, new Uint8Array(32), place)).toBe(false)
+        expect(closingHolds(digest, c, copy, { ...place, count: count + 1 })).toBe(false)
+        if (count > 1) expect(closingHolds(digest, c, copy, { ...place, index: (index + 1) % count })).toBe(false)
       }
     }
   })
@@ -174,7 +175,7 @@ describe('vectors/entry-v2.json', () => {
     expect(said[7]!.places).toEqual([{ ...said[1]!.places[0], under: step, entry: new Uint8Array(32).fill(0x81) }])
     expect(said[1]!.places[0]!.entry).not.toEqual(said[7]!.places[0]!.entry)
     // Whom the step names, they agree on where everything goes on, and nobody names a first word there
-    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: hexToBytes(step.hash), from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], throughMs: 1_766_499_999_995 }])
+    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: hexToBytes(step.hash), from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], span: { afterMs: 1_766_499_400_000, throughMs: 1_766_499_999_995 } }])
     expect([said[8]!, said[1]!].map(v => byStep(v.agreements[0]!))).toEqual([true, false])
     // Neither the same number nor a lower one makes it the same step or a wrong one
     expect([said[9]!, said[10]!].map(v => v.places)).toEqual([[{ ...said[1]!.places[0], under: other }], [{ ...said[7]!.places[0], under: first }]])
@@ -311,6 +312,6 @@ interface Vectors {
       readonly name: string; readonly holds: boolean; readonly values: HeadValues; readonly author: string; readonly id: string; readonly signature: string
       readonly parts: readonly { readonly name: string; readonly json: string; readonly salt: string; readonly place: number; readonly way: readonly string[] }[]
     }[]
-    readonly closings: readonly { readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
+    readonly closings: readonly { readonly afterMs: number; readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
   }
 }

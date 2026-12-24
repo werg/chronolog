@@ -423,7 +423,7 @@ export interface FoldRow {
    * finished behind one the last fold stopped at is not run again when it comes back with the same.
    */
   readonly basis?: number
-  /** Called whenever its programs are about to run: again when a run ahead of its turn went stale. */
+  /** Called whenever its programs are about to run: again when a run ahead of its turn went stale. What it throws counts as their fault, and they don't run. */
   readonly begin?: () => void
   /** Called when it is folded in order: the engine holds exactly the facts up to it. */
   readonly committed?: (folded: FoldedFact) => void
@@ -523,7 +523,7 @@ function resultBytes(result: unknown, topic: string): number {
  *   names it); the fold goes on once the node is fetched.
  * - `host-fault`: anything else that depends on this device rather than on the log (a sandbox or
  *   runtime crash, a failed fetch, a local inconsistency, an unexpected exception); the fold is
- *   tried again on the next sync or open.
+ *   tried again by itself once that is over.
  * - `derivation-pending`: the fact's program asked for a derivation (`derivation` names it) that
  *   nobody has claimed yet and that this replica leaves unexecuted until a claim arrives or its
  *   user needs it; the fold goes on from this fact when either happens.
@@ -558,6 +558,8 @@ export interface FoldInterruption {
   readonly derivation?: string
   /** The epoch key the fold waits for (`key-missing`), when the reader could name it. */
   readonly key?: FoldInterruptionKey
+  /** After several tries the device lets it rest: it tries again after a long while, once something changed, or when asked (`LogSession.retryFold`). */
+  readonly resting?: true
   /** What went wrong, for people: never part of any state or outcome. */
   readonly message: string
 }
@@ -572,7 +574,7 @@ export interface FoldedPrefix {
 /**
  * The fold stopped before a fact on a fault of this device, not of the log: nothing of that fact
  * (and nothing after it in the batch) is committed, so the fact stays pending and is folded when
- * a retry gets past the fault (after fetching `missing`, on the next sync, or on the next open).
+ * a retry gets past the fault (after fetching `missing`, a while later, or on the next open).
  * Every replica that does get past it decides it alike; no replica decides it differently because
  * it lacked something.
  *
@@ -1336,8 +1338,16 @@ export class DomainFoldEngine {
       const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
       for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
       const commands = group.jobs.map(({ row, plan }) => ({ entry: row.entry, input: plan!.batch!.input, placeMs: row.placeMs ?? timeOf(row) }))
-      for (const job of group.jobs) job.row.begin?.()
-      await group.program.run(commands, states, group.sinceMs, result => {
+      // One that may not run ends the run before it
+      let held: { readonly error: unknown } | null = null
+      for (const [i, { row }] of group.jobs.entries()) {
+        try { row.begin?.() } catch (error) {
+          commands.length = i
+          held = { error }
+          break
+        }
+      }
+      if (commands.length > 0) await group.program.run(commands, states, group.sinceMs, result => {
         const job = group.jobs[done]!, { id: factId, by } = job.row.entry, { index, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
         const accepted = result.code === 'accepted', next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
         for (const u of uses) if (u.how !== 'add') run.reads.set(u.name, now.get(u.name)!)
@@ -1357,7 +1367,8 @@ export class DomainFoldEngine {
         job.state = 'done'
         done++
       })
-      if (done < group.jobs.length) throw new Error('BATCH_RUN_INCOMPLETE')
+      if (done < commands.length) throw new Error('BATCH_RUN_INCOMPLETE')
+      if (held !== null) throw held.error
     })().catch((error: unknown) => {
       // It stopped at one of them; those after it did not run
       for (const [i, job] of group.jobs.slice(done).entries()) { job.state = i === 0 ? 'failed' : 'waiting'; if (i === 0) job.error = error }

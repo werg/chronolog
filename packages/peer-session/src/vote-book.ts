@@ -20,6 +20,7 @@
  */
 import { bytesToHex, compareBytes, NO_STEP, perfCount, sameStep, type StepName } from '@chronolog/canonical'
 import { readVote, readVoteRoot, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import type { AgreeingVote } from './vote-agreements.js'
 import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
 /** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
@@ -60,6 +61,12 @@ export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly 
     lists: [...said?.list ?? []].sort((a, b) => compareBytes(a.copy, b.copy)).map(l => [bytesToHex(l.copy), l.at] as const),
     also: (said?.also ?? []).map(bytesToHex), closed: said?.closed ?? null, root: root === null ? null : { ...root, root: bytesToHex(root.root) },
   }
+}
+
+/** A vote with a step on a closing, as those who count closings read it (vote-closings.ts); null for every other. */
+export function agreeingOf({ id, head, parts }: { readonly id: Uint8Array; readonly head: EntryHead; readonly parts: readonly EntryPart[] }): AgreeingVote | null {
+  const agreements = parts.some(([name]) => name.startsWith('agree/')) ? readVote(head, parts)?.agreements ?? [] : []
+  return agreements.some(step => step.topic === null) ? { id, by: head.by, places: [], agreements } : null
 }
 
 /**
@@ -255,11 +262,13 @@ export class VoteBook implements Votes {
    * The latest cut whose root signers weighing `enough` agree on, under the step `under`. Who signs, with
    * what weight, and how much is enough is in that step (docs/ENTRY_FORMAT.md §11). Of a signer that gave
    * one cut two roots, neither counts there. An early root never does. It doesn't get old: with a signer away it stays the latest.
+   * `only`: whether they agree on this one.
    */
-  latestRoot({ under, signers, enough }: { readonly under: StepName; readonly signers: ReadonlyMap<string, RootSigner>; readonly enough: number }): AgreedRoot | null {
+  latestRoot({ under, signers, enough, only }: { readonly under: StepName; readonly signers: ReadonlyMap<string, RootSigner>; readonly enough: number; readonly only?: Pick<AgreedRoot, 'through' | 'authority' | 'root'> }): AgreedRoot | null {
     const given = new Map<string, { readonly at: CutRoot; readonly votes: { readonly id: string; readonly weight: number }[] }>()
     for (const [by, { weight, untilMs = Number.POSITIVE_INFINITY }] of signers) for (const at of this.#roots.get(by)?.values() ?? []) {
       if (at.two || !sameStep(at.under, under) || Math.max(at.atMs, at.through) >= untilMs) continue
+      if (only !== undefined && (at.through !== only.through || at.authority !== only.authority || at.root !== only.root)) continue
       const key = `${at.through}/${at.authority}/${at.root}`, one = given.get(key) ?? { at, votes: [] }
       one.votes.push({ id: at.vote, weight })
       given.set(key, one)

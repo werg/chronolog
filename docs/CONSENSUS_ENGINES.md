@@ -93,7 +93,7 @@ What follows goes for both, if it doesn't say otherwise.
   entry may come next gives no vote. The host asks for it, first of all the proposer, who has to have it.
   An entry dated too far ahead by the voter's own clock doesn't count, unless more than half of the named votes are for it. That
   can come out otherwise in the next try, so voters whose clocks differ agree as soon as the slowest is there.
-- **The turn to propose moves on by one with every place** of a history, also with a refused entry, and with every closing in the domain's own. The signed state counts them, so whoever starts from a checkpoint counts the same. A
+- **The turn to propose moves on by one with every place** of a history, also with a refused entry. The signed state counts them, so whoever starts from a checkpoint counts the same. Between closings it follows from the digest of the last one. A
   liar is first no more often than anybody else, whatever it writes there.
 - **The wait for a proposal follows the voter.** It begins with 3 s. After that it goes by how long this voter's first
   votes take to get here, which come in every place: there and back, and half as much again, between 0.5 and 6 s. One that proposes nothing at its turn gets half as long each time, until a proposal of its comes.
