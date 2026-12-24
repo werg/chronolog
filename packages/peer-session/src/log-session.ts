@@ -2539,7 +2539,9 @@ export class LogSession {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  #pullAfterAuthorityWrite(from: ServiceCursor, { entry }: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+  #pullAfterAuthorityWrite(from: ServiceCursor, { entry, keys }: GivenEntry, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+    // It comes back without the keys the service was given with it: a keyring's may be new here
+    for (const [, key] of keys) this.keys.add(key)
     this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, entry)
     const page = result.authorityPage === undefined ? undefined : this.#withOwn(AUTHORITY_DOMAIN, result.authorityPage, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
