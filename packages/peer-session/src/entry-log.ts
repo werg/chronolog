@@ -237,6 +237,10 @@ export const signerKeys = (entries: readonly Uint8Array[], keyOf: KeyOf): WholeK
 export const signersIn = (entry: LogEntry): Uint8Array[] =>
   [...new Map([entry, ...entry.takes === null ? [] : [entry.takes.entry]].flatMap(({ head, along, shown }) => [head.by, ...along, ...shownSigners(shown)]).map(id => [bytesToHex(id), id])).values()]
 
+/** Of those who signed inside a sealed entry, whom nobody outside sees: the keys that the log isn't known to have (`inLog`). They are sealed with it. */
+export const keysInside = (said: LogEntry, by: Uint8Array, keyOf: KeyOf, inLog: (id: string) => boolean): WholeKey[] =>
+  wholeKeys(signersIn(said).filter(id => !equalBytes(id, by) && !inLog(bytesToHex(id))), keyOf)
+
 /** What the log has of an entry: nothing this device alone could add. */
 export const asSent = ({ domain, label, id, copy, at, entry, pruned }: StoredLogEntry): StoredLogEntry =>
   ({ domain, label, id, copy, at, ...(entry === undefined ? {} : { entry }), ...(pruned === true ? { pruned } : {}) })

@@ -45,8 +45,6 @@ export interface LogSessionSyncAccess {
   readonly pendingOutbox: PendingOutboxItem[]
   /** Remember that a write was refused for good, and why, also after a restart (`refusalOf`). */
   keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void
-  /** A write of this device the service refused as past the guest limits: written again in a later window. */
-  requeueQuota(domain: string, entry: LogEntry): void
   /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
@@ -111,8 +109,6 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
     session.keepRefusal(domain, item.factId, item.entry, { code, ...(reason !== undefined ? { reason } : {}) })
-    // Past the guest limits: recorded (before the outbox forgets it) and written again later
-    if (code === 'quota') session.requeueQuota(domain, item.entry)
     session.entries.forget(domain, session.entries.rows(domain, item.factId).map(row => row.copy))
     refusedDomains.add(domain)
   }

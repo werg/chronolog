@@ -170,7 +170,7 @@ export interface EvaluateInput {
   /** False: decide without applying (`commit` applies the last trial). Default true. */
   readonly commit?: boolean
   /**
-   * Held facts decided before the verifier (refused as `quota` by the guest limits): never proposed,
+   * Held facts decided before the verifier (those the log withdrew): never proposed,
    * so the verifier counts them decided elsewhere (their listings hold nothing).
    */
   readonly excluded?: ReadonlySet<string>

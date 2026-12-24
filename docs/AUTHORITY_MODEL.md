@@ -104,7 +104,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
 | `bind` | page, domain, topic | `bind`, `release`, `unrelease`, `import` | action `bind` |
-| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `guest_limits` | action `admin` (today held only by owner) |
+| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, delegations, guardians, retention, `route`, `target_policy`, `domain_guest_limits` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | voting: finality, and the roots of checkpoints. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
@@ -322,7 +322,7 @@ These stop naming roles in their own fields and become grants:
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
 | `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
 | `branch_policy` read lists | Stay, evaluated by the host at delivery (§2.2). `read` grants on `branch:<b>` in a private domain are the way to also hide the content. `hidden` stays a branch display flag. |
-| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. `guest_limits` (rate limits per key, account and log) stays host-enforced intake data, not authority. Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
+| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. How much guests may write is a setting of each domain (`domain_guest_limits`: per key, account and all together), counted by the fold ([FINALITY.md](FINALITY.md#guest-limits)). Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
 | `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
@@ -493,7 +493,7 @@ goes through every row with an act of each kind.
 | `admission_mode` | at once | how one comes to a page, not what one may do there |
 | `approval_scope` | at once | how one comes to a page, not what one may do there |
 | `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
-| `guest_limits` | at once | a ledger's entries are not counted against them |
+| `domain_guest_limits` | at once | a ledger's entries are not counted against them |
 | `recovery_request` | at once | it only asks |
 | `recovery_share` | at once | it only hands on a share |
 | `cancel_recovery` | at once | the rules stay as they are |
@@ -763,7 +763,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 (ENTRY_FORMAT.md §12), and any other is refused (`AUTHORITY_MALFORMED`): an `admit` with two of
 account, scope and `worksFor`, an unknown field, a value written another way. The committed registers (`toRecord`, the
 `authority-index/v8` rows) hold every register whether it is empty or not. An unset scalar
-(`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
+(`defaultRole`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
 row with its unset value. So a state has exactly one root, whatever the history that reached it,
 and no field is kept out of the root just so that older roots stay the same.
 

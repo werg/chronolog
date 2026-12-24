@@ -547,9 +547,9 @@ segment. Votes are only compared within one segment, and only those who are vote
   private domain is sealed for the same group. A key of an epoch would give one topic two names while votes are still coming in.
 - Only writes have a place, an add has none, and an entry that writes several topics has one in each. Whether two votes contradict each other is up to
   the program.
-- **Which entries count:** exactly those that stand in `history`, for each topic they write. So also those the program refused: a refusal has to become
+- **Which entries count:** exactly those that stand in `history`, for each topic they write. So also those that the program or a guest's limit refused: a refusal has to become
   final too, and an entry that writes two topics would otherwise have to be settled in one before it could get its place in the other. Not those refused
-  as late, held back by a guest's limit, or withdrawn. An entry that writes a topic twice has one place there.
+  as late, or withdrawn. An entry that writes a topic twice has one place there.
 - **Which topics an entry writes,** in a domain that settles its topics singly: those that can be read from the entry alone, since a validator votes on a
   place before the program has run. They are the ones it names, or the one its command goes to. If the program then changes another one, the entry is refused,
   and keeps its places in those it did name. In every other domain the topics its program changed count as well: the order there comes from the domain.
@@ -608,7 +608,8 @@ enters it in the authority first.
 | `target_policy` | `target`, `inherit` |
 | `join` | `account`, `issuer`, `from`, `until`, `signature`, `groups?`, `invite?` |
 | `open_join` | |
-| `guest_limits`, `history_retention`, `quorum`, `guardians` | one field each: `limits?`, `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
+| `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account` |
 | `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |

@@ -1,6 +1,6 @@
 import type { WholeKey } from './log-keys.js'
 import { handIn, give, given, said, written } from './entries.fixture.js'
-import { MemoryBytesStore, ContentAddressedStore, parseCasRef } from '@chronolog/records'
+import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
@@ -9,16 +9,11 @@ import { LogApplicationSession, type LogMaterialized, type LogOperation } from '
 import { LogService, LogSession, createLog, createLogIdentity, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { restoreLog } from './log-restore.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { createAuthorityEntry, credentialNote, domainFactKey, guestNameNote, guestStanding, type GuestLimits, type AuthoredEntry } from './datalog-authority.js'
+import { credentialNote, domainFactKey, guestNameNote, guestStanding, type AuthoredEntry } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
-import { guestQuotaExcluded, type GuestQuotaItem } from './log-guest-quota.js'
-import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
-import { certifyDomain, finalityExclusionCommitment, putDecidedSet, putFinalityCertificate, readDecidedSet, readFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
-import type { EntryCommand, EntryDraft, EntryStatement } from '@chronolog/kernel'
+import type { EntryCommand, EntryDraft, EntryStatement, GuestLimits } from '@chronolog/kernel'
 import { claimNote } from '@chronolog/derivations'
-import { votesFor } from './votes.fixture.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -55,9 +50,9 @@ const GUESTBOOK = `export default {
 /**
  * Open guest writes as a page does: a grant of the `guest` role (read and write, no decide) to
  * `@signed-in` or `@anyone` on each topic (`null`: the page, which opens the page: a visitor's write
- * then joins it), and the service's intake limits.
+ * then joins it), and the limits of the domain.
  */
-async function openGuests(app: LogApplicationSession, who: 'signed-in' | 'anyone', topics: readonly string[] | null, limits?: GuestLimits): Promise<void> {
+async function openGuests(app: LogApplicationSession, who: 'signed-in' | 'anyone', topics: readonly string[] | null, limits?: Partial<GuestLimits>): Promise<void> {
   if (!app.roles().some(r => r.name === 'guest')) await app.defineRole('guest', { label: 'Guest', caps: ['read', 'write'] })
   const subject = who === 'anyone' ? ANYONE : SIGNED_IN
   for (const target of topics === null ? ['page'] : topics.map(t => `topic:${t}`)) await app.grant({ subject, role: 'guest', target })
@@ -408,17 +403,17 @@ describe('guest writes: writing to a public log without joining it', () => {
     }
     await openGuests(owned, 'anyone', ['book'], { perKey: 3, perNewKey: 1, newKeyMs: 600_000, windowMs: 86_400_000 })
     const newcomer = await guestOf()
-    expect(await put(newcomer, 'new 1')).toBe(1)
-    await expect(put(newcomer, 'new 2')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    for (const text of ['new 1', 'new 2']) expect(await put(newcomer, text)).toBe(1)
+    await expect(put(newcomer, 'new 3')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     // The nearest allowed: no newcomer limit, so a fresh key uploads up to perKey
-    await owned.setGuestLimits({ perKey: 3, perNewKey: 1, windowMs: 86_400_000 })
+    await owned.setGuestLimits({ perKey: 2, perNewKey: 1, windowMs: 86_400_000 })
     const other = await guestOf()
-    for (const text of ['a', 'b', 'c']) expect(await put(other, `other ${text}`)).toBe(1)
-    await expect(put(other, 'other d')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    for (const text of ['a', 'b', 'c', 'd']) expect(await put(other, `other ${text}`)).toBe(1)
+    await expect(put(other, 'other e')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     await Promise.all([newcomer.close(), other.close(), owned.close()])
   }, 60_000)
 
-  it('a guest\'s facts count against its content uploads, per key; uploads never count against facts, which every replica counts alone', async () => {
+  it('the service takes twice what counts, entries and content uploads together, and of the entries every replica counts only what the limits let through', async () => {
     const { host, owned, genesis } = await guestbookPage()
     await openGuests(owned, 'anyone', ['book'], { perKey: 2, windowMs: 86_400_000 })
     const open = async () => {
@@ -430,29 +425,26 @@ describe('guest writes: writing to a public log without joining it', () => {
       app.session.publishContent([await app.cas.put(new TextEncoder().encode(text), [], 'public')])
     const fact = (app: LogApplicationSession) => handIn(host, genesis.logId, { domain: 'app', ...written(app.session.identity, { logId: genesis.logId, domain: 'app', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: {} }] }) })
 
-    // Facts first: two facts use the key's budget, and its upload is refused before anything is stored
+    // Entries first: two count, two more are taken and refused by everybody, and nothing after them is stored, not even an upload
     const first = await open()
-    expect((await fact(first)).ok).toBe(true)
-    expect((await fact(first)).ok).toBe(true)
-    const hash = await first.cas.put(new TextEncoder().encode('after two facts'), [], 'public')
+    for (let i = 0; i < 4; i++) expect((await fact(first)).ok).toBe(true)
+    expect(await fact(first)).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED' })
+    const hash = await first.cas.put(new TextEncoder().encode('after four entries'), [], 'public')
     await expect(first.session.publishContent([hash])).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     expect(await host.cas.get(hash, 'public')).toBeNull()
     expect(await host.holdsContent(genesis.logId, [hash])).toEqual({ held: [] })
 
-    // Content first: two uploads use another key's upload budget, and leave its facts theirs (an
-    // upload is no part of the log, so no replica could count it against a fact)
+    // Uploads first: they take from the same count, and leave another key's entries alone in the log
     const second = await open()
-    expect(await put(second, 'upload 1')).toBe(1)
-    expect(await put(second, 'upload 2')).toBe(1)
-    expect((await fact(second)).ok).toBe(true)
-    expect((await fact(second)).ok).toBe(true)
-    // Past the key's facts in the window: refused as `quota`, as every replica would
-    expect(await fact(second)).toMatchObject({ ok: false, code: 'quota' })
+    for (const text of ['upload 1', 'upload 2']) expect(await put(second, text)).toBe(1)
+    for (let i = 0; i < 2; i++) expect((await fact(second)).ok).toBe(true)
     await expect(put(second, 'upload 3')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 4, last: 'anyone' })
     await Promise.all([first.close(), second.close(), owned.close()])
   }, 60_000)
 
-  it('a guest\'s facts count against its content uploads per account over its keys, and for all guests together', async () => {
+  it('the service counts entries and uploads of an account over its keys, and those of all guests together', async () => {
     const { host, owned, genesis } = await guestbookPage()
     const open = async (accountId: string | null) => {
       const identity = createLogIdentity()
@@ -466,28 +458,28 @@ describe('guest writes: writing to a public log without joining it', () => {
       return { app, fact, put }
     }
 
-    // Per account: two keys of one account share its budget of 2, whatever they send
-    await openGuests(owned, 'signed-in', ['book'], { perKey: 5, perAccount: 2, perLog: 100, windowMs: 86_400_000 })
+    // Per account: two keys of one account share twice its limit of 2, whatever they send
+    await openGuests(owned, 'signed-in', ['book'], { perKey: 5, perAccount: 2, perDomain: 100, windowMs: 86_400_000 })
     const k1 = await open('acct:shared')
     const k2 = await open('acct:shared')
     const other = await open('acct:other')
     expect((await k1.fact()).ok).toBe(true)
     expect(await k2.put('account upload 1')).toBe(1)
     expect((await k2.fact()).ok).toBe(true)
-    expect(await k1.fact()).toMatchObject({ ok: false, code: 'quota' })
-    await expect(k1.put('account upload 2')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
+    expect(await k1.put('account upload 2')).toBe(1)
+    expect(await k1.fact()).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED' })
+    await expect(k2.put('account upload 3')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     expect(await other.put('other account upload')).toBe(1)
     expect((await other.fact()).ok).toBe(true)
 
-    // All guests: a log budget of 6 this window, with 3 facts and 2 uploads above; anyone's upload
-    // takes the last upload, and facts still count only facts
-    await openGuests(owned, 'anyone', ['book'], { perKey: 5, perAccount: 5, perLog: 6, windowMs: 86_400_000 })
+    // All guests of the domain: twice 4 in this window, 6 of them above
+    await openGuests(owned, 'anyone', ['book'], { perKey: 5, perAccount: 5, perDomain: 4, windowMs: 86_400_000 })
     await Promise.all([k1.app.sync(), k2.app.sync(), other.app.sync()])
     const anon = await open(null)
-    expect(await anon.put('log upload')).toBe(1)
-    await expect(other.put('past the log budget')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
-    for (let i = 0; i < 3; i++) expect((await anon.fact()).ok).toBe(true)
-    expect(await anon.fact()).toMatchObject({ ok: false, code: 'quota' })
+    expect(await anon.put('domain upload')).toBe(1)
+    expect((await anon.fact()).ok).toBe(true)
+    expect(await anon.fact()).toMatchObject({ ok: false, code: 'INGRESS_RATE_LIMITED' })
+    await expect(other.put('past the domain')).rejects.toThrow(/CONTENT_RATE_LIMITED:INGRESS_RATE_LIMITED/u)
     // Members are not counted
     expect(await owned.session.publishContent([await owned.cas.put(new TextEncoder().encode('member upload'), [], 'public')])).toBe(1)
     await Promise.all([k1.app.close(), k2.app.close(), other.app.close(), anon.app.close(), owned.close()])
@@ -592,10 +584,14 @@ describe('a visitor\'s first write', () => {
     expect((await final(first)).outcome).toBe('accepted')
     await owned.sync()
     expect(await book(owned)).toEqual({ n: 1, last: 'anyone' })
-    // The guest budget holds: the key's second write in the window is refused at ingress (`quota`)
+    // The limit holds: the key's second write in the window waits here for the next one
     expect(visitor.joining).toBeUndefined()
-    const fact = written(visitor.session.identity, { logId: genesis.logId, domain: 'app', at: Date.now(), commands: [sign] })
-    expect(await handIn(host, genesis.logId, { domain: 'app', ...fact })).toMatchObject({ ok: false, code: 'quota' })
+    const { left, again } = visitor.guestAllowance()!
+    expect([left, again % 86_400_000, again > Date.now()]).toEqual([0, 0, true])
+    expect((await (await visitor.write('book', 'sign', { hi: 2 })).inspect())).toMatchObject({ materialized: null, pending: { reason: 'guest-limit', againMs: again } })
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 1, last: 'anyone' })
+    expect(owned.guestAllowance()).toBeNull()
     // It stays a guest: no join, not a member
     await visitor.sync()
     expect(visitor.isMember()).toBe(false)
@@ -605,13 +601,12 @@ describe('a visitor\'s first write', () => {
 })
 
 /**
- * Guest limits are decided from the facts (log-guest-quota.ts): every replica and the service count
- * a guest's facts in windows of their author time, in authored order, so a fact past a limit is
- * refused as `quota` wherever it arrives from, and its author writes it again in a later window.
+ * The fold counts a guest's entries (`spendGuest`): one after the other in the domain's order, in windows that begin at fixed times. So every replica
+ * counts alike, and one past a limit is refused by everybody, with the time from which on its author can write again.
  */
 describe('guest limits in the fold', () => {
   const WINDOW = 10_000
-  async function limitedPage(finality: 'owners' | 'service', limits: GuestLimits = { perKey: 2, perAccount: 2, perLog: 100, windowMs: WINDOW }) {
+  async function limitedPage(finality: 'owners' | 'service', limits: Partial<GuestLimits> = { perKey: 2, perAccount: 2, perDomain: 100, windowMs: WINDOW }) {
     const clock = { t: 1_000_000 }
     const now = () => clock.t
     const sequencer = createLogIdentity()
@@ -644,262 +639,215 @@ describe('guest limits in the fold', () => {
     return { clock, host, owner, owned, genesis, open, sequencer, store, now }
   }
   const texts = async (app: LogApplicationSession) => (await app.query<string[]>('book', null)).slice()
+  /** Why the fold here refused an entry, or null. */
+  const refused = (app: LogApplicationSession, id: string) => app.session.getEngine('app').getOutcome(id, 0)?.reason ?? null
+  /** What an entry of the window of `t` is refused with. */
+  const past = (t: number) => `GUEST_LIMIT:${(Math.floor(t / WINDOW) + 1) * WINDOW}`
+  const factsOf = async (host: LogService, logId: string) => (await host.pullAfter(logId, 'app', '')).entries.map(e => e.id)
   const finalTexts = async (app: LogApplicationSession) => {
     const answer = await app.session.queryFinal('app', 'book', null)
     return answer.kind === 'final' ? (answer.value as string[]).slice() : answer
   }
 
-  it('a key new to the log writes at the newcomer rate (perNewKey) until it has written for newKeyMs; an established key keeps perKey: the service and an owner\'s replica agree', async () => {
-    const { clock, host, owned, genesis } = await limitedPage('owners', { perKey: 3, perAccount: 100, perLog: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
+  it('a key new to the log writes at the newcomer rate (perNewKey) until it has written for newKeyMs; an established key keeps perKey', async () => {
+    const { clock, host, owned, genesis } = await limitedPage('owners', { perKey: 3, perAccount: 100, perDomain: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
     const signed = (who: ReturnType<typeof createLogIdentity>, account: string, text: string) => written(who, { logId: genesis.logId, domain: 'app', at: clock.t, commands: [{ topic: 'book', command: 'sign', input: text }], notes: [credentialNote(account, host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId: account, issuedAtMs: clock.t - 5 }))] })
-    const submit = (fact: AuthoredEntry) => handIn(host, genesis.logId, { domain: 'app', ...fact })
+    const submit = async (fact: AuthoredEntry) => { expect(await handIn(host, genesis.logId, { domain: 'app', ...fact })).toMatchObject({ ok: true }) }
     const veteran = createLogIdentity(), newcomer = createLogIdentity()
     // The veteran's first write: new then, so one in its window
     clock.t += 10
-    expect(await submit(signed(veteran, 'acct:vet', 'v0'))).toMatchObject({ ok: true })
+    await submit(signed(veteran, 'acct:vet', 'v0'))
     clock.t += 10
     const vetSecond = signed(veteran, 'acct:vet', 'v1')
-    expect(await submit(vetSecond)).toMatchObject({ ok: false, code: 'quota' })
-    // An owner's replica, handed it over a link in time, refuses it as quota too
-    await owned.sync()
-    await give(owned.session, 'app', [vetSecond])
-    expect(owned.session.refusalOf(vetSecond.said.id)).toMatchObject({ code: 'quota' })
+    await submit(vetSecond)
     // A window later it has written for newKeyMs: three in the window. The newcomer, in the same window, one
     clock.t += WINDOW
-    const accepted: AuthoredEntry[] = []
-    for (const text of ['v2', 'v3', 'v4']) { clock.t += 10; const f = signed(veteran, 'acct:vet', text); expect(await submit(f)).toMatchObject({ ok: true }); accepted.push(f) }
+    for (const text of ['v2', 'v3', 'v4']) { clock.t += 10; await submit(signed(veteran, 'acct:vet', text)) }
     clock.t += 10
     const vetFourth = signed(veteran, 'acct:vet', 'v5')
-    expect(await submit(vetFourth)).toMatchObject({ ok: false, code: 'quota' })
+    await submit(vetFourth)
     clock.t += 10
-    expect(await submit(signed(newcomer, 'acct:new', 'n0'))).toMatchObject({ ok: true })
+    await submit(signed(newcomer, 'acct:new', 'n0'))
     clock.t += 10
     const newSecond = signed(newcomer, 'acct:new', 'n1')
-    expect(await submit(newSecond)).toMatchObject({ ok: false, code: 'quota' })
-    // And so are these, and the rest fold
+    await submit(newSecond)
     await owned.sync()
-    await give(owned.session, 'app', [vetFourth, newSecond])
-    for (const f of [vetFourth, newSecond]) expect(owned.session.refusalOf(f.said.id)).toMatchObject({ code: 'quota' })
+    expect([vetSecond, vetFourth, newSecond].map(f => refused(owned, f.said.id))).toEqual([vetSecond, vetFourth, newSecond].map(f => past(f.said.head.at!)))
     expect(await texts(owned)).toEqual(['v0', 'v2', 'v3', 'v4', 'n0'])
     await owned.close()
   }, 60_000)
 
-  it('a guest\'s write the service refused, handed to an owner over a peer link, is refused there too: every replica folds and finalizes [a, b]', async () => {
+  it('an entry past the limit is refused by everybody, whichever way it comes, and final like any other', async () => {
     const { clock, host, owned, genesis, open } = await limitedPage('owners')
     const visitor = createLogIdentity()
     const guest = await open(visitor, 'acct:visitor')
     for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
     await guest.sync()
-    // The third, signed as the guest's device would, never reaches the service's log
+    await owned.sync()
     clock.t += 10
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t - 5 })
     const third = written(visitor, { logId: genesis.logId, domain: 'app', at: clock.t, commands: [{ topic: 'book', command: 'sign', input: 'c' }], notes: [credentialNote('acct:visitor', attestation)] })
-    expect(await handIn(host, genesis.logId, { domain: 'app', ...third })).toMatchObject({ ok: false, code: 'quota' })
-    // Over a link: the owner's device holds it and refuses it as past the limit
-    await owned.sync()
+    // Over a link, and at the service
     await give(owned.session, 'app', [third])
-    expect(await texts(owned)).toEqual(['a', 'b'])
-    expect(owned.session.refusalOf(third.said.id)).toMatchObject({ code: 'quota' })
-    // The owner signs the window closed: it never lists the refused fact, and the cut passes it
+    expect([await texts(owned), refused(owned, third.said.id)]).toEqual([['a', 'b'], past(clock.t)])
+    expect(await handIn(host, genesis.logId, { domain: 'app', ...third })).toMatchObject({ ok: true })
     clock.t += 1_500
     await owned.session.publishVotes()
     await owned.sync()
-    expect(await finalTexts(owned)).toEqual(['a', 'b'])
-    // A fresh device of the owner, from the service alone, holds and finalizes the same
+    // A fresh device, from the service alone, holds and finalizes the same
     const fresh = await open(createLogIdentity())
     await owned.admitMember({ principalHex: fresh.id, role: 'reader' })
     await fresh.sync()
-    expect(await texts(fresh)).toEqual(['a', 'b'])
-    expect(await finalTexts(fresh)).toEqual(['a', 'b'])
-    // And the cut passed the refused fact on both: it holds nothing back
-    for (const app of [owned, fresh]) expect(app.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(third.said.head.at!)
+    for (const app of [owned, fresh]) {
+      expect(await finalTexts(app)).toEqual(['a', 'b'])
+      expect([app.session.factStatus('app', third.said.id), refused(app, third.said.id)]).toEqual(['final', past(third.said.head.at!)])
+    }
+    expect(stateRootOf(fresh.session.getEngine('app'))).toBe(stateRootOf(owned.session.getEngine('app')))
     await Promise.all([guest.close(), owned.close(), fresh.close()])
   }, 60_000)
 
-  it('a finality certificate counts the guest limits again from the held facts and commits only to what they exclude', async () => {
-    const { clock, owned, genesis, open } = await limitedPage('owners')
-    // An anonymous guest (no account, so no join): its key may write twice in the window
-    await openGuests(owned, 'anyone', ['book'])
-    const visitor = createLogIdentity()
-    const guest = await open(visitor)
-    const ab: string[] = []
-    for (const text of ['a', 'b']) { clock.t += 10; ab.push((await guest.write('book', 'sign', text)).id) }
+  it('a write past the limit waits here for the next window, also while the page is closed, and goes then by itself', async () => {
+    const { clock, host, owned, genesis } = await limitedPage('service')
+    const visitor = createLogIdentity(), store = new MemoryBytesStore(), now = () => clock.t
+    const reopen = async () => {
+      const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store, now, syncIntervalMs: 0 })
+      app.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t }) })
+      await app.sync()
+      return app
+    }
+    let guest = await reopen()
+    const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW, left = []
+    const say = (text: string) => { clock.t += 10; return guest.submit({ operationId: `op-${text}`, updates: [{ topic: 'book', command: 'sign', input: text }] }) }
+    for (const text of ['a', 'b']) { left.push(guest.guestAllowance()); await say(text) }
+    expect([...left, guest.guestAllowance()]).toEqual([{ left: 2, again }, { left: 1, again }, { left: 0, again }])
+    const waits = { materialized: null, finalized: false, pending: { reason: 'guest-limit', againMs: again } }
+    const third = await say('c'), fourth = await say('d'), dropped = await say('e')
+    for (const op of [third, fourth, dropped]) expect(await op.inspect()).toMatchObject(waits)
     await guest.sync()
-    // The owner closes a window over both: final
-    await owned.sync()
-    clock.t += 10
-    await owned.session.publishVotes()
+    // Nobody was given them, so their author can still take one back
+    expect([...await factsOf(host, genesis.logId)].length).toBe(2)
+    expect(guest.status.pendingOperations).toBe(3)
+    await guest.withdraw([dropped.id])
+    expect(await dropped.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'withdrawn' })
+    // The log goes on, past their dates, and the page is closed and opened
+    await host.vote()
     clock.t += 1_500
-    await owned.session.publishVotes()
-    await owned.sync()
-    // The window's third write reaches the owner over a link: past the key's limit, refused as quota at once
-    clock.t += 10
-    const third = written(visitor, { logId: genesis.logId, domain: 'app', at: clock.t, commands: [{ topic: 'book', command: 'sign', input: 'c' }] })
-    await give(owned.session, 'app', [third])
-    const s = owned.session, thirdId = third.said.id
-    expect(s.refusalOf(thirdId)).toMatchObject({ code: 'quota' })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const certify = async () => certifyDomain(cas, {
-      genesis, domain: 'app', authorityFacts: s.heldEntries(AUTHORITY_DOMAIN)!, facts: s.heldEntries('app')!,
-      ...await votesFor(s, 'app'),
-    })
-    // Past the cut the refusal is provisional: the certificate commits to none, and leaves the fact undecided
-    const early = await certify()
-    expect(early.certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([]), peers: [] })
-    const verifyingEarly = verifyFinalityCertificate(early.certificate, cas)
-    await expect(verifyingEarly).resolves.toHaveProperty('decided')
-    const earlyVerdict = await verifyingEarly
-    expect([...earlyVerdict.decided.accepted, ...earlyVerdict.decided.refused]).not.toContain(thirdId)
-    // The owner closes a window over it without listing it (a signer lists no fact past the limits):
-    // its verifier refuses it as late, so nothing is left past a limit, in the session and the certificate
+    await host.vote()
+    await guest.sync()
+    expect(await (await guest.operations.get('op-c'))!.inspect()).toMatchObject(waits)
+    await guest.close()
+    guest = await reopen()
+    expect([guest.status.pendingOperations, (await (await guest.operations.get('op-d'))!.inspect()).pending]).toEqual([2, waits.pending])
+    expect([...await factsOf(host, genesis.logId)].length).toBe(2)
+    clock.t = again + 5
+    await guest.session.writeLateAgain()
+    await guest.sync()
+    expect([guest.guestAllowance(), guest.status.pendingOperations]).toEqual([{ left: 0, again: again + WINDOW }, 0])
+    const c = (await guest.operations.get('op-c'))!
+    expect(await c.materialized()).toMatchObject({ outcome: 'accepted' })
+    expect((await c.inspect()).revisions.map(r => r.factId)).toContain(third.id)
+    await host.vote()
     clock.t += 1_500
-    await owned.session.publishVotes()
-    expect(s.refusalOf(thirdId)).toMatchObject({ code: 'late' })
-    const { certificate, ref } = await certify()
-    expect(certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([]) })
-    expect(certificate.quota!.window).toBeGreaterThanOrEqual(third.said.head.at!)
-    expect(certificate.quota!.facts).toHaveLength(s.heldEntries('app')!.length)
-    const verifying = verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
-    await expect(verifying).resolves.toHaveProperty('decided')
-    const verdict = await verifying
-    expect(verdict.decided.refused).toContain(thirdId)
-    for (const id of ab) expect(verdict.decided.accepted).toContain(id)
-    // A producer cannot choose the set: naming the fact, dropping a held fact or omitting the counts refuses
-    await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, excluded: finalityExclusionCommitment([thirdId]) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
-    await expect(verifyFinalityCertificate({ ...certificate, quota: { ...certificate.quota!, facts: certificate.quota!.facts.slice(1) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-facts')
-    await expect(verifyFinalityCertificate({ ...certificate, quota: null }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota')
+    await host.vote()
+    await owned.sync()
+    expect(await finalTexts(owned)).toEqual(['a', 'b', 'c', 'd'])
+    // A member is no guest
+    expect(owned.guestAllowance()).toBeNull()
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
-  it('the third write in a window is refused as quota, shown provisionally, and lands in the next window as a new fact', async () => {
+  it('a write sent before its device knew that the limit was reached is written again once its refusal is final, and counts once', async () => {
     const { clock, host, owned, open } = await limitedPage('service')
-    const guest = await open(createLogIdentity(), 'acct:visitor')
-    const ops = []
-    for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
-    // Locally first: all three show, provisionally
-    expect(await texts(guest)).toEqual(['a', 'b', 'c'])
-    await guest.sync()
-    // Refused, or written again and waiting for its window: the log does not have it yet
-    expect(guest.status.pendingOperations).toBe(1)
-    await guest.session.requeueQuotaWrites()
-    expect(guest.status.pendingOperations).toBe(1)
-    // The service refused the third for good; the session wrote it again at the next window's start
-    const third = await ops[2]!.inspect()
-    expect(third.revisions).toEqual([{ factId: ops[2]!.id, code: 'quota' }])
-    expect(third.opId).not.toBe(ops[2]!.id)
-    expect(Number(third.authorTimestampMs) % WINDOW).toBe(0)
-    expect(third.materialized?.outcome).toBe('accepted')
-    expect(await texts(guest)).toEqual(['a', 'b', 'c'])
-    // Due: the service takes it in its window, and everyone folds it
-    clock.t = Number(third.authorTimestampMs) + 10
-    await guest.sync()
+    const [d1, d2] = [await open(createLogIdentity(), 'acct:shared'), await open(createLogIdentity(), 'acct:shared')]
+    const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
+    for (const text of ['a', 'b']) { clock.t += 10; await d1.write('book', 'sign', text) }
+    await d1.sync()
+    // The other device of the account has not heard of them
+    clock.t += 10
+    const sent = await d2.write('book', 'sign', 'c')
+    expect(await sent.materialized()).toMatchObject({ outcome: 'accepted' })
+    await d2.sync()
+    expect(await sent.inspect()).toMatchObject({ opId: sent.id, materialized: null, pending: { reason: 'guest-limit', againMs: again } })
     await host.vote()
     clock.t += 1_500
     await host.vote()
-    await guest.sync()
+    await d2.sync()
+    await d2.session.writeLateAgain()
+    // Its refusal is final now, and it is written again once the window opens
+    expect(await sent.inspect()).toMatchObject({ opId: sent.id, materialized: null, finalized: false, pending: { reason: 'guest-limit', againMs: again }, revisions: [] })
+    clock.t = again + 5
+    await d2.session.writeLateAgain()
+    expect(await sent.inspect()).toMatchObject({ pending: null, revisions: [{ factId: sent.id, code: 'limit' }] })
+    await d2.sync()
+    await host.vote()
+    clock.t += 1_500
+    await host.vote()
+    await owned.sync()
+    expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
+    await Promise.all([d1.close(), d2.close(), owned.close()])
+  }, 60_000)
+
+  it('a write that outlasts its sign-in waits for a new one of the same account', async () => {
+    const { clock, host, owned, genesis } = await limitedPage('service')
+    await openGuests(owned, 'signed-in', ['book'], { perKey: 1, perAccount: 1, perDomain: 100, windowMs: WINDOW })
+    const visitor = createLogIdentity()
+    const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), now: () => clock.t, syncIntervalMs: 0 })
+    const signIn = (accountId: string) => app.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId, issuedAtMs: clock.t, ttlMs: WINDOW / 4 }) })
+    clock.t = Math.ceil(clock.t / WINDOW) * WINDOW + 100
+    await app.sync()
+    signIn('acct:visitor')
+    const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
+    await app.write('book', 'sign', 'a')
+    await app.sync()
+    clock.t += 10
+    const waits = await app.write('book', 'sign', 'b')
+    expect((await waits.inspect()).pending).toEqual({ reason: 'guest-limit', againMs: again })
+    clock.t = again + 5
+    await app.session.writeLateAgain()
+    expect((await waits.inspect()).pending).toEqual({ reason: 'sign-in' })
+    // Somebody else on the same device doesn't write it for them
+    signIn('acct:other')
+    await app.session.writeLateAgain()
+    expect((await waits.inspect()).pending).toEqual({ reason: 'sign-in' })
+    signIn('acct:visitor')
+    await app.session.writeLateAgain()
+    await app.sync()
+    expect(await waits.materialized()).toMatchObject({ outcome: 'accepted' })
+    // One that reached the service too late, and after its sign-in was over
+    clock.t = again + WINDOW + 5
+    signIn('acct:visitor')
+    const late = await app.write('book', 'sign', 'c')
+    clock.t += WINDOW + 5
+    await host.vote()
+    await app.sync()
+    await app.session.writeLateAgain()
+    expect((await late.inspect()).pending).toEqual({ reason: 'sign-in' })
+    signIn('acct:visitor')
+    await app.session.writeLateAgain()
+    await app.sync()
+    expect(await late.materialized()).toMatchObject({ outcome: 'accepted' })
     await owned.sync()
     expect(await texts(owned)).toEqual(['a', 'b', 'c'])
-    expect(await final(ops[2]!)).toMatchObject({ outcome: 'accepted' })
-    expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
-    await Promise.all([guest.close(), owned.close()])
+    await Promise.all([app.close(), owned.close()])
   }, 60_000)
 
-  it('the service counts from the log it keeps, not from memory: reopened over its store, or restored from history, it still refuses the window\'s third write', async () => {
-    const { clock, host, owner, owned, genesis, open, sequencer, store, now } = await limitedPage('service')
-    const visitor = createLogIdentity()
-    const guest = await open(visitor, 'acct:visitor')
-    for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
+  it('an entry larger than the limit is refused, and one that the program refuses counts for the work it made', async () => {
+    const { clock, owned, open } = await limitedPage('service', { perKey: 2, perAccount: 2, perDomain: 100, windowMs: WINDOW, maxEntryBytes: 600 })
+    const guest = await open(createLogIdentity())
+    await openGuests(owned, 'anyone', ['book'])
     await guest.sync()
-    const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t })
-    const third = () => written(visitor, { logId: genesis.logId, domain: 'app', at: (clock.t += 10), commands: [{ topic: 'book', command: 'sign', input: 'c' }], notes: [credentialNote('acct:visitor', attestation)] })
-    const reopened = new LogService({ identity: sequencer, store, now, autoVote: false })
-    expect(await handIn(reopened, genesis.logId, { domain: 'app', ...third() })).toMatchObject({ ok: false, code: 'quota' })
-    const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now, autoVote: false })
-    await restoreLog({ service: restored, history: sourceOf(genesis, await historyOf(host, genesis)), signer: owner })
-    expect(await handIn(restored, genesis.logId, { domain: 'app', ...third() })).toMatchObject({ ok: false, code: 'quota' })
-    // The next window takes it
-    clock.t = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
-    expect((await handIn(restored, genesis.logId, { domain: 'app', ...third() })).ok).toBe(true)
-    await Promise.all([guest.close(), owned.close()])
-  }, 60_000)
-
-  it.each(['taken', 'refused'])('a write past the limits whose withdrawal is open waits for the signers: the withdrawal is %s', async outcome => {
-    const { clock, owner, owned, genesis, open } = await limitedPage('owners')
-    const guest = await open(createLogIdentity(), 'acct:visitor')
-    const ops = []
-    for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
-    const third = (await ops[2]!.inspect()).opId
-    // The guest hears of the withdrawal before the signer does
     clock.t += 10
-    const withdraw = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', domain: 'app', factIds: [third] }] })
-    await give(guest.session, AUTHORITY_DOMAIN, [withdraw])
-    await guest.sync()
-    expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
-    expect([await guest.session.requeueQuotaWrites(), guest.session.requeuePending(third), guest.session.rewritesDue]).toEqual([0, true, 1])
-    if (outcome === 'taken') await give(owned.session, AUTHORITY_DOMAIN, [withdraw])
-    for (let i = 0; i < 2; i++) { await owned.session.publishVotes(); await owned.sync(); clock.t += 1_500 }
-    await owned.session.publishVotes()
-    await owned.sync()
-    await guest.sync()
-    await guest.session.requeueQuotaWrites()
-    expect(guest.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', third))).toBe(outcome === 'taken')
-    expect(guest.session.revisedWrite(third) !== undefined).toBe(outcome === 'refused')
-    expect(guest.session.requeuePending(third)).toBe(false)
-    expect(await texts(guest)).toEqual(outcome === 'refused' ? ['a', 'b', 'c'] : ['a', 'b'])
+    const large = await guest.write('book', 'sign', 'x'.repeat(600))
+    expect((await large.inspect()).materialized).toMatchObject({ outcome: 'rejected', rejectionCode: 'GUEST_ENTRY_TOO_LARGE:600' })
+    expect(guest.guestAllowance()!.left).toBe(2)
+    clock.t += 10
+    const bad = await guest.write('book', 'sign', 'no')
+    expect((await bad.inspect()).materialized).toMatchObject({ outcome: 'rejected', rejectionCode: 'reducer:rejected' })
+    expect(guest.guestAllowance()!.left).toBe(1)
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
-  it('a write the service refused as quota survives a restart before it is written again: the reopened device writes it in the next window, once, under the same operation and command', async () => {
-    const { clock, host, owned, genesis, now } = await limitedPage('service')
-    const visitor = createLogIdentity()
-    // The device's store, as it stood when the refused write left the outbox (a crash right then)
-    const disk = new CrashPointStore()
-    const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: disk, now, syncIntervalMs: 0 })
-    await guest.sync()
-    guest.writeAsGuest({ accountId: 'acct:visitor', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t }) })
-    const ops = []
-    for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
-    const third = await ops[2]!.inspect()
-    disk.at = third.opId
-    await guest.sync()
-    expect(guest.session.refusalOf(third.opId)).toMatchObject({ code: 'quota' })
-    const crashed = disk.crashed
-    expect(crashed).not.toBeNull()
-    guest.setOnline(false)
-    await guest.close()
-
-    // Reopened from that store, without signing in again: the refusal is read back and written again
-    const back = await LogApplicationSession.open({ genesis, identity: visitor, host, store: crashed!, now, syncIntervalMs: 0 })
-    await back.sync()
-    await back.session.requeueQuotaWrites()
-    const op = (await back.operations.get(third.operationId))!
-    expect(op.id).toBe(third.opId)
-    const revised = await op.inspect()
-    expect(revised.revisions).toEqual([{ factId: third.opId, code: 'quota' }])
-    expect(Number(revised.authorTimestampMs) % WINDOW).toBe(0)
-    // The same command, by the id programs and events know the first fact's by (it named none of its own)
-    expect(back.session.knownFact('app', revised.opId)!.request!.id).toBe(third.operationId)
-    expect(await texts(back)).toEqual(['a', 'b', 'c'])
-    // Due: it lands once, everywhere
-    clock.t = Number(revised.authorTimestampMs) + 10
-    await back.sync()
-    expect(await back.session.requeueQuotaWrites()).toBe(0)
-    await host.vote()
-    clock.t += 1_500
-    await host.vote()
-    await back.sync()
-    await owned.sync()
-    expect(await final(op)).toMatchObject({ outcome: 'accepted' })
-    expect(await finalTexts(owned)).toEqual(['a', 'b', 'c'])
-    // A second reopen writes nothing again
-    await back.close()
-    const again = await LogApplicationSession.open({ genesis, identity: visitor, host, store: crashed!, now, syncIntervalMs: 0 })
-    await again.sync()
-    expect(await again.session.requeueQuotaWrites()).toBe(0)
-    await Promise.all([again.close(), owned.close()])
-  }, 60_000)
-
-  it('a checkpoint carries the guest facts counted in a window it cuts through: a device booted from it refuses the window\'s third write over a link', async () => {
+  it('a device that starts from a checkpoint goes on counting the window it cuts through', async () => {
     const { clock, host, owned, genesis, open } = await limitedPage('service')
     const visitor = createLogIdentity()
     const guest = await open(visitor, 'acct:visitor')
@@ -920,13 +868,12 @@ describe('guest limits in the fold', () => {
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t })
     const third = written(visitor, { logId: genesis.logId, domain: 'app', at: (clock.t += 10), commands: [{ topic: 'book', command: 'sign', input: 'c' }], notes: [credentialNote('acct:visitor', attestation)] })
     await give(fresh.session, 'app', [third])
-    expect(fresh.session.refusalOf(third.said.id)).toMatchObject({ code: 'quota' })
-    expect(await texts(fresh)).toEqual(['a', 'b'])
+    expect([refused(fresh, third.said.id), await texts(fresh)]).toEqual([past(clock.t), ['a', 'b']])
     await Promise.all([guest.close(), owned.close(), fresh.close()])
   }, 60_000)
 
   it('a ban judges a fact at its own date: the service refuses a banned key\'s fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it', async () => {
-    const { clock, host, owned, genesis, open } = await limitedPage('owners', { perKey: 10, perAccount: 10, perLog: 100, windowMs: WINDOW })
+    const { clock, host, owned, genesis, open } = await limitedPage('owners', { perKey: 10, perAccount: 10, perDomain: 100, windowMs: WINDOW })
     const visitor = createLogIdentity()
     const guest = await open(visitor, 'acct:visitor')
     clock.t += 10
@@ -960,35 +907,31 @@ describe('guest limits in the fold', () => {
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
 
-  it('a checkpoint carries the facts that say a key is no longer new, past their window: a device booted from it keeps an established key at perKey', async () => {
-    const { clock, host, owned, genesis, open } = await limitedPage('service', { perKey: 3, perAccount: 100, perLog: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
+  it('a checkpoint says which keys are no longer new, also past their window', async () => {
+    const { clock, host, owned, genesis, open } = await limitedPage('service', { perKey: 3, perAccount: 100, perDomain: 100, windowMs: WINDOW, perNewKey: 1, newKeyMs: WINDOW })
     const signed = (who: ReturnType<typeof createLogIdentity>, account: string, text: string) => written(who, { logId: genesis.logId, domain: 'app', at: (clock.t += 10), commands: [{ topic: 'book', command: 'sign', input: text }], notes: [credentialNote(account, host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId: account, issuedAtMs: clock.t - 5 }))] })
-    const submit = (fact: AuthoredEntry) => handIn(host, genesis.logId, { domain: 'app', ...fact })
+    const submit = async (fact: AuthoredEntry) => { expect(await handIn(host, genesis.logId, { domain: 'app', ...fact })).toMatchObject({ ok: true }); return fact }
     const veteran = createLogIdentity(), newcomer = createLogIdentity()
-    const v0 = signed(veteran, 'acct:vet', 'v0')
-    expect(await submit(v0)).toMatchObject({ ok: true })
+    const v0 = await submit(signed(veteran, 'acct:vet', 'v0'))
     // A checkpoint in the next window, through the newcomer's first write: v0's window lies wholly behind it
     clock.t += WINDOW
-    expect(await submit(signed(newcomer, 'acct:new', 'n0'))).toMatchObject({ ok: true })
+    await submit(signed(newcomer, 'acct:new', 'n0'))
     await host.vote()
     clock.t += 1_500
     await host.vote()
     await owned.sync()
     await owned.publishCheckpoint('app')
     const after: AuthoredEntry[] = []
-    for (const text of ['v1', 'v2', 'v3']) { const f = signed(veteran, 'acct:vet', text); expect(await submit(f)).toMatchObject({ ok: true }); after.push(f) }
-    const n1 = signed(newcomer, 'acct:new', 'n1')
-    expect(await submit(n1)).toMatchObject({ ok: false, code: 'quota' })
+    for (const text of ['v1', 'v2', 'v3']) after.push(await submit(signed(veteran, 'acct:vet', text)))
+    const n1 = await submit(signed(newcomer, 'acct:new', 'n1'))
     const fresh = await open(createLogIdentity())
     const base = fresh.session.checkpointBaseOf('app')
     expect(base).toBeDefined()
     expect(Math.floor(base!.throughMs / WINDOW)).toBeGreaterThan(Math.floor(v0.said.head.at! / WINDOW))
     expect(base!.throughMs).toBeLessThan(after[0]!.said.head.at!)
-    // The veteran's three count (v0, carried, says it is established); the newcomer's second does not
+    // The veteran's three count; the newcomer's second does not
     expect(await texts(fresh)).toEqual(['v0', 'n0', 'v1', 'v2', 'v3'])
-    for (const f of after) expect(fresh.session.refusalOf(f.said.id)).toBeUndefined()
-    await give(fresh.session, 'app', [n1])
-    expect(fresh.session.refusalOf(n1.said.id)).toMatchObject({ code: 'quota' })
+    expect([...after, n1].map(f => refused(fresh, f.said.id))).toEqual([null, null, null, past(n1.said.head.at!)])
     await Promise.all([owned.close(), fresh.close()])
   }, 60_000)
 
@@ -1003,20 +946,16 @@ describe('guest limits in the fold', () => {
       for (const key of await store.keys()) if (!/\/fs\//u.test(key)) await copy.put(key, (await store.get(key))!)
       return copy
     }
-    /**
-     * What a fold leaves that a reader sees, and which facts this device holds as refused as `quota`
-     * (by its fold, or by the service when a reopened device sent a write its fold had refused).
-     */
+    /** What a fold leaves that a reader sees, and which entries it refused as past a limit. */
     const foldOf = async (app: LogApplicationSession, ids: readonly string[]) => {
       const engine = app.session.getEngine('app')
       const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
-      return { root: stateRootOf(engine), outcomes, book: await texts(app), quota: ids.filter(id => app.session.refusalOf(id)?.code === 'quota') }
+      return { root: stateRootOf(engine), outcomes, book: await texts(app), past: ids.filter(id => refused(app, id)?.startsWith('GUEST_LIMIT:') === true) }
     }
     /** Facts folded again by a rebuild, from a kept engine or from the start. */
     const refoldedFacts = () => counter('live-fold.refolded') + counter('live-fold.extended')
-    const factsOf = async (host: LogService, logId: string) => (await host.pullAfter(logId, 'app', '')).entries.map(e => e.id)
 
-    it('a guest\'s third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen', async () => {
+    it('a guest\'s third write at the tip of the live fold is refused there as on a refold and a reopen', async () => {
       const { clock, host, owned, genesis, now } = await limitedPage('service')
       // Enough facts that the device keeps its fold across reopen
       for (let i = 0; i < 34; i++) { clock.t += 10; await owned.write('book', 'sign', `m${i}`) }
@@ -1035,15 +974,12 @@ describe('guest limits in the fold', () => {
       for (const text of ['a', 'b', 'c']) { clock.t += 10; ops.push(await guest.write('book', 'sign', text)) }
       expect(counter('live-fold.appended') - appended).toBeGreaterThanOrEqual(2)
       const third = ops[2]!.id
-      // Its own device counts the third write past the key's limit at once, before any service
-      expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
-      await guest.session.requeueQuotaWrites()
-      const revised = (await ops[2]!.inspect()).opId
-      expect(revised).not.toBe(third)
-      const ids = [...await factsOf(host, genesis.logId), third, revised]
+      // Its own device refuses the third at once, before any service
+      expect(refused(guest, third)).toBe(past(clock.t))
+      const ids = [...await factsOf(host, genesis.logId), third]
       const incremental = await foldOf(guest, ids)
-      expect(incremental.book.slice(-3)).toEqual(['a', 'b', 'c'])
-      expect(incremental.quota).toEqual([third])
+      expect(incremental.book.slice(-2)).toEqual(['a', 'b'])
+      expect(incremental.past).toEqual([third])
       // Refolded from the start over the same store, and reopened from the fold it kept
       const refolded = await openGuest(await refoldedCopy(disk))
       expect(await foldOf(refolded, ids)).toEqual(incremental)
@@ -1053,7 +989,6 @@ describe('guest limits in the fold', () => {
       const restored = await openGuest(disk)
       expect(counter('fold-snapshot.restored')).toBeGreaterThan(restoredBefore)
       expect(await foldOf(restored, ids)).toEqual(incremental)
-      expect(await restored.session.requeueQuotaWrites()).toBe(0)
       await Promise.all([restored.close(), owned.close()])
     }, 120_000)
 
@@ -1080,7 +1015,7 @@ describe('guest limits in the fold', () => {
       await replica.sync()
       expect((await texts(replica)).slice(-2)).toEqual(['g1', 'g2'])
       const g2 = (await factsOf(host, genesis.logId)).at(-1)!
-      // Late: authored first, it counts, and g2 is past the account's limit on the service and here
+      // Late: authored first, it counts, and g2 is past the account's limit
       d2.setOnline(true)
       await d2.sync()
       const before = refoldedFacts()
@@ -1093,7 +1028,7 @@ describe('guest limits in the fold', () => {
       expect(ids).toContain(early.id)
       const incremental = await foldOf(replica, ids)
       expect(incremental.book.slice(-2)).toEqual(['g0', 'g1'])
-      expect(incremental.quota).toEqual([g2])
+      expect(incremental.past).toEqual([g2])
       const refolded = await openWatcher(await refoldedCopy(disk))
       expect(await foldOf(refolded, ids)).toEqual(incremental)
       await refolded.close()
@@ -1140,11 +1075,11 @@ describe('guest limits in the fold', () => {
       const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t })
       const third = written(visitor, { logId: genesis.logId, domain: 'app', at: (clock.t += 10), commands: [{ topic: 'book', command: 'sign', input: 'c' }], notes: [credentialNote('acct:visitor', attestation)] })
       await give(reopened.session, 'app', [third])
-      expect(reopened.session.refusalOf(third.said.id)).toMatchObject({ code: 'quota' })
+      expect(refused(reopened, third.said.id)).toBe(past(clock.t))
       const ids = [...await factsOf(host, genesis.logId), third.said.id]
       const incremental = await foldOf(reopened, ids)
       expect(incremental.book).not.toContain('c')
-      expect(incremental.quota).toEqual([third.said.id])
+      expect(incremental.past).toEqual([third.said.id])
       // The same refusal from the start of the checkpoint (no kept fold)
       await reopened.close()
       const refolded = await openReader(await refoldedCopy(disk))
@@ -1154,7 +1089,7 @@ describe('guest limits in the fold', () => {
     }, 120_000)
   })
 
-  it('two devices of one guest account writing at once: the account\'s first two facts in authored order count, on the service and every replica; the rest land later', async () => {
+  it('two devices of one guest account writing at once: the account\'s first two entries in authored order count, on every replica', async () => {
     const { clock, host, owned, open } = await limitedPage('service')
     const d1 = await open(createLogIdentity(), 'acct:visitor')
     const d2 = await open(createLogIdentity(), 'acct:visitor')
@@ -1170,303 +1105,63 @@ describe('guest limits in the fold', () => {
     await Promise.all([d1.sync(), owned.sync()])
     // Authored order decides: d2's first two, wherever they were folded
     expect(await texts(owned)).toEqual(['d2-1', 'd2-2'])
-    // The service took d1's first two before d2's earlier-authored ones reached it, and its anchors
-    // list them; the fold refuses them here (past the limits). Those listings hold no cut: two
-    // anchors past the window and the cut is past every write, with d2's first two final
     const written = clock.t
     await host.vote()
     clock.t += 1_500
     await host.vote()
-    await owned.sync()
-    expect(owned.session.finality('app').finalThroughMs, 'a listing of a fact the fold refused holds the cut').toBeGreaterThanOrEqual(written)
-    expect(await finalTexts(owned)).toEqual(['d2-1', 'd2-2'])
-    // Every refused write is written again in a later window, until all have landed
-    for (let round = 0; round < 6 && (await texts(owned)).length < 6; round++) {
-      await Promise.all([d1.session.requeueQuotaWrites(), d2.session.requeueQuotaWrites()])
-      clock.t = (Math.floor(clock.t / WINDOW) + 1) * WINDOW + 50
-      await d1.sync()
-      await d2.sync()
-      await d1.sync()
-      await owned.sync()
-    }
-    expect((await texts(owned)).slice().sort()).toEqual(['d1-1', 'd1-2', 'd1-3', 'd2-1', 'd2-2', 'd2-3'])
-    // Never more than two of the account's facts in one window, on the service's word and the fold's
-    await host.vote()
-    clock.t += 1_500
-    await host.vote()
-    await owned.sync()
-    expect(((await finalTexts(owned)) as string[]).slice().sort()).toEqual(['d1-1', 'd1-2', 'd1-3', 'd2-1', 'd2-2', 'd2-3'])
-    const perWindow = new Map<number, number>()
-    for (const c of (await owned.history({ final: true })).commands) {
-      if (c.parts[0]?.outcome !== 'accepted') continue
-      const w = Math.floor(c.authorTimeMs! / WINDOW)
-      perWindow.set(w, (perWindow.get(w) ?? 0) + 1)
-    }
-    expect(Math.max(...perWindow.values())).toBe(2)
-    // Both devices, and a device that only ever read the service, finalize the same book
+    // All six are decided, so the cut passes them, and every device ends with the same book
     const fresh = await open(createLogIdentity())
-    await Promise.all([d1.sync(), d2.sync()])
-    for (const app of [d1, d2, fresh]) expect(await finalTexts(app)).toEqual(await finalTexts(owned))
+    for (const app of [owned, d1, d2, fresh]) {
+      await app.sync()
+      expect(app.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(written)
+      expect(await finalTexts(app)).toEqual(['d2-1', 'd2-2'])
+    }
     await Promise.all([d1.close(), d2.close(), owned.close(), fresh.close()])
   }, 120_000)
 })
 
 const SIGNED_BOOK = `export default {
-  reduce(state, tx) { return { ok: true, state: [...(Array.isArray(state) ? state : []), String(tx.payload)] } },
+  reduce(state, tx) { return tx.payload === 'no' ? { ok: false, reason: 'not that' } : { ok: true, state: [...(Array.isArray(state) ? state : []), String(tx.payload)] } },
   query(state) { return state }
 }`
 
-/**
- * A device store that keeps a copy of itself as it stood the moment a given write left the outbox
- * (`ls/<log>/o/<fact>` deleted): what a restart right then would read back.
- */
-class CrashPointStore extends MemoryBytesStore {
-  /** The fact whose leaving the outbox is the crash point. */
-  at: string | null = null
-  crashed: MemoryBytesStore | null = null
-  override async delete(key: string): Promise<void> {
-    await super.delete(key)
-    if (this.crashed !== null || this.at === null || !key.endsWith(`/o/${this.at}`)) return
-    const copy = new MemoryBytesStore()
-    for await (const e of this.iteratePrefix('')) await copy.put(e.key, e.value)
-    this.crashed = copy
-  }
-}
-
-describe('the newcomer limit (perNewKey, newKeyMs)', () => {
-  const limits = { ...DEFAULT_GUEST_LIMITS, windowMs: 1_000, perKey: 3, perNewKey: 1, newKeyMs: 1_000, perLog: 100 }
-  const item = (id: string, t: number, key: string, extra: Partial<GuestQuotaItem> = {}): GuestQuotaItem => ({ id, t, key, account: null, bytes: 10, limits, ...extra })
-
-  it('limits a key per window to perNewKey until one of its counted facts is between newKeyMs and twice that old, and again after a longer pause', () => {
-    const items = [
-      item('a1', 100, 'a'), item('a2', 200, 'a'), // new: one
-      item('a3', 1_100, 'a'), item('a4', 1_200, 'a'), item('a5', 1_300, 'a'), item('a6', 1_400, 'a'), // a1 is 1 000 old: three
-      item('a7', 5_000, 'a'), item('a8', 5_100, 'a'), // back after a pause past 2 000: new again
-      item('b1', 1_150, 'b'), item('b2', 1_250, 'b'), // another new key alongside
-    ]
-    expect([...guestQuotaExcluded(items)].sort()).toEqual(['a2', 'a6', 'a8', 'b2'])
-    // A log may ask for no longer a look back than ten windows: what a checkpoint carries stays bounded
-    expect(parseGuestLimits({ windowMs: 1_000, newKeyMs: 10_001 })).toBeNull()
-    // Off while newKeyMs is 0: perKey alone
-    expect([...guestQuotaExcluded(items.map(i => ({ ...i, limits: { ...limits, newKeyMs: 0 } })))].sort()).toEqual(['a6'])
-    // A fact refused as new counts toward nothing, so it never makes its key established
-    expect([...guestQuotaExcluded([item('c1', 100, 'c'), item('c2', 900, 'c'), item('c3', 2_200, 'c'), item('c4', 2_300, 'c')])].sort()).toEqual(['c2', 'c4'])
+it('each domain counts its own guests, and one that is behind holds back no other', async () => {
+  const clock = { t: 1_000_000 }, now = () => clock.t
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
+  const [owner, notary] = [createLogIdentity(), createLogIdentity()], policy = { slackMs: 1_000, intervalMs: 0 } as const
+  const genesis = await createLog(host, {
+    finality: { signers: { roles: ['owner'] }, ...policy }, creator: owner, grants: [],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }, { domain: 'side', topics: ['note'], finality: notaryPolicy(notary.publicKeyHex, policy) }],
   })
-})
-
-describe('guest limits across public domains whose cuts differ', () => {
-  const WINDOW = 10_000
-  /**
-   * Two public domains open to signed-in guests, one write per key in a window: `app` finalized by
-   * the owner's device, `side` by a notary device of its own, so `side`'s cut can lag behind.
-   */
-  async function twoDomains() {
-    const clock = { t: 1_000_000 }
-    const now = () => clock.t
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-    const [owner, notary] = [createLogIdentity(), createLogIdentity()]
-    const policy = { slackMs: 1_000, intervalMs: 0 } as const
-    const genesis = await createLog(host, {
-      finality: { signers: { roles: ['owner'] }, ...policy },
-      creator: owner,
-      grants: [],
-      domains: [
-        { domain: 'app', isDefaultDomain: true, topics: ['book'] },
-        { domain: 'side', topics: ['note'], finality: notaryPolicy(notary.publicKeyHex, policy) },
-      ],
-    })
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-    await setup.bootFromHost()
-    const module = `cas:sha256-${await cas.put(new TextEncoder().encode(SIGNED_BOOK), [], 'public')}`
-    for (const [domain, topic] of [['app', 'book'], ['side', 'note']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
-    const open = async (identity: ReturnType<typeof createLogIdentity>) => {
-      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
-      await app.sync()
-      return app
-    }
-    const owned = await open(owner)
-    clock.t += 10
-    await openGuests(owned, 'signed-in', ['book', 'note'], { perKey: 1, perAccount: 1, perLog: 100, windowMs: WINDOW })
-    const watcher = await open(notary)
-    clock.t = Math.ceil((clock.t + 1) / WINDOW) * WINDOW + 100
-    // One guest's facts, signed as its device would: G in `side` authored before F in `app`
-    const visitor = createLogIdentity()
-    const guestFact = (topic: string, text: string, authorTime: number) => written(visitor, { logId: genesis.logId, domain: topic === 'book' ? 'app' : 'side', at: authorTime, commands: [{ topic, command: 'sign', input: text }], notes: [credentialNote('acct:visitor', host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: authorTime - 5 }))] })
-    const g = guestFact('note', 'g', clock.t + 10)
-    const f = guestFact('book', 'f', clock.t + 20)
-    clock.t += 30
-    return { clock, host, owned, watcher, open, genesis, f, g, F: f.said.id, G: g.said.id }
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, now, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  await setup.bootFromHost()
+  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(SIGNED_BOOK), [], 'public')}`
+  for (const [domain, topic] of [['app', 'book'], ['side', 'note']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+  const open = async (identity: ReturnType<typeof createLogIdentity>) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
+    await app.sync()
+    return app
   }
-  /** The owner signs `app` and the notary signs `side` as far as their clocks allow, and both sync. */
-  const sign = async (clock: { t: number }, ...apps: LogApplicationSession[]) => {
-    clock.t += 1_500
-    for (const app of apps) { await app.session.publishVotes(); await app.sync() }
-    for (const app of apps) await app.sync()
-  }
-  const state = (app: LogApplicationSession, F: string) => ({ status: app.session.factStatus('app', F), refusal: app.session.refusalOf(F)?.code ?? null })
-
-  for (const late of [false, true]) {
-    it(late
-      ? 'an earlier guest fact the lagging domain refuses as late releases the later one: refused provisionally meanwhile, never decided refused, and accepted once the shared cut passes it'
-      : 'an earlier guest fact arriving late in the lagging domain displaces a later one the leading domain already decided: provisional until the shared cut passes both, never accepted first, and refused for good there', async () => {
-      const { clock, owned, watcher, open, f, g, F, G } = await twoDomains()
-      const seen: ReturnType<typeof state>[] = []
-      // F reaches everyone; only the owner signs: `app`'s cut passes F, `side`'s does not
-      await give(owned.session, 'app', [f])
-      await owned.sync()
-      await watcher.sync()
-      await sign(clock, owned)
-      // `app`'s own verifier passed F, the shared cut did not
-      expect(owned.session.finalityRecord('app').finalThroughMs).toBeGreaterThanOrEqual(f.said.head.at!)
-      expect(owned.session.finality('app').finalThroughMs ?? 0).toBeLessThan(f.said.head.at!)
-      seen.push(state(owned, F))
-      // G arrives at the owner's device: counted first, it pushes F past the limit, provisionally
-      await give(owned.session, 'side', [g])
-      seen.push(state(owned, F))
-      expect(seen.at(-1)).toEqual({ status: 'provisional', refusal: 'quota' })
-      expect(await owned.query<string[]>('book', null)).toEqual([])
-      // The notary lists G (or, never having seen it, closes its window without it, over a member's
-      // later note); the shared cut passes both
-      if (!late) await give(watcher.session, 'side', [g])
-      await owned.write('note', 'sign', 'member')
-      await owned.sync()
-      await watcher.sync()
-      await sign(clock, owned, watcher)
-      await sign(clock, owned, watcher)
-      seen.push(state(owned, F))
-      expect(owned.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(f.said.head.at!)
-      // Never decided one way and then the other: undecided until the cut, then for good
-      const decided = seen.filter(s => s.status === 'accepted' || s.status === 'final' || s.status === 'refused').map(s => s.status === 'refused' ? 'refused' : 'accepted')
-      expect(new Set(decided).size).toBe(1)
-      expect(seen.at(-1)!.status === 'refused' ? 'refused' : 'accepted').toBe(late ? 'accepted' : 'refused')
-      // G itself: refused as late by the notary that never saw it, else taken
-      if (late) expect(owned.session.factStatus('side', G)).toBe('refused')
-      else expect(['accepted', 'final']).toContain(owned.session.factStatus('side', G))
-      // Decided for good: more statements later change nothing (a fact refused as quota stays counted, and refused)
-      const settled = state(owned, F)
-      await sign(clock, owned, watcher)
-      expect(state(owned, F)).toEqual(settled)
-      expect(settled.refusal).toBe(late ? null : 'quota')
-      // A replica that got G before anything else, then the rest, ends the same
-      const fresh = await open(createLogIdentity())
-      await give(fresh.session, 'side', [g])
-      await give(fresh.session, 'app', [f])
-      await fresh.sync()
-      for (const id of [F, G]) {
-        const domain = id === F ? 'app' : 'side'
-        expect([fresh.session.factStatus(domain, id), fresh.session.refusalOf(id)?.code ?? null]).toEqual([owned.session.factStatus(domain, id), owned.session.refusalOf(id)?.code ?? null])
-      }
-      expect(await fresh.query<string[]>('book', null)).toEqual(await owned.query<string[]>('book', null))
-      expect(await fresh.query<string[]>('note', null)).toEqual(await owned.query<string[]>('note', null))
-      await Promise.all([owned.close(), watcher.close(), fresh.close()])
-    }, 120_000)
-  }
-
-  /**
-   * `side` lags: its notary closed a window once, before G's time; F reaches the owner's device and
-   * the owner seals `app` past it, then G arrives. F is past the limit only provisionally.
-   */
-  async function lagging() {
-    const fixture = await twoDomains()
-    const { clock, owned, watcher, f, g, F } = fixture
-    await watcher.session.publishVotes()
-    await watcher.sync()
-    await give(owned.session, 'app', [f])
-    await owned.sync()
-    await watcher.sync()
-    await sign(clock, owned)
-    await give(owned.session, 'side', [g])
-    expect(state(owned, F)).toEqual({ status: 'provisional', refusal: 'quota' })
-    return fixture
-  }
-  /** `domain`'s certificate from what `app`'s device holds, both public domains included. */
-  const certifyFrom = async (genesis: DomainLogGenesis, session: LogSession, cas: ContentAddressedStore, domain: 'app' | 'side' = 'app') => certifyDomain(cas, {
-    genesis, domain, authorityFacts: session.heldEntries(AUTHORITY_DOMAIN)!, facts: session.heldEntries(domain)!,
-    ...await votesFor(session, domain),
-    peers: await Promise.all((['app', 'side'] as const).filter(d => d !== domain).map(async d => ({ domain: d, facts: session.heldEntries(d)!, votes: await session.openedVotes(d) }))),
-  })
-  /** A store holding only a certificate's closure: what an outsider receives. */
-  const closure = async (cas: ContentAddressedStore, ref: string) => {
-    const out = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const nodes = await cas.collectSubgraph([parseCasRef(ref)], { allowedPartition: 'public', maxNodes: 100_000, maxBytes: 64 * 1024 * 1024 })
-    await out.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })))
-    return out
-  }
-  /** Every held fact of `domain` decided in the certificate exactly as the session commits it: accepted, refused, or neither (undecided). */
-  const agrees = (session: LogSession, domain: string, verdict: { decided: { accepted: readonly string[]; refused: readonly string[] } }) => {
-    for (const fact of session.heldEntries(domain)!) {
-      const id = fact.said.id, status = session.factStatus(domain, id)
-      const committed = status === 'final' || status === 'accepted' ? 'accepted' : status === 'refused' ? 'refused' : 'undecided'
-      const certified = verdict.decided.accepted.includes(id) ? 'accepted' : verdict.decided.refused.includes(id) ? 'refused' : 'undecided'
-      expect([id, certified]).toEqual([id, committed])
-    }
-  }
-
-  it('a finality certificate excludes guest facts only up to the shared cut of the public domains and agrees with the session\'s committed decisions while one domain lags', async () => {
-    const { clock, owned, watcher, genesis, g, f, F } = await lagging()
-    const s = owned.session
-    // The session: `app`'s own verifier passed F, the shared cut (`side`'s) did not
-    expect(s.finalityRecord('app').finalThroughMs).toBeGreaterThanOrEqual(f.said.head.at!)
-    const shared = s.finality('app').finalThroughMs
-    expect(shared).not.toBeNull()
-    expect(shared!).toBeLessThan(g.said.head.at!)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const lag = await certifyFrom(genesis, s, cas)
-    // The certificate: the same cut, the window it commits is `side`'s, and F, past it, is excluded from nothing
-    expect(lag.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: shared })
-    expect(lag.certificate.quota!.window).toBeLessThan(f.said.head.at!)
-    expect(lag.certificate.quota!.excluded).toBe(finalityExclusionCommitment([]))
-    expect(lag.certificate.quota!.peers.map(p => p.domain)).toEqual(['side'])
-    // An outsider verifies it from its closure alone: F is undecided, as on the page
-    const outsider = await closure(cas, lag.ref)
-    const lagVerdict = await verifyFinalityCertificate(await readFinalityCertificate(outsider, lag.ref), outsider)
-    expect(lagVerdict.decided.accepted).not.toContain(F)
-    expect(lagVerdict.decided.refused).not.toContain(F)
-    agrees(s, 'app', lagVerdict)
-    // The notary lists G and the shared cut passes both: now F is excluded for good, in the session and the certificate
-    await give(watcher.session, 'side', [g])
-    await owned.write('note', 'sign', 'member')
-    await owned.sync()
-    await watcher.sync()
-    await sign(clock, owned, watcher)
-    await sign(clock, owned, watcher)
-    expect(state(owned, F)).toEqual({ status: 'refused', refusal: 'quota' })
-    const passed = await certifyFrom(genesis, s, cas)
-    expect(passed.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: s.finality('app').finalThroughMs })
-    expect(passed.certificate.quota!.window).toBeGreaterThanOrEqual(f.said.head.at!)
-    expect(passed.certificate.quota!.excluded).toBe(finalityExclusionCommitment([F]))
-    const passedVerdict = await verifyFinalityCertificate(passed.certificate, await closure(cas, passed.ref))
-    expect(passedVerdict.decided.refused).toContain(F)
-    agrees(s, 'app', passedVerdict)
-    // `side`'s certificate, from the same replica, counts across both domains too: G is accepted
-    const side = await certifyFrom(genesis, s, cas, 'side')
-    const sideVerdict = await verifyFinalityCertificate(side.certificate, await closure(cas, side.ref))
-    expect(sideVerdict.decided.accepted).toContain(g.said.id)
-    agrees(s, 'side', sideVerdict)
-    await Promise.all([owned.close(), watcher.close()])
-  }, 120_000)
-
-  it('a finality certificate that commits a guest exclusion past the shared cut, or another window, or leaves out a public domain, is refused', async () => {
-    const { owned, watcher, genesis, F } = await lagging()
-    const s = owned.session
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { certificate: c } = await certifyFrom(genesis, s, cas)
-    const verify = async (changed: typeof c) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
-    // F refused for good, as its leading domain's own count would have it: the page has not decided it
-    const accepted = (await readDecidedSet(cas, c.decided.accepted)).filter(id => id !== F)
-    const refused = [...await readDecidedSet(cas, c.decided.refused), F]
-    const decided = { accepted: await putDecidedSet(cas, accepted), refused: await putDecidedSet(cas, refused), count: { accepted: accepted.length, refused: refused.length } }
-    await expect(verify({ ...c, decided, quota: { ...c.quota!, excluded: finalityExclusionCommitment([F]) } })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-mismatch')
-    // A window past the lagging domain's cut
-    await expect(verify({ ...c, quota: { ...c.quota!, window: c.quota!.window + 10_000 } })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-window')
-    // Without the lagging domain nothing shows its cut
-    await expect(verify({ ...c, quota: { ...c.quota!, peers: [] } })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:quota-peers')
-    // The certificate as made verifies
-    expect((await verify(c)).cut).toEqual(c.cut)
-    await Promise.all([owned.close(), watcher.close()])
-  }, 120_000)
-})
+  const owned = await open(owner)
+  clock.t += 10
+  await openGuests(owned, 'anyone', ['book', 'note'])
+  await owned.setGuestLimits({ perKey: 1, windowMs: 10_000 }, 'side')
+  await owned.setGuestLimits({ perKey: 2, windowMs: 10_000 }, 'app')
+  clock.t = Math.ceil((clock.t + 1) / 10_000) * 10_000 + 100
+  const guest = await open(createLogIdentity())
+  expect([guest.guestAllowance('app')!.left, guest.guestAllowance('side')!.left]).toEqual([2, 1])
+  for (const text of ['a', 'b']) for (const topic of ['book', 'note']) { clock.t += 10; await guest.write(topic, 'sign', text) }
+  await guest.sync()
+  await owned.sync()
+  expect([await owned.query('book', null), await owned.query('note', null)]).toEqual([['a', 'b'], ['a']])
+  // Only `app` is closed: whoever closes `side` hasn't shown up
+  const written = clock.t
+  for (let i = 0; i < 2; i++) { clock.t += 1_500; await owned.session.publishVotes(); await owned.sync() }
+  expect(owned.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(written)
+  expect(owned.session.finality('side').finalThroughMs ?? 0).toBeLessThan(written)
+  await Promise.all([guest.close(), owned.close(), setup.close()])
+}, 60_000)
 
 describe('a guest admitted while its write is on its way', () => {
   /** A signed-in guest's write, held on its device (not yet at the service), then the owner admits the guest. */

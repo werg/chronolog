@@ -413,7 +413,7 @@ describe('a change of rights the log refused as late', () => {
       else await p.settle(...admins, member)
     }
     down = false
-    for (let i = 0; i < 4; i++) { await p.settle(...admins, member); await member.session.requeueQuotaWrites() }
+    for (let i = 0; i < 4; i++) { await p.settle(...admins, member); await member.session.writeLateAgain() }
     const whole = await p.open(undefined, { trust: 'none' }), what = `seed ${seed}: ${trace.join(' ')}`
     await agrees(p, await p.open(), whole, what)
     for (const a of admins) await agrees(p, a, whole, `${what}, an administrator`)

@@ -84,7 +84,7 @@ itself (`ENTRY_ELSEWHERE`):
   in one log of the family is never lost to another.
 - The importer must write the command's topics as a member (`UNAUTHORIZED_IMPORT`). The command's
   author is judged as if it wrote here at the import's place: a member's write, a guest's counted
-  toward the guest limits in the import's window, or refused (`UNAUTHORIZED_WRITE`).
+  toward the domain's guest limits in the import's window, or refused (`UNAUTHORIZED_WRITE`).
 - A command folds once per log, however many imports carry it: the fold keeps the ids of the
   commands it took as imports (`DomainFoldState.imported`, carried by checkpoints and committed in
   the state root once non-empty) and refuses any other import of one of them

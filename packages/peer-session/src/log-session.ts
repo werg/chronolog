@@ -14,7 +14,6 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_PO
 import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type MadeHere, type TakenEntries, type TakeOptions, type Verdict, type SealedCopy } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
-import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { LogReadViewQueryResult } from './log-application.js'
 import { takePictures, type PictureQuestion } from './picture.js'
 import type { FirstReads, LogBase } from './log-session-checkpoint-format.js'
@@ -27,7 +26,7 @@ import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { CONTACT_MS, ContactClock, type ContactTime, type GivenUp } from './contact-clock.js'
 import { sequenceBindingRef, type HeldSince, type SequenceWait, type Since, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
-import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
+import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
 import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { SessionClosings, withSettled, type HeldNow, type Settled } from './log-session-closings.js'
@@ -74,7 +73,7 @@ import { bringsSource, prewarmSignatures, DomainFoldEngine, FoldInterruptedError
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined } from './datalog-authority.js'
+import { AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined, guestContentStanding, pageOpensTo } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -170,7 +169,7 @@ export interface FactAttestation {
 
 /** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
 const SIMULATION_REUSE_MS = 10_000
-import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
+import { previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -193,7 +192,7 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, type OwnDraft, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
+  type DerivationModule, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
@@ -627,6 +626,8 @@ const MAX_HELD_PEER_LOCKBOXES = 256
  * far off that every new date is late again ends there, the write refused for good.
  */
 const MAX_LATE_REWRITES = 3
+/** The longest a timer can wait. */
+const MAX_TIMER_MS = 2 ** 31 - 1
 /** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
 const OWN_WRITES_WAIT_MS = 60_000
 /** Newer writes of this device a late one is tried against (`#undoesNewer`) before all of them move with it: with more, they do untried. */
@@ -5996,6 +5997,46 @@ export class LogSession {
    */
   setGuestCredential(credential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null): void {
     this.#guestCredential = credential
+    // What waited for it goes now
+    if (this.#ownUndecided.size > 0) this.#scheduleRequeue()
+  }
+
+  /**
+   * Take back a write of this device that nobody was given yet: it was never written. False: it isn't here, or somebody may have it already, and
+   * only the log can withdraw it.
+   */
+  async takeBack(factId: string): Promise<boolean> {
+    const domain = this.#unsent.get(factId)
+    if (domain === undefined) return false
+    return this.#withDomainLock(domain, async () => {
+      const from = this.#entries.known.get(domain)?.get(factId)
+      if (from === undefined || !this.#unsent.has(factId)) return false
+      const move: OwnMove = { domain, from, row: this.#rowOf(domain, factId), onlyUnsent: true, origin: null, serving: [], to: [], code: 'withdrawn', reason: 'its author took it back' }
+      if (this.#store !== null && await this.#store.moveAuthored([move]) === null) return false
+      this.#noteMoved(domain, from, move.code, move.reason)
+      this.#forgetOwn(domain, factId)
+      await this.#rebuildDomainEngineNow(domain)
+      this.#notifyChange([domain])
+      return true
+    })
+  }
+
+  /** How many entries this device can still write as a guest in `domain`, as it holds the domain, and when the next window begins; null where it is none. */
+  guestAllowance(domain: string): { readonly left: number; readonly again: number } | null {
+    const allowance = this.#allowance(domain, this.#guestCredential === null ? null : { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation })
+    return allowance === 'none' ? null : allowance
+  }
+
+  /** The same under `credential`; null for whoever isn't counted, 'none' for whoever may write nothing (as far as this device knows). */
+  #allowance(domain: string, credential: ReturnType<typeof credentialOf>): { readonly left: number; readonly again: number } | 'none' | null {
+    const view = this.#authorityView, engine = this.#engines.get(domain), at = this.#nextTime(domain), key = this.identity.id
+    if (view === null || this.#genesis === null || engine === undefined) return 'none'
+    const { registers } = view.latest(), genesis = authorityGenesisOf(this.#genesis)
+    if (isJoined(registers, key)) return null
+    const guest = guestContentStanding(genesis, registers, key, credential, at)
+    if (guest === undefined) return 'none'
+    if (pageOpensTo(genesis, registers, key, guest.account, at)) return null
+    return engine.ahead.guestLeft(at, { key, account: guest.account }, guestLimitsOf(registers, domain))
   }
 
   readonly #signedInGuests = new Map<string, SignedInGuest>()
@@ -6044,7 +6085,7 @@ export class LogSession {
         grants: (position: number) => this.#authorityView!.grants(position),
         declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position),
         guest: (entry: LogEntry, topic: string, position: number, timeMs: number) => {
-          const standing = this.#authorityView!.guest(entry, topic, position, timeMs)
+          const standing = this.#authorityView!.guest(entry, topic, this.domainOfTopic(topic) ?? '', position, timeMs)
           if (standing?.account != null) this.#noteSignedInGuest(entry)
           return standing
         },
@@ -6396,15 +6437,11 @@ export class LogSession {
     return { withdrawn: named(withdrawn), hidden: named(hidden) }
   }
 
-  /** Why `factId` does not count, if it is refused: by the service, by the guest limits, as late, or since the log withdrew it. */
+  /** Why `factId` does not count, if it is refused: by the service, as late, or since the log withdrew it. */
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
     const refused = this.#refusedWrites.get(factId)
     if (refused !== undefined) return refused
     for (const [domain, facts] of this.#entries.known) if (facts.has(factId) && this.withdrawal(domain, factId) === 'final') return { domain, code: 'withdrawn', reason: 'the log withdrew it' }
-    // Past the guest limits: for good at or before the cut, provisionally past it (log-guest-quota.ts)
-    if (this.#quotaRefused.has(factId)) {
-      for (const [domain, facts] of this.#entries.known) if (facts.has(factId)) return { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
-    }
     // Refused as late by its domain's signers, or as dated before the log's genesis (docs/FINALITY.md): it never enters the log
     for (const domain of this.#decisions.keys()) {
       if (this.#workedOut(domain)?.decisions.get(factId) !== 'refused') continue
@@ -6485,13 +6522,9 @@ export class LogSession {
     const fresh = history.slice(on?.ids.length ?? 0)
     const now = { withdrawn: this.#withdrawnNow(domain).size, chain: this.#laneRecord(domain) === undefined ? from.chain : this.#lanes.chainRow(domain) }
     const lane = this.#laneRecord(domain), at = new Map(lane?.order.map((id, i) => [id, i]))
-    const guests = this.#takesGuests()
     const rows = logRowsAfter(on?.rows ?? from, fresh.map(({ factId, entry }): FoldedEntry => {
       const t = entry.head.at!, place = at.get(factId), floorMs = place === undefined ? null : lane!.floors[place]!
-      // What a batch names is its producer's to limit (`#decidePublic`)
-      if (floorMs !== null) return { id: factId, t, guest: null, batch: { reachedMs: Math.min(floorMs - 1, lane!.cuts[place!]!) } }
-      const item = guests && domainLabel(this.#domainSpecs.get(domain)) === 'public' ? this.#guestItem(domain, entry) : null
-      return { id: factId, t, guest: item === null ? null : { t, key: item.key, account: item.account, bytes: item.bytes, limits: item.limits } }
+      return { id: factId, t, ...(floorMs === null ? {} : { batch: { reachedMs: Math.min(floorMs - 1, lane!.cuts[place!]!) } }) }
     }), now)
     this.#logRowsMade.set(domain, { from, ids: history.map(r => r.factId), rows })
     return rows
@@ -7258,8 +7291,7 @@ export class LogSession {
     }
     const segments = this.#laneSegments(domain)
     if (segments !== null) return this.#decideLanes(domain, segments, authority)
-    if (domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)
-    const raw = this.#decideRaw(domain, authority, null)
+    const raw = this.#decideRaw(domain, authority)
     if (raw === null) return null
     const out = this.#ratchet(domain, raw)
     this.#decisions.set(domain, out)
@@ -7296,7 +7328,7 @@ export class LogSession {
       mayGiveUp: batch => this.#settledFor(batch) > 0,
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       ...(base !== undefined ? { base } : {}),
-      authored: segment => this.#decideRaw(domain, authority, null, true, segment),
+      authored: segment => this.#decideRaw(domain, authority, segment),
     })
     // Members a rotation named since certify what waited for them
     if (this.#lanes.runtime.holdsUnjudged(domain)) {
@@ -7329,12 +7361,10 @@ export class LogSession {
   }
 
   /**
-   * `domain`'s decisions over the entries it holds. `excluded` (refused as `quota`) are held but never
-   * proposed to the verifier (their listings hold nothing) and come out refused. `commit: false`
-   * decides without applying; the next committing call decides again. `segment`: only that
-   * authored-order segment of a domain with others, over the entries dated in it.
+   * `domain`'s decisions over the entries it holds. `segment`: only that authored-order segment of a domain with others,
+   * over the entries dated in it.
    */
-  #decideRaw(domain: string, authority: DomainDecisions | null, excluded: ReadonlySet<string> | null, commit = true, segment?: LaneSegment): DomainDecisions | null {
+  #decideRaw(domain: string, authority: DomainDecisions | null, segment?: LaneSegment): DomainDecisions | null {
     // Past a segment's end no vote decides: the binding there is none
     const bindings = segment === undefined ? this.#finalityBindings(domain)
       : [...segment.bindings, ...(Number.isFinite(segment.until) ? [{ from: segment.until + 1, verifier: NO_VERIFIER }] : [])]
@@ -7370,7 +7400,6 @@ export class LogSession {
     const floors = [...(base ? [base.throughMs] : []), ...(segment !== undefined && Number.isFinite(segment.from) ? [segment.from - 1] : [])]
     const segmentsOf = (policy: ResolvedSettlement) => view?.signerSegments(policy, floors.length > 0 ? Math.max(...floors) + 1 : Number.NEGATIVE_INFINITY) ?? staticSignerSegments(policy)
     const held = [...facts, ...gone]
-    let decidedHere = excluded
     // A withdrawn entry has no effect, and a replica that lacks it never gets it; one that nobody can read is none. So their listings hold
     // nothing, at whatever time they name (one it may be sealed under names none): on every replica,
     // whether it holds the entry or not, it counts as decided under each binding
@@ -7381,13 +7410,12 @@ export class LogSession {
         if (i + 1 < bindings.length && t >= bindings[i + 1]!.from) return
         for (const id of elsewhere) facts.push({ id, copies: [id], t })
       })
-      decidedHere = new Set([...(decidedHere ?? []), ...elsewhere])
     }
     if (instance !== domain && this.#segmentSeeds.get(instance) !== book.version) {
       this.#forgetDecided(instance)
       this.#segmentSeeds.set(instance, book.version)
     }
-    const outside = decidedHere, floor = Math.max(...floors)
+    const outside = elsewhere.size > 0 ? elsewhere : null, floor = Math.max(...floors)
     const byVotes = (settled: Settled | null): DomainDecisions => {
       const over = settled === null ? [] : facts.filter(f => f.t <= settled.throughMs && outside?.has(f.id) !== true), from = Math.max(floor, settled?.throughMs ?? Number.NEGATIVE_INFINITY)
       const result = this.#verifiers.decide(instance, {
@@ -7397,25 +7425,14 @@ export class LogSession {
         ...(Number.isFinite(from) ? { floor: from } : {}),
         ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
         ...(outside !== null || over.length > 0 ? { excluded: new Set([...outside ?? [], ...over.map(f => f.id)]) } : {}),
-        ...(commit ? {} : { commit: false }),
       })
       return settled === null ? result : withSettled(result, settled, over)
     }
     const result = !this.#closes(bindings) ? byVotes(null) : this.#closings.decide(domain, instance, byVotes, finalThroughMs => ({
       ...this.#heldForClosings(held, base?.throughMs), votes: book, stretches: this.#stretches(bindings, segmentsOf), signersKnownThrough: authorityFinal, finalThroughMs, withdrawn: copy => elsewhere.has(copy),
     }))
-    // The verifier's own decisions, before the guest limits mark anything: what `#decidePublic`
-    // counts from, so an entry refused as `quota` is counted again (and stays refused while still past
-    // a limit), never skipped as if the verifier had refused it
-    if (commit && segment === undefined) this.#verifierDecisions.set(domain, result.decisions)
-    let decisions = result.decisions
-    if (excluded !== null && excluded.size > 0) {
-      const marked = new Map(decisions)
-      for (const id of this.#entries.known.get(domain)?.keys() ?? []) if (excluded.has(id)) marked.set(id, 'refused')
-      decisions = marked
-    }
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
-    return { ...result, decisions, finalThroughMs }
+    return { ...result, finalThroughMs }
   }
 
   /** The highest cut each domain reached in this session (`#ratchet`). */
@@ -7434,135 +7451,6 @@ export class LogSession {
     return decided
   }
 
-  /** Whether the log takes guest writes (or did, as a checkpoint this device started from says). */
-  #guestQuotaActive(): boolean {
-    if (this.#authorityView === null) return false
-    if (this.#takesGuests()) return true
-    for (const base of this.#checkpointBases.values()) if (base.log.guests.size > 0) return true
-    return false
-  }
-
-  /** Whether an entry held here can be a guest's. */
-  #takesGuests(): boolean {
-    const view = this.#authorityView
-    return view !== null && (opensGuestWrites(view.latest().registers) || view.everTookGuests())
-  }
-
-  /** Guest entries refused as `quota` by the latest decision (log-guest-quota.ts). */
-  #quotaRefused = new Set<string>()
-  /** Public domains whose guest entries the latest count moved, to fold again. */
-  readonly #quotaMoved = new Set<string>()
-  /** Each public domain's latest committed decisions as its verifier made them, without the guest limits (`#decideRaw`). */
-  readonly #verifierDecisions = new Map<string, ReadonlyMap<string, FactDecision>>()
-  readonly #guestItems = new Map<string, { readonly regs: object; readonly item: GuestQuotaItem | null }>()
-
-  /** `entry` as the guest limits count it (log-guest-quota.ts), under the authority through its time. */
-  #guestItem(domain: string, entry: LogEntry): GuestQuotaItem | null {
-    const { id } = entry
-    const view = this.#authorityView!
-    const t = entry.head.at!
-    const regs = view.registersAt(t)
-    const cached = this.#guestItems.get(id)
-    if (cached !== undefined && cached.regs === regs) return cached.item
-    const item = guestQuotaItem(entry, this.#rowOf(domain, id).entry?.length ?? 0, authorityGenesisOf(this.#genesis!), regs)
-    if (this.#guestItems.size > 65_536) this.#guestItems.clear()
-    this.#guestItems.set(id, { regs, item })
-    return item
-  }
-
-  /**
-   * Decide every public domain together when the log takes guest writes: the guest limits count a
-   * guest's entries across them (log-guest-quota.ts), so an entry past a limit is refused as `quota` in
-   * its domain, and the public domains share one final cut (an entry's count needs every earlier entry
-   * of its window decided, whichever domain holds it).
-   */
-  #decidePublic(domain: string, authority: DomainDecisions | null): DomainDecisions | null {
-    // Not the domains whose batches a verifier certifies: what enters them is their producer's to limit, and
-    // a stalled committee holds back no other domain's cut
-    const publics = [...this.#domainSpecs.values()].filter(s => domainLabel(s) === 'public' && this.#laneSegments(s.domain) === null).map(s => s.domain)
-    const view = this.#authorityView!
-    const itemsOf = (refused: (d: string) => ReadonlyMap<string, FactDecision> | undefined): GuestQuotaItem[] => {
-      const items: GuestQuotaItem[] = []
-      for (const d of publics) {
-        const decisions = refused(d)
-        const base = this.#checkpointBases.get(d)
-        for (const [id, entry] of this.#entries.known.get(d) ?? []) {
-          if (base && entry.head.at! <= base.throughMs) continue
-          if (decisions?.get(id) === 'refused' || view.withdrawn(d, id)) continue
-          const item = this.#guestItem(domain, entry)
-          if (item !== null) items.push(item)
-        }
-        // The guest entries a checkpoint stands in for that its window still counts
-        for (const [id, row] of base?.log.guests ?? []) items.push({ id, ...row, decided: true })
-      }
-      return items
-    }
-    // An entry its verifier refused counts toward nothing (one refused as `quota` still counts here:
-    // the limits are counted afresh each time, from the verifier's decisions alone). The verifier's
-    // refusals are never undone, so when nothing is past a limit counting the entries it refused before
-    // this decision, nothing is past one counting those it refuses in it either (fewer entries, smaller
-    // counts): decide once, with nothing excluded
-    // One cut for them all: the least of theirs (a checkpoint's own cut stands). A domain with no
-    // verifier (`'none'`) is never final and holds no one back
-    const sharedCut = (decided: ReadonlyMap<string, DomainDecisions | null>): number | null => {
-      let cut: number | null = Number.POSITIVE_INFINITY
-      for (const [d, r] of decided) if (r !== null && this.#settlement(d) !== null) cut = cut === null || r.finalThroughMs === null ? null : Math.min(cut, r.finalThroughMs)
-      return cut
-    }
-    let counted = itemsOf(d => this.#verifierDecisions.get(d))
-    let refusedNow = guestQuotaExcluded(counted)
-    // The window the guest limits decide in for good: at or before the cut the evidence reaches
-    // without exclusions, where every timely entry of every public domain is held and decided, so
-    // the count is the evidence's alone. Past it an entry counted now may yet be displaced by an
-    // earlier one arriving late: it is refused only provisionally (`#quotaRefused`: kept out of the
-    // live fold and of listings) and left undecided, never shown accepted first and refused later
-    let window: number | null = null
-    if (refusedNow.size > 0) {
-      // Decide each domain without exclusions first (a trial: its evidence is absorbed, its
-      // decisions are not applied), then count without the entries that trial refused
-      const trials = new Map(publics.map(d => [d, this.#decideRaw(d, authority, null, false)] as const))
-      counted = itemsOf(d => trials.get(d)?.decisions)
-      refusedNow = guestQuotaExcluded(counted)
-      window = sharedCut(trials)
-    }
-    // A change in another public domain's entries (a late earlier guest entry) moves this one's: fold again
-    for (const id of [...refusedNow].filter(id => !this.#quotaRefused.has(id)).concat([...this.#quotaRefused].filter(id => !refusedNow.has(id)))) {
-      for (const d of publics) if (d !== domain && this.#entries.known.get(d)?.has(id) === true) this.#quotaMoved.add(d)
-    }
-    this.#quotaRefused = refusedNow
-    if (this.#quotaMoved.size > 0 && this.#closing === null) {
-      const moved = [...this.#quotaMoved]
-      this.#quotaMoved.clear()
-      queueMicrotask(() => { for (const d of moved) void this.#rebuildDomainEngine(d).catch(() => undefined) })
-    }
-    const timeOf = new Map(counted.map(i => [i.id, i.t]))
-    // The committed exclusions: the provisional ones at or before the window. The limits count in
-    // authored order `(t, id)`, so whether an entry is past one depends only on the entries authored
-    // before it in its window: for an entry at or before the window those are all in the window, and
-    // this intersection is exactly the count of the closed window alone
-    const excluded = new Set(window === null ? [] : [...refusedNow].filter(id => (timeOf.get(id) ?? Number.POSITIVE_INFINITY) <= window))
-    const results = new Map(publics.flatMap(d => { const r = this.#decideRaw(d, authority, excluded); return r === null ? [] : [[d, r] as const] }))
-    let cut = sharedCut(results)
-    // Nothing past the window is final yet: its guest entries are not counted for good
-    if (refusedNow.size > 0) cut = cut === null || window === null ? null : Math.min(cut, window)
-    let out: DomainDecisions | null = null
-    for (const [d, r0] of results) {
-      // A guest entry past the cut stays undecided, whatever the verifier decided
-      let r = r0
-      for (const [id, t] of timeOf) {
-        if ((cut === null || t > cut) && r.decisions.get(id) === 'accepted') {
-          if (r === r0) r = { ...r0, decisions: new Map(r0.decisions) }
-          ;(r.decisions as Map<string, unknown>).delete(id)
-        }
-      }
-      const floor = this.#checkpointBases.get(d)?.throughMs ?? null
-      const decided = this.#ratchet(d, { ...r, finalThroughMs: cut === null ? floor : floor === null ? cut : Math.max(cut, floor) })
-      this.#decisions.set(d, decided)
-      if (d === domain) out = decided
-    }
-    return out
-  }
-
   /** Only this device's command entries. Retries keep the first clock time, explicit dates stay fixed. */
   readonly #origins = new Map<string, number | null>()
   /**
@@ -7574,42 +7462,32 @@ export class LogSession {
 
   /**
    * This device's writes in `domain` dated at or before `throughMs` that are not settled: unsent,
-   * sent and not decided by the signers yet, or refused as late or past a guest limit and to be
-   * written again.
+   * sent and not decided by the signers yet, or to be written again (`#againAt`).
    */
   #ownUnsettled(domain: string, throughMs: number): Map<string, LogEntry> {
     const facts = this.#entries.known.get(domain), decided = this.#decisions.get(domain)?.decisions
     const out = new Map<string, LogEntry>()
-    const overLimit = new Set(this.#overLimitDue())
     const note = (id: string) => {
       const entry = facts?.get(id)
       // The service refused it for good: its entry is gone already
       if (entry === undefined || entry.head.at! > throughMs) return
       // Settled before the base was installed (an entry with a hidden time is read again all the same)
       if (this.#behindBase(domain, entry)) return
-      if (decided?.get(id) === 'refused' && !this.#lateRewritable(domain, id) && !overLimit.has(id)) return
+      if (decided?.has(id) === true && this.#againAt(domain, id) === null) return
       out.set(id, entry)
     }
-    for (const id of overLimit) note(id)
     for (const id of this.#ownUndecided.get(domain) ?? []) note(id)
     for (const item of this.#pendingOutbox) if (item.domain === domain && commandTopics(item.entry).length > 0) note(item.factId)
     return out
   }
 
-  /** This device's writes the fold holds past the guest limits, still to be written again. */
-  #overLimitDue(): string[] {
-    // Others' entries are most of these: only this device's own are looked up further
-    return [...this.#quotaRefused].filter(id => this.#origins.has(id) && this.requeuePending(id))
-  }
-
   /**
-   * How many writes of this device were refused and are about to be written again (as late, or past
-   * the guest limits): they left the outbox, and no other device has them in the state yet.
+   * How many writes of this device are to be written again (`#againAt`) and have left the outbox: no other device has them in
+   * the state yet.
    */
   get rewritesDue(): number {
-    const due = new Set(this.#quotaBounced.keys())
-    for (const [domain, ids] of this.#ownUndecided) for (const id of ids) if (this.#lateRewritable(domain, id)) due.add(id)
-    for (const id of this.#overLimitDue()) due.add(id)
+    const due = new Set<string>()
+    for (const [domain, ids] of this.#ownUndecided) for (const id of ids) if (this.#againAt(domain, id) !== null) due.add(id)
     for (const item of this.#pendingOutbox) due.delete(item.factId)
     return due.size
   }
@@ -7649,8 +7527,7 @@ export class LogSession {
       if (!this.hasOwnUndecided(domain, throughMs)) return done()
       await this.#pullVotes(domain)
       await this.#rebuildDomainEngine(domain)
-      this.#sweepOwnWrites(domain)
-      await this.requeueQuotaWrites()
+      await this.writeLateAgain({ domain, throughMs })
       const open = this.#ownUnsettled(domain, throughMs)
       if (open.size === 0) return done()
       const since = this.#settlingSince.get(domain) ?? this.#now()
@@ -7715,7 +7592,7 @@ export class LogSession {
   #keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void {
     const { code, reason } = refusal
     this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: entry.request!.id })
-    this.#store?.putQuotaRefusal({ domain, factId, row: this.#rowOf(domain, factId), requeued: true, code, ...(reason !== undefined ? { reason } : {}) })
+    this.#store?.putRefusal({ domain, factId, row: this.#rowOf(domain, factId), code, ...(reason !== undefined ? { reason } : {}) })
   }
 
   /** Keep why this device's writes of `domain` at or before `throughMs` were refused (`refusalOf`), before their entries go. */
@@ -7747,20 +7624,79 @@ export class LogSession {
    * device (`#undoesNewer`, asked before it is written).
    */
   #lateRewritable(domain: string, factId: string): boolean {
-    const origin = this.#origins.get(factId)
-    if (origin == null || this.#superseded.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
+    if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused' || !this.#movable(domain, factId)) return false
+    // The first of them is dated when it was made, each later one is not
+    const origin = this.#origins.get(factId)!
+    return this.#ownEntriesOf(this.#entries.known.get(domain)!.get(factId)!.request?.id, domain).filter(f => this.#origins.has(f.factId) && f.t !== origin).length < MAX_LATE_REWRITES
+  }
+
+  /**
+   * From when on this device's write `factId` of `domain`, which the fold here refuses as past the limit for guests, isn't past it any more, or null: it
+   * isn't refused for that, or it stays so. Sent where nothing ever becomes final, it stays: it could count after all, and then twice.
+   */
+  #pastLimit(domain: string, factId: string): number | null {
+    const again = /^GUEST_LIMIT:(\d+)$/u.exec(this.#engines.get(domain)?.ahead.getOutcome(factId, 0)?.reason ?? '')?.[1]
+    if (again === undefined || (!this.#unsent.has(factId) && this.#settlement(domain) === null && this.#sequencePolicy(domain) === undefined)) return null
+    return this.#movable(domain, factId) ? Number(again) : null
+  }
+
+  /** From when on this device can write again in `domain` what `entry` says, under the sign-in it was written with: 0 now, `Infinity` once its author signs in again. */
+  #mayWriteFrom(domain: string, entry: LogEntry): number {
+    const { credential } = this.#signInOf(entry), allowance = this.#allowance(domain, credential)
+    if (allowance === null) return 0
+    // It was written in somebody's name, and isn't sent as nobody's where anyone may write
+    if (credential !== null && (allowance === 'none' || credential.expiresAtMs < this.#nextTime(domain))) return Number.POSITIVE_INFINITY
+    // A grant that is gone comes back by nothing its author does: written again, it says so
+    return allowance === 'none' || allowance.left > 0 ? 0 : allowance.again
+  }
+
+  /** The sign-in that `entry` goes out with when it is written again: this device's present one, where that is the same account's. */
+  #signInOf(entry: LogEntry): { readonly credential: ReturnType<typeof credentialOf>; readonly notes: readonly EntryStatement[] } {
+    const written = credentialOf(entry), now = this.#guestCredential, notes = entry.notes.filter(({ relation }) => relation !== 'claim')
+    if (written === null || now === null || now.accountId !== written.accountId) return { credential: written, notes }
+    return { credential: { accountId: now.accountId, ...now.attestation }, notes: notes.map(note => note.relation === 'credential' ? credentialNote(now.accountId, now.attestation) : note) }
+  }
+
+  /**
+   * When this device's write `factId` is written again, dated by then, with the same request id: 0 now, a time, `Infinity` once something else has
+   * happened, null never. A late one, and one past the limit for guests, waits until its author can write again (`#mayWriteFrom`). If the device didn't
+   * know of the others' writes and sent one past the limit, it waits before that until its refusal is final and it can't count any more. So nobody has to come back and write anything anew, and nothing counts twice. `throughMs`: a checkpoint through it takes the
+   * place of the entries before.
+   */
+  #againAt(domain: string, factId: string, throughMs = Number.NEGATIVE_INFINITY): number | null {
+    const late = this.#lateRewritable(domain, factId)
+    if (!late && this.#pastLimit(domain, factId) === null) return null
+    // Somebody has it, and it may count after all
+    if (!late && !this.#unsent.has(factId) && this.factStatus(domain, factId) !== 'final') return Number.POSITIVE_INFINITY
+    const entry = this.#entries.known.get(domain)!.get(factId)!
+    return entry.head.at! <= throughMs ? 0 : this.#mayWriteFrom(domain, entry)
+  }
+
+  /** What this device's write `factId` waits for until it is written again, where its author has to know: the next window for guests, or a new sign-in. */
+  waitingAsGuest(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' } | null {
+    const domain = [...this.#ownUndecided].find(([, ids]) => ids.has(factId))?.[0]
+    if (domain === undefined) return null
+    const past = this.#pastLimit(domain, factId), late = this.#lateRewritable(domain, factId)
+    if (past === null && !late) return null
+    const from = late || this.#unsent.has(factId) || this.factStatus(domain, factId) === 'final' ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
+    return from === Number.POSITIVE_INFINITY ? { reason: 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
+  }
+
+  /** Writes of the outbox that no sync moves (`waitingAsGuest`). */
+  get waitingAsGuestCount(): number { return this.#pendingOutbox.filter(item => this.waitingAsGuest(item.factId) !== null).length }
+
+  /** Whether this device's write `factId` can be written again at all. */
+  #movable(domain: string, factId: string): boolean {
+    if (this.#origins.get(factId) == null || this.#superseded.has(factId) || this.#refusedWrites.has(factId)) return false
     // What the log withdrew does not come back under another id
     if (this.withdrawal(domain, factId) === 'final') return false
-    if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#entries.known.get(domain)
     const entry = facts?.get(factId)
     if (facts === undefined || entry === undefined) return false
     // A write of commands (an entry of claims alone is made again by its derivations)
-    if (entry.by !== this.identity.id || commandTopics(entry).length === 0) return false
+    if (entry.by !== this.identity.id || commandTopics(entry).length === 0 || entry.takes !== null) return false
     if (this.#genesis !== null && entry.head.at! < this.#genesis.createdAtMs) return false
-    if (this.revisedWrite(factId) !== undefined) return false
-    // The first of them is dated when it was made, each later one is not
-    return this.#ownEntriesOf(entry.request?.id, domain).filter(f => this.#origins.has(f.factId) && f.t !== origin).length < MAX_LATE_REWRITES
+    return this.revisedWrite(factId) === undefined
   }
 
   /** Whether the log withdrew `factId` of `domain`: `open` while its signers may still refuse the withdrawal. */
@@ -7807,11 +7743,11 @@ export class LogSession {
     if (newer.length === 0) return false
     const live = this.#engines.get(domain)
     if (live === undefined) return true
-    const engine = live.trial()
+    const engine = live.trial(), oracle = this.#makeAuthorityOracle()
+    // What a guest has left is asked before (`#againAt`), and is less here by the writes that are tried again
+    const authority: AuthorityOracle = oracle.guest === undefined ? oracle : { ...oracle, guest: (...args) => { const standing = oracle.guest!(...args); if (standing === undefined) return undefined; const { limits: _, ...rest } = standing; return rest } }
     const tryOn = async (f: LogEntry): Promise<boolean> => {
-      const outcomes = await this.#fold(engine, [{
-        entry: f, authorityPosition: Number.MAX_SAFE_INTEGER, authority: this.#makeAuthorityOracle(),
-      }])
+      const outcomes = await this.#fold(engine, [{ entry: f, authorityPosition: Number.MAX_SAFE_INTEGER, authority }])
       return outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
     }
     try {
@@ -7848,8 +7784,10 @@ export class LogSession {
   }
 
   /** Whether this device keeps a write of `domain` made now to itself for now: marked so, it can still move. */
-  #writesUnsent(domain: string, { id: factId, head }: LogEntry): boolean {
+  #writesUnsent(domain: string, entry: LogEntry): boolean {
+    const { id: factId, head } = entry
     this.#unsent.set(factId, domain)
+    if (this.#mayWriteFrom(domain, entry) > 0) return true
     if (this.host === null || !this.#online || !this.#serviceAnswers || this.#heldBackTimes(domain).has(head.at!)) return true
     this.#unsent.delete(factId)
     return false
@@ -7908,7 +7846,7 @@ export class LogSession {
       await this.#pullVotes(domain)
       await this.#rebuildDomainEngine(domain)
     }
-    if ([...this.#ownUndecided.keys()].some(d => this.#sweepOwnWrites(d).length > 0)) await this.requeueQuotaWrites()
+    if ([...this.#ownUndecided.keys()].some(d => this.#sweepOwnWrites(d).length > 0)) await this.writeLateAgain()
     return at
   }
 
@@ -7920,12 +7858,13 @@ export class LogSession {
 
   /** Where this device's write stands (`OwnStanding`), or null: refused for good, it is none any more. */
   #standingOf(domain: string, factId: string, entry: LogEntry, queued: ReadonlySet<string>): OwnStanding | null {
-    if (this.#refusedWrites.has(factId) || this.#quotaRefused.has(factId) || this.#superseded.has(factId)) return null
+    if (this.#refusedWrites.has(factId) || this.#superseded.has(factId)) return null
     // Taken back for good, or perhaps: what the log withdrew must not come back under another id
     const withdrawal = this.withdrawal(domain, factId)
     if (withdrawal !== 'none') return withdrawal === 'final' ? null : 'out'
     const decision = this.#decisions.get(domain)?.decisions.get(factId)
     if (decision === 'refused') return this.#lateRewritable(domain, factId) ? 'free' : null
+    if (!this.#unsent.has(factId) && this.#againAt(domain, factId) === 0) return 'free'
     if (decision === 'accepted' || this.#origins.get(factId) == null) return 'taken'
     // Listed in a vote of this device's own, its id went out
     if (this.#unsent.has(factId) && !this.#copiesOf(domain, [factId]).some(copy => this.#votes.held(domain)?.listedBy(this.#votes.self, copy) === true)) return 'free'
@@ -7957,7 +7896,7 @@ export class LogSession {
    * - `soon`: asked again shortly. `gone`: nothing to do any more.
    */
   async #judgeLate(domain: string, factId: string): Promise<{ readonly kind: 'again'; readonly following: readonly OwnWrite[]; readonly after: readonly OwnWrite[] } | { readonly kind: 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
-    if (!this.#lateRewritable(domain, factId)) return { kind: 'gone' }
+    if (this.#againAt(domain, factId) === null) return { kind: 'gone' }
     const entry = this.#entries.known.get(domain)!.get(factId)!, newer = this.#newerOwnWrites(domain, factId).map(r => r.entry)
     const tried = newer.length <= MAX_LATE_CHECKS
     const undoes = tried ? await this.#undoesNewer(domain, [entry], newer) : true
@@ -8019,7 +7958,7 @@ export class LogSession {
     const written = await this.#withDomainLock(domain, async () => {
       const facts = this.#entries.known.get(domain)!
       // One being written now has its date already and must not come before these
-      if (this.#writing.has(domain) || !this.#lateRewritable(domain, factId) || this.withdrawal(domain, factId) !== 'none') return []
+      if (this.#writing.has(domain) || this.#againAt(domain, factId) === null || this.withdrawal(domain, factId) !== 'none') return []
       const now = this.#ownWritesAfter(domain, factId)
       if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
       const renamed = new Map<string, string>(), made: { readonly from: LogEntry; readonly open: ReturnType<typeof openOwn> }[] = []
@@ -8039,19 +7978,19 @@ export class LogSession {
         for (const [i, id] of ids.entries()) {
           const from = facts.get(id)
           if (from === undefined) return []
-          // Claims are made again for the new entry; its previews and sign-in stay with it. Of what it expects, one of these goes by its new id
-          const open = openOwn(this.#authoringAccess, domain, { ...draftOf(from), at: first + i, notes: from.notes.filter(({ relation }) => relation !== 'claim'),
+          // Claims are made again for the new entry; its previews stay with it. Of what it expects, one of these goes by its new id
+          const open = openOwn(this.#authoringAccess, domain, { ...draftOf(from), at: first + i, notes: this.#signInOf(from).notes,
             expects: from.expects.map(e => ({ ...e, entry: e.entry === null ? null : renamed.get(e.entry) ?? e.entry })) })
           renamed.set(id, open.entry.id)
           made.push({ from, open })
         }
         const items = await signAgain(this.#authoringAccess, domain, made.map(({ open }) => open)), moves: OwnMove[] = made.map(({ from }, i) => {
-          const late = this.#decisions.get(domain)?.decisions.get(from.id) === 'refused', { entry, row } = items[i]!
+          const late = this.#decisions.get(domain)?.decisions.get(from.id) === 'refused', limited = !late && this.#pastLimit(domain, from.id) !== null, { entry, row } = items[i]!
           return {
-            domain, from, row: this.#rowOf(domain, from.id), onlyUnsent: !late, origin: this.#origins.get(from.id)!,
+            domain, from, row: this.#rowOf(domain, from.id), onlyUnsent: !late && !(limited && !this.#unsent.has(from.id)), origin: this.#origins.get(from.id)!,
             serving: (serving.get(from.head.at!) ?? []).filter(s => s !== from.id),
             to: [{ domain, entry, row: { ...row, unsent: true as const }, ...(this.#writers === null ? {} : { writer: this.#writers.id }) }],
-            ...(late ? { code: 'late', reason: 'authored before a closed window' } : { code: 'moved', reason: 'written again behind an earlier write that came too late' }),
+            ...(late ? { code: 'late', reason: 'authored before a closed window' } : limited ? { code: 'limit', reason: 'past what a guest may write in its window' } : { code: 'moved', reason: 'written again behind an earlier write that came too late' }),
           }
         })
         let forgotten: ReadonlySet<string>, seqs: readonly number[] = []
@@ -8109,7 +8048,7 @@ export class LogSession {
   }
 
   /** A sibling tab wrote `moved.factId` again: its new entries stand for it here too, and go from here where the old one did. */
-  #takeMoved({ domain, factId, row, code = 'late', reason = '', movedTo = [] }: StoredQuotaRefusal, loaded: LoadedSessionState): boolean {
+  #takeMoved({ domain, factId, row, code, reason = '', movedTo = [] }: StoredRefusal, loaded: LoadedSessionState): boolean {
     const known = this.#entries.known.get(domain)
     const forgotten = known?.has(factId) === true && loaded.domains.get(domain)?.entries.some(e => this.#entries.entry(domain, e.copy)?.id === factId) !== true
     const queued = this.#pendingOutbox.some(item => item.factId === factId)
@@ -8133,19 +8072,31 @@ export class LogSession {
   /** By domain, the writes last found kept back, to be passed on once they are not. */
   readonly #heldBack = new Map<string, ReadonlySet<string>>()
   #heldBackTimer: ReturnType<typeof setTimeout> | null = null
+  #heldBackDue = 0
 
   /** Since when this session knows a late write nothing is `out` behind: what it rests on may never fold here. */
   readonly #lateSince = new Map<string, number>()
 
   /**
-   * The author times of this device's writes of `domain` kept back now: the late ones not settled
-   * yet and those behind them. While a later one may be with somebody, only its signers' decision
+   * The author times of this device's writes of `domain` kept back now: those past the limit for guests
+   * (`#againAt`), the late ones not settled yet and those behind them. While a later one may be with somebody, only its signers' decision
    * says whether all can go in their old order; it comes within `lateHoldMs`, or the wait ends.
    */
   #heldBackTimes(domain: string, note?: (until: number) => void): ReadonlySet<number> {
     const undecided = this.#ownUndecided.get(domain), decisions = this.#decisions.get(domain)?.decisions
     const settlement = this.#settlement(domain)
     let held: Set<number> | null = null
+    const engine = this.#engines.get(domain)
+    for (const id of undecided ?? []) {
+      const entry = this.#unsent.has(id) ? this.#entries.known.get(domain)?.get(id) : undefined
+      if (entry === undefined) continue
+      // One that isn't folded yet waits with those before it
+      const at = this.#againAt(domain, id) ?? (engine?.ahead.getOutcome(id, 0) === undefined && decisions?.get(id) !== 'refused' ? this.#mayWriteFrom(domain, entry) : 0)
+      if (at === 0 && this.#pastLimit(domain, id) === null) continue
+      held ??= new Set()
+      held.add(entry.head.at!)
+      if (at > 0 && Number.isFinite(at)) note?.(this.#hostNow() + at - this.#now())
+    }
     const late = decisions === undefined ? [] : [...undecided ?? []].filter(id => decisions.get(id) === 'refused')
       .map(id => ({ id, place: this.#origins.get(id) ?? 0 })).sort((x, y) => x.place - y.place)
     // A late one behind an earlier one kept back waits with it, as do those behind both
@@ -8195,8 +8146,10 @@ export class LogSession {
     if (held.size > 0) this.#heldBack.set(domain, held)
     else this.#heldBack.delete(domain)
     if (Number.isFinite(until) && this.#closing === null) {
-      if (this.#heldBackTimer !== null) clearTimeout(this.#heldBackTimer)
-      this.#heldBackTimer = setTimeout(() => { this.#heldBackTimer = null; this.#scheduleRequeue() }, Math.max(50, until - this.#hostNow()))
+      // One domain's may be days away, another's soon
+      if (this.#heldBackTimer !== null) { clearTimeout(this.#heldBackTimer); until = Math.min(until, Math.max(this.#heldBackDue, this.#hostNow())) }
+      this.#heldBackDue = until
+      this.#heldBackTimer = setTimeout(() => { this.#heldBackTimer = null; this.#scheduleRequeue() }, Math.min(MAX_TIMER_MS, Math.max(50, until - this.#hostNow())))
       ;(this.#heldBackTimer as { unref?: () => void }).unref?.()
     }
     const free = [...before ?? []].filter(id => !held.has(id) && this.#pendingOutbox.some(item => item.factId === id))
@@ -8206,22 +8159,24 @@ export class LogSession {
 
   /**
    * After a fold of `domain`: this device's writes there its signers decided leave `#ownUndecided`.
-   * Each refused as late and dated by the clock is written again (`#requeueNow`); each refused for
+   * Each that is to be written again now is (`#againAt`, `#requeueNow`); each refused for
    * good is counted once by its code (`session.ownWrite.refused:<code>`, a bench budget holds it at
    * 0), and its outcome reads as refused (`refusalOf`). Returns those to write again.
    */
-  #sweepOwnWrites(domain: string): { readonly domain: string; readonly id: string; readonly entry: LogEntry }[] {
+  #sweepOwnWrites(domain: string, throughMs?: number): { readonly domain: string; readonly id: string; readonly entry: LogEntry }[] {
     const ids = this.#ownUndecided.get(domain)
     const decided = this.#decisions.get(domain)?.decisions
-    if (ids === undefined || decided === undefined) return []
+    if (ids === undefined) return []
     const again: { domain: string; id: string; entry: LogEntry }[] = []
+    let guest: boolean | null = null
     for (const id of ids) {
-      const decision = decided.get(id)
-      if (decision === undefined) continue
-      if (decision === 'refused' && this.#lateRewritable(domain, id)) { again.push({ domain, id, entry: this.#entries.known.get(domain)!.get(id)! }); continue }
+      const at = this.#againAt(domain, id, throughMs), decision = decided?.get(id)
+      if (at === 0) again.push({ domain, id, entry: this.#entries.known.get(domain)!.get(id)! })
+      if (at !== null || decision === undefined) continue
+      // An earlier one of another guest may still take its place within the limits
+      if (decision === 'accepted' && this.factStatus(domain, id) !== 'final' && (guest ??= this.guestAllowance(domain) !== null)) continue
       ids.delete(id)
-      // Past the guest limits: written again by its own path (`#requeueQuota`)
-      if (decision === 'refused' && !this.#quotaRefused.has(id) && this.revisedWrite(id) === undefined) {
+      if (decision === 'refused' && this.revisedWrite(id) === undefined) {
         perfCount(`session.ownWrite.refused:${this.refusalOf(id)?.code ?? 'refused'}`)
       }
     }
@@ -8229,27 +8184,11 @@ export class LogSession {
     return again
   }
 
-  /** Writes of this device the guest limits refused, waiting to be written again in a later window. */
-  readonly #quotaBounced = new Map<string, { readonly domain: string; readonly entry: LogEntry; readonly row: KeptEntry }>()
   #requeueing: Promise<void> | null = null
 
-  /** Write again, in a later window, a write of this device past the guest limits (`quota`). */
-  #requeueQuota(domain: string, entry: LogEntry): void {
-    const factId = entry.id
-    // Durable before the outbox forgets the entry (the store writes in order): a restart in between
-    // reads the refusal back and writes it again
-    this.#store?.putQuotaRefusal({ domain, factId, row: this.#rowOf(domain, factId), requeued: false })
-    this.#quotaBounced.set(factId, { domain, entry, row: this.#rowOf(domain, factId) })
-    this.#scheduleRequeue()
-  }
-
-  /** A quota refusal read back from the store: its write is written again unless it was. */
-  #restoreQuotaRefusal({ domain, factId, row, requeued, code = GUEST_QUOTA_CODE, reason = code === GUEST_QUOTA_CODE ? 'past the log\'s guest limits in its window' : undefined }: StoredQuotaRefusal): void {
-    const entry = keptEntry(row)!
-    this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: entry.request!.id })
-    if (requeued) return
-    this.#quotaBounced.set(factId, { domain, entry, row })
-    this.#scheduleRequeue()
+  /** A refusal read back from the store. */
+  #restoreRefusal({ domain, factId, row, code, reason }: StoredRefusal): void {
+    this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: keptEntry(row)!.request!.id })
   }
 
   #scheduleRequeue(): void {
@@ -8260,103 +8199,56 @@ export class LogSession {
       .finally(() => { this.#requeueing = null })
   }
 
-  /** Settle pending requeues now (tests, and before a sync pushes). */
-  async requeueQuotaWrites(): Promise<number> {
+  /** Write again now what is due (tests, and before a sync pushes), and what a checkpoint of `before` would take the place of. */
+  async writeLateAgain(before?: { readonly domain: string; readonly throughMs: number }): Promise<number> {
     await this.#requeueing
-    return this.#requeueNow()
+    return this.#requeueNow(before)
   }
 
   /**
-   * Each write of this device past the guest limits (refused by the service, or excluded by the
-   * fold) is signed again as a new entry with the same command id, dated at the start of the window
-   * after its own (or now, if later), with this device's current sign-in credential. Its first entry
-   * stays refused (`quota`); `revisedWrite` names the new one. Returns how many it wrote.
+   * Each write of this device that is due (`#againAt`) is signed again as a new entry with the same command id, dated now. Its
+   * first entry stays refused (`late`, `limit`); `revisedWrite` names the new one. Returns how many it wrote.
    */
-  async #requeueNow(): Promise<number> {
-    const todo = new Map(this.#quotaBounced)
-    // Refused by the service: recorded in the store until written again (`StoredQuotaRefusal`)
-    const recorded = new Set(todo.keys())
-    this.#quotaBounced.clear()
-    for (const id of this.#quotaRefused) {
-      for (const [domain, facts] of this.#entries.known) {
-        const entry = facts.get(id)
-        if (entry !== undefined && entry.by === this.identity.id) todo.set(id, { domain, entry, row: this.#rowOf(domain, id) })
-      }
-    }
-    // Refused as late, dated by the clock: written again now, in the open window
-    const late = new Map([...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d)).map(w => [w.id, w] as const))
-    for (const [id, w] of late) todo.set(id, { domain: w.domain, entry: w.entry, row: this.#rowOf(w.domain, id) })
+  async #requeueNow(before?: { readonly domain: string; readonly throughMs: number }): Promise<number> {
     this.#withdrawalOpen.clear()
     let written = 0, waiting = false
-    const superseded = new Set<string>(), behind = new Set<string>()
+    const moved = new Set<string>(), superseded = new Set<string>(), behind = new Set<string>()
     // A restart enumerates stored entries by hash. Preserve the fold's original
     // order when assigning fresh times, or an older edit can overwrite a later one.
-    const retries = Array.from(todo, ([id, { domain, entry, row }]) => ({ id, domain, entry, row, t: this.#origins.get(id) ?? entry.head.at! }))
+    const retries = [...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d, d === before?.domain ? before.throughMs : undefined)).map(({ id, domain, entry }) => ({ id, domain, t: this.#origins.get(id) ?? entry.head.at! }))
     retries.sort(compareAuthored)
-    for (const { id, domain, entry, row } of retries) {
-      if (late.has(id)) {
-        // It goes with an earlier late write, or waits with it
-        if (behind.has(id)) continue
-        if (this.withdrawal(domain, id) === 'open') { this.#withdrawalOpen.set(id, domain); continue }
-        const verdict = await this.#judgeLate(domain, id)
-        if (verdict.kind === 'gone') continue
-        if (verdict.kind === 'stays') { this.#superseded.add(id); superseded.add(domain); continue }
-        // What it rests on is still folding: again shortly
-        if (verdict.kind === 'soon') { waiting = true; continue }
-        for (const w of verdict.following) {
-          behind.add(w.id)
-          if (this.withdrawal(domain, w.id) === 'open') this.#withdrawalOpen.set(w.id, domain)
-        }
-        if (verdict.kind === 'waits') continue
-        const wrote = await this.#writeAgain(domain, id, verdict.following, verdict.after)
-        // Something changed since it was judged
-        if (wrote === 0) waiting = true
-        written += wrote
-        continue
+    for (const { id, domain } of retries) {
+      // It goes with an earlier late write, or waits with it
+      if (behind.has(id)) continue
+      if (this.withdrawal(domain, id) === 'open') { this.#withdrawalOpen.set(id, domain); continue }
+      const verdict = await this.#judgeLate(domain, id)
+      if (verdict.kind === 'gone') continue
+      if (verdict.kind === 'stays') { this.#superseded.add(id); superseded.add(domain); continue }
+      // What it rests on is still folding: again shortly
+      if (verdict.kind === 'soon') { waiting = true; continue }
+      for (const w of verdict.following) {
+        behind.add(w.id)
+        if (this.withdrawal(domain, w.id) === 'open') this.#withdrawalOpen.set(w.id, domain)
       }
-      const settled = (): void => {
-        if (recorded.has(id)) this.#store?.putQuotaRefusal({ domain, factId: id, row, requeued: true })
-      }
-      // Written again already (before a restart, say): exactly once
-      if (this.revisedWrite(id) !== undefined) { settled(); continue }
-      const view = this.#authorityView
-      const spec = this.#domainSpecs.get(domain)
-      // Not ready to tell yet (booting): later
-      if (view === null || spec === undefined) { this.#quotaBounced.set(id, { domain, entry, row }); continue }
-      const t = entry.head.at!
-      const regs = view.registersAt(t)
-      const withdrawal = this.withdrawal(domain, id)
-      // No guest writes any more, or the log withdrew it: the refusal stands
-      if (!opensGuestWrites(regs) || withdrawal === 'final') { settled(); continue }
-      if (withdrawal === 'open') {
-        this.#withdrawalOpen.set(id, domain)
-        if (recorded.has(id)) this.#quotaBounced.set(id, { domain, entry, row })
-        continue
-      }
-      const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to, this.#authorNow(domain))
-      // The current sign-in, or the one the write was signed under (a restart forgets the sign-in)
-      const credential = this.#guestCredentialNotes(spec), signedIn = credential.length > 0 ? credential : entry.notes.filter(({ relation }) => relation === 'credential' || relation === 'guest_name')
-      // Its previews stay with the write; claims are made again for the new entry
-      const draft: OwnDraft = { ...draftOf(entry), at: authorTime, notes: [...entry.notes.filter(({ relation }) => relation === PREVIEW_RELATION), ...signedIn] }
-      await commitAuthored(this.#authoringAccess, domain, draft, { attest: false })
-      settled()
-      written++
+      if (verdict.kind === 'waits') continue
+      const wrote = await this.#writeAgain(domain, id, verdict.following, verdict.after)
+      // Something changed since it was judged
+      if (wrote === 0) waiting = true
+      else moved.add(domain)
+      written += wrote
     }
     // One whose withdrawal is open waits for the authority's signers instead (`#decideAuthority`)
-    if ([...this.#quotaBounced.keys()].some(id => !this.#withdrawalOpen.has(id))) setTimeout(() => this.#scheduleRequeue(), 50)
-    else if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
+    if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
     // Refused for good now: counted, and its outcome reads as refused
     for (const domain of superseded) this.#sweepOwnWrites(domain)
     for (const domain of this.#domainSpecs.keys()) if (this.#releaseHeldBack(domain)) superseded.add(domain)
-    if (written > 0) this.#notifyChange([...new Set([...todo.values()].map(v => v.domain))])
-    else if (superseded.size > 0) this.#notifyChange([...superseded])
+    if (moved.size + superseded.size > 0) this.#notifyChange([...new Set([...moved, ...superseded])])
     return written
   }
 
   /**
-   * The write that stands for this device's write `factId` now: a write past the guest limits is
-   * written again in a later window as a new entry with the same command id (`quota`); the newest
-   * one, or undefined when it was not.
+   * The write that stands for this device's write `factId` now: one refused as late is written again as a new entry with
+   * the same command id; the newest one, or undefined when it was not.
    */
   revisedWrite(factId: string): string | undefined {
     let domain: string | undefined, command: string | undefined, t = Number.NEGATIVE_INFINITY
@@ -8372,29 +8264,15 @@ export class LogSession {
     return newest?.factId
   }
 
-  /** Whether this device's write `factId`, refused as past the guest limits, is still to be written again. */
+  /** Whether this device's write `factId` is still to be written again (`#againAt`). */
   requeuePending(factId: string): boolean {
-    if (this.revisedWrite(factId) !== undefined) return false
-    // Refused as late, dated by the clock: written again shortly (`#lateRewritable`)
-    for (const [domain, ids] of this.#ownUndecided) if (ids.has(factId) && this.#lateRewritable(domain, factId)) return true
-    let held = this.#quotaBounced.get(factId)
-    if (held === undefined && this.#quotaRefused.has(factId)) for (const [domain, facts] of this.#entries.known) {
-      const entry = facts.get(factId)
-      if (entry !== undefined) held = { domain, entry, row: this.#rowOf(domain, factId) }
-    }
-    if (held === undefined || held.entry.by !== this.identity.id) return false
-    const view = this.#authorityView
-    return view != null && opensGuestWrites(view.registersAt(held.entry.head.at!)) && this.withdrawal(held.domain, factId) !== 'final'
+    for (const [domain, ids] of this.#ownUndecided) if (ids.has(factId) && this.#againAt(domain, factId) !== null) return true
+    return false
   }
 
   /** An entry of `domain` this device holds, by id. */
   knownFact(domain: string, factId: string): LogEntry | undefined {
     return this.#entries.known.get(domain)?.get(factId)
-  }
-
-  /** Whether the guest limits refused `factId` (`quota`). */
-  quotaRefused(factId: string): boolean {
-    return this.#quotaRefused.has(factId)
   }
 
   #decideAuthority(): DomainDecisions | null {
@@ -9769,13 +9647,13 @@ export class LogSession {
 
   /**
    * Whether this device's next vote lists this copy for the first time. One whose content isn't here isn't listed: it is closed over all the same,
-   * so it doesn't hold up the others. Nor is one past the guest limits, which is no part of the log.
+   * so it doesn't hold up the others.
    */
   #unlisted(domain: string, { copy, at, entry }: Votable): boolean {
     const book = this.#votes.held(domain), self = this.#votes.self
     // Listed without its date, it is listed again where that turns out later than the vote
     if (at === null ? book?.listedBy(self, copy) === true : book?.vote(self, copy, at) === 'accept') return false
-    return ('row' in entry ? this.#mayStand(domain, entry) : !this.#quotaRefused.has(entry.id)) && this.#contentHere(domain, entry)
+    return (!('row' in entry) || this.#mayStand(domain, entry)) && this.#contentHere(domain, entry)
   }
 
   /**
@@ -10250,13 +10128,15 @@ export class LogSession {
   }
 
   #authorNow(domain: string): number {
+    return this.#lastAuthored = this.#nextTime(domain)
+  }
+
+  #nextTime(domain: string): number {
     const newest = this.#votes.held(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
     // After every authority entry this device holds too: a write right after its author's admission
     // (or a key rotation) sorts after it, whatever the clocks
     // and never before the genesis, whatever this device's clock says (an entry dated before it is refused)
-    const t = Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1, this.#genesis?.createdAtMs ?? 0)
-    this.#lastAuthored = t
-    return t
+    return Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1, this.#genesis?.createdAtMs ?? 0)
   }
 
   #lastAuthored = 0
@@ -11160,8 +11040,7 @@ export class LogSession {
     if (lane !== undefined) return { ...this.#laneRows(domain, lane, withdrawn), base, decided }
     const rows = [...this.#entries.known.get(domain)!]
       .map(([id, entry]) => ({ id, entry, t: entry.head.at! }))
-      // A guest entry past the limits is out of the fold, provisionally while past the cut
-      .filter(r => decisions?.get(r.id) !== 'refused' && !withdrawn.has(r.id) && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs) && r.t > waits && !this.#movedElsewhere(r.id))
+      .filter(r => decisions?.get(r.id) !== 'refused' && !withdrawn.has(r.id) && !(base && r.t <= base.throughMs) && r.t > waits && !this.#movedElsewhere(r.id))
     const again = this.#writtenAgain(rows.filter(r => decisions?.get(r.id) === undefined), [])
     const shown = again.size === 0 ? rows : rows.filter(r => !again.has(r.id))
     shown.sort(compareAuthored)
@@ -11379,13 +11258,9 @@ export class LogSession {
         this.#captureFold(domain)
         const known = this.#entries.known.get(domain)!
         this.#shownFolds.set(domain, { decided, settled: records, settledCount: settled.applied, provisional: going.items.slice(finalCount, going.committed).flatMap(r => known.get(r.id) ?? []) })
-        // A write of this device the guest limits now refuse is written again in a later window
-        if (this.#quotaRefused.size > 0 && [...this.#quotaRefused].some(id => {
-          const f = known.get(id)
-          return f !== undefined && f.by === this.identity.id && this.revisedWrite(id) === undefined
-        })) this.#scheduleRequeue()
         // A write of this device refused as late goes into the open window again; one refused for good is counted
         if (this.#sweepOwnWrites(domain).length > 0) this.#scheduleRequeue()
+        else if (this.#ownUndecided.has(domain)) this.#releaseHeldBack(domain)
         // An entry turned final or refused, or the cut moved, with the state unchanged: what the state rests on did change.
         // A fold that stopped where it did before tells nobody anything
         if (this.#evidenceMoved(domain) || !unchanged || stop) this.#notifyChange([domain])
@@ -12574,7 +12449,6 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       get online() { return session.#online },
       pendingOutbox: this.#pendingOutbox,
-      requeueQuota: (domain, entry) => this.#requeueQuota(domain, entry),
       heldBackWrites: domain => this.#heldBackWrites(domain),
       handOut: (domain, factIds) => this.#handOut(domain, factIds),
       agedAt: (item, at) => this.#agedAt(item, at),
@@ -12712,6 +12586,7 @@ export class LogSession {
       entries: this.#entries,
       syncWithHost: (...args) => this.syncWithHost(...args),
       keyOf: this.keyOf,
+      domainOfTopic: topic => this.domainOfTopic(topic),
       importedHere: (domain, factId) => this.#engines.get(domain)?.hasImported(factId) === true || this.#settledEngines.get(domain)?.engine.hasImported(factId) === true,
       outcomeOf: (domain, factId, part) => this.#engines.get(domain)?.ahead.getOutcome(factId, part),
       refusalOf: factId => this.refusalOf(factId),
@@ -12833,10 +12708,9 @@ export class LogSession {
           const t = this.#entries.known.get(domain)?.get(factId)?.head.at
           if (t !== undefined && t !== null) this.#verifiers.noteAuthored(domain, this.#copiesOf(domain, [factId]), t)
         }
-        // A write dated behind a closed window is refused at once (it never folds), as every replica
-        // will; so is one past the guest limits, provisionally while it is past the cut
+        // A write dated behind a closed window is refused at once (it never folds), as every replica will
         const decisions = this.#decide(domain)?.decisions
-        if (factIds.some(id => decisions?.get(id) === 'refused' || this.#quotaRefused.has(id))) void this.#rebuildDomainEngine(domain)
+        if (factIds.some(id => decisions?.get(id) === 'refused')) void this.#rebuildDomainEngine(domain)
         const heldBack = this.#heldBackWrites(domain)
         if (heldBack.size > 0) this.#heldBack.set(domain, heldBack)
         const out = factIds.filter(id => !heldBack.has(id))
@@ -12911,7 +12785,7 @@ export class LogSession {
       keys: this.keys,
       domainSpecs: this.#domainSpecs,
       entries: this.#entries,
-      restoreQuotaRefusal: item => this.#restoreQuotaRefusal(item),
+      restoreRefusal: item => this.#restoreRefusal(item),
       noteUnsent: outbox => this.#noteUnsent(outbox),
       takeMoved: (moved, loaded) => this.#takeMoved(moved, loaded),
       restoreOwnWrite: (domain, entry, origin) => {

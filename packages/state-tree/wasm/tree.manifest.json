@@ -9,6 +9,7 @@
     "rust/core/tree-wasm/Cargo.toml",
     "rust/core/tree-wasm/src/lib.rs",
     "rust/core/tree/Cargo.toml",
+    "rust/core/tree/src/allowance.rs",
     "rust/core/tree/src/cbor.rs",
     "rust/core/tree/src/dense.rs",
     "rust/core/tree/src/hash.rs",
@@ -23,9 +24,9 @@
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "08351016876f29177a5504dfed027283ddd9a2dddd5cf4a6b0734ed44ee887ee",
+  "sourceSha256": "38173a5d27ae90fcd144a7ff0dc123b729f367c4a08aacec52e56671ebaaf3a2",
   "wasmSha256": {
-    "tree": "1661beb1aaeb25aa035c1a290c9d17e8718e866fc3fb9cb189f583c7f80edf81",
-    "tree-check": "e6434b0131f5e1cccba39e5b3b5bc2dab1fc85962980c3ca88b29373d3a7edce"
+    "tree": "1c352bda3de79532c801ccd7bd2e482d44d39f40b3a3e54c1b37d4656294c5a8",
+    "tree-check": "b422d0cd6aaae5d256ef4448dbeed876a2f05e1282f9a1943044a91fcb28a537"
   }
 }

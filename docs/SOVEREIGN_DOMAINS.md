@@ -254,9 +254,8 @@ on this lane. What was withdrawn before the domain had an order stays withdrawn.
 effect with a new fact, as a ledger books a payment back, `ban` its author to stop more, and `hide` its
 content if nobody should get it any more ([bans and withdrawal](FINALITY.md#bans-and-withdrawal)).
 
-Two things do not combine with this lane yet. Branches and forks of such a domain are refused
-(`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time. The guest limits count
-only domains in authored order, because their shared cut is in author time too.
+One thing does not combine with this lane. Branches and forks of such a domain are refused
+(`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time.
 
 `compareAuthored` stays the order of the tail on both lanes.
 
@@ -687,28 +686,6 @@ come from the authority domain's final cut:
     certificates chain;
   - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
     inclusion or absence is provable on its own.
-  - `quota`: `null`, or, for a public domain of a log that takes guest writes (now or ever, as
-    the session decides it), `{ facts: [factRef], excluded, window, peers }`. The limits count a
-    guest across every public domain, and a decision is final only where every domain's is, so:
-    - `facts` are every held fact itself, at the time the held map shows;
-    - `peers: [{ domain, held, evidence: [ref], facts: [factRef] }]` are every other public domain
-      of the genesis, sorted by name, each with its held map, evidence in feed order and held facts,
-      decided under its own genesis binding (one with no verifier carries no evidence);
-    - `window` is the shared cut of the trial: the least cut the public domains with a verifier
-      reach deciding with nothing excluded;
-    - `excluded` is SHA-256 of `u32le n ‖ the sorted 32-byte ids` of this domain's facts past a
-      limit at or before `window`.
-
-    The verifier decides every public domain with nothing excluded, counts the limits again over
-    the guest facts none refused (log-guest-quota.ts), and recomputes `window` and `excluded`;
-    any other value refuses (`quota-window`, `quota-mismatch`), and so does a missing or extra
-    peer (`quota-peers`). Excluded facts leave every proposal, their aliases are
-    `decidedElsewhere` (their listings block nothing), and they are refused. Each domain is
-    decided again with the exclusions; the cut is at most the least of those cuts and `window`,
-    and a counted guest fact past it is in neither decided set, even if its own verifier accepted
-    it. This is the session's committed side (log-session.ts `#decidePublic`,
-    specs/tla/GuestQuotaCuts.tla `CommittedInCut`): a refusal past the shared cut is provisional,
-    since an earlier fact can still reach a lagging domain, and no certificate commits to it.
 
   Facts authored before the genesis (`t < createdAtMs`) are refused as `before_genesis`, as on
   every replica.
