@@ -7978,7 +7978,7 @@ export class LogSession {
 
   /** Whether this device wrote `entry` when its person's right to had ended by the clock, and gave it to nobody: dated then it can't count, so it is written again. */
   #madeWhileOut(domain: string, entry: LogEntry): boolean {
-    return entry.head.at !== null && this.#unsent.has(entry.id) && this.#decisions.get(domain)?.decisions.get(entry.id) !== 'final' && this.#writeEnded(domain, entry, entry.head.at)
+    return entry.head.at !== null && this.#unsent.has(entry.id) && this.factStatus(domain, entry.id) !== 'final' && this.#writeEnded(domain, entry, entry.head.at)
   }
 
   /** Whether the log withdrew `factId` of `domain`: `open` while its signers may still refuse the withdrawal. */
