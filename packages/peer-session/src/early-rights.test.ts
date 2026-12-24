@@ -1,8 +1,7 @@
 /** Whoever takes somebody's right away takes it everywhere, also where nobody who signs for their log is there (docs/SHOWN.md §1). */
 import { PAGE } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { decodeKernelCbor, draftParts, entryId, entryRoot, readShown, sealEntries, type EntryPart } from '@chronolog/kernel'
-import { readRows } from '@chronolog/state-tree/shown'
+import { draftParts, entryId, entryRoot, sealEntries } from '@chronolog/kernel'
 import { afterEach, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -122,12 +121,10 @@ it('the passkey in the approval window is asked once for the word and the step, 
   expect(other.sealed()).toBe(0)
   const yes = windowOf(passkey), done = t.removeDevice(phone.id, { approved: yes.approver })
   await until(async () => yes.asked.length, 2)
-  const [word, step] = yes.asked as [ApprovalAsk, ApprovalAsk], root = bytesToHex(word.draft.vote!.root.root)
+  const [word, step] = yes.asked as [ApprovalAsk, ApprovalAsk], { out } = word.draft.vote!
   expect([word.domain, word.more, step.domain, step.more, step.draft.says?.length]).toEqual([votesDomain('authority'), true, 'authority', undefined, 1])
-  const shown = readShown(decodeKernelCbor((await t.approvalObject({ row: root }))!) as EntryPart)!
-  expect([shown.of, shown.word, bytesToHex(shown.root), shown.rows]).toEqual([null, null, root, [{ path: ['registers', `m/revoked/${phone.id}`], taker: null }]])
-  expect(readRows(shown, null).given.rows.map(r => r.found !== false)).toEqual([true])
-  expect(await t.approvalObject({ row: 'ab'.repeat(32) })).toBe(null)
+  // Its word goes no further than what the window shows
+  expect([out!.devices.map(bytesToHex), bytesToHex(out!.place!)]).toEqual([[phone.id], tablet.id])
   const { stands, refusedFromMs } = await done
   expect([stands, yes.sealed()]).toEqual([{ in: 'everywhere', waitsFor: [] }, 2])
   // One key alone: the step waits for its days
@@ -137,10 +134,12 @@ it('the passkey in the approval window is asked once for the word and the step, 
 
 it('the window says itself whom it locks out and who comes in, and nothing else counts by its yes', async () => {
   const { ben, phone, tablet, alone, hears } = await olgas(undefined, undefined, async creator => createLogIdentity({ signingSeed: await testPasskey(1).derive(approvalPurpose(creator)) })), t = await alone(tablet)
-  const window = testApprovalWindow({ origin: 'https://namlu.example' })
+  await t.setDisplayName('Olga')
+  const window = testApprovalWindow({ origin: 'https://namlu.example', object: what => t.approvalObject(what) })
   expect((await t.removeDevice(phone.id, { approved: window.approver })).stands).toEqual({ in: 'everywhere', waitsFor: [] })
   const facts = window.shown.map(({ yes, writes }) => [yes, writes.map(w => { const is = Object.fromEntries(w.facts); return [w.title, is['Device'], is['Takes its place'], is['No longer signs'], is['New device that signs']] })])
   expect(facts).toEqual([['Lock it out', [['Lock out this device, everywhere, now?', phone.id, tablet.id, phone.id, tablet.id]]]])
+  expect(window.shown[0]!.writes[0]!.words).toEqual([phone, tablet].map(({ id }) => ({ who: `The page calls ${id}`, text: 'Olga' })))
   await hears([phone, tablet, ben], [false, true, true])
 }, 90_000)
 
@@ -219,9 +218,9 @@ it('a thief with the passkey puts a device in the place of the owner\'s phone, a
   const fresh = createLogIdentity()
   expect((await n.changeSigners([{ proofs: { [fresh.id]: 'passkey', [code.id]: 'code' }, helpers: null }], { with: [anew, code] })).step).not.toBe(null)
   const third = createLogIdentity(), x = await signIn(home, third)
-  // With nobody there who signs. The passkey that was replaced says nothing
+  // With nobody there who signs. The passkey that was replaced says nothing, not even whose this device is
   await n.close()
-  expect((await x.removeDevice(anew.id, { proofs: [passkey] })).stands.in).toBe('here')
+  await expect(x.removeDevice(anew.id, { proofs: [passkey] })).rejects.toMatchObject({ code: 'AUTHORITY_UNCONFIRMED' })
   await new Promise(r => setTimeout(r, 1_500))
   await b.sync()
   expect(stands(anew)).toEqual([true])

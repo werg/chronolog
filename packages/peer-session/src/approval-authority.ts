@@ -4,13 +4,15 @@ import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement, type RootVote } from '@chronolog/kernel'
 import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
 import { readSourceRule } from '@chronolog/state-tree/shown'
-import { MAX_APPROVAL_SKEW_MS, type EntryReader, type ReadWrite as Write } from './approval-entry.js'
+import { MAX_APPROVAL_SKEW_MS, type EntryAsked, type EntryReader, type ReadWrite as Write } from './approval-entry.js'
 import type { ShownChange } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
 import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { readStatement } from './authority-relations.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
+import { deviceNumber, deviceNumberTopic } from './device-number.js'
 import { readProgram, readProposal, readRelease, type BoundProgram } from './named-bytes.js'
+import { NO_NUMBERS, NumberAttempts, NumberError, type NumberHistory } from './short-number.js'
 
 type Said<Relation extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: Relation }>
 
@@ -117,7 +119,7 @@ async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: Obj
   if (a.relation === 'signers_ask') changes = a.changes
   else {
     const asked = readEntry(decodeEntry(await object({ entry: a.ask }))), said = asked.says.length === 1 && bytesToHex(asked.head.log) === log ? statementOf(asked.says[0]!) : null
-    if (said?.relation !== 'signers_ask' || 'from' in a.word || ('yes' in a.word && Object.keys(a.word.yes).length > 0)) throw new NotShown('This answers something that can\'t be read.')
+    if (said?.relation !== 'signers_ask' || 'from' in a.word) throw new NotShown('This answers something that can\'t be read.')
     ;({ changes, step } = said)
     no = 'no' in a.word
   }
@@ -134,25 +136,53 @@ async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: Obj
  * A vote of the owner's passkey: every log that goes by this one puts out the devices it names, at once, and lets one in for the asking one's lost place (docs/SHOWN.md §1).
  * Nothing else that stands in the state it votes for counts anywhere by it.
  */
-function lockout({ out, root: { through, authority } }: RootVote, now: number): Write {
+async function lockout({ out, root: { through, authority } }: RootVote, { object, now }: EntryAsked): Promise<Write> {
   if (out === undefined || out.devices.length === 0) throw new NotShown('The page doesn\'t say whom this locks out. Nothing was approved.')
   // A state of tomorrow would go over what the owner does until then
   if (authority !== through || through > now + MAX_APPROVAL_SKEW_MS) throw new NotShown('This is about another time than now. Check the clock of this device. Nothing was approved.')
   const devices = out.devices.map(bytesToHex), place = out.place === null ? [] : [bytesToHex(out.place)], one = devices.length === 1
+  const words = (await Promise.all([...devices, ...place].map(async id => {
+    const name = await object({ name: id }).catch((error: unknown) => { if (error instanceof NotShown) return null; throw error })
+    return name === null ? [] : [{ who: `The page calls ${id}`, text: new TextDecoder().decode(name) }]
+  }))).flat()
   return {
     swaps: { out: devices, in: place }, title: `Lock out ${one ? 'this device' : `these ${devices.length} devices`}, everywhere, now?`, yes: one ? 'Lock it out' : 'Lock them out',
     facts: [[one ? 'Device' : 'Devices', list(devices)], ['Where', 'here, and wherever people come in by this log'], ...place.map(id => ['Takes its place', id] as const)],
     warnings: [
-      'This window knows devices only by their numbers. Look on the devices that you still have: none of them may have this number.',
+      'What the page calls a device may be wrong: its number is what counts. Look on the devices that you still have: none of them may have this number.',
       ...(place.length === 0 ? [] : ['The device that takes its place gets in wherever the other one was. That has to be the one in your hand.']),
     ],
+    ...(words.length === 0 ? {} : { words }),
+  }
+}
+
+/** The numbers this window has shown for a log, kept at its own address: opened anew it gives nobody another guess. */
+function numbersOf(log: string): NumberAttempts {
+  const key = `chronolog/device-numbers/${log}`, kept = localStorage.getItem(key)
+  return new NumberAttempts(deviceNumberTopic(log), kept === null ? NO_NUMBERS : JSON.parse(kept) as NumberHistory, history => { localStorage.setItem(key, JSON.stringify(history)) })
+}
+
+/** A device that only signed in gets all that its person may do. */
+async function confirms({ principalHex: device, accountId }: Said<'admit'>, object: ObjectReader, log: string): Promise<Write> {
+  const shown = { title: 'Confirm that this device belongs to this account?', yes: 'Confirm it' }, may = 'After this it may do all that its person may do there, such as letting people in and removing devices.'
+  const facts = [['Account', accountId!], ['Key of the device', device]] as const, numbers = numbersOf(log)
+  // Where the other device isn't there, the page has nothing of it to hand over
+  const there = await object({ number: device }).catch((error: unknown) => { if (error instanceof NotShown) return null; throw error })
+  if (there === null) return { ...shown, facts, warnings: [may, 'Say yes only if you have just signed in on that device yourself. No number was compared, so this window can\'t tell whether it is the one in front of you.'], agreed: () => { numbers.provenOtherwise() } }
+  try {
+    const { number, attempt } = await deviceNumber(async answer => (answer === null ? there : object({ number: device, answer: bytesToHex(answer) })), device, numbers)
+    return { ...shown, facts: [['The other device shows', number], ...facts], warnings: ['Say yes only if the other device shows this very number.', may], agreed: () => { numbers.compared(attempt, true) } }
+  } catch (error) {
+    if (!(error instanceof NumberError)) throw error
+    throw new NotShown(error.code === 'NUMBER_LINK_ONLY' ? 'This was broken off too often: somebody may be in between. Confirm the device with your recovery code or your passkey on that device itself.' : 'The other device shows another number, or none. Nothing was approved.')
   }
 }
 
 const statementOf = ({ relation, value }: EntryStatement) => readStatement(relation, value)
 
-export const readAuthority: EntryReader = async ({ log, domain, entry, object, now }) => {
-  if (entry.vote !== null) return domain === `votes/${AUTHORITY_DOMAIN}` ? lockout(entry.vote, now) : null
+export const readAuthority: EntryReader = async asked => {
+  const { log, domain, entry, object } = asked
+  if (entry.vote !== null) return domain === `votes/${AUTHORITY_DOMAIN}` ? lockout(entry.vote, asked) : null
   if (entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
   if (domain !== AUTHORITY_DOMAIN) {
     const [{ relation, value }] = entry.says as [EntryStatement], said = relation === 'source' ? readSourceRule(value) : null, { name: _, ...rule } = (value ?? {}) as Readonly<Record<string, unknown>>
@@ -185,6 +215,7 @@ async function change(a: AuthorityAssertion, object: ObjectReader, log: string):
     case 'bind': case 'rebind': return program(a, object)
     case 'approval': return approval(a)
     case 'source': return source(a)
+    case 'admit': return a.accountId === undefined || a.keyringScope !== undefined ? null : confirms(a, object, log)
     case 'signers_ask': case 'signers_say': return signers(a, object, log)
     default: return null
   }

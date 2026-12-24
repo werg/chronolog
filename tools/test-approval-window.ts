@@ -124,7 +124,9 @@ async function run(name: keyof typeof engines): Promise<void> {
       popup = await ask(what)
       await popup.waitForSelector(yes)
       assert.equal(await popup.locator('h1').textContent(), 'Lock out this device, everywhere, now?')
-      assert.deepEqual(await popup.locator('.approval-facts dd').allTextContents(), ['1'.repeat(64), 'here, and wherever people come in by this log', '3'.repeat(64)])
+      assert.deepEqual(await popup.locator('.approval-facts dd').allTextContents(), ['1'.repeat(64), 'here, and wherever people come in by this log', '3'.repeat(64), 'a'.repeat(64)])
+      assert.equal(await popup.locator('.approval-words').count(), what === 'lock' ? 2 : 0)
+      assert.equal(await popup.locator('main img').count(), 0)
       await popup.click(yes)
       assert.deepEqual(await answerOf(what), what === 'lock' ? { answer: key } : { code: 'the seal does not hold' })
     }

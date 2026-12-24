@@ -117,36 +117,46 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   That one batch ends every write from before it, so later ones from as long ago bring no other.
 - **Refusal.** A fact dated before the floor and not settled is refused (`late`), whether a batch
   names it or not. A fact a batch leaves out is otherwise still pending.
-- **Two times.** `authorityMs` says up to where the batch goes by the authority: a time up to which that is final, and it
-  never goes back. `atMs` is the batch's own time. Every entry in it is judged by the programs, rights and keys as of
-  `authorityMs`, and a right that ends by the clock by `atMs`. The date its author gave it decides neither.
+- **Two times.** `authorityMs` says up to where the batch goes by the authority: as far as that is final where the batch is made, also
+  past the batch's own time, and it never goes back. `atMs` is the batch's own time. Every entry in it is judged by the programs, rights and
+  keys as of `authorityMs`. Whether one of these rights had run out by the clock goes by the date of the entry: who wrote in time gets in, even
+  if the batch comes later. So somebody whose right ran out can still date an entry back, by `windowMs` at most. A program is told `atMs` as the time, and a guest's entries are counted by it.
 - **An entry waits for no vote on the authority.** The orderer names what it holds, whatever the authority has
   closed meanwhile. Only a batch that names entries may be no more than `windowMs` past its `authorityMs`; every device checks
   that by the header. So nobody orders by rights from long ago, and a log whose authority nobody closes any more
-  comes to a stop after that time. The authority's voters close it past the entries of such a domain as past any others, at the latest
-  `intervalMs` after them, so that should be shorter than the domain's `windowMs` (by default ten seconds and ten minutes).
-- **A removal counts from its place in the order.** So does every other change of the authority. A device that was removed still gets in
-  whatever reaches the orderer before the removal does, however it dates that. Once a batch has the removal under its
-  `authorityMs`, nothing of that device gets in any more, whenever it says it wrote it.
-- **How long a removed device can still get something in.** Until those who order have the removal as final, which takes them about a second
-  while they are connected, as in a domain that voters close. They then make a batch that goes by it, also when no entry is
+  comes to a stop after that time. The authority's voters don't close it for each entry of such a domain, only for those dated more than half of `windowMs`
+  after the last time they closed, at the latest `intervalMs` after them (by default ten seconds, and ten minutes for the window). So while entries keep
+  coming nobody waits for that. After a pause longer than the window whoever orders asks for it, and the first entry waits for one vote.
+- **A removal counts from its place in the order.** So does every other change that takes a right. Once a batch has the removal under its
+  `authorityMs`, nothing of that device gets in any more, whenever it says it wrote it. That goes for what it wrote honestly just before, too:
+  what is in no batch yet is refused, and the author hears why.
+- **What a removed device can still get in: nothing**, once those who order have the removal as final, which takes them about a second
+  while they are connected, as in a domain that voters close. Each of their batches goes by all they have as final, however old an entry says it is and however
+  long the domain was quiet. They make one that goes by the removal at once, also when no entry is
   waiting, and from there on every device refuses what the removed one brings, however few have heard of the removal. What got in before stays.
   A service judges what it is given by its author's rights at the entry's date, so it may refuse one that whoever orders had taken by then. The
   batch decides: a device keeps what a batch names and gives it again, and a service takes it once it has the batch, whoever brings it.
   Where so many of a committee are cut off from the authority that the others can't make a batch without them, or a sole orderer is, it ends
   with the batches dated `windowMs` after the removal (by default ten minutes), since none with entries goes by an older authority. A
   domain that voters close has no such limit: what a removed device dates before its removal counts there until its voters hear of that.
-- **The orderer waits for a change that is on its way**, if an entry in the next batch would come out otherwise by it: its
+- **The orderer waits for a change that is on its way**, whatever the dates of the entries, if one in the next batch would come out otherwise by it: its
   author loses or changes a right, or the domain gets another program, key or orderer. A name, or somebody who joins, holds
   nobody up. It asks the authority's voters for that change at once and waits until it is final or refused, at most as long as they
   take without being asked (`intervalMs` and twice `quietMs`), and never longer than half the domain's window. Then the batch goes without it. No height waits longer than that in all, and
   the changes of one author hold a domain up for no longer than that in each window. So nobody who may propose changes can stop a log.
-- **In a committee nobody votes for a batch that leaves out a final change it knows of**, if an entry in it would come out
-  otherwise. One orderer who keeps quiet about a removal finds no votes, and the next one names it. A member stops asking for
+- **In a committee nobody votes for a batch that leaves out a final change it knows of**, whatever time the batch gives itself, if an entry in it would come out
+  otherwise. That is so if its author's rights, the program or the keys changed, and also if its program could see the change, such as a new member or
+  role. A name or a new closing decides nothing, and a program with lists of its own of who may do what sees none of it. One orderer who keeps quiet
+  about a removal finds no votes, and the next one names it. A member stops asking for
   that once more than two thirds were for a batch in one round: some of them hold to it then, and the height
   could not end otherwise. The members of a `crash-quorum` don't lie, so only its leader looks at this, when it proposes.
 - **An entry whose author is not let in yet,** or whose topic runs no program yet, as far as `authorityMs`, stays out of the batch and stays open, as long as
-  the change that it needs is on its way. It holds nobody up, and it is late like any other once its window has passed.
+  the change that it needs is on its way. The orderer asks the authority's voters for that change at once: a new log is
+  written to right after its members and programs came. The entry holds nobody up, and it is late like any other once its window has passed.
+- **A right that was given later doesn't reach back.** An entry dated before its author had the right stays out, and is refused once its window
+  has passed. It holds nobody up. The orderer leaves it out, and in a committee nobody votes for a batch that names it. Whoever only reads a batch doesn't check
+  that, since a device that began at a checkpoint may not know the rights of before; an orderer who takes one in gives its author nothing but an
+  earlier date. An honest device never writes such an entry: it dates what it writes after every change of the authority it knows.
 - **One authority for a whole batch.** A program changes between two batches and never
   inside one. `programs` names what ran: the root of the domain's topics with the program each is
   bound to at that cut. A member that finds another root there refuses the batch.
@@ -606,7 +616,8 @@ interface DomainPrivacy {
   `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
-  checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
+  checkpoint's header is sealed; its claim shows the domain, `throughMs`, the state root and the names of the
+  programs and of the first parts of the state. Bindings name the programs in the open anyway, a private one by its sealed copies.
 - **Pseudonymous authors.** Voting rights, rate limits and admission checks that need the principal run
   over the pseudonym's registered epoch commitment.
 

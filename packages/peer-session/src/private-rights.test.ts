@@ -9,6 +9,7 @@ import { signVote } from './own-votes.js'
 import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance, type LogEntered } from './log-entrance.js'
+import { publicNames } from './public-name.js'
 import {
   createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession,
   LogService, LogSession, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
@@ -93,7 +94,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
   const node = { hash: computeCasHash(utf8('mine')), encoded: encodeCasNode(utf8('mine')), partition: 'public' as const }
   return {
     info: host => host.info(),
-    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, throughMs: at })),
+    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, times: [at] })),
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
     boot: host => host.boot({ logId, reader: req('read', null) }),
@@ -117,10 +118,10 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     giveCopy: host => host.giveCopy(logId, { domain, keys: [] }, req('give_copy', { domain, end: 'log' })),
     deleteLog: host => host.deleteLog(req('delete_log', {})),
     putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] })),
-    getContent: host => host.getContent(logId, ['a'.repeat(64)]),
-    holdsContent: host => host.holdsContent(logId, ['a'.repeat(64)]),
     contentSize: host => host.contentSize(['a'.repeat(64)]),
     copySize: host => host.copySize(req('copy_size', {})),
+    getContent: host => host.getContent(logId, publicNames(['a'.repeat(64)])),
+    holdsContent: host => host.holdsContent(logId, publicNames(['a'.repeat(64)])),
   }
 }
 

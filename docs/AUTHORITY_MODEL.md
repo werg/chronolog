@@ -341,9 +341,7 @@ an account holds what the account holds, and the key becomes a quorum's approver
 A device that is in already and signs in as another account waits like a new one.
 
 **Whose a keyring is.** The log records who enrolled each keyring (`KeyringOwner`): the account the page
-approved for the enrolling device, the device, and when. An account that only the sign-in service gave the
-device does not count (`LogMember.attested`); the keyring is then nobody's until somebody the page approved
-enrolls it again.
+approved for the enrolling device, the device, and when. A device that only signed in enrolls none (§2.15).
 
 **Whether the keyring agreed.** The keyring signs the entry that enrolls it, together with the device (`enrollKeyring`), or publishes its own wrap key.
 Then `KeyringOwner.agreed` is true. Without it an entry only shows that somebody named this key here, which anybody who knows the key could do: whoever holds
@@ -623,7 +621,7 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 
 **What devices do by themselves.** A person has several devices, and nobody should have to think of the lists.
 
-- **A device that governs the log and signs nothing asks to be let in,** with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
+- **A device that governs the log and signs nothing asks to be let in,** once it is confirmed (§2.15), with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
   and is one of the owner's devices, asks along or says yes to it.
 - **No device says yes unasked** to what another device asked for. To a restored service that hands on its place, the first device that governs the log does.
 - A passkey's key is not in the page: `proofs` and `with` take the approval window in its place (`openApproval`, [approvals](APPROVALS.md)), which shows the change and signs it.
@@ -636,6 +634,21 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 **Who orders a domain** is changed by a step too (`orders`), and by nothing else: the change has the domain's whole new finality in canonical bytes. One step can name several domains. A key that ordered here and was
 replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality
 in each domain that has an order, and its orderer goes on under it ([sovereign domains](SOVEREIGN_DOMAINS.md) §2).
+
+**Where a domain goes on whose voters are too few** is said by a step as well (`goesOn`). Every time is decided by those who had the vote then, also the time up to the removal of one of them. If one of two is gone for good, or
+the only device is lost, nobody closes that time any more. So the step names for each such domain a time T and the last votes there are of those before (`{ goesOn: { app: [T, [vote ids]] } }`):
+
+- **Up to T these votes decide, each with its voter's votes before it, and nothing else does,** as an agreed closing would. A vote of theirs that turns up later, or that somebody with a stolen key signs, changes nothing.
+  If a device lacks one of them, or they don't reach T, nothing after them is final there.
+- **After T those have the vote who have it after the step.** They list what they hold from then on, so what one of those before wrote or listed at the last isn't lost by that.
+- **What a device called final after T by other votes goes back.** It says so (`givenUp(domain)`, `onGivenUp`), and its own writes among it are written again. That happens where the one who is gone went on voting out of everybody's sight.
+- **A domain that isn't named closes the time up to the step by its own voters,** as after every removal. So a step names one only if too few of them are left, and no votes only if nothing was ever closed.
+- T is before the step and never before where the domain went on from earlier. Refused are also domains with an order, which goes on from its last batch, those settled by topics or by members who are present, and those whose orderer the same step names.
+- In every other domain it counts once the step itself is final. In the authority it counts at once, and whoever votes after it decides about the step too: those before it could have closed its time without it.
+
+`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
+only if the log has waited for one of those who go for longer than `intervalMs`. If that one comes back in these days, stop the change and ask anew. `goOnWithout({ with })` is for a log that waits for somebody
+who is off the page already.
 
 **A log of a group.** `signers.need` says whose a log is. `null` is one owner, as above. With a number the log belongs to a group, and `need` of its `devices` make a step at once.
 
@@ -657,7 +670,7 @@ has the page for a while and not for good. Between two with as many keys the fir
 - **Whoever asks for the stronger step names the step before the weaker one,** and so do those who say yes. It goes by the devices, proofs and helpers of then. Until it has more keys behind it than the weaker step, that one stays in force.
 - **Then all is as if the weaker step had never been:** the lists, whose votes end, and who orders each domain. Steps that came after it go with it. Votes and batches that stand on one of them count no more.
   Everything else stays: a member who was let in meanwhile is still one, and has to be removed.
-- `signersBefore/<number>` keeps what a step changed, for as long as the log can go back over it. After going back an ask from before is not taken up again.
+- `signersBefore/<number>` keeps what a step changed, for as long as the log can go back over it. After a step that a sign-in alone made that is until somebody confirms the device (§2.15). After going back an ask from before is not taken up again.
 - A reader who walks the chain from the genesis ends with the same step, by the same rule, if it is shown both (`walkSteps`). It is shown them in the order in which they were made.
 
 A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of seven with all their bytes
@@ -746,8 +759,8 @@ the key in with it.
 
 **Keys of a private domain** come from a courier, as for everybody. What works for a person also gets them from that person's own devices, so nobody else has to be online.
 
-**Two hints in `admit`** decide nothing about rights. `hostHeld: false` says that the service never had this keyring's secret. Left out, it has. Such a keyring can stand on the list
-of a Home, and it can't be one of the owner's proofs (§2.11). `hostKey` is a second key of the device, by which a service knows it that is not to know the page's people.
+**Two hints in `admit`.** `hostHeld: false` says that the service never had this keyring's secret. Left out, it has. Such a keyring can stand on the list
+of a Home, but it can't be one of the owner's proofs (§2.11), and it governs nothing and confirms nobody (§2.15). `hostKey` is a second key of the device, by which a service knows it that is not to know the page's people.
 
 ### 2.14 Rights that end by the clock
 
@@ -765,6 +778,47 @@ from the registers: only those at which somebody can do something for the last t
   that is an entry, and it closes like any other. If the account was closed only where they signed in, the log knows nothing of it: whoever is not to write any more has to be put out here.
 - **What was written in time and arrives after that,** or was written while the right was over, waits on its author's device (`pending: { reason: 'right-ended' }`). It goes in by itself, with a new date, once they
   may write again. Being out counts more than the date. Where somebody took the right away, the author is told that it is refused.
+
+### 2.15 A device that only signed in
+
+A service says of a key that it signed in as somebody. It can say that of any key. So a device that came by a sign-in **reads and writes** as its person, and no more. It lets nobody in, removes nobody, gives and
+changes nothing, seals no keys to others and signs nothing (`CONFIRMED_CAPABILITIES`): `AUTHORITY_UNCONFIRMED`. Rights that an app defines itself stay with the sign-in, and a program that wants more asks `ctx.can('confirmed')`.
+
+**One of these confirms it,** once and for good. `status.confirm` names those there are, and `app.confirmDevice()` does it:
+
+- another confirmed device of the same person, their passkey or their recovery code (a keyring with `hostHeld: false`, or one of the owner's proofs);
+- somebody who may let people in, for whoever has no more rights than they have themselves;
+- a step of the signers that lets the device in (§2.11).
+
+**Most people never meet this.** It takes nothing for whoever begins a log, for whoever comes by an invitation to more than reading and writing and had no such rights before, and for the first device of whoever a log was made for, as long
+as nobody ever governed it. Where a device is named by its key, the log says itself whose it is.
+
+**A keyring whose secret a service has** is no more than a sign-in. It lets devices in and hands on keys. It governs nothing and removes nobody, and whom it lets in is as unconfirmed as before.
+
+**Four digits.** `compareDevice(device)` gives the number that the new device shows (`deviceNumbers()`), if both are there. With the same on both, the key is that of the device in front of the person, and not one that a service
+made up. After `deviceDiffers`, or two exchanges that broke off, there are no more numbers until a device was confirmed in another way.
+
+**Whoever has no other key left** can wait: `confirmDevice(id, { lost })` asks for the days (`waitMs`, 7 by default). Only an owner who set up neither passkey, code nor helpers can do that, and only in a log whose keys some
+service has, since nobody else could hand them on.
+
+- **Every older key stops it,** with one no: that person's devices, and those of others who may let people in. They all see it in `signersWaiting()`, with the day.
+- **Somebody else counts the days** if there is anybody: a device of theirs that may let people in, by its own clock, from when it first heard of it. A sync does it. Else the service that vouched for the sign-in would count them alone.
+- **Nothing has happened before the day.** What `lost` names has all its rights until then. After it these devices are out like any that was removed: they get no new keys, and what they write doesn't count.
+- **Each of them still has one act: to take the page back** (`takeBack()`). With it they are in again, with all they had, and the device that came by the sign-in is out, with all that came by it: whom it let in, what these gave, their
+  invitations, and what they sealed. Every older key can do that, however late.
+- **It ends when an older key confirms the new device.** Keys that the new device made itself don't count, and neither does anybody with fewer rights than that person.
+- **Until then nothing takes anything from an older key:** no right, no account, no place among the signers, and not by a second takeover (`AUTHORITY_OLDER_KEY`). There can be four at a time.
+
+`takenOver()` lists such devices for everybody it is about. A page should say it plainly, such as: "On 3 January a new device took this page over by a sign-in alone. Your old phone can still take this back. Confirm with your recovery code or
+another device to end that." So a service that lies never keeps the owner out for good, and whoever finds the phone can't quietly read on. They can do one thing, and everybody sees it.
+
+**The yes that ends it is a late one:** `signers_say` with `{ yes: true }` to the ask that made the step. The step stays the same, with the same hash, and has a key from before behind it from then on. That matters to whoever only reads the steps, such
+as other logs and programs, and sees none of the people here:
+
+- They go by no step that nothing but a sign-in stands behind (`standsAlone`), and by none after it: `walkSteps` refuses it, unless it is asked for the claim itself. Until the yes, the page counts for them as it was before.
+- They take the yes of whoever was on a list before the step and after it. Where the person had no such key left, and somebody else confirms them, other logs still don't know that somebody, and let the person in by a yes of their own.
+- Where the page was taken back, they are shown both steps (`StepRecord.over`), since one act was enough for the second one only because of the first. If a key that is on no list took it back, the next of the owner's devices says yes to that by itself.
+- A new device of this log takes the step as it is, since the log's own rule let it in, and sees it in `takenOver()`.
 
 ## 3. Mapping every authority relation
 

@@ -3,6 +3,7 @@
  * This is not a derivation profile, a WASI process, or evidence that a received state is correct.
  * The offline compiler in tools/prototypes creates the trusted program description below.
  */
+import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { assertCallsOffered, type DeclaredCalls, declaredCalls, offersModule } from './wasm-call-types.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
@@ -130,6 +131,13 @@ export interface WasmContinuationQuantumOptions {
    * queued signals are the step's recorded input, so every replica ends it at the same point.
    */
   readonly boundarySignal?: () => number
+  /**
+   * After a call of `extraImports` failed: what loads the content it lacked, or null when nothing
+   * can. Where the engine can keep the stack, the program then pauses in the call and goes on once
+   * that ends (`pausingImports`); it may not notice, and nor may what the quantum answers. What
+   * the loading fails with ends the attempt, as the call's own error does where it cannot pause.
+   */
+  readonly loadMissing?: (error: unknown) => Promise<void> | null
   /** The loader of a dynamic main, which imports any of the dl calls (docs/WASI_DYNAMIC_LINKING.md). */
   readonly linking?: ContinuationLinking
   /**
@@ -506,6 +514,7 @@ interface WarmHostSlot {
     readonly poll: () => void
     readonly miss: (address: number) => void
     readonly nest: (fn: number, weight: number) => void
+    readonly reads: PausedReads
   } | null
 }
 
@@ -695,7 +704,9 @@ function buildSlotImports(
       throw new Error(`WASM_CONTINUATION_UNBOUND_IMPORT:${modName}.${fnName}`)
     }
   }
-  return out
+  return canPause() ? pausingImports(out, {
+    pauses: error => slot.current!.reads.pauses(error), loaded: () => slot.current!.reads.loaded(), fuel: () => slot.current!.reads.fuel(),
+  }) : out
 }
 
 /** Refuses a module one of whose imports nobody gives, before an engine does so in its own words. */
@@ -1208,6 +1219,18 @@ export async function runContinuationParts(
     ...(residentProgram ? { [WASM_CONTINUATION_MISS_NAME]: miss } : {}),
   })
   const nest = (fn: number, weight: number): void => { frames.nest(-1, fn, weight) }
+  const pausing = options.loadMissing !== undefined && canPause()
+  let loading: Promise<void> | null = null
+  const reads: PausedReads = {
+    pauses: error => {
+      // Below a call of the host's (a constructor in `dlopen`, a chunk of deep calls) no engine keeps the stack
+      if (!pausing || nested > 0 || !frames.direct) return false
+      loading = options.loadMissing(error)
+      return loading !== null
+    },
+    loaded: () => loading!,
+    fuel: () => fuelGlobal,
+  }
 
   // The compiler rejects Wasm start functions, so the import cannot run during construction.
   let slot: WarmHostSlot | undefined
@@ -1220,16 +1243,16 @@ export async function runContinuationParts(
     dl = warmHit.dl
     instance = warmHit.instance
     memory = warmHit.memory
-    slot.current = { extraImports: options.extraImports, poll, miss, nest }
+    slot.current = { extraImports: options.extraImports, poll, miss, nest, reads }
   } else if (canUseWarmCache) {
-    slot = { current: { extraImports: options.extraImports, poll, miss, nest } }
+    slot = { current: { extraImports: options.extraImports, poll, miss, nest, reads } }
     dl = deferredDynamicLinkImports()
     instance = instantiateAdmitted(activeModule, buildSlotImports(inspectModuleImports(activeModule), slot, dl))
     memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
   } else {
     dl = deferredDynamicLinkImports()
     const imports: WebAssembly.Imports = {
-      ...(options.extraImports ?? {}),
+      ...(pausing ? pausingImports(options.extraImports ?? {}, reads) : options.extraImports ?? {}),
       [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports(-1),
       ...(linking === undefined ? {} : { env: dl.env }),
     }
@@ -1371,7 +1394,7 @@ export async function runContinuationParts(
     frames = new ContinuationFrames({
       instance, memory: memoryExport(instance, WASM_CONTINUATION_STACK), depth: globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT),
       side: module => linker?.instances[module] ?? fail('CHECKPOINT_STACK'),
-      enter: () => run(...entryArgs),
+      enter: () => (pausing ? pausable(run) : run)(...entryArgs),
       maxBytes: program.stackMemoryBytes,
       charge: fuel => {
         fuelGlobal.value = (fuelGlobal.value as bigint) - BigInt(fuel)
@@ -1382,7 +1405,7 @@ export async function runContinuationParts(
       invalid: () => fail('CHECKPOINT_STACK'),
     })
     try {
-      const result = frames.run(previous?.frames)
+      const result = await frames.run(previous?.frames)
       if ('image' in result) stopped = result.image
       else value = result.value
     } catch (error) {

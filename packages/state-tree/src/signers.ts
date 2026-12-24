@@ -4,7 +4,7 @@
  * module that does (`checkPath`).
  */
 import {
-  areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersBefore, type SignersState, type SignersWord,
+  areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, standsAlone, vouchedInSteps, type SignerChange, type SignerList, type Signers, type SignersBefore, type SignersState, type SignersWord, type Vouched,
 } from '@chronolog/authority/signers'
 import { bytesToHex, compareBytes, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -89,15 +89,22 @@ function readSaid(parts: readonly EntryPart[]): Said | null {
 export const yesOf = ({ ask, words }: ShownStep): readonly string[] =>
   [ask, ...words.filter(({ parts }) => { const said = readSaid(parts.map(p => p.part)); return said !== null && 'word' in said && 'yes' in said.word })].map(({ head }) => bytesToHex(head.by))
 
+/** Whom the one who asked for a step put out by it. */
+export const removedBy = ({ ask: { parts } }: ShownStep): readonly string[] => {
+  const said = readSaid(parts.map(p => p.part))
+  return said !== null && 'changes' in said ? said.changes.flatMap(c => ('remove' in c ? c.remove : [])) : []
+}
+
 /** Who signs after one more step, by the log's own rule. */
 function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds }: ShownStep, keyOf: KeyOf): LogSigners {
   const no = (reason: string) => new PathError('PATH_STEP', `step ${signers.step.number + 1}: ${reason}`)
   if (words.length > 2 * MAX_SIGNERS) throw no('too many words')
-  const state: SignersState = { signers, lists: new Map(lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(before) }
-  let asked = '', admitted: ReadonlySet<string> = new Set()
+  const state: SignersState = { signers, lists: new Map(lists), steps: new Map(), asks: new Map(), before: new Map(before) }
+  let asked = '', admitted: ReadonlySet<string> = new Set(), vouched: Vouched | null = null
   const kindOf = (key: string) => (admitted.has(key) && Object.hasOwn(kinds, key) ? kinds[key]! : null)
   for (const [i, shown] of [ask, ...words].entries()) {
-    if (state.signers !== signers) throw no('it was made before the last word')
+    // After the word that made it only the late yes comes, to one that a sign-in alone had made
+    if (state.signers !== signers && !standsAlone(state.signers, state.signers.step.number)) throw no('it was made before the last word')
     const { id, author, parts } = opened(shown, log, keyOf), said = readSaid(parts), { at, domain } = shown.head
     // Elsewhere an app decides what its people sign
     if (domain !== 'authority') throw no('it was not said in the authority')
@@ -106,10 +113,12 @@ function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds 
     if ('changes' in said) {
       asked = id
       admitted = new Set(said.changes.flatMap(c => ('admit' in c ? [c.admit] : [])))
-      out = askSigners(log, state, id, author, said.changes, said.step, at, kindOf)
+      vouched = vouchedInSteps(said.changes, author)
+      // Whether the log knew its author from before nobody sees here. Where no list has them the step stands alone until somebody says yes
+      out = askSigners(log, state, id, author, said.changes, said.step, at, kindOf, vouched, new Set([author]))
     } else {
       if (said.ask !== asked) throw no('a word is about something else')
-      out = saySigners(log, state, asked, id, author, said.word, said.step, at, kindOf)
+      out = saySigners(log, state, asked, id, author, said.word, said.step, at, kindOf, vouched)
     }
     if (typeof out === 'object' && 'code' in out) throw no(`${out.code}, ${out.reason}`)
     if (out === 'stopped') throw no('it was stopped')
@@ -122,13 +131,18 @@ function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds 
  * Who signs for a log after `steps`, each checked by the log's own rule: from its genesis, or from what was checked before. For whoever needs the
  * lists and has no path yet, such as a new device. `keyOf`: the keys of who signed (`keysBeside`). `through`: a step it already knows; a chain that doesn't go through that one is refused.
  * By itself this doesn't show that the log took these steps (`ShownStep.kinds`): enough of the last list's signers have to have signed a root under it.
+ *
+ * Refused is a chain with a step that nothing but somebody's sign-in stands behind (docs/AUTHORITY_MODEL.md §2.15), unless a later one goes back over it. `alone` lets it pass, for
+ * whoever wants to see such a claim and goes by nothing in it: `standsAlone` says of the answer that it is one.
  */
-export function walkSteps(from: LogSigners, steps: readonly ShownStep[], keyOf: KeyOf, through?: StepName): LogSigners {
+export function walkSteps(from: LogSigners, steps: readonly ShownStep[], keyOf: KeyOf, through?: StepName, alone = false): LogSigners {
   let signers = from, met = through === undefined || sameStep(from.signers.step, through)
   for (const step of steps) {
     signers = after(signers, step, keyOf)
     met ||= sameStep(signers.signers.step, through!)
   }
+  const claimed = alone ? undefined : signers.signers.former.find(({ number }) => standsAlone(signers.signers, number))
+  if (claimed !== undefined) throw new PathError('PATH_STEP', `step ${claimed.number}: nothing but a sign-in stands behind it`)
   if (!met) throw new PathError('PATH_OLDER', 'it does not go through the step that was seen before')
   return signers
 }

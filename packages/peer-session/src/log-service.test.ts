@@ -43,6 +43,7 @@ import {
 } from './log-service.js'
 import { rootSaidBy, signedVote } from './votes.fixture.js'
 import { votesDomain } from './entry-log.js'
+import { publicNames, type PublicName } from './public-name.js'
 
 const notes: DomainProgram = {
   hash: 'd'.repeat(64),
@@ -273,13 +274,13 @@ describe('hosted log service', () => {
     const client = connectLogService(base, { fetch })
     const hash = 'a'.repeat(64)
     const options = { encodings: ['deflate-raw'] }
-    await client.getContent('log', [hash], options)
+    await client.getContent('log', publicNames([hash]), options)
     // 64 hashes fit in one compact GET URL (< 3 KiB)
     const batch64 = Array.from({ length: 64 }, (_, i) => i.toString(16).padStart(64, '0'))
-    await client.getContent('log', batch64, options)
+    await client.getContent('log', publicNames(batch64), options)
     // 100 hashes split into 2 compact GETs (64 + 36)
     const batch100 = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, '0'))
-    await client.getContent('log', batch100, options)
+    await client.getContent('log', publicNames(batch100), options)
     expect(requests.map(r => r.method)).toEqual(['GET', 'GET', 'GET', 'GET'])
     expect(requests[0]!.url).toBe(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${encodeCompactContentQuery('log', [hash], options)}`)
     expect(requests[1]!.url.length).toBeLessThan(3100)
@@ -299,7 +300,7 @@ describe('hosted log service', () => {
     const client = connectLogService(base, { fetch })
     const hash = 'b'.repeat(64)
     const ac = new AbortController()
-    const pending = client.getContent('log', [hash], { encodings: ['deflate-raw'], signal: ac.signal })
+    const pending = client.getContent('log', publicNames([hash]), { encodings: ['deflate-raw'], signal: ac.signal })
     await Promise.resolve()
     expect(seenUrl).toBe(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${encodeCompactContentQuery('log', [hash], { encodings: ['deflate-raw'] })}`)
     const reason = new Error('PREEMPTED_FOR_TEST')
@@ -323,7 +324,7 @@ describe('hosted log service', () => {
     const request = upload([full])
     await expect(overHttp(service, { maxBodyBytes: 4 * 1024 * 1024 }).client.putContent(request)).rejects.toThrow('LOG_BODY_TOO_LARGE')
     expect(await client.putContent(request)).toEqual({ stored: 1 })
-    const got = await client.getContent(logId, [full.hash])
+    const got = await client.getContent(logId, publicNames([full.hash]))
     expect(got.nodes[0]?.encoded.byteLength).toBe(full.encoded.byteLength)
     const half = new Uint8Array(1024 * 1024)
     await expect(client.putContent(upload([node(half), node(half.fill(1))]))).rejects.toThrow('CONTENT_BATCH_TOO_LARGE')
@@ -553,10 +554,10 @@ describe('hosted log service', () => {
       await host.putContent(put())
       expect(sweepRows).toEqual([0, 0])
       expect(await host.service.hasCasNode(hash)).toBe(true)
-      expect((await host.getContent(logId, [hash])).nodes).toHaveLength(1)
+      expect((await host.getContent(logId, publicNames([hash]))).nodes).toHaveLength(1)
       const publicFact = written(owner, { logId, domain: 'public', at: signed.issuedAtMs, commands: [{ topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] })
       expect((await handIn(host, logId, { domain: 'public', ...publicFact })).ok).toBe(true)
-      expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
+      expect(await host.holdsContent(logId, publicNames([hash]))).toEqual({ held: [hash] })
       await host.publishCheckpoint(logId, await rootSaidBy(owner, host.address, { logId, domain: 'public', throughMs: signed.issuedAtMs, root: hash, bundle: { refs: [hash], roots: [hash] } }))
       const readStart = keys.length
       writes = 0
@@ -666,10 +667,10 @@ describe('hosted log service', () => {
     })
     const retry = put([keep, fresh])
     await expect(host.putContent(retry)).rejects.toThrow('store unavailable')
-    expect(await host.getContent(logId, [keep.hash, fresh.hash])).toMatchObject({ nodes: [keep], absent: [fresh.hash] })
+    expect(await host.getContent(logId, publicNames([keep.hash, fresh.hash]))).toMatchObject({ nodes: [keep], absent: [fresh.hash] })
     expect(await store.get(`cas/pub/${fresh.hash}`)).toBeNull()
     await host.putContent(retry)
-    expect((await host.getContent(logId, [fresh.hash])).absent).toEqual([])
+    expect((await host.getContent(logId, publicNames([fresh.hash]))).absent).toEqual([])
     await host.deleteLog(signHostRequest({ to: HERE, action: 'delete_log', logId, signer: owner, issuedAtMs: Date.now(), body: {} }))
     expect(await store.keys(`log/${logId}/`)).toEqual([`log/${logId}/meta`])
     expect([...await store.keys('cas/'), ...await store.keys('content/')]).toEqual([])
@@ -1155,7 +1156,7 @@ it('marks complete explicitly retained roots in putContent so holdsContent repor
       roots: [brokenHash],
     },
   }))).rejects.toThrow(`CONTENT_UNAVAILABLE:${'a'.repeat(64)}`)
-  expect(await host.holdsContent(logId, [rootHash, brokenHash])).toEqual({ held: [rootHash] })
+  expect(await host.holdsContent(logId, publicNames([rootHash, brokenHash]))).toEqual({ held: [rootHash] })
 })
 
 it('takes a signed read, once more too, and refuses a corrupted one', async () => {
@@ -1202,7 +1203,7 @@ it('marks internal Merkle subtrees complete so a cold CoW writer only uploads di
   }))
 
   // All 16 internal branches (and root1) must immediately be reported held by holdsContent!
-  const heldRes = await host.holdsContent(logId, [root1, ...branches])
+  const heldRes = await host.holdsContent(logId, publicNames([root1, ...branches]))
   expect(heldRes.held).toEqual([root1, ...branches])
 
   // Now simulate a COLD second writer modifying only 1 leaf inside branch 15
@@ -1215,7 +1216,7 @@ it('marks internal Merkle subtrees complete so a cold CoW writer only uploads di
 
   const { contentToPublish } = await import('./log-content-probe.js')
   const coldHostHolds = new Set<string>()
-  const { here: toSend } = await contentToPublish(cas, [root2], coldHostHolds, async asked => (await host.holdsContent(logId, asked)).held)
+  const { here: toSend } = await contentToPublish(cas, [root2], coldHostHolds, async asked => (await host.holdsContent(logId, publicNames(asked))).held)
   // Must skip all 15 unchanged branches (120 leaves + 15 branch nodes = 135 nodes skipped!)
   // Only root2, dirtyBranch15, and the 8 leaves of branch 15 (10 nodes total) should be sent!
   expect(toSend.length).toBeLessThanOrEqual(10)
@@ -1417,7 +1418,7 @@ it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immu
   })
 
   // Leaf GET /getBlob
-  const leafRes = await client.fetchBlob!(genesis.logId, leafHash, { mediaType: 'wasm' })
+  const leafRes = await client.fetchBlob!(genesis.logId, leafHash as PublicName, { mediaType: 'wasm' })
   expect(leafRes).not.toBeNull()
   expect(leafRes!.headers.get('content-type')).toContain('application/wasm')
   expect(leafRes!.headers.get('cache-control')).toContain('immutable')
@@ -1425,13 +1426,13 @@ it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immu
   expect(new Uint8Array(await leafRes!.arrayBuffer())).toEqual(leafPayload)
 
   // Multi-chunk blob-dag GET /getBlob
-  const bigRes = await client.fetchBlob!(genesis.logId, bigBlob.hash)
+  const bigRes = await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName)
   expect(bigRes).not.toBeNull()
   expect(bigRes!.headers.get('content-length')).toBe(String(bigPayload.byteLength))
   expect(new Uint8Array(await bigRes!.arrayBuffer())).toEqual(bigPayload)
 
   // Missing blob returns null cleanly
-  expect(await client.fetchBlob!(genesis.logId, 'f'.repeat(64))).toBeNull()
+  expect(await client.fetchBlob!(genesis.logId, 'f'.repeat(64) as PublicName)).toBeNull()
 
   // warmWasiContinuationProgramFromStream: valid stream compiles & verifies
   clearWarmContinuationInstances()
@@ -1441,7 +1442,7 @@ it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immu
   const warmed = await warmWasiContinuationProgramFromStream(
     coldCas,
     progRef,
-    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash, opts),
+    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash as PublicName, opts),
     'public',
   )
   expect(warmed).not.toBeNull()
@@ -1511,7 +1512,7 @@ it('GET /getBlob streams multi-level MerklePageFile images and warmMerkleMemoryF
   })
 
   // Raw GET /getBlob streams exact flat byte image with Content-Length + immutable Cache-Control
-  const rawRes = await client.fetchBlob!(genesis.logId, memRoot, { mediaType: 'octet-stream' })
+  const rawRes = await client.fetchBlob!(genesis.logId, memRoot as PublicName, { mediaType: 'octet-stream' })
   expect(rawRes).not.toBeNull()
   expect(rawRes!.headers.get('content-type')).toContain('application/octet-stream')
   expect(rawRes!.headers.get('cache-control')).toContain('immutable')
@@ -1526,7 +1527,7 @@ it('GET /getBlob streams multi-level MerklePageFile images and warmMerkleMemoryF
     coldCas,
     `cas:sha256-${memRoot}`,
     expectedImage.byteLength,
-    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash, opts),
+    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash as PublicName, opts),
     'public',
     { onHostHolds: hashes => { for (const h of hashes) hostHolds.add(h) } },
   )
@@ -1638,7 +1639,7 @@ it('GET /getBlob?...&t=pack streams verified arbitrary CAS subgraphs and LogSess
     signals: false,
     fetch: async (input, init) => (await cappedHandler(new Request(input, init)))!,
   })
-  const partialRes = await cappedClient.fetchBlob!(genesis.logId, treeRoot, { mediaType: 'pack' })
+  const partialRes = await cappedClient.fetchBlob!(genesis.logId, treeRoot as PublicName, { mediaType: 'pack' })
   expect(partialRes).not.toBeNull()
   const partialDecoded = await streamDecodeCasPack(partialRes!.body!, {
     rootHash: treeRoot,

@@ -1,10 +1,11 @@
 import type { Picture, PictureGap } from './picture.js'
 import type { Since } from './sequence-runtime.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { hashCasNode } from '@chronolog/records'
 import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { LogRows } from './log-rows.js'
+import type { CheckpointParts } from './log-session-types.js'
 import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
 
 /** How a device writes the bases it starts from. One of another format is dropped, and the domain read again from its start. */
@@ -62,6 +63,8 @@ export interface LogCheckpointBase {
 }
 /** The one a domain's final fold starts from here, with what the log goes by there, out of its state. The authority's has none. */
 export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
+/** The same as a device's own word. */
+export const unsigned = ({ signedBy: _, ...base }: LogBase): LogBase => base
 
 /** What a signed root says of its domain, and what stands under it. */
 export function baseOf(logId: string, domain: string, { stateRoot, cut }: Pick<LogCheckpointBase, 'stateRoot' | 'cut'>, { log, ...hint }: Pick<LogCheckpointBase, 'before' | 'state' | 'authority' | 'since' | 'signedBy'> & { readonly log: LogRows }): LogBase {
@@ -96,6 +99,9 @@ export interface LogCheckpointBundle {
 
 /** So many bytes of programs go along at most. */
 export const PROGRAMS_BYTES = 2 * 1024 * 1024
+
+/** So many parts of each kind are named with a checkpoint at most. */
+export const NAMED_PARTS = 512
 
 /** So many bytes of a state go along with the checkpoint: a small one whole, and a reader of a larger one asks for what it looks at. */
 export const FIRST_PARTS_BYTES = 96 * 1024
@@ -132,25 +138,19 @@ export function sameCheckpointBase(a: { readonly throughMs: number; readonly sta
 export interface CheckpointHints {
   readonly state?: StateRef
   readonly authority?: AuthorityHint
-  readonly first: readonly Uint8Array[]
-  readonly programs: readonly Uint8Array[]
 }
 
 /** The hints' bytes (what is stored as content and fetched by readers). */
-export function encodeCheckpointBundle({ base: { state, authority }, first, programs }: Pick<LogCheckpointBundle, 'first' | 'programs'> & { readonly base: Pick<LogCheckpointBase, 'state' | 'authority'> }): Uint8Array {
-  return encodeKernelCbor({ named: encodeLogWire({ ...(state === undefined ? {} : { state }), ...(authority === undefined ? {} : { authority }) }), first, programs })
+export function encodeCheckpointBundle({ base: { state, authority } }: { readonly base: CheckpointHints }): Uint8Array {
+  return utf8(encodeLogWire({ ...(state === undefined ? {} : { state }), ...(authority === undefined ? {} : { authority }) }))
 }
 
-const CHECKPOINT_CBOR_LIMITS = Object.freeze({
-  maxBytes: 128 * 1024 * 1024,
-  maxTextBytes: 32 * 1024 * 1024,
-  maxBlobBytes: 128 * 1024 * 1024,
-})
+/** The names of what goes along with them (`CheckpointParts`). */
+export const checkpointPartsOf = ({ first, programs }: Pick<LogCheckpointBundle, 'first' | 'programs'>): Pick<CheckpointParts, 'first' | 'programs'> => ({ first: first.map(hashCasNode), programs: programs.map(hashCasNode) })
 
 export function decodeCheckpointBundle(bytes: Uint8Array): CheckpointHints {
-  const { named, first, programs } = decodeKernelCbor(bytes, CHECKPOINT_CBOR_LIMITS) as { named?: unknown; first?: unknown; programs?: unknown }
-  const nodes = (of: unknown): of is Uint8Array[] => Array.isArray(of) && of.every(node => node instanceof Uint8Array)
-  const hints = typeof named === 'string' ? decodeLogWire(named) as Pick<CheckpointHints, 'state' | 'authority'> | null : null
-  if (typeof hints !== 'object' || hints === null || !nodes(first) || !nodes(programs)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
-  return { ...hints, first, programs }
+  let hints: unknown = null
+  try { hints = decodeLogWire(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { /* below */ }
+  if (typeof hints !== 'object' || hints === null || Array.isArray(hints)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
+  return hints
 }

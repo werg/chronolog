@@ -24,6 +24,7 @@ import type {
   LogHistoryPage,
   LogReadEventsOptions,
   LogSimulation,
+  LogTrial,
   OpenedCell,
   LogInvitation,
   LogMaterialized,
@@ -153,7 +154,7 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 const asksSomebody = (arg: unknown): boolean => typeof ((arg as { readonly approved?: unknown } | null | undefined)?.approved ?? undefined) === 'object'
 const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 
-const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting',
+const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting', 'takenOver',
   'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
@@ -492,6 +493,7 @@ export function serveLogApplication(
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
     givenUp: (domain?: string) => session.givenUp(domain),
     'givenUp.acknowledge': (domain?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(domain, factIds) },
+    'writes.leftOut': (factId: string, domain?: string) => session.leftOut(factId, domain),
     'orderer.toFollow': (domain?: string) => session.ordererToFollow(domain),
     'orderer.follow': (domain?: string) => session.followOrderer(domain),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
@@ -565,6 +567,12 @@ export function serveLogApplication(
     approvalObject: (what: ApprovalObject) => session.approvalObject(what),
     whoSigns: () => ({ ...session.whoSigns(), creator: session.genesis.creator }),
     signersWaiting: () => session.signersWaiting(),
+    takenOver: () => session.takenOver(),
+    compareDevice: (principalHex: string) => session.compareDevice(principalHex),
+    deviceDiffers: (principalHex: string) => session.deviceDiffers(principalHex),
+    takeBack: () => session.takeBack(),
+    confirmDevice: (principalHex?: string, { approved, lost }: ApprovedBy & { readonly lost?: readonly string[] } = {}) =>
+      session.confirmDevice(principalHex, { ...(approved === undefined ? {} : { with: approved }), ...(lost === undefined ? {} : { lost }) }),
     changeSigners: (changes: readonly SignerChange[], how: SignersBy & { readonly insteadOf?: StepName } = {}) =>
       session.changeSigners(changes, { with: signersOf(session, how), ...(how.insteadOf === undefined ? {} : { insteadOf: how.insteadOf }) }),
     answerSigners: (ask: string, how: SignersBy & { readonly no?: boolean } = {}) => session.answerSigners(ask, { with: signersOf(session, how), ...(how.no === undefined ? {} : { no: how.no }) }),
@@ -770,6 +778,7 @@ export interface RemoteLogApplication {
   /** `LogApplicationSession.givenUp`, on the owner's device: read it again on each change. */
   givenUp(domain?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
   acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
+  leftOut(factId: string, domain?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
   ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
   followOrderer(domain?: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once'>): Promise<RemoteLogOperation>
@@ -798,7 +807,7 @@ export interface RemoteLogApplication {
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
-  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogSimulation>
+  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogTrial>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: Parameters<LogApplicationSession['publishRelease']>[0]): Promise<void>
   unpublishRelease(branch: string, options?: ApprovedBy): Promise<void>
@@ -811,6 +820,14 @@ export interface RemoteLogApplication {
   /** Who signs for the log (`LogApplicationSession.whoSigns`), and who began it: an approval window has a key for each (`ApprovalWindow.key`). */
   whoSigns(): Promise<WhoSigns & { readonly creator: PrincipalId }>
   signersWaiting(): Promise<readonly SignersWaiting[]>
+  /** `LogApplicationSession.compareDevice`, `deviceDiffers` and `deviceNumbers`: the number that two devices show. */
+  compareDevice(principalHex: string): Promise<string>
+  deviceDiffers(principalHex: string): Promise<void>
+  deviceNumbers(options?: { readonly signal?: AbortSignal }): ReturnType<LogApplicationSession['deviceNumbers']>
+  takenOver(): Promise<ReturnType<LogApplicationSession['takenOver']>>
+  takeBack(): Promise<void>
+  /** `LogApplicationSession.confirmDevice`, with the passkey that `approved` stands for. */
+  confirmDevice(principalHex?: string, how?: ApprovedBy & { readonly lost?: readonly string[] }): ReturnType<LogApplicationSession['confirmDevice']>
   /** `LogApplicationSession.changeSigners` with the session's device, `approved`, or both: the device first. */
   changeSigners(changes: readonly SignerChange[], how?: SignersBy & { readonly insteadOf?: StepName }): Promise<SignersAnswer>
   answerSigners(ask: string, how?: SignersBy & { readonly no?: boolean }): Promise<SignersAnswer>
@@ -1352,6 +1369,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
     givenUp: domain => call('givenUp', domain),
     acknowledgeGivenUp: async (domain, factIds) => { await call('givenUp.acknowledge', domain, factIds) },
+    leftOut: (factId, domain) => call('writes.leftOut', factId, domain),
     ordererToFollow: domain => call('orderer.toFollow', domain),
     followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>
@@ -1407,7 +1425,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
     exportHistory: request => call('exportHistory', request),
-    simulate: submission => abortableCall<LogSimulation>('simulate', submission),
+    simulate: submission => abortableCall<LogTrial>('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: (branch, how) => call('unpublishRelease', branch, ...(how === undefined ? [] : [how])),
@@ -1417,6 +1435,14 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     approvalObject: what => call('approvalObject', what),
     whoSigns: () => call('whoSigns'),
     signersWaiting: () => call('signersWaiting'),
+    takenOver: () => call('takenOver'),
+    compareDevice: principalHex => call('compareDevice', principalHex),
+    deviceDiffers: principalHex => call('deviceDiffers', principalHex),
+    async *deviceNumbers(options) {
+      yield* (await import(/*! @chronolog-lazy */ './device-number.js')).deviceNumbers({ logId: first.logId, id: first.publicKeyHex, signals: client.signals }, options)
+    },
+    takeBack: () => call('takeBack'),
+    confirmDevice: (principalHex, how) => call('confirmDevice', principalHex, how),
     changeSigners: (changes, how) => call('changeSigners', changes, ...(how === undefined ? [] : [how])),
     answerSigners: (ask, how) => call('answerSigners', ask, ...(how === undefined ? [] : [how])),
     createInvite: params => call('createInvite', params),

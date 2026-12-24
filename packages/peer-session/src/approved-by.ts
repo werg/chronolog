@@ -38,8 +38,8 @@ export interface TestApprovalWindow {
   key(creator: string): Promise<{ readonly id: string; readonly publicKey: Uint8Array }>
 }
 /** The approval window without a browser: it reads and shows what the real one does, says yes to all it can show, and rejects with `NotShown` for the rest. */
-export function testApprovalWindow({ origin, object = async () => null, readers = [], passkey = 1 }: { readonly origin: string; readonly object?: (what: ApprovalObject) => Promise<Uint8Array | null>; readonly readers?: readonly EntryReader[]; readonly passkey?: number }): TestApprovalWindow {
-  const kind = entryKind([...readers, readMerge, readAuthority]), secret = testPasskey(passkey), shown: Shown[] = []
+export function testApprovalWindow({ origin, object = async () => null, readers = [], passkey = 1, now }: { readonly origin: string; readonly object?: (what: ApprovalObject) => Promise<Uint8Array | null>; readonly readers?: readonly EntryReader[]; readonly passkey?: number; readonly now?: () => number }): TestApprovalWindow {
+  const kind = entryKind([...readers, readMerge, readAuthority], now), secret = testPasskey(passkey), shown: Shown[] = []
   /** The entries of one call, which are shown together. */
   const begin = () => {
     let agree!: (said: ReturnType<Awaited<ReturnType<typeof kind.show>>['yes']>) => void

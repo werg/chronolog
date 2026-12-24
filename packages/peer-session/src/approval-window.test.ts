@@ -179,15 +179,20 @@ it('a page on a log gets a release, a program, a route and a change of who signs
 it('shows whom a vote locks out and who comes in, with the step that does the same as one thing', async () => {
   const [phone, laptop, tablet] = ['1', '2', '3'].map(n => n.repeat(64)) as [string, string, string], under = { number: 1, hash: '9'.repeat(64) }, now = Date.now()
   const vote = { after: null, under, root: { through: now, authority: now, root: new Uint8Array(32).fill(5) } }, out = (devices: readonly string[], place: string | null = null) => ({ ...vote, out: { devices: devices.map(hexToBytes), place: place === null ? null : hexToBytes(place) } })
-  const step = (...changes: readonly object[]) => ({ domain: 'authority', says: [writeStatement({ relation: 'signers_ask', step: under, changes } as Parameters<typeof writeStatement>[0])] })
-  const admit = (device: string) => ({ admit: device, lists: { settle: { weight: 1 } } })
+  const step = (...changes: readonly object[]) => {
+    const [relation, value] = writeStatement({ relation: 'signers_ask', step: under, changes } as Parameters<typeof writeStatement>[0])
+    return { domain: 'authority', says: [{ relation, value }] }
+  }
+  const admit = (device: string) => ({ admit: device, lists: { roots: 1 } })
   const asks = (...drafts: readonly (Parameters<typeof draftParts>[0] & { readonly domain?: string })[]) => kind.show({
-    origin: ORIGIN, object: checkedObjects(async () => null), of: drafts.map(({ domain = 'votes/authority', ...draft }) => ({ log: LOG, creator: CREATOR, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) })),
+    origin: ORIGIN, object: checkedObjects(async what => ('name' in what && what.name === phone ? utf8('Olga\u202e') : null)), of: drafts.map(({ domain = 'votes/authority', ...draft }) => ({ log: LOG, creator: CREATOR, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) })),
   })
   const seen = ({ yes, writes }: Shown) => [yes, ...writes.map(w => { const facts = Object.fromEntries(w.facts); return [w.title, facts['Device'] ?? facts['Devices'], facts['Takes its place'], facts['No longer signs'], facts['New device that signs']] })]
   const one = 'Lock out this device, everywhere, now?', changes = 'Change who signs for this log?'
 
-  expect(seen((await asks({ vote: out([phone]) })).shown)).toEqual(['Lock it out', [one, phone, undefined, undefined, undefined]])
+  const { shown: alone } = await asks({ vote: out([phone]) })
+  expect(seen(alone)).toEqual(['Lock it out', [one, phone, undefined, undefined, undefined]])
+  expect(alone.writes[0]!.words).toEqual([{ who: `The page calls ${phone}`, text: 'Olga\u202e' }])
   const { shown, yes } = await asks({ vote: out([phone], tablet) }, step(admit(tablet), { remove: [phone] }))
   expect(seen(shown)).toEqual(['Lock it out', [one, phone, tablet, phone, tablet]])
   expect((await yes(testPasskey(1))).then!.times).toBe(2)

@@ -46,14 +46,15 @@ export class ContactClock {
   }
 }
 
-/** An entry that was final here and is so no more, since the log's next orderer goes on from before it. */
+/** An entry that was final here and is so no more, since the log goes on from before it: its next orderer does, or a step said so (`EndsNamed`). */
 export interface GivenUp {
   readonly domain: string
   readonly factId: string
+  /** The batch it was in; 0 where voters decided it. */
   readonly height: number
   /** Its place in the order as it was. */
   readonly place: number
-  /** Since when it was final here, and when that ended, by the device's clock. */
+  /** Since when it was final here (where voters decided: no earlier than its date), and when that ended, by the device's clock. */
   readonly finalMs: number
   readonly givenUpMs: number
   readonly step: StepName

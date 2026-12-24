@@ -1,8 +1,7 @@
 /** Entries in the approval window (docs/APPROVALS.md): what one says is read here, dated and signed here, and nothing else is signed. */
 import { bytesToHex, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, copyBySealing, decodeEntry, decodeKernelCbor, draftOf, draftParts, entryId, entryRoot, readEntry, readShown, sealEntries, type EntryPart, type LogEntry } from '@chronolog/kernel'
-import { readRows } from '@chronolog/state-tree/shown'
+import { alongMessage, copyBySealing, decodeEntry, decodeKernelCbor, draftOf, draftParts, entryId, entryRoot, readEntry, sealEntries, type EntryPart, type LogEntry } from '@chronolog/kernel'
 import { sha1Hex } from '@chronolog/records'
 import { NO_SEED, type ApprovalObject } from './approval.js'
 import type { Shown, ShownWrite } from './approval-view.js'
@@ -15,6 +14,7 @@ import type { PasskeyPurpose } from './passkey.js'
  * creator than the log's: then a key signs that this log doesn't know. No page gets it, and nothing else is derived for this purpose (docs/APPROVALS.md).
  */
 export const approvalPurpose = (creator: string): PasskeyPurpose => ['approve', creator]
+const MAX_NAME_BYTES = 1_024
 /** How far the date of an entry may lie from this device's clock. */
 export const MAX_APPROVAL_SKEW_MS = 5 * 60_000
 
@@ -27,8 +27,9 @@ export interface EntryAsked {
   /** By this device's clock. */
   readonly now: number
 }
-/** What the window shows of one entry. `swaps`: it does nothing but put the first keys out and let the others in, so another entry that does no more than that is shown with it as one thing. */
-export type ReadWrite = ShownWrite & { readonly yes: string; readonly swaps?: { readonly out: readonly string[]; readonly in: readonly string[] } }
+/** What the window shows of one entry. `swaps`: it does nothing but put the first keys out and let the others in, so another entry that does no more than that is shown with it as one thing. `agreed`: runs once
+ * somebody said yes to it. */
+export type ReadWrite = ShownWrite & { readonly yes: string; readonly agreed?: () => void; readonly swaps?: { readonly out: readonly string[]; readonly in: readonly string[] } }
 /** What this entry does, for whoever has to agree. Null: another reader's. Whatever it doesn't fully understand is `NotShown`. */
 export type EntryReader = (asked: EntryAsked) => Promise<ReadWrite | null>
 
@@ -37,13 +38,11 @@ export function objectHolds(what: ApprovalObject, bytes: Uint8Array): boolean {
   if ('git' in what) return sha1Hex(new Uint8Array([...utf8(`${what.git} ${bytes.length}\0`), ...bytes])) === what.sha
   if ('sha256' in what) return bytesToHex(sha256Sync(bytes)) === what.sha256
   if ('module' in what) return programRef(bytes) === what.module
+  // Checked against what it commits to, by whoever answers
+  if ('number' in what) return bytes.length === 32
+  // Only the page's word, and shown as that
+  if ('name' in what) return bytes.length <= MAX_NAME_BYTES
   if ('entry' in what) return readEntry(decodeEntry(bytes)).id === what.entry
-  if ('row' in what) {
-    const shown = readShown(decodeKernelCbor(bytes) as EntryPart)
-    if (shown === null || shown.of !== null || bytesToHex(shown.root) !== what.row) return false
-    readRows(shown, null)
-    return true
-  }
   return bytesToHex(sha256Sync(bytes)) === what.program
 }
 
@@ -80,7 +79,7 @@ async function readAsked(readers: readonly EntryReader[], of: unknown, object: O
 function asOne([a, b, ...more]: readonly ReadWrite[]): readonly ReadWrite[] {
   const does = a?.swaps, also = b?.swaps
   if (a === undefined || b === undefined || does === undefined || also === undefined || more.length > 0 || !also.out.every(key => does.out.includes(key)) || !also.in.every(key => does.in.includes(key))) return [a, b, ...more].filter(w => w !== undefined)
-  return [{ ...a, facts: [...a.facts, ...b.facts] }]
+  return [{ ...a, facts: [...a.facts, ...b.facts.filter(([name, value]) => !a.facts.some(f => f[0] === name && f[1] === value))] }]
 }
 
 /** All that one yes is for. */
@@ -101,6 +100,7 @@ export function entryKind(readers: readonly EntryReader[], now: () => number = D
       return {
         shown,
         async yes(secret) {
+          for (const { shown } of writes) shown.agreed?.()
           const seed = await secret.derive(approvalPurpose(creator)), publicKey = mldsa65PublicKeyFromSeedSync(seed), by = principalIdSync(publicKey), left = new Set(writes)
           return {
             answer: publicKey,

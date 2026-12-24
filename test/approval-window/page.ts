@@ -31,7 +31,7 @@ async function signed(approval: ApprovalWindow, draft: EntryDraft, domain = 'app
   return bytesToHex(publicKey)
 }
 /** The passkey's word that these devices are out, under a state that says whatever this page likes. */
-const now = Date.now(), lockout = (...devices: string[]): EntryDraft => ({ vote: { after: null, under: { number: 1, hash: '9'.repeat(64) }, root: { through: now, authority: now, root: crypto.getRandomValues(new Uint8Array(32)) },
+const now = Date.now(), lockout = (...devices: string[]): EntryDraft => ({ request: merge.request!, vote: { after: null, under: { number: 1, hash: '9'.repeat(64) }, root: { through: now, authority: now, root: crypto.getRandomValues(new Uint8Array(32)) },
   ...(devices.length === 0 ? {} : { out: { devices: devices.map(hexToBytes), place: hexToBytes('3'.repeat(64)) } }) } })
 const [phone, laptop] = ['1'.repeat(64), '2'.repeat(64)] as const
 let passkey: string | undefined
@@ -58,9 +58,9 @@ const ask: Record<string, () => Promise<unknown>> = {
   merge: async () => signed(openApproval({ url, open, object }), merge),
   two: async () => { const approval = openApproval({ url, open, object, writes: 2 }); return Promise.all([signed(approval, merge), signed(approval, { ...merge, request: { id: 's'.repeat(16) } })]) },
   lie: async () => signed(openApproval({ url, open, object: async what => ('git' in what && what.git === 'tree' ? utf8('') : object(what)) }), merge),
-  lock: async () => signed(openApproval({ url, open }), lockout(phone), 'votes/authority'),
+  lock: async () => signed(openApproval({ url, open, object: async what => ('name' in what ? utf8('<img src=x onerror=alert(1)>') : null) }), lockout(phone), 'votes/authority'),
   // It locks out one, and this page says it was two; or it names none, and only the state would have some
-  more: async () => { const asked = lockout(phone); return signed(openApproval({ url, open }), asked, 'votes/authority', { vote: { ...asked.vote!, out: { ...asked.vote!.out!, devices: [phone, laptop].map(hexToBytes) } } }) },
+  more: async () => { const asked = lockout(phone); return signed(openApproval({ url, open }), asked, 'votes/authority', { ...asked, vote: { ...asked.vote!, out: { ...asked.vote!.out!, devices: [phone, laptop].map(hexToBytes) } } }) },
   nobody: async () => signed(openApproval({ url, open }), lockout(), 'votes/authority'),
   unknown: async () => signed(openApproval({ url, open, object }), { ...merge, commands: [{ topic: 'source', command: 'drop', input: {} }] }),
 }

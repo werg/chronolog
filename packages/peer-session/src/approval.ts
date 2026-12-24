@@ -25,11 +25,10 @@ export type ApprovalObject =
   | { readonly program: string }
   /** An entry of the log's authority, by its id. */
   | { readonly entry: string }
-  /**
-   * Whom a vote for this root of the authority (hex) puts out: the rows `registers`/`m/revoked/<device>`, as the part of an entry that shows rows under nobody's
-   * word (`readShown`). The window holds them against the root that it signs.
-   */
-  | { readonly row: string }
+  /** From the device with this key, what its number goes by (`DeviceNumberLink`): what it commits to, then what it opens with for `answer`. */
+  | { readonly number: string; readonly answer?: string }
+  /** What the log calls this device (`LogMember.displayName`), as text. The window shows it as the page's word. */
+  | { readonly name: string }
 
 /** Why nothing was signed. */
 export type ApprovalRefusal =

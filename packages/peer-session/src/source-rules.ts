@@ -4,16 +4,18 @@
  */
 import { endMs, fromOf, fromSubject, NEVER, onSignIn, PAGE, readLeft, subjectKind, type LeftSeats } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
-import type { Given, ShownCheck, ShownRows } from '@chronolog/kernel'
+import type { Given, ShownCheck, ShownRows, SignInClaim } from '@chronolog/kernel'
 import { ageOf, heardOf, logOf, type SeatedAssertion, type SeatShown, type SeenSeat, type ShownValues, type SourceRegister } from './authority-sources.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './authority-values.js'
 import { groupMemberKey, type AuthorityRegisters, type AuthorityRejection, type GroupMemberRegister, type JoinRequest } from './datalog-authority.js'
 
 interface EarlyRight {
-  /** Whether it may put out somebody with this seat. */
-  readonly mayTake: (seat: number) => boolean
-  /** One of the owner's proofs says it: whoever isn't in the seat they were seen in is out, and so are these devices that sign there, whose word counts no more. */
-  readonly proof?: { readonly barred: readonly string[] }
+  /** Whether it may put out somebody with this seat, who is here by these devices. */
+  readonly mayTake: (seat: number, keys: readonly string[]) => boolean
+  /** One of the owner's proofs says it: whoever it names is out if they aren't in the seat they were seen in, and so are these devices that sign there, whose word counts no more. */
+  readonly proof?: { readonly barred: readonly string[]; readonly place: string | null }
+  /** Only a sign-in stands behind it: nobody goes by it, and somebody is asked (`JoinRequest.signIn`). */
+  readonly signIn?: SignInClaim
 }
 
 /** The rows that entries show of one source, all under one root. */
@@ -141,17 +143,23 @@ const endsAt = (untilMs: number): { readonly untilMs?: number } => (untilMs >= N
 export const removedPath = (device: string): readonly [string, string] => ['registers', `m/revoked/${device}`]
 
 /**
- * What an early word may do. One of the owner's proofs: put out anybody, and it bars a device of theirs that signs and that they removed. Any other key goes by the newest root
+ * What an early word may do. One of the owner's proofs: put out anybody all of whose devices here it names, and bar a device of theirs that signs and that they
+ * removed. Whoever gave that word saw these names and no state, so the state alone puts out nobody and lets nobody take such a device's place. Any other key goes by the newest root
  * of enough signers that this log knows, shown beside it (`under`): it may put out devices of its own person, and anybody if that person lets people in there.
  * But nobody who signs for the source, whom it has to name by their seats: whoever may be put out by a word can't be outvoted by whoever put them out.
  */
 function earlySays(said: Given, under: readonly Given[], record: unknown, check: ShownCheck): EarlyRight {
-  const { by, devices, proofs, opens } = said.early!, no = (reason: string) => new SourceRefused('AUTHORITY_SOURCE', `an early state: ${reason}`)
+  const { by, devices, proofs, opens, out } = said.early!, no = (reason: string) => new SourceRefused('AUTHORITY_SOURCE', `an early state: ${reason}`)
   const gone = said.rows.flatMap(({ path, found }) => (path[0] === 'registers' && found !== false ? [String(path[1]).slice('m/revoked/'.length)] : []))
   if (said.rows.some(({ path }) => path[0] === 'registers' && !devices.some(d => removedPath(d).every((step, i) => step === path[i]) && path.length === 2))) throw no('of the rest an early state shows which signers were removed')
+  if (said.early!.signIn !== undefined) {
+    if (under.length > 0 || gone.length > 0) throw no('who has nothing but a sign-in shows their own seat')
+    return { mayTake: () => false, signIn: said.early!.signIn }
+  }
   if (proofs.includes(by)) {
     if (under.length > 0) throw no('a proof needs nothing beside it')
-    return { mayTake: () => true, proof: { barred: gone } }
+    if (out === undefined) throw no('a proof names whom it puts out')
+    return { mayTake: (_, keys) => keys.length > 0 && keys.every(key => out.devices.includes(key)), proof: { barred: gone.filter(key => out.devices.includes(key)), place: out.place } }
   }
   if (gone.length > 0) throw no('only the owner\'s proofs put out a device that signs')
   const { roots } = record as { readonly roots: readonly { readonly root: string }[] }
@@ -207,10 +215,14 @@ interface SettledIn {
   readonly saysMore: boolean
   /** Whether its author reads this page, or is its host. */
   readonly tells: () => boolean
+  /** Whether whoever is in this group holds here all that the account does. */
+  readonly confirms: (group: string, account: string) => boolean
   /** Whether its author lets people into this group. */
   readonly letsIn: (group: string) => boolean
   readonly seatReads: (seat: { readonly source: string; readonly audience: string }) => boolean
   readonly holderOf: (subject: string) => string
+  /** The devices by which this member is here. */
+  readonly keysOf: (member: string) => readonly string[]
   readonly welcome: (person: string) => void
   readonly enrol: (device: PrincipalId) => void
   readonly queue: (device: string, request: JoinRequest) => void
@@ -283,10 +295,20 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
     }
     const early = rows.get(name)?.early
     if (early !== undefined) {
+      if (early.signIn !== undefined) {
+        // It asks to be in the place of their person's lost devices here, with what these have
+        const lost = early.signIn.lost.map(id => id as PrincipalId).filter(id => next.devices.has(id) && !next.revoked.has(id) && [...next.groupMembers.values()].some(m => m.member === deviceSubjectOf(id) && m.seen?.seat === seen.seat && fromOf(m.group)?.source === name))
+        if (device !== author || next.devices.has(device) || lost.length === 0) return reject('AUTHORITY_SOURCE', 'by a sign-in alone somebody only asks to be in the place of a lost device of theirs')
+        const asked = [...waiting.get(device) ?? [], { group, member: subject, ...endsAt(untilMs), seen: { ...seen, atMs: 0 }, replaces: lost[0]! }], before = next.joinRequests.get(device)
+        if (asked.length === 1) news = before?.signIn === undefined || before.signIn.lost.join() !== lost.join() || before.signIn.step.hash !== early.signIn.step.hash
+        waiting.set(device, asked)
+        fold.queue(device, { requestedAtMs: nowMs, seats: asked, signIn: { source: name, lost, step: early.signIn.step } })
+        continue
+      }
       const key = groupMemberKey(group, person), m = next.groupMembers.get(key)
-      if (m?.seen?.seat !== seen.seat || !next.devices.has(device) || !early.mayTake(seen.seat)) {
+      if (m?.seen?.seat !== seen.seat || !next.devices.has(device) || !early.mayTake(seen.seat, fold.keysOf(m.member))) {
         // Only its own device, and only for one that this very word barred
-        const free = early.proof === undefined || device !== author || person !== subject ? undefined
+        const free = early.proof?.place !== author || device !== author || person !== subject ? undefined
           : place ?? Object.entries(source.barred).filter(([, b]) => b.atMs === seen.atMs && b.seat === seen.seat && b.place === null).map(([barred]) => [name, barred] as const)[0]
         if (free === undefined || free[0] !== name) return reject('AUTHORITY_SOURCE', 'what one key says early lets nobody in')
         const [, replaces] = free, had = source.barred[replaces]!.held
@@ -336,7 +358,8 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
       // In on a sign-in's word there, and so here
       if (!confirmed) next.settledJoins.set(device, false)
       news = true
-    } else if (confirmed && account === undefined && next.settledJoins.get(device) === false) {
+    } else if (confirmed && next.settledJoins.get(device) === false && (account === undefined || fold.confirms(group, account))) {
+      // Confirmed there, by somebody whose list here holds all that this person does, as their own Home's does
       next.settledJoins.delete(device)
       news = true
     }
@@ -361,7 +384,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
   }
   for (const of of members) {
     const { key, m, source, audience } = of, early = rows.get(source)?.early
-    if (early !== undefined && !early.mayTake(m.seen!.seat)) continue
+    if (early !== undefined && !early.mayTake(m.seen!.seat, fold.keysOf(m.member))) continue
     if (ended.includes(source) || rows.get(source)!.lost.get(audience) === null) { drop(key); continue }
     if (now.has(key)) continue
     const again = seenAgain(rows.get(source)!, audience, m.seen!)
@@ -372,9 +395,11 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
   }
   // Who waits is looked at like who is in, only that nobody has to show them: they ask again
   for (const [device, request] of others ? [...next.joinRequests] : []) {
+    // Its seat is from a state that the roots known here say nothing of
+    if (request.signIn !== undefined) continue
     const stay = request.seats?.flatMap(m => {
       const { source, audience } = fromOf(m.group)!, shownNow = rows.get(source)
-      if (shownNow === undefined && !ended.includes(source) || shownNow?.early?.mayTake(m.seen!.seat) === false) return [m]
+      if (shownNow === undefined && !ended.includes(source) || shownNow?.early?.mayTake(m.seen!.seat, fold.keysOf(m.member)) === false) return [m]
       const when = shownNow?.lost.get(audience)
       if (shownNow === undefined || when === null) return []
       const again = seenAgain(shownNow, audience, m.seen!)
@@ -393,7 +418,7 @@ export function settleSources(fold: SettledIn, { sources, rows, ended }: TakenSo
   for (const [name, { lost, atMs, early }] of rows) for (const [audience, when] of lost) {
     const source = next.sources.get(name)!, place = when ?? atMs
     // That it is so by itself is no news: nobody fills the log with it
-    if (early !== undefined) { if (news && place > (source.early[audience] ?? 0)) next.sources.set(name, { ...source, early: { ...source.early, [audience]: place } }); continue }
+    if (early !== undefined) { if (early.signIn === undefined && news && place > (source.early[audience] ?? 0)) next.sources.set(name, { ...source, early: { ...source.early, [audience]: place } }); continue }
     if (place > (source.lost[audience] ?? 0)) { next.sources.set(name, { ...source, lost: { ...source.lost, [audience]: place } }); news = true }
   }
   return news || ended.length > 0 ? null : reject('AUTHORITY_MALFORMED', 'this shows nothing that is new here')

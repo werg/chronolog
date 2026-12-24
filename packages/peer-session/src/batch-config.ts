@@ -42,7 +42,7 @@ export interface BatchAccess {
   bad(domain: string, hash: string): void
   /** Brings this content into the store with all it links, if it isn't there. It throws when it is not to be had. */
   content(hash: string): Promise<void>
-  /** Which contents a fact of a private domain means that declares these (`openDeclared`). */
+  /** Which contents a fact of a private domain means that declares these (`OwnContent.declared`). */
   declared(domain: string, ids: readonly string[], atMs: number): Promise<readonly string[]>
 }
 

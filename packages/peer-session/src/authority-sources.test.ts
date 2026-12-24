@@ -1,6 +1,6 @@
 /** Who is in here because another log has them in an audience (docs/SHOWN.md §1): both authorities as folds, and between them only signed roots and rows. */
 import { can, fromSubject, PAGE } from '@chronolog/authority'
-import type { PrincipalId } from '@chronolog/canonical'
+import { compareBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { ShownRow } from '@chronolog/kernel'
 import { pathsOf, sourceValue, wordValues, type SourceRule } from '@chronolog/state-tree/shown'
 import { describe, expect, it } from 'vitest'
@@ -277,11 +277,11 @@ function earlyWords(h: Home, p: ReturnType<typeof here>) {
   const signs = () => { base.release(); base = AuthorityTree.of(h.regs()); signedAt = h.now() }
   const part = (over: AuthorityTree, rows: readonly ShownRow[], word: unknown) =>
     ({ of: 'home', root: over.root, word, rows, proof: rows.length === 0 ? new Uint8Array() : over.tree.record(t => { for (const path of pathsOf(rows)) t.get(path) }, { neighbours: true }) })
-  interface Told { readonly there?: AuthorityTree; readonly at?: number; readonly news?: readonly SeatNews[]; readonly grounds?: EarlyGrounds | null; readonly under?: AuthorityTree; readonly who?: LogPrincipalIdentity }
+  interface Told { readonly there?: AuthorityTree; readonly at?: number; readonly news?: readonly SeatNews[]; readonly grounds?: EarlyGrounds | null; readonly under?: AuthorityTree; readonly who?: LogPrincipalIdentity; readonly out?: readonly { readonly id: string }[]; readonly place?: LogPrincipalIdentity | null }
   const grounds = (by: Person, at = h.now(), under = base) => earlyGrounds(under, by.id as PrincipalId, signers, at)
-  const tells = (by: Person, { there = AuthorityTree.of(h.regs()), at = h.now(), under = base, grounds: by_ = by === passkey ? null : grounds(by, at, under), news, who = h.people[1] }: Told = {}): string[] => {
-    const proof = by === passkey, mayTake = proof ? () => true : by_?.mayTake ?? (() => false)
-    const said = vote(by, { log: HOME.log, domain: `votes/${AUTHORITY_DOMAIN}`, over: there.root, through: at, authority: at })
+  const tells = (by: Person, { there = AuthorityTree.of(h.regs()), at = h.now(), under = base, grounds: by_ = by === passkey ? null : grounds(by, at, under), news, who = h.people[1], out = [phone], place = who }: Told = {}): string[] => {
+    const proof = by === passkey, named = out.map(d => d.id), mayTake = proof ? (_: number, keys: readonly string[]) => keys.every(k => named.includes(k)) : by_?.mayTake ?? (() => false)
+    const said = vote(by, { log: HOME.log, domain: `votes/${AUTHORITY_DOMAIN}`, over: there.root, through: at, authority: at, ...(proof ? { out: { devices: out.map(d => hexToBytes(d.id)).sort(compareBytes), place: place === null ? null : hexToBytes(place.id) } } : {}) })
     const word = wordValues(HOME.first, HOME.from, AUTHORITY_DOMAIN, [], { vote: said, opens: by_?.opens ?? [] })
     const enough = show('home', HOME, { over: under.tree, rows: [], vote: { through: signedAt, authority: signedAt } }).word
     return (news ?? earlyNews(p.regs(), 'home', there, at, mayTake, proof ? signers : null)).map(({ says, rows }) =>
@@ -337,7 +337,7 @@ describe('one key\'s word, before enough signers signed', () => {
     signs()
     expect(p.news().every(r => r.ok)).toBe(true)
     const lie = madeUp(revoke(pid(ann), 'writer'), revoke('acct:theo', 'writer'))
-    expect([grounds(thief)!.mayTake(h.regs().seats.get(pid(ann))!.seat), tells(thief, lie)]).toEqual([false, ['ok']])
+    expect([grounds(thief)!.mayTake(h.regs().seats.get(pid(ann))!.seat, [ann.id]), tells(thief, lie)]).toEqual([false, ['ok']])
     expect(who()).toEqual([true, true, true, true, true, false])
   })
 
@@ -406,6 +406,31 @@ describe('one key\'s word, before enough signers signed', () => {
     expectReplay(p)
   })
 
+  it('of a proof bars and lets in only whom it names, whatever the state is that it stands for', () => {
+    const { h, p, tells, madeUp, in: who } = olgas(), anew = createLogIdentity()
+    h.ok(h.owner, [{ relation: 'admit', principalHex: anew.id, accountId: 'olga' }])
+    // A page that lies asks for a word about the phone and shows it the state of a Home without the laptop
+    const lie = madeUp(...[phone, laptop].map((d): AuthorityAssertion => ({ relation: 'revoke_device', principalHex: d.id }))), news = [placeOf({ ...h, there: () => lie.there, now: () => lie.at }, anew, [phone, laptop])]
+    for (const place of [null, tablet] as const) expect(tells(passkey, { ...lie, news, who: anew, place: place as LogPrincipalIdentity | null })).toEqual(['AUTHORITY_SOURCE'])
+    expect([p.regs().devices.has(anew.id), Object.keys(p.regs().sources.get('home')!.barred)]).toEqual([false, []])
+    expect(tells(passkey, { ...lie, news, who: anew })).toEqual(['ok'])
+    expect(Object.keys(p.regs().sources.get('home')!.barred)).toEqual([phone.id])
+    expect([p.writes(anew), who()]).toEqual([true, [true, true, false, true, true, true]])
+    expectReplay(p)
+  })
+
+  it('of a proof puts out nobody whom it doesn\'t name, though the state has them no more', () => {
+    const { p, ann, ben, tells, madeUp, in: who } = olgas(), lie = madeUp({ relation: 'revoke_device', principalHex: phone.id }, ...[ann, ben].map(d => revoke(pid(d), 'writer')))
+    // Told of everybody all the same
+    const all = earlyNews(p.regs(), 'home', lie.there, lie.at, () => true, [phone.id]).map(n => ({ ...n, says: [] }))
+    expect(all.flatMap(n => n.rows).filter(r => r.path[0] === 'seats').length).toBeGreaterThan(1)
+    expect(tells(passkey, { ...lie, news: all, place: null })).toEqual(['ok'])
+    expect(who()).toEqual([true, true, false, true, true, true])
+    expect(tells(passkey, { ...lie, at: lie.at + 1, news: all, out: [phone, ann], place: null })).toEqual(['ok'])
+    expect(who()).toEqual([false, true, false, true, true, true])
+    expectReplay(p)
+  })
+
   it('of a proof lets the one device in after an approval where the page approves every device', () => {
     const { h, p, tells, in: who } = olgas(), anew = createLogIdentity()
     p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }])
@@ -418,7 +443,7 @@ describe('one key\'s word, before enough signers signed', () => {
     expectReplay(p)
   })
 
-  it('of a proof: whoever let the phone\'s thief in by a root the Home never had is out, and comes in by none', () => {
+  it('of a proof: whom the phone\'s thief let in by a root the Home never had is out by their name, and comes in by none of the phone\'s', () => {
     const { h, p, tells, madeUp, in: who } = olgas(), theirs = createLogIdentity(), lie = madeUp({ relation: 'admit', principalHex: theirs.id }, grant(pid(theirs), 'writer'))
     const seat = ownSeat('home', ['writer'], lie.there, theirs.id, lie.at)!
     const shown = () => ({ rows: [show('home', HOME, { by: [phone, service], over: lie.there.tree, rows: seat.rows, vote: { through: lie.at, authority: lie.at } })], keys: [] })
@@ -426,7 +451,11 @@ describe('one key\'s word, before enough signers signed', () => {
     expect(p.writes(theirs)).toBe(true)
     h.ok(h.owner, [{ relation: 'revoke_device', principalHex: phone.id }])
     h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Other', caps: ['read'] }])
-    expect(tells(passkey)).toEqual(['ok'])
+    // Nobody saw their name when the passkey was asked, so its word leaves them in
+    expect(tells(passkey, { place: null })).toEqual(['ok'])
+    expect([p.writes(theirs), who()]).toEqual([true, [true, true, false, true, true, true]])
+    h.ok(h.owner, [{ relation: 'role', name: 'other', label: 'Another', caps: ['read'] }])
+    expect(tells(passkey, { out: [phone, theirs], place: null })).toEqual(['ok'])
     expect([p.writes(theirs), who()]).toEqual([false, [true, true, false, true, true, true]])
     expect(outcome(p.submit(theirs, [...seat.says], Math.max(p.now() + MIN, h.now()), shown()))).toBe('AUTHORITY_SOURCE')
     // Nor by one that the page holds already

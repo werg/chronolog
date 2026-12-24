@@ -6,6 +6,8 @@ import {
   encodeCanonicalCbor,
   equalBytes,
   hexToBytes,
+  perfCounters,
+  sha256Sync,
   utf8,
   type CborValue,
 } from '@chronolog/canonical'
@@ -14,6 +16,7 @@ import type { CasNode, CasPartition } from '@chronolog/records'
 import {
   buildProllyTree,
   createEmptyProllyTree,
+  createEmptyProllyTreeSync,
   decodeProllyNode,
   decodeProllyProof,
   deleteProllyEntry,
@@ -865,5 +868,25 @@ describe('prollyTreeRoot', () => {
         expect(prollyTreeRoot(shuffle(entries, rng), options), `${keyMode} ${size}`).toBe(await buildProllyTree(createTestCas(), entries, options))
       }
     }
+  })
+
+  it('changes to the same tree whether a store still knows its nodes or decodes their bytes, and hashes only what is new', () => {
+    const cas = createTestCas(), rng = makeRng(77), key = (n: number) => utf8(`${sha(n)}/table`), sha = (n: number) => bytesToHex(sha256Sync(utf8(String(n))))
+    let root = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed' }), next = 0
+    const count = (run: () => string): { readonly root: string; readonly hashes: number } => {
+      const before = perfCounters().sha256Sync ?? 0, made = run()
+      return { root: made, hashes: (perfCounters().sha256Sync ?? 0) - before }
+    }
+    const known: number[] = [], decoded: number[] = []
+    for (let round = 0; round < 60; round++) {
+      const mutations = Array.from({ length: 50 }, (): ProllyMutation => rng() < 0.1 ? { type: 'delete', key: key(Math.floor(rng() * next)) } : { type: 'set', key: key(next++), value: utf8(`1 cas:sha256-${sha(next)}`) })
+      // Another store for the same nodes: it has none of them decoded
+      const fresh = { getSync: cas.getSync.bind(cas), putSync: cas.putSync.bind(cas) } as unknown as ContentAddressedStore
+      const other = count(() => mutateProllyTreeSync(fresh, root, mutations)), own = count(() => mutateProllyTreeSync(cas, root, mutations))
+      expect(own.root).toBe(other.root)
+      root = own.root; known.push(own.hashes); decoded.push(other.hashes)
+    }
+    const late = (all: readonly number[]) => all.slice(-10).reduce((a, b) => a + b)
+    expect(late(known) * 2).toBeLessThan(late(decoded))
   })
 })

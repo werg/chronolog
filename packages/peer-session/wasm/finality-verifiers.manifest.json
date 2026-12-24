@@ -21,7 +21,7 @@
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "8fa21f1f359f102968615268464e74908e20b8ef3323f1f7298b588a062039cf",
+  "sourceSha256": "335c58398c6bc0ec297027a55852c4c621ecdc10326cb6cc91ba8f03b6bc2165",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
@@ -31,9 +31,9 @@
     },
     "chronolog/finality/sequence": {
       "file": "packages/peer-session/wasm/finality-sequence.wasm",
-      "bytes": 128470,
-      "wasmSha256": "76b1fa099cc7132e77cd08a3cc8adc268503c0633d3440e8117eea767b6b1e30",
-      "ref": "cas:sha256-82f2ceea7d3941381eb5ab230fee1baae45bda5af66467677d5bf468519ed831"
+      "bytes": 128465,
+      "wasmSha256": "d7146afd07f055aeaf032e576e88c3cd08db47fa6f52684782c4c50b61c9a11f",
+      "ref": "cas:sha256-b14be073e21dfb7962fce675b6f22b94a18f0a68328b808486e5e2ab7b5e01f5"
     }
   }
 }

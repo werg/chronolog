@@ -14,7 +14,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   context.onTestFinished(() => sandbox.dispose())
   let state: JsonValue = null
   let invocations = 0
-  let time = 0
+  let time = 0, clock: number | undefined
   let commands: JsonValue = []
   let fuel: { readonly cumulative: number; readonly quantum: number } | undefined
   let request: { readonly inputs: JsonValue } | undefined
@@ -26,7 +26,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc-tree', exportName: 'default',
       method: 'reduce', state, logId: LOG, topics: {}, cas, casPartition: 'public',
       config: { derive: { descriptors: [ROOT(500)] }, ...(capabilities === undefined ? {} : { capabilities }) },
-      tx: { logId: LOG, author, authorTimestampMs: time, opId, operationId: opId, ...(guest !== undefined ? { guest } : {}) },
+      tx: { logId: LOG, author, authorTimestampMs: time, ...(clock !== undefined ? { clockMs: clock } : {}), opId, operationId: opId, ...(guest !== undefined ? { guest } : {}) },
       authorityGrants: { ['a'.repeat(64)]: ['administrator', 'writer'], ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
       payload: { command, arguments: args }, maxFuel: 1_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
       derive: {
@@ -49,6 +49,8 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   }
   const proc = (pid: string) => (state as unknown as { procs: Record<string, { stateRoot: string; incarnation: number; step: number }> }).procs[pid]!
   return { run, proc, executions: () => invocations, request: () => request as { readonly inputs: Record<string, JsonValue> } | undefined, commands(next: JsonValue) { commands = next },
+    /** The next entry is dated `date`, and its author's clock said `saw`. */
+    dated: (date: number, saw: number): void => { time = date - 1; clock = saw },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
     /** Fields the next quantum's output also carries (a child it spawns). */
     next: (extra: Record<string, JsonValue>) => { once = extra },
@@ -83,6 +85,29 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
       expect(await run('deliver', { pid: 'c', kind: 'message', data: 'go', step: true })).toMatchObject({ ok: true })
       expect(forked()).toBe(expected)
     }
+  })
+
+  it('goes by the clock of whoever runs it, never back behind its last step, and wakes by that clock and not by the date', async context => {
+    const { run, dated, next, request, state } = await harness(context), saw = () => (request()!.inputs as { timeMs: number }).timeMs
+    const fence = (): JsonValue => {
+      const p = state().procs.p as unknown as { incarnation: number; checkpointRoot: string; pendingContinuation: { stepId: string } }
+      return { incarnation: p.incarnation, expectedCheckpointRoot: p.checkpointRoot, consumedStepId: p.pendingContinuation.stepId }
+    }
+    const waits = () => (state().procs.p as unknown as { nextDeadlineMs: number | null }).nextDeadlineMs
+    dated(5_000, 1_000)
+    next({ waitReason: 'input', waitTimeoutMs: 500 })
+    expect(await run('spawn', { pid: 'p' })).toMatchObject({ ok: true })
+    expect([saw(), waits()]).toEqual([1_000, 1_500])
+    // By the date its time is long up, by its clock it isn't: it would find that out and sleep again
+    dated(9_000, 1_400)
+    expect(await run('step', { pid: 'p', deadlineMs: 1_500, fence: fence() })).toMatchObject({ ok: false, code: 'proc:deadline_not_due' })
+    dated(9_100, 1_500)
+    expect(await run('step', { pid: 'p', deadlineMs: 1_500, fence: fence() })).toMatchObject({ ok: true })
+    expect(saw()).toBe(1_500)
+    // Somebody else's clock is behind: no process sees time go back
+    dated(9_200, 900)
+    expect(await run('step', { pid: 'p' })).toMatchObject({ ok: true })
+    expect(saw()).toBe(1_500)
   })
 
   it('forks the recorded checkpoint in constant space and spawns from roots without running a quantum', async context => {

@@ -141,17 +141,29 @@ export function decodeProllyNodeCached(
   casHash: string,
   node: { readonly bytes: Uint8Array; readonly links: readonly string[] },
 ): DecodedProllyNode {
-  let cache = decodedNodeCaches.get(storeKey)
-  if (cache !== undefined) {
-    const hit = cache.get(casHash)
-    if (hit !== undefined) return hit
-  }
+  const hit = decodedNodeCaches.get(storeKey)?.get(casHash)
+  if (hit !== undefined) return hit
   let decoded: DecodedProllyNode
   try { decoded = decodeProllyNode(node.bytes) } catch (error) {
     throw new CasContentInvalidError(error instanceof Error ? error.message : 'PROLLY_NODE_INVALID', { cause: error })
   }
   const links = new Set(node.links)
   if (!namedNodes(decoded).every(hash => links.has(hash))) throw new CasContentInvalidError('PROLLY_LINKS_INVALID')
+  cacheDecodedNode(storeKey, casHash, decoded)
+  return decoded
+}
+
+/**
+ * What was just encoded and stored needs no decoding when it is read next. Only a node that decodes for certain, far below all limits of the decoder: one that
+ * doesn't has to fail here as on a device that got its bytes.
+ */
+export function keepDecodedNode(storeKey: object, casHash: string, bytes: Uint8Array, decoded: ProllyLeafNode | ProllyBranchNode): void {
+  if (bytes.length <= KEPT_NODE_BYTES) cacheDecodedNode(storeKey, casHash, decoded)
+}
+const KEPT_NODE_BYTES = 64 * 1024
+
+function cacheDecodedNode(storeKey: object, casHash: string, decoded: DecodedProllyNode): void {
+  let cache = decodedNodeCaches.get(storeKey)
   if (cache === undefined) {
     cache = new Map()
     decodedNodeCaches.set(storeKey, cache)
@@ -160,7 +172,6 @@ export function decodeProllyNodeCached(
     if (oldest !== undefined) cache.delete(oldest)
   }
   cache.set(casHash, decoded)
-  return decoded
 }
 
 function namedNodes(node: DecodedProllyNode): readonly string[] {
@@ -254,6 +265,20 @@ export function isProllyBoundary(
   level: number,
   config: ProllyChunkerConfig = DEFAULT_PROLLY_CHUNKER_CONFIG,
 ): boolean {
+  return boundaryScore(keyBytes, level) < boundaryBelow(config)
+}
+
+/** `isProllyBoundary` for an entry of a leaf, which passes unchanged from one version of a tree to the next: its key is hashed once. */
+export function isLeafBoundary(entry: ProllyLeafEntry, config: ProllyChunkerConfig): boolean {
+  let score = LEAF_SCORES.get(entry)
+  if (score === undefined) LEAF_SCORES.set(entry, score = boundaryScore(entry.storageKey, 0))
+  return score < boundaryBelow(config)
+}
+const LEAF_SCORES = new WeakMap<ProllyLeafEntry, number>()
+
+const boundaryBelow = (config: ProllyChunkerConfig): number => Math.max(1, Math.floor(0x1_0000_0000 / config.targetSize))
+
+function boundaryScore(keyBytes: Uint8Array, level: number): number {
   if (!Number.isSafeInteger(level) || level < 0 || level > 0xffff_ffff) {
     throw new Error('PROLLY_LEVEL_INVALID')
   }
@@ -278,11 +303,7 @@ export function isProllyBoundary(
       .update(keyBytes)
       .digest()
   }
-  const score = (
-    ((digest[0]! << 24) | (digest[1]! << 16) | (digest[2]! << 8) | digest[3]!) >>> 0
-  )
-  const threshold = Math.max(1, Math.floor(0x1_0000_0000 / config.targetSize))
-  return score < threshold
+  return ((digest[0]! << 24) | (digest[1]! << 16) | (digest[2]! << 8) | digest[3]!) >>> 0
 }
 
 /**
@@ -458,6 +479,14 @@ export function hashProllyEntry(storageKey: Uint8Array, valueHash: string): Uint
     .update(encodeCanonicalCbor([storageKey, hexToBytes(valueHash)]))
     .digest()
 }
+
+/** `hashProllyEntry`, made once for each entry (`isLeafBoundary`). */
+function digestOfEntry(entry: ProllyLeafEntry): Uint8Array {
+  let digest = ENTRY_DIGESTS.get(entry)
+  if (digest === undefined) ENTRY_DIGESTS.set(entry, digest = hashProllyEntry(entry.storageKey, entry.valueHash))
+  return digest
+}
+const ENTRY_DIGESTS = new WeakMap<ProllyLeafEntry, Uint8Array>()
 
 /** Internal binary Merkle branch digest committing to exact child counts and hashes. */
 export function hashProllyInnerBranch(
@@ -660,7 +689,7 @@ export function encodeProllyLeafNode(entries: readonly ProllyLeafEntry[]): {
       throw new Error('PROLLY_LEAF_NOT_SORTED')
     }
     if (!HEX32.test(entry.valueHash)) throw new Error('PROLLY_VALUE_HASH_INVALID')
-    merkleItems[i] = { count: 1, hash: hashProllyEntry(entry.storageKey, entry.valueHash) }
+    merkleItems[i] = { count: 1, hash: digestOfEntry(entry) }
     encodedEntries[i] = [entry.storageKey, hexToBytes(entry.valueHash)]
     links[i] = entry.valueHash
   }

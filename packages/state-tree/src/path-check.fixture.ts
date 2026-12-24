@@ -1,10 +1,10 @@
 /** People, a log's signers, their steps and votes, for the tests of what a log shows elsewhere. */
 import { bytesToHex, KEY_SCHEME, NO_STEP, principalIdSync, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { copyBySealing, entryId, entryRoot, keysBeside, sealEntries, showPart, voteParts, type EntryPart } from '@chronolog/kernel'
+import { copyBySealing, entryId, entryRoot, keysBeside, sealEntries, showPart, voteParts, type EntryPart, type VoteOut } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
-import type { LogSigners, ShownEntry, ShownStep } from './signers.js'
+import { walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 export const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
 export const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
@@ -35,24 +35,42 @@ export function logSigners(lists: readonly (readonly [string, SignerList])[], lo
 }
 export interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string; readonly at?: number }
 /** A step that the passkey asks for and the code says yes to. */
-export function madeStep(changes: readonly SignerChange[], step: StepName, { asks = passkey, says = [code], kinds = {}, word = { yes: {} }, about, log = LOG, domain = 'authority', at = AT }: StepSaid = {}): ShownStep {
+export function madeStep(changes: readonly SignerChange[], step: StepName, { asks = passkey, says = [code], kinds = {}, word = { yes: true }, about, log = LOG, domain = 'authority', at = AT }: StepSaid = {}): ShownStep {
   const parts: EntryPart[] = [['say/0', 'signers_ask', { changes, step: { number: step.number, hash: hash(step) } }]], ask = shown(asks, parts, { log, domain, at })
   return { ask, words: says.map(p => shown(p, [['say/0', 'signers_say', { ask: about ?? idOf(ask, parts), step: { number: step.number, hash: hash(step) }, word }]], { log, domain, at })), kinds }
 }
 
-export interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly picture?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
-/** The parts of a vote: after `request` come `under` and `root`. */
-export function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = fill(1), domain = 'votes/app', only = [1, 2], picture, ...rest }: VoteSaid = {}): ShownEntry {
-  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) } })]
-  if (parts.map(p => p[0]).join() !== 'request,under,root') throw new Error('a vote has other parts now')
+export interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly picture?: Uint8Array; readonly out?: VoteOut; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
+/** The parts of a vote: after `request` come `under` and `root`, and in an early one `out`. */
+export function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = fill(1), domain = 'votes/app', out, only = out === undefined ? [1, 2] : [1, 2, 3], picture, ...rest }: VoteSaid = {}): ShownEntry {
+  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) }, ...(out === undefined ? {} : { out }) })]
+  if (parts.map(p => p[0]).join() !== `request,under,root${out === undefined ? '' : ',out'}`) throw new Error('a vote has other parts now')
   return shown(by, parts, { domain, only, ...rest })
 }
 
 /** What the log itself makes of a step, which knows its keys. */
 export function took(start: LogSigners, changes: readonly SignerChange[], kind: 'device' | 'keyring' = 'device'): LogSigners {
-  const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(start.before) }
+  const state: SignersState = { signers: start.signers, lists: new Map(start.lists), steps: new Map(), asks: new Map(), before: new Map(start.before) }
   askSigners(start.log, state, 'ask', passkey.id, changes, start.signers.step, AT, () => kind)
-  const out = saySigners(start.log, state, 'ask', 'word', code.id, { yes: {} }, start.signers.step, AT, () => kind)
+  const out = saySigners(start.log, state, 'ask', 'word', code.id, { yes: true }, start.signers.step, AT, () => kind)
   if (typeof out === 'string' || !('step' in out) || out.step.number !== start.signers.step.number + 1) throw new Error('that makes no step')
   return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
+}
+
+/**
+ * A log whose owner has neither passkey nor code any more (`bare`), and the tablet that came by a sign-in alone and puts the laptop out (`alone`). Then the phone says yes to that step
+ * (`late`), or takes everything back (`back`).
+ */
+export function claimedSteps(start: LogSigners): Readonly<Record<'bare' | 'alone' | 'late' | 'back', ShownStep>> & { readonly wait: LogSigners } {
+  const log = Uint8Array.from(start.log.match(/../gu)!, h => parseInt(h, 16)), bare = madeStep([{ proofs: {}, helpers: null }], start.signers.step, { log }), wait = walkSteps(start, [bare], keyOf), { step } = wait.signers
+  const changes: readonly SignerChange[] = [{ admit: tablet.id, lists: { roots: 1 } }, { remove: [laptop.id] }], kinds = { [tablet.id]: 'device' } as const, over = AT + USUAL_WAIT_MS
+  const { ask } = madeStep(changes, step, { asks: tablet, says: [], log }), about = idOf(ask, ask.parts.map(p => p.part))
+  const days = [said(service, about, { from: AT, to: over }, over)], yes = said(phone, about, { yes: true }, over + 1)
+  function said(by: Person, about: Uint8Array, word: SignersWord, at: number): ShownEntry {
+    return shown(by, [['say/0', 'signers_say', { ask: about, step: { number: step.number, hash: hash(step) }, word }]], { log, at })
+  }
+  return {
+    wait, bare, alone: { ask, words: days, kinds }, late: { ask, words: [...days, yes], kinds },
+    back: madeStep([{ by: [service.id], waitMs: USUAL_WAIT_MS }], step, { asks: phone, says: [], log, at: over + 2 }),
+  }
 }

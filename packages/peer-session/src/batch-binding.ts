@@ -331,9 +331,7 @@ export class BatchBinding implements BatchDomainProgram {
   async #declared(entry: BatchCommand['entry'], placeMs: number): Promise<readonly string[]> {
     const label = this.#access.label(this.#domain), ids = declaredContent(entry, label)
     if (label === 'public' || ids.length === 0) return ids
-    try { return await this.#access.declared(this.#domain, ids, placeMs) } catch (cause) {
-      throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: ids, detail: `BATCH_CONTENT_MISSING:${this.#domain}`, cause })
-    }
+    return this.#access.declared(this.#domain, ids, placeMs)
   }
 
   /** `atMs`: put all of it in as of this place of the log, whenever it was added. */

@@ -124,7 +124,7 @@ describe('QuickJsSandbox ctx', () => {
       lastOp: ['f'.repeat(64), null],
       query: { v: 1 },
       config: { c: 3 },
-      tx: { ...TX, payload: { p: 2 } }, state: { s: 1 },
+      tx: { ...TX, clockMs: 5, factFuel: 200_000, payload: { p: 2 } }, state: { s: 1 },
       coercionThrows: true,
     } })
   })

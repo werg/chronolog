@@ -8,7 +8,7 @@ This guide follows one write on a page log (`LogApplicationSession`) from author
 
 - With an `operationId` the write happens once on this device however often it is submitted: a double click, a reload or a lost reply returns the write already made. The id is signed in as the request's id, so programs see it as `tx.operationId`, and a retry signed on another device of the same author is the same request to them.
 - A write on a private domain is encrypted under the domain's current group epoch key.
-- `app.simulate(submission)` folds a submission into a fork of the device's local state and returns each part's outcome and the touched topics' state, without storing or sending anything.
+- `app.simulate(submission)` folds a submission into a fork of the device's local state and returns each part's outcome and the touched topics' state, without storing or sending anything. `app.submit({ ...submission, from: trial })` makes it.
 
 ## 2. The returned operation
 

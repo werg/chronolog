@@ -9,6 +9,7 @@ import { contentOf } from './log-programs.js'
 import { restoreLog } from './log-restore.js'
 import { createLogIdentity } from './log-session.js'
 import { signHostRequest } from './datalog-authority.js'
+import { publicNames } from './public-name.js'
 
 const SOON = { timeout: 10_000, interval: 20 }
 const read = (app: LogApplicationSession, topic: string) => app.topic(topic)
@@ -42,7 +43,7 @@ async function copy(p: Awaited<ReturnType<typeof pageWithHosts>>, from: TestHost
   // And all content that an entry names
   const hashes = new Set<string>()
   for (const e of entries) if (e.entry !== undefined) for (const hash of contentOf(e)) hashes.add(hash)
-  const nodes = (await from.service.getContent(logId, [...hashes], { closure: true })).nodes
+  const nodes = (await from.service.getContent(logId, publicNames([...hashes]), { closure: true })).nodes
   await restoreLog({ service: p.reach(to.listed.address), history: { genesis: p.genesis, entries, votes, keys }, signer, now: p.now })
   if (hashes.size > 0) await to.service.putContent(signHostRequest({ to: to.service.address, action: 'put_content', logId, body: { nodes, roots: [...hashes] }, issuedAtMs: p.now(), signer }))
 }

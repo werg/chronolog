@@ -94,7 +94,7 @@ export interface EarlyGrounds {
   readonly opens: readonly SeatOpened[]
   readonly rows: readonly ShownRow[]
   /** Whether it may put out whoever has this seat. */
-  readonly mayTake: (seat: number) => boolean
+  readonly mayTake: (seat: number, keys: readonly string[]) => boolean
 }
 
 /** The same for a key with a seat there; null: by that state it may put out nobody. One of the owner's proofs needs none. */
@@ -141,7 +141,7 @@ export function earlyNews(here: AuthorityRegisters, source: string, there: Autho
     const row = there.registers.audiences.get(audience), known = register.lost[audience] ?? 0
     for (const m of here.groupMembers.values()) {
       const { seen } = m, of = fromOf(m.group), person = seen === undefined ? undefined : seats.get(seen.seat)
-      if (seen === undefined || of?.source !== source || of.audience !== audience || !mayTake(seen.seat)) continue
+      if (seen === undefined || of?.source !== source || of.audience !== audience || !mayTake(seen.seat, devicesOf(here, m))) continue
       if (row !== undefined && person !== undefined) {
         const until = row.cohorts.find(([n]) => n === seen.cohort)?.[1], same = equalBytes(there.recordOf(person), seen.record)
         const ends = until === undefined ? null : Math.min(endMs(until), endMs(seen.until))

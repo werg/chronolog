@@ -5,6 +5,7 @@ import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession, type LogOperation } from './log-application.js'
 import { createPseudonym } from './log-session-identity.js'
+import { SIGNED_AHEAD_ENTRIES } from './log-session-wire-limits.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
 import type { BootResponse, StoredLogEntry } from './log-session-types.js'
 
@@ -128,10 +129,15 @@ const counted = (p: Page) => seen(p.owned)
 const seen = async (app: LogApplicationSession) => (await app.query<{ seen: Record<string, number> }>('count', null)).seen
 
 describe('a base replaced under a device that wrote while it was away', () => {
-  const cases = [{ privacy: 'public', signers: 'one' }, { privacy: 'sealed', signers: 'three' }] as const
-  for (const { privacy, signers } of cases) {
+  /** Why it is: the service `dropped` the history behind it, or so much of it is missing here that the signed state costs `less`. */
+  const cases = [
+    { privacy: 'public', signers: 'one', why: 'dropped' }, { privacy: 'sealed', signers: 'three', why: 'dropped' },
+    { privacy: 'public', signers: 'one', why: 'less' }, { privacy: 'sealed', signers: 'three', why: 'less' },
+  ] as const
+  for (const { privacy, signers, why } of cases) {
+    const missed = why === 'dropped' ? 4 : SIGNED_AHEAD_ENTRIES + 6
     /** The writer's device with a base of its own, gone offline; `away` runs there; then the log goes on without it, and it comes back until it is settled. */
-    const scene = async (away: (app: LogApplicationSession, p: Page) => Promise<unknown>, options: { readonly closes?: readonly number[]; readonly shut?: boolean } = {}) => {
+    const scene = async (away: (app: LogApplicationSession, p: Page) => Promise<unknown>, options: { readonly closes?: readonly number[]; readonly shut?: boolean; readonly stays?: boolean } = {}) => {
       const p = await smallPage(privacy, signers), store = new MemoryBytesStore()
       for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `before ${i}` })
       await p.settle()
@@ -143,9 +149,9 @@ describe('a base replaced under a device that wrote while it was away', () => {
       p.link.down = true
       await app.close()
       p.clock.t += 5
-      for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `after ${i}` })
+      for (let i = 0; i < missed; i++) await p.owned.write('count', 'add', { id: `after ${i}` })
       await p.settle()
-      p.link.dropped = new Set(p.read)
+      if (why === 'dropped') p.link.dropped = new Set(p.read)
       p.link.cut = p.owned.session.finality('app').finalThroughMs!
       p.clock.t += 5
       await p.owned.write('count', 'add', { id: 'last' })
@@ -168,13 +174,13 @@ describe('a base replaced under a device that wrote while it was away', () => {
         await p.settle(app)
       }
       // Without the group's key there is no newer state to read
-      if (options.shut) { expect(app.session.checkpointBaseOf('app')!.throughMs).toBe(first); return { p, app, store } }
+      if (options.shut || options.stays) { expect(app.session.checkpointBaseOf('app')!.throughMs).toBe(first); return { p, app, store } }
       expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
       expect([app.session.prunedBehind(), app.session.pendingCount]).toEqual([[], 0])
       return { p, app, store }
     }
-    const others = Object.fromEntries([0, 1, 2, 3].flatMap(i => [[`before ${i}`, 1], [`after ${i}`, 1]]).concat([['last', 1]])) as Record<string, number>
-    const name = `${privacy}, ${signers === 'one' ? 'one signer' : 'three signers'}`
+    const others = Object.fromEntries([...[0, 1, 2, 3].map(i => `before ${i}`), ...Array.from({ length: missed }, (_, i) => `after ${i}`), 'last'].map(id => [id, 1]))
+    const name = `${privacy}, ${signers === 'one' ? 'one signer' : 'three signers'}, ${why === 'dropped' ? 'history dropped' : 'far behind'}`
 
     it(`${name}: what never left the device is there once, also when the app is closed in the middle`, async () => {
       const { p, app } = await scene(async mine => { goOffline(mine); for (let i = 0; i < 3; i++) await mine.write('count', 'add', { id: `mine ${i}` }) }, { closes: [0, 5, 20, 60] })
@@ -225,8 +231,10 @@ describe('a base replaced under a device that wrote while it was away', () => {
         page.link.mute = true
         goOffline(mine)
         for (let i = 0; i < 2; i++) ids.push((await mine.write('count', 'add', { id: `mine ${i}` })).id)
-      })
+      }, { stays: why === 'less' })
       expect(await counted(p)).toEqual(others)
+      // With the history still there nothing is left before they are settled, and they show as they were written
+      if (why === 'less') { expect([await seen(app), await app.refusals()]).toEqual([{ ...others, 'mine 0': 1, 'mine 1': 1 }, []]); return }
       const named = async (on: LogApplicationSession) => (await on.refusals()).map(r => [r.opId, r.code]).sort()
       const all = ids.map(id => [id, 'undetermined']).sort()
       expect(await named(app)).toEqual(all)

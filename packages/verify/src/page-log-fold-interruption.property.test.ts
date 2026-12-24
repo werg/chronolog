@@ -11,6 +11,7 @@ import {
   notaryPolicy,
   type LogServiceApi,
   stateRootOf,
+  publicNames,
 } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -71,7 +72,7 @@ function flakyContent(host: LogServiceApi, blocked: ReadonlySet<string>): LogSer
       if (prop === 'getContent') {
         return async (logId: string, hashes: readonly string[]) => {
           if (hashes.some(h => blocked.has(h))) throw new Error('NETWORK_DOWN')
-          return target.getContent(logId, hashes)
+          return target.getContent(logId, publicNames(hashes))
         }
       }
       const value = Reflect.get(target, prop, receiver) as unknown

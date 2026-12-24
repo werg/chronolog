@@ -25,7 +25,7 @@ import { opensWrites, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
+import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
@@ -44,8 +44,10 @@ import type {
 } from './log-session-types.js'
 import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
-import { openOwn } from './log-session-authoring.js'
+import { openOwn, refusePrivate } from './log-session-authoring.js'
+import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
+import type { BlobAsked } from './process-prefetch.js'
 
 export interface LogSessionBranchesAccess {
   readonly domainSpecs: Map<string, DomainRecord>
@@ -63,6 +65,9 @@ export interface LogSessionBranchesAccess {
   readonly authorityView: LogAuthorityView | null
   readonly privateContentBridge: LogSession['privateContentBridge']
   readonly logId: LogSession['logId']
+  readonly hostHolds: Set<string>
+  /** What a write of a private domain declares that stays on this device and runs with `cas` (`OwnContent.tried`). */
+  triedContent(cas: ContentAddressedStore, domain: string, hashes: readonly string[]): Promise<readonly string[]>
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   /** Writes this device prepares that an abort may stop, by id. */
   readonly abortable: Map<string, AbortSignal>
@@ -78,7 +83,9 @@ export interface LogSessionBranchesAccess {
     readonly signal?: AbortSignal
     readonly links?: false
     readonly closure?: false | 'adaptive'
+    readonly isPublic?: boolean
   }): Promise<number>
+  blobOf(host: LogServiceApi, ...asked: BlobAsked): Promise<Response | null>
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
   latestAnswer(fn: string): DerivationAnswer | undefined
   /** The program builds a run for `topic` of `domain` takes instead of compiling (`LogSession.programBuilds`). */
@@ -135,7 +142,10 @@ async function foldIsolated(
 ) {
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
+  const isPublic = domainLabel(spec) === 'public', cas = scratch?.cas ?? session.modulePrograms?.options.cas
+  if (!isPublic && cas !== undefined && options.content !== undefined && options.content.length > 0) options = { ...options, content: await session.triedContent(cas, spec.domain, options.content) }
   const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
+  if (isPublic && scratch === undefined) await refusePrivate(session, declaredContent(entry, 'public'))
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++
@@ -275,8 +285,6 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
               },
             } : {}),
             sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
-            ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
-            ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
             ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
             // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
             ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
@@ -285,13 +293,13 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             // Into the branch overlay, as its faults are: a run's program, package roots and (on public
             // domains) the drive files the session's latest answer read, before its first attempt.
             prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, {
-              signal: abort.signal,
+              signal: abort.signal, isPublic: !isPrivate,
               ...(request?.links === false ? { links: false as const } : {}),
               ...(request?.closure !== undefined ? { closure: request.closure } : {}),
             }),
             ...(session.host?.fetchBlob !== undefined ? {
               fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
-                session.host!.fetchBlob!(session.logId, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
+                session.blobOf(session.host!, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
             } : {}),
             onHostHolds: hashes => session.noteHostHolds(hashes),
             earlierAnswer: fn => session.latestAnswer(fn),
@@ -303,7 +311,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   const fetchOverlay = async (hashes: readonly string[]): Promise<number> => {
     abort.signal.throwIfAborted()
-    return session.fetchContentInto(overlayPrograms!.options.cas, hashes, { signal: abort.signal })
+    return session.fetchContentInto(overlayPrograms!.options.cas, hashes, { signal: abort.signal, isPublic: domainLabel(spec) === 'public' })
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()

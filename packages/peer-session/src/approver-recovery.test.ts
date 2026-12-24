@@ -40,14 +40,14 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
     const res = await a.session.submitAuthority(assertions)
     if (!res.ok) throw new Error(JSON.stringify(res))
   }
-  expect((await a.enrollKeyring(adaCode, { scope: 'recovery', role: 'owner' })).accountId).toBe(ADA)
+  expect((await a.enrollKeyring(adaCode, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(ADA)
   await must([{ relation: 'role', name: 'helper', label: 'Helper', caps: ['read', 'write', 'admit'] }])
   await must([...admitAs(ben.publicKeyHex, null, BEN), ...admitAs(cem.publicKeyHex, null, CEM),
     { relation: 'grant', subject: `acct:${CEM}`, role: 'helper', target: 'page' },
     ...(options.ben === true ? [{ relation: 'grant', subject: `acct:${BEN}`, role: 'owner', target: 'page' } as const] : [])])
   const b = await open(ben), c = await open(cem)
-  if (options.ben === true) expect((await b.enrollKeyring(benCode, { scope: 'recovery', role: 'owner' })).accountId).toBe(BEN)
-  expect((await c.enrollKeyring(cemCode, { scope: 'recovery', role: 'helper' })).accountId).toBe(CEM)
+  if (options.ben === true) expect((await b.enrollKeyring(benCode, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(BEN)
+  expect((await c.enrollKeyring(cemCode, { scope: 'recovery', role: 'helper', hostHeld: false })).accountId).toBe(CEM)
   await a.sync()
   if (options.ordinary !== true && options.keysOnly !== true) await must([{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }])
   const people = [ADA, ...(options.ben === true ? [BEN] : []), ...(options.cem === true ? [CEM] : [])]
@@ -169,7 +169,7 @@ describe('a recovery code belongs to one person', () => {
     await p.close(n, mine)
   }, 180_000)
 
-  it('is nobody\'s when a device enrolled it that only the host vouches for', async () => {
+  it('is enrolled by no device that only the host vouches for', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [ada, phone, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, {
@@ -182,19 +182,21 @@ describe('a recovery code belongs to one person', () => {
     const b = await open(phone)
     await b.join({ accountId: ADA, attestation: attest(phone) })
     expect(b.members().find(m => m.principalHex === phone.id)).toMatchObject({ accountId: ADA, attested: true })
-    expect((await b.enrollKeyring(code, { scope: 'recovery', role: 'owner' })).accountId).toBe(null)
+    expect(await codeOf(b.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false }))).toBe('AUTHORITY_UNCONFIRMED')
     const a = await open(ada)
     await a.sync()
     await a.setApprovalScope('every'); await a.setAdmissionMode('approval')
-    await a.setQuorum({ gated: ['govern'], threshold: 1, approvers: 'holders:govern' })
     const laptop = createLogIdentity()
     const n = await open(laptop)
     await n.join({ accountId: ADA, attestation: attest(laptop) })
     expect(await codeOf(n.approveJoinWith(code))).toBe('AUTHORITY_UNAUTHORIZED')
     expect(n.isMember()).toBe(false)
     // Ada makes it hers from a device the page approved
-    await a.sync()
-    expect(a.keyrings().map(k => k.keyringOwner?.accountId)).toEqual([undefined])
+    await a.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false })
+    await a.setQuorum({ gated: ['govern'], threshold: 1, approvers: 'holders:govern' })
+    expect(a.keyrings().map(k => k.keyringOwner?.accountId)).toEqual([ADA])
+    expect(await n.approveJoinWith(code)).toEqual({ applied: true })
+    expect([n.isMember(), n.can('admin')]).toEqual([true, true])
     for (const s of [a, b, n]) await s.close()
   }, 180_000)
 
@@ -227,7 +229,7 @@ describe('taking a recovery code back', () => {
     const held = createAuthorityEntry({ logId: p.genesis.logId, author: p.adaCode, authorTimeMs: Date.now(), assertions: [{ relation: 'propose', nonce: 'b1'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [approve] }] })
     await new Promise(r => setTimeout(r, 5))
     await p.c.sync(); await p.a.sync()
-    expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number, agreed: true }])
+    expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number, agreed: true, hostHeld: false }])
     expect(await codeOf(p.c.revokeKeyring(p.adaCode.id))).not.toBe('done')
     await p.a.revokeKeyring(p.adaCode.publicKeyHex)
     expect(p.a.keyrings({ accountId: ADA })).toEqual([])
@@ -319,11 +321,11 @@ describe('one person\'s devices', () => {
   }, 180_000)
 })
 
-describe('a keyring that manages the page for its person (Home\'s)', () => {
+describe('a keyring that manages the page for its person, whose secret no host has', () => {
   const homePage = async (options: Parameters<typeof page>[0]) => {
     const p = await page(options)
     const home = createLogIdentity(), role = 'owner'
-    const enrolled = await p.a.enrollKeyring(home, { scope: 'home', role }).catch((e: unknown) => e)
+    const enrolled = await p.a.enrollKeyring(home, { scope: 'home', role, hostHeld: false }).catch((e: unknown) => e)
     if (isQuorumRequired(enrolled)) expect((await p.a.propose(enrolled.assertions)).applied).toBe(true)
     const h = await p.open(home)
     expect(h.can('admin')).toBe(true)
@@ -371,7 +373,7 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
       const p = await homePage({ approvers: 'none', ...options })
       const n = await p.phone()
       const made = createLogIdentity()
-      await n.enrollKeyring(made, { scope: 'recovery', role: 'owner' })
+      await n.enrollKeyring(made, { scope: 'recovery', role: 'owner', hostHeld: false })
       const k = await p.open(made), below = central()
       await k.admitMember(below.admit)
       await p.a.sync()
@@ -401,7 +403,7 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
       if (options.approvers !== 'none') expect(await codeOf(p.a.propose([{ relation: 'revoke_device', principalHex: n.id }]))).toBe('AUTHORITY_DEVICE_RETURNED')
       await n.removeDevice(p.ada.publicKeyHex)
       // Home comes back on the phone's word; the old device does not
-      const again = await n.enrollKeyring(p.home, { scope: 'home', role: 'owner' }).catch((e: unknown) => e)
+      const again = await n.enrollKeyring(p.home, { scope: 'home', role: 'owner', hostHeld: false }).catch((e: unknown) => e)
       if (isQuorumRequired(again)) expect((await n.propose(again.assertions)).applied).toBe(true)
       await p.a.sync()
       expect([await p.has(n, p.home.id), p.a.isMember()]).toEqual([true, false])
@@ -417,7 +419,11 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
     await p.a.removeDevice(n.publicKeyHex)
     const next = createLogIdentity(), m = await p.open(next)
     await m.join({ accountId: ADA, attestation: p.attest(next, ADA) })
-    expect([m.isMember(), m.can('admin')]).toEqual([true, true])
+    expect([m.isMember(), m.can('admin')]).toEqual([true, false])
+    await p.a.sync()
+    await p.a.confirmDevice(next.id)
+    await m.removeDevice(p.ada.id)
+    expect([m.can('admin'), m.members().some(x => x.principalHex === p.ada.id)]).toEqual([true, false])
     await p.close(p.h, n, m)
   }, 180_000)
 
@@ -429,6 +435,8 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
       const res = await app.session.submitAuthority(on ? [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }] : [{ relation: 'admission_mode', mode: 'attested' }])
       expect(res).toMatchObject({ ok: true })
     }
+    await p.a.sync()
+    await p.a.confirmDevice(phone.id)
     await mode(n, true)
     // Who came in before stands as they did
     await p.a.sync()
@@ -470,7 +478,7 @@ describe('a keyring that manages the page for its person (Home\'s)', () => {
     await p.a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:dora' })
     await p.must([{ relation: 'grant', subject: `acct:${BEN}`, role: 'admin', target: 'page' }])
     await p.b.sync()
-    await p.b.enrollKeyring(code, { scope: 'recovery', role: 'admin' })
+    await p.b.enrollKeyring(code, { scope: 'recovery', role: 'admin', hostHeld: false })
     await p.b.enrollKeyring(late, { scope: 'paper' })
     const d = await p.open(admin), subject = deviceSubjectOf(code.publicKeyHex)
     const tries = async (assertions: readonly AuthorityAssertion[]) => {

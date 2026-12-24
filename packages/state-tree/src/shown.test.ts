@@ -3,8 +3,8 @@ import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { encodeKernelCbor, MAX_SHOWN, MAX_SHOWN_ROWS, onceMark, readShown, shownFits, shownPart, type EntryPart, type ShownRows, type SourceOf } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { Tree } from './index.js'
-import type { ShownStep } from './signers.js'
-import { A, AT, code as codeKey, F, fill, idOf, keyOf, KEYS, laptop, madeStep, passkey, person, phone, service, tablet, thief, took, vote, type Person, type VoteSaid } from './path-check.fixture.js'
+import { walkSteps, type ShownStep } from './signers.js'
+import { A, AT, claimedSteps, code as codeKey, F, fill, idOf, keyOf, KEYS, laptop, madeStep, passkey, person, phone, service, tablet, thief, took, vote, type Person, type VoteSaid } from './path-check.fixture.js'
 import { after, AGAIN, at, inDomain, KINDS, other, ROW, RULE, show, type Said, source, src, STATE, stateTree, SWAP, TAKER } from './shown.fixture.js'
 import { checkShown, firstRecord, MAX_AHEAD_MS, MAX_HELD_ROOTS, readSourceRule, readWord, ShownKeyMissing, sourceValue, takeShown, wordValues, type ShownTaken, type SourceRecord, type SourceRule } from './shown.js'
 
@@ -137,6 +137,20 @@ describe('a source that the domain has a record of', () => {
     expect(stopped.ended).toEqual({ step: { number: 1, hash: good.signers.step.hash } })
     expect(stopped.roots.map(r => r.root)).toEqual([bytesToHex(fill(1))])
     for (const next of [over, { ...over, root: fill(1), word: null }]) expect(code(() => take(next, stopped))).toBe('shown:ended')
+  })
+
+  it('goes by no step that a sign-in alone made, until a key from before says yes to it or takes it back', () => {
+    const { bare, alone, late, back } = claimedSteps(src.from), by = [tablet, phone]
+    const under = (...steps: ShownStep[]) => walkSteps(src.from, [bare, ...steps], keyOf, undefined, true)
+    const said = (steps: readonly ShownStep[], who: readonly Person[]) => show('home', src, { by: who, steps: [bare, ...steps], under: under(...steps), rows: [], vote: { through: F } })
+    expect(() => take(said([alone], by), firstRecord(RULE))).toThrow('nothing but a sign-in stands behind it')
+    const confirmed = take(said([late], by), firstRecord(RULE)).record!
+    expect(confirmed.steps.map(s => [s.number, s.made?.waitMs])).toEqual([[0, undefined], [1, 0], [2, 0]])
+    // The one that was gone back over is shown, and stands in no record
+    const returned = take(said([alone, back], [phone, laptop]), firstRecord(RULE)).record!
+    expect(returned.steps.map(s => [s.number, s.hash])).toEqual([[0, NO_STEP.hash], [1, under().signers.step.hash], [2, under(alone, back).signers.step.hash]])
+    // Neither takes the other's place
+    expect(() => take(said([alone, back], [phone, laptop]), confirmed)).toThrow('shown:step')
   })
 
   it('goes over by the source\'s own rule: not to one with less behind it, nor after its days', () => {

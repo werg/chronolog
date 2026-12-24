@@ -3,8 +3,8 @@ import { encodeKernelCbor } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { stateKeyOf } from './domain-tree.js'
-import { openDeclared } from './batch-calls.js'
-import { openBody, sealBody, sealedEpoch } from './log-sealed-content.js'
+import { ContentPlaces, openBody, sealBody, sealedEpoch } from './log-sealed-content.js'
+import { openDeclared } from './own-content.js'
 import { openSealed, sealContent } from './private-content.js'
 
 const store = () => new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -79,4 +79,13 @@ it('what is no whole copy means itself, whatever a device has already', async ()
   ]
   for (const [i, id] of wrong.entries()) expect(await openDeclared(theirs, keyOf, id), `${i}`).toBe(id)
   await expect(openDeclared(theirs, keyOf, '77'.repeat(32))).rejects.toThrow('CAS_MISSING_NODE')
+})
+
+it('nobody opens a copy made here to look what it names, only one that somebody else made', async () => {
+  const { hash, at, nodes, theirs } = await sealedCopy(large), mine = new ContentPlaces(), other = new ContentPlaces()
+  const all = await sealContent(theirs, key(2), [hash], async () => at).then(({ places }) => places)
+  mine.tell(all, nodes.map(node => node.hash))
+  expect([mine.sure(hash), mine.unread(false)]).toEqual([at, []])
+  other.tell(all)
+  expect(other.unread(false)).toEqual([[hash, at]])
 })

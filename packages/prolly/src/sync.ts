@@ -14,7 +14,9 @@ import {
   encodeProllyLeafNode,
   encodeProllyRootHeader,
   isHex32,
+  isLeafBoundary,
   isProllyBoundary,
+  keepDecodedNode,
   prollyValueLinks,
   toStorageKey,
   validateChunkerConfig,
@@ -96,13 +98,16 @@ function getCasSync(
   return node
 }
 
+/** `keep`: the next change of the tree likely reads it again. */
 function putLeafNodeSync(
   store: ContentAddressedStore,
   entries: readonly ProllyLeafEntry[],
   partition: CasPartition,
+  keep = false,
 ): ProllyBranchChild {
   const { bytes, links, merkleHash } = encodeProllyLeafNode(entries)
   const casHash = store.putSync(bytes, links, partition)
+  if (keep) keepDecodedNode(store, casHash, bytes, { kind: 'leaf', level: 0, entries, merkleHash })
   return {
     maxKey: copyBytes(entries[entries.length - 1]!.storageKey),
     casHash,
@@ -116,9 +121,11 @@ function putBranchNodeSync(
   level: number,
   children: readonly ProllyBranchChild[],
   partition: CasPartition,
+  keep = false,
 ): ProllyBranchChild {
   const { bytes, links, merkleHash, count } = encodeProllyBranchNode(level, children)
   const casHash = store.putSync(bytes, links, partition)
+  if (keep) keepDecodedNode(store, casHash, bytes, { kind: 'branch', level, children, merkleHash })
   return {
     maxKey: copyBytes(children[children.length - 1]!.maxKey),
     casHash,
@@ -396,6 +403,63 @@ export function getProllyValueNodeSync(
   return getCasSync(store, valHash, partition, options.onMissingCas, 'value', currentHash)
 }
 
+/**
+ * The value hash at each of `keys`, null where the tree has none: `getProllyValueNodeSync` for many keys,
+ * which reads every node on the way to them once. The nodes a level lacks are named together.
+ */
+export function prollyValueHashesSync(
+  store: ContentAddressedStore,
+  root: string,
+  keys: readonly Uint8Array[],
+  options: { readonly partition?: CasPartition | 'any'; readonly onMissingCas?: (hashes: readonly string[]) => never } = {},
+): readonly (string | null)[] {
+  const partition = options.partition ?? 'any'
+  const load = (hashes: readonly string[]): readonly (ProllyLeafNode | ProllyBranchNode)[] => {
+    const found = hashes.map(hash => store.getSyncView(hash, partition)), missing = hashes.filter((_, i) => found[i] === null)
+    if (missing.length > 0) {
+      options.onMissingCas?.(missing)
+      throw new ProllyMissingNodeError(missing[0]!, 'node')
+    }
+    return found.map((node, i) => {
+      const decoded = decodeProllyNodeCached(store, hashes[i]!, node!)
+      if (decoded.kind === 'root') throw new CasContentInvalidError(`PROLLY_UNEXPECTED_ROOT_NODE: ${hashes[i]!}`)
+      return decoded
+    })
+  }
+  const { onMissingCas } = options
+  const header = getProllyRootInfoSync(store, root, { partition, ...(onMissingCas === undefined ? {} : { onMissingCas: hash => onMissingCas([hash]) }) })
+  const out = new Array<string | null>(keys.length).fill(null)
+  if (header.count === 0 || keys.length === 0) return out
+  const storageKeys = keys.map(key => toStorageKey(key, header.keyMode, header.domain))
+  // Each node with the keys below it, by their places in `keys`
+  let nodes: [hash: string, wanted: number[]][] = [[header.nodeCasHash, keys.map((_, i) => i)]]
+  for (let level = header.height; level > 0; level--) {
+    const loaded = load(nodes.map(([hash]) => hash))
+    const below: typeof nodes = []
+    for (const [n, [, wanted]] of nodes.entries()) {
+      const node = loaded[n]!
+      if (node.kind !== 'branch' || node.level !== level) throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+      const perChild = new Map<number, number[]>()
+      for (const i of wanted) {
+        const at = findChildIndex(node.children, storageKeys[i]!)
+        if (compareBytes(storageKeys[i]!, node.children[at]!.maxKey) > 0) continue
+        const known = perChild.get(at)
+        if (known === undefined) perChild.set(at, [i])
+        else known.push(i)
+      }
+      for (const [at, of] of perChild) below.push([node.children[at]!.casHash, of])
+    }
+    nodes = below
+  }
+  const leaves = load(nodes.map(([hash]) => hash))
+  for (const [n, [, wanted]] of nodes.entries()) {
+    const leaf = leaves[n]!
+    if (leaf.kind !== 'leaf') throw new CasContentInvalidError('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
+    for (const i of wanted) out[i] = leaf.entries[findEntryIndex(leaf.entries, storageKeys[i]!)]?.valueHash ?? null
+  }
+  return out
+}
+
 interface PointEdit {
   readonly storageKey: Uint8Array
   readonly valueHash: string | null
@@ -466,9 +530,9 @@ export function mutateProllyTreeSync(
       buf.push(entry)
       if (
         buf.length >= header.chunker.maxSize ||
-        (buf.length >= header.chunker.minSize && isProllyBoundary(entry.storageKey, 0, header.chunker))
+        (buf.length >= header.chunker.minSize && isLeafBoundary(entry, header.chunker))
       ) {
-        emitted.push(putLeafNodeSync(store, buf, writePartition))
+        emitted.push(putLeafNodeSync(store, buf, writePartition, true))
         buf = []
       }
     }
@@ -510,12 +574,12 @@ export function mutateProllyTreeSync(
       }
 
       if (isLast) {
-        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition)); buf = [] }
+        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition, true)); buf = [] }
         break
       }
       if (buf.length === 0) break
       if (!leafCursor.advanceNext()) {
-        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition)); buf = [] }
+        if (buf.length > 0) { emitted.push(putLeafNodeSync(store, buf, writePartition, true)); buf = [] }
         break
       }
     }
@@ -541,7 +605,7 @@ export function mutateProllyTreeSync(
           buf.length >= header.chunker.maxSize ||
           (buf.length >= header.chunker.minSize && isProllyBoundary(child.maxKey, level, header.chunker))
         ) {
-          emitted.push(putBranchNodeSync(store, level, buf, writePartition))
+          emitted.push(putBranchNodeSync(store, level, buf, writePartition, true))
           buf = []
         }
       }
@@ -571,12 +635,12 @@ export function mutateProllyTreeSync(
 
         const spanStillOpen = sIdx < spans.length && compareBytes(spans[sIdx]!.oldStartMaxKey, oldEndMaxKey) <= 0
         if (isLast) {
-          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition)); buf = [] }
+          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition, true)); buf = [] }
           break
         }
         if (!spanStillOpen && buf.length === 0) break
         if (!branchCursor.advanceNext()) {
-          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition)); buf = [] }
+          if (buf.length > 0) { emitted.push(putBranchNodeSync(store, level, buf, writePartition, true)); buf = [] }
           break
         }
       }

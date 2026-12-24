@@ -259,15 +259,16 @@ about 70 M in all:
 - it runs the pinned verifier natively on a fixed verifier budget (`ZK_VERIFY_BUDGET`, 4 M
   sandbox units; one receipt uses 51,403), so the verdict is a function of the bytes;
 - it returns 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
-- a runtime started without the pinned verifier (`zkVerifier` option) faults rather than
-  answering.
+- the verifier is a part of the package (`receipt-verifier-wasm.ts`, over 400 kB), and no option. It
+  loads with the first call that needs it, the run starts again once it is there, and no other run
+  or page loads it. Where it can't be loaded the call is a fault of the device: nothing is decided,
+  and the fold tries again by itself (`log-zk-verify.test.ts`).
 
-Derivations get the verifier from `DerivationTable`'s `processProofs` (its `verifierWasm`),
-which a log session takes from `modules.derive.processProofs`; the embedder supplies the pinned
-bytes (`assets/receipt-verifier.wasm`). A reducer can then run `zk verify` on a proof file
-in its drive, as a shell does. Every replica holding the verifier folds the same verdict; a
-replica without it stops the fold with a host fault before that fact
-(`log-zk-verify.test.ts`), so none folds a different one.
+So a reducer can run `zk verify` on a proof file in its drive, as a shell does, and every replica
+folds the same verdict. A runtime that compiles no WebAssembly by itself (workerd) is given the
+module: `installReceiptVerifierModule` from `@chronolog/peer-session/proofs`, with
+`@chronolog/peer-session/receipt-verifier-metered.wasm`. `modules.derive.processProofs` only says
+which jet images a replica trusts (`trustedJetImages`).
 
 `zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
 metering rewriters admit the import, so the reference cannot prove a false `module_rejected`

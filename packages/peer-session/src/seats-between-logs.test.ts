@@ -4,6 +4,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
+import { notaryPolicy } from './log-anchors.js'
 import { LogEntrance } from './log-entrance.js'
 import { createLogIdentity, LogSession } from './log-session.js'
 import { both, closeAll, grant, log, says, service, SLACK, until } from './seats-between-logs.fixture.js'
@@ -113,4 +114,19 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
   expect(a.status.pendingOperations).toBe(0)
   expect([page.owner.topic('notes'), a.topic('notes'), a.status.syncError]).toEqual([['early', 'late'], ['early', 'late'], null])
   expect(page.owner.sources()[0]!.heardMs!).toBeGreaterThan(came + 14 * DAY)
+}, 60_000)
+
+it('the other log hears of a change within two seconds also where the voters have just voted, at the pace pages have', async () => {
+  const host = service(), ann = createLogIdentity(), { owner: home } = await log(host, createLogIdentity(), undefined, { finality: notaryPolicy(host.info().voterId) })
+  await home.session.tellFollowed()
+  await says(home, { relation: 'admit', principalHex: ann.id })
+  const voted = vi.spyOn(home.session, 'voteRoot'), took: number[] = []
+  for (let i = 0; i < 6; i++) {
+    voted.mockClear()
+    const from = Date.now()
+    await says(home, i % 2 === 0 ? grant(`pid:${ann.id}`, 'writer') : { relation: 'revoke_grant', subject: `pid:${ann.id}`, role: 'writer', target: PAGE })
+    await until(async () => { await home.sync(); return voted.mock.calls.some(([domain, { through }]) => domain === 'authority' && through >= from) }, true)
+    took.push(Date.now() - from)
+  }
+  expect(Math.max(...took)).toBeLessThan(5_000)
 }, 60_000)

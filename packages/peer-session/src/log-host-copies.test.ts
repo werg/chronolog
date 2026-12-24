@@ -12,6 +12,7 @@ import type { LogApplicationSession } from './log-application.js'
 import { createLogIdentity } from './log-session.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { catWasm, RUNNER } from './wasi-cat.fixture.js'
+import { publicNames } from './public-name.js'
 
 const SOON = { timeout: 20_000, interval: 25 }
 
@@ -192,12 +193,12 @@ it('what a program only names, its image, is kept by a second host too: until it
   // Nobody has put the image anywhere: writing doesn't ask for it, and both hosts say what is missing
   await p.ada.addHost(p.two.listed.address)
   await p.equal()
-  await expect.poll(() => p.ada.hostStates(), SOON).toEqual(p.hosts.map((h, i) => ({ address: h.listed.address, inUse: i === 0, whole: false, lacks: { entries: 0, content: [image] }, error: null })))
+  await expect.poll(() => p.ada.hostStates(), SOON).toEqual(p.hosts.map((h, i) => ({ address: h.listed.address, inUse: i === 0, whole: false, lacks: { entries: 0, content: [image] }, since: {}, error: null })))
   await session.publishContent([image])
   p.two.service.copies!.look()
   await expect.poll(async () => { p.two.service.copies!.look(); return (await p.ada.hostStates()).map(h => h.whole) }, SOON).toEqual([true, true])
   p.one.out = 'hangs'
-  expect((await p.two.service.getContent(p.logId, [pages[7]!, image, descriptor])).absent).toEqual([])
+  expect((await p.two.service.getContent(p.logId, publicNames([pages[7]!, image, descriptor]))).absent).toEqual([])
   const [gone, left] = await p.ada.hostStates()
   expect(gone).toMatchObject({ whole: false, error: expect.any(String) as unknown })
   expect(left).toMatchObject({ whole: true, error: null })

@@ -104,7 +104,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
           if (resumed !== null) await apply(resumed, fact)
           if (i + 1 === cut) {
             resumed = engine()
-            resumed.importState(full.exportState())
+            resumed.start(full.rows())
           }
         }
         expect(stateRootOf(resumed!)).toBe(stateRootOf(full))

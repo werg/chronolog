@@ -39,7 +39,7 @@ export async function preloadProcesses(): Promise<void> {
   await loadDerivationModule()
 }
 
-/** What this device wants to write, and its date. */
+/** What this device wants to write, and its date. `clock`: what the clock said when its programs ran already, in a simulation. */
 export interface OwnDraft extends EntryDraft { readonly at: number }
 
 export interface LogSessionDerivationsAccess {
@@ -151,9 +151,11 @@ export interface AttestedFold {
 
 /**
  * Fold `entry` on a copy of what this device shows, while the domain folds on, recording only
- * requests actually executed here. An answer taken from another writer is theirs.
+ * requests actually executed here. An answer taken from another writer is theirs. `known`: with what is known already; it rejects where something would have to run.
  */
-export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold> {
+export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry, signal?: AbortSignal, known = false): Promise<AttestedFold> {
+  // The run that is stopped before it begins is the one nobody has an answer for
+  if (known) return attestNow(session, domain, entry, AbortSignal.abort())
   for (;;) {
     try { return await attestNow(session, domain, entry, signal) } catch (err) {
       // It rests on a fact that is not folded yet: what it would compute without that one is not

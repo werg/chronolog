@@ -16,6 +16,7 @@ import {
 import { LogApplicationSession } from './log-application.js'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
+import { publicNames } from './public-name.js'
 
 /** One request of a process that shares nothing between requests. */
 const transact = <T>(bucket: ObjectStorageBucket, prefix: string, fn: (snapshot: ObjectLogSnapshot) => Promise<T>, options?: ObjectLogOptions) => new ObjectLog(bucket, prefix, options).transact(fn)
@@ -24,6 +25,7 @@ const storeOf = (bucket: ObjectStorageBucket, prefix: string, options?: ObjectLo
 const sweep = (bucket: ObjectStorageBucket, prefix: string, { readerGraceMs, ...options }: { now?: number; all?: boolean; readerGraceMs?: number } = {}) =>
   new ObjectLog(bucket, prefix, readerGraceMs === undefined ? {} : { readerGraceMs }).sweep(options)
 const manifestOf = (prefix: string) => `${prefix}log-store/manifest`
+const manifestBytes = async (bucket: ObjectStorageBucket, prefix: string) => (await (await bucket.get(manifestOf(prefix)))!.arrayBuffer()).byteLength
 const all = async (bucket: ObjectStorageBucket, prefix: string) => {
   const out = new Map<string, string>()
   for await (const { key, value } of (await open(bucket, prefix)).store.iteratePrefix!('')) out.set(key, shape(value))
@@ -381,7 +383,7 @@ describe('object-bytes-store', () => {
     expect(deleted).toMatchObject({ deletedLogId: a, deletedNodes: 0, sharedNodes: 2 })
     await put(b, [parent], [parent.hash])
     clearObjectStoreCaches()
-    const read = await open().getContent(b, [parent.hash, ...leaves.map(l => l.hash)])
+    const read = await open().getContent(b, publicNames([parent.hash, ...leaves.map(l => l.hash)]))
     expect(read.absent).toEqual([])
     for (const n of [parent, ...leaves]) expect(read.nodes.find(got => got.hash === n.hash)!.encoded).toEqual(n.encoded)
     expect(await drop(b)).toMatchObject({ deletedNodes: 7, sharedNodes: 0 })
@@ -550,6 +552,48 @@ describe('object-bytes-store', () => {
     } finally {
       await reader.close()
     }
+  })
+
+  it('keeps content that is written again along with more than the manifest has room for', async () => {
+    clearObjectStoreCaches()
+    const { bucket } = createMemoryBucket(), prefix = 'logs/again/', again = utf8('written twice'), alone = utf8('written once')
+    await transact(bucket, prefix, async s => {
+      await s.store.put('cas/public/again', again)
+      await s.store.put('cas/public/alone', alone)
+    })
+    await transact(bucket, prefix, async s => {
+      await s.store.put('cas/public/again', again)
+      for (const i of [1, 2]) await s.store.put(`cas/public/large-${i}`, new Uint8Array(40_000).fill(i))
+    })
+    // It was folded into the tree
+    expect(await manifestBytes(bucket, prefix)).toBeLessThan(5_000)
+
+    clearObjectStoreCaches()
+    const { store } = await open(bucket, prefix)
+    expect(await store.get('cas/public/alone')).toEqual(alone)
+    expect(await store.get('cas/public/again')).toEqual(again)
+    expect(await store.keys!('cas/public/')).toEqual(['cas/public/again', 'cas/public/alone', 'cas/public/large-1', 'cas/public/large-2'])
+  })
+
+  it('keeps content that is written again when the commit loses its race and is tried a second time', async () => {
+    clearObjectStoreCaches()
+    const { bucket } = createMemoryBucket(), prefix = 'logs/again-raced/', small = ['again', 'alone', 'between']
+    const write = (...names: string[]) => transact(bucket, prefix, async s => { for (const name of names) await s.store.put(`cas/public/${name}`, utf8(name)) })
+    await write('again', 'alone')
+    let tries = 0
+    await transact(bucket, prefix, async s => {
+      tries++
+      await s.store.put('cas/public/again', utf8('again'))
+      for (const i of [1, 2]) await s.store.put(`cas/public/large-${tries}-${i}`, new Uint8Array(40_000).fill(i))
+      if (tries === 1) await write('between')
+    })
+    expect(tries).toBe(2)
+    expect(await manifestBytes(bucket, prefix)).toBeLessThan(5_000)
+
+    clearObjectStoreCaches()
+    const { store } = await open(bucket, prefix)
+    for (const name of small) expect(await store.get(`cas/public/${name}`), name).toEqual(utf8(name))
+    expect(await store.keys!('cas/public/')).toEqual([...small, 'large-2-1', 'large-2-2'].map(name => `cas/public/${name}`))
   })
 
   it('stores a batch of small content in O(1) puts, and reads what lies together together', async () => {

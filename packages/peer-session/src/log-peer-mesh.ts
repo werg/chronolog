@@ -39,6 +39,8 @@ import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 export const DEFAULT_MAX_NEIGHBOURS = 8
 export const DEFAULT_MAX_GROUP_NEIGHBOURS = 8
 export const DEFAULT_MAX_LINKS = 16
+/** Links among those who settle something together and tag their votes: with so many each vote gets to 500 of them in three steps (vote-spread.ts). */
+const VOTER_NEIGHBOURS = 14
 export const DEFAULT_DIAL_CONCURRENCY = 3
 /** Failures a protocol violation counts as: the violating peer is held `retry.baseMs · 2^5` (capped at `retry.maxMs`, less up to a quarter). */
 const VIOLATION_FAILURES = 5
@@ -124,6 +126,8 @@ export interface LogPeerMeshHost {
   linkValidUntil?(device: PrincipalId): number | null
   /** Whether `device` may be sent `domain` (a private domain: it holds the domain's key group). */
   peerMayRead(device: PrincipalId, domain: string): boolean
+  /** Whether `device` holds the key group of the private `domain`. */
+  peerReads(device: PrincipalId, domain: string): boolean
   /** Whether this device reads `domain`. */
   selfReads(domain: string): boolean
   /** Open a link to one session of `peer` (both ends call it with each other's key and session). */
@@ -464,6 +468,8 @@ export class LogPeerMesh {
       if (members.length === 0) continue
       for (const member of wantedNeighbours(me, members, this.#maxGroupNeighbours)) add(member, `group:${topic}`)
     }
+    const settling = new Set(this.#host.session.tags?.settling())
+    if (settling.has(device)) for (const member of wantedNeighbours(me, online.filter(e => settling.has(e.device)).map(id), VOTER_NEIGHBOURS)) add(member, 'group:voters')
     // At most maxLinks: requested (0), then shared topic/signal groups (1), then background ring neighbours (2).
     // Reserve a small floor of ring neighbours so global mesh connectivity stays intact under heavy group focus.
     const isGroup = (reasons: string[]) => reasons.some(r => r.startsWith('group:'))
@@ -670,6 +676,7 @@ export class LogPeerMesh {
       session: host.session,
       lane: connection.facts,
       peerMayRead: domain => host.peerMayRead(device, domain),
+      peerReads: domain => host.peerReads(device, domain),
       selfReads: domain => host.selfReads(domain),
       initiator: host.id < device,
       signal,

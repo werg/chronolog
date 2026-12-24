@@ -9,7 +9,7 @@ import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } f
 const [ADA, BEN] = ['acct:ada', 'acct:ben']
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)
 
-/** Ada's page, made on `laptop`; her phone and Ben's device (an owner too) came in by signing in. */
+/** Ada's page, made on `laptop`; their phone and Ben's device (an owner too) signed in, and the laptop said that they are theirs. */
 async function page(options: { readonly creatorAccount?: boolean; readonly every?: boolean; readonly quietMs?: number } = {}) {
   const service = createLogIdentity()
   const host = new LogService({ identity: service, store: new MemoryBytesStore() })
@@ -35,8 +35,9 @@ async function page(options: { readonly creatorAccount?: boolean; readonly every
     return app
   }
   const phoneIdentity = createLogIdentity(), phone = await signIn(ADA, phoneIdentity), ben = await signIn(BEN)
+  expect(await does(a, { relation: 'admit', principalHex: phoneIdentity.id, accountId: ADA }, { relation: 'admit', principalHex: ben.id, accountId: BEN })).toBe('done')
   if (options.every === true) expect(await does(a, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })).toBe('done')
-  for (const app of [a, phone]) await app.sync()
+  for (const app of [a, phone, ben]) await app.sync()
   const remove: AuthorityAssertion = { relation: 'revoke_device', principalHex: laptop.id }
   const isIn = async (app: LogApplicationSession) => { await app.sync(); return app.members().some(m => m.principalHex === laptop.id) }
   const close = async (...more: LogApplicationSession[]) => { for (const app of [a, phone, ben, ...more]) await app.close() }
@@ -63,37 +64,32 @@ describe('the device that made the page', () => {
     await p.close()
   }, 180_000)
 
-  it('goes on the word of its account\'s Home keyring, not of a keyring for something else, nor of another\'s', async () => {
+  it('goes on the word of none of its account\'s keyrings, whatever they are for, nor of another\'s', async () => {
     const p = await page()
-    const [home, code, bens, nobodys] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const [home, code, bens] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     expect((await p.a.enrollKeyring(home, { scope: 'home', role: 'owner' })).accountId).toBe(ADA)
-    expect((await p.a.enrollKeyring(code, { scope: 'recovery', role: 'owner' })).accountId).toBe(ADA)
-    // Ben's device and the phone are here on the sign-in's word alone: what they enroll is nobody's
-    expect((await p.ben.enrollKeyring(bens, { scope: 'home', role: 'owner' })).accountId).toBe(null)
-    expect((await p.phone.enrollKeyring(nobodys, { scope: 'recovery', role: 'owner' })).accountId).toBe(null)
-    for (const k of [code, bens, nobodys]) { const app = await p.open(k); expect(await p.does(app, p.remove)).toBe('AUTHORITY_UNAUTHORIZED'); await app.close() }
-    const h = await p.open(home)
-    await h.removeDevice(p.laptop.publicKeyHex)
-    expect(await p.isIn(p.phone)).toBe(false)
-    await p.close(h)
+    expect((await p.a.enrollKeyring(code, { scope: 'recovery', role: 'owner', hostHeld: false })).accountId).toBe(ADA)
+    expect((await p.ben.enrollKeyring(bens, { scope: 'home', role: 'owner', hostHeld: false })).accountId).toBe(BEN)
+    // The one that a host has governs nothing, and could take the last device away that says no to a lying service
+    for (const [k, refused] of [[home, 'AUTHORITY_UNAUTHORIZED'], [code, 'AUTHORITY_UNAUTHORIZED'], [bens, 'AUTHORITY_UNAUTHORIZED']] as const) { const app = await p.open(k); expect(await p.does(app, p.remove)).toBe(refused); await app.close() }
+    expect(await p.isIn(p.phone)).toBe(true)
+    await p.close()
   }, 180_000)
 
-  it('goes on the word of the Home keyring that a device here by sign-in alone enrolled, not where every device is approved', async () => {
-    for (const every of [false, true]) {
-      const p = await page(), home = createLogIdentity()
-      expect((await p.phone.enrollKeyring(home, { scope: 'home', role: 'owner' })).accountId).toBe(null)
-      if (every) expect(await p.does(p.a, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })).toBe('done')
-      const h = await p.open(home)
-      expect(await p.does(h, p.remove)).toBe(every ? 'AUTHORITY_UNAUTHORIZED' : 'done')
-      expect(await p.isIn(p.phone)).toBe(every)
-      await p.close(h)
-    }
+  it('stays until the device that wants it gone is confirmed', async () => {
+    const p = await page(), tablet = await p.signIn(ADA)
+    expect(await p.does(tablet, p.remove)).toBe('AUTHORITY_UNCONFIRMED')
+    await p.phone.sync()
+    expect(await p.does(p.phone, { relation: 'admit', principalHex: tablet.id, accountId: ADA })).toBe('done')
+    await tablet.sync()
+    expect(await p.does(tablet, p.remove)).toBe('done')
+    await p.close(tablet)
   }, 180_000)
 
-  it('stays where the page approves every device, or names no account for its creator', async () => {
-    for (const options of [{ every: true }, { creatorAccount: false }]) {
+  it('goes in the same way where the page approves every device, and stays where it names no account for its creator', async () => {
+    for (const [options, code] of [[{ every: true }, 'done'], [{ creatorAccount: false }, 'AUTHORITY_UNAUTHORIZED']] as const) {
       const p = await page(options)
-      for (const app of [p.phone, p.ben]) expect(await p.does(app, p.remove), JSON.stringify(options)).toBe('AUTHORITY_UNAUTHORIZED')
+      expect([options, await p.does(p.ben, p.remove), await p.does(p.phone, p.remove)]).toEqual([options, 'AUTHORITY_UNAUTHORIZED', code])
       await p.close()
     }
   }, 180_000)

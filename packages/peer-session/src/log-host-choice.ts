@@ -21,6 +21,14 @@ export interface LogHostsOptions {
   readonly patienceMs?: number
 }
 
+/** What `host` says of itself. One that doesn't answer within `patienceMs` is out: a call that asks for much may take longer, this one doesn't. */
+export async function infoInTime(host: LogServiceApi, patienceMs = HOST_PATIENCE_MS): Promise<Awaited<ReturnType<LogServiceApi['info']>>> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([host.info(), new Promise<never>((_, reject) => { timer = setTimeout(() => { reject(new Error('HOST_SILENT: it gives no answer')) }, patienceMs) })])
+  } finally { clearTimeout(timer) }
+}
+
 export class HostChoice implements HostWatch {
   readonly patienceMs: number
   readonly #session: LogSession
@@ -55,12 +63,7 @@ export class HostChoice implements HostWatch {
     return all.filter(api => api !== this.#here && !this.#failed.has(api))
   }
 
-  async #answers(host: LogServiceApi): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    try {
-      return await Promise.race([Promise.resolve(host.info()).then(() => true), new Promise<false>(resolve => { timer = setTimeout(resolve, this.patienceMs, false) })])
-    } catch { return false } finally { clearTimeout(timer) }
-  }
+  #answers(host: LogServiceApi): Promise<boolean> { return infoInTime(host, this.patienceMs).then(() => true, () => false) }
 
   /** The first of the others that answers, or null. */
   async #answering(): Promise<LogServiceApi | null> {

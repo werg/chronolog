@@ -20,10 +20,10 @@ const within = (host: LogService, reach: () => boolean): LogService => new Proxy
   return typeof value !== 'function' ? value : (...args: unknown[]) => { if (!reach()) throw new Error('OFFLINE'); return (value as (...a: unknown[]) => unknown).apply(target, args) }
 } })
 /** What a log's genesis says beside its creator. */
-interface Begins { readonly signers?: Partial<GenesisSigners>; readonly creatorAccountId?: string }
+interface Begins { readonly signers?: Partial<GenesisSigners>; readonly creatorAccountId?: string; readonly finality?: ReturnType<typeof notaryPolicy> }
 export async function log(host: LogService, owner: LogPrincipalIdentity, now?: () => number, begins: Begins = {}) {
   const genesis = await createLog(host, {
-    creator: owner, ...begins, ...(now === undefined ? {} : { createdAtMs: now() }), finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex],
+    creator: owner, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), ...begins, ...(now === undefined ? {} : { createdAtMs: now() }), trustedIssuers: [host.identity.publicKeyHex],
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   /** `reach`: whether the service is within reach. */

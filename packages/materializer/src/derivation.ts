@@ -16,7 +16,6 @@ import { MissingDependencyError } from './quickjs-sandbox.js'
 import type { ReducerSandbox } from './reducer-host.js'
 import { resolveDerivationInputs, type DerivationSaltKeys } from './derivation-salt.js'
 import { STANDARD_MODULE_IMPORTS } from './std-modules.js'
-import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 
 /** Thrown when a derivation is `verifiable: false` (an `external` build): only claims vouch for it. */
 export class DerivationNotVerifiableError extends Error {
@@ -82,8 +81,6 @@ export interface EvaluateDerivationOptions {
   readonly imports?: Readonly<Record<string, string>>
   /** Epoch keys that open salted private inputs. */
   readonly saltKeys?: DerivationSaltKeys
-  /** The verifier behind `chronolog_proc.zk_verify`, for a `wasi-proc-v3` run that calls it. */
-  readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
 }
 
 export interface DerivationEvalResult {
@@ -105,7 +102,7 @@ export interface DerivationEvalResult {
 type VerifiedOutput = { output: string; sandbox: ReducerSandbox | undefined; runner: DerivationRunner | undefined }
 const verifiedMemo = new WeakMap<DerivationMemoCache, Map<string, VerifiedOutput>>()
 
-const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys', 'zkVerifier'])
+const EVALUATE_DERIVATION_OPTIONS = optionKeys<EvaluateDerivationOptions>()(['drvRefOrHash', 'cas', 'sandbox', 'partition', 'memo', 'skipMemo', 'runners', 'imports', 'saltKeys'])
 
 export async function evaluateDerivation(options: EvaluateDerivationOptions): Promise<DerivationEvalResult> {
   assertKnownOptions(options, EVALUATE_DERIVATION_OPTIONS, 'evaluateDerivation')
@@ -192,7 +189,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     }
   } else if (drv.profile === 'wasi-proc-v3') {
     const { runWasiProcV3Derivation } = await import(/*! @chronolog-lazy */ './wasi-proc-v3-derivation.js')
-    const run = await runWasiProcV3Derivation(drv, inputs, options.cas, partition, options.zkVerifier)
+    const run = await runWasiProcV3Derivation(drv, inputs, options.cas, partition)
     if (run.rejected !== undefined) throw new DerivationRefusedError(drvHash, run.rejected, run.outputRef)
     outputHash = parseCasRef(run.outputRef)
   } else {

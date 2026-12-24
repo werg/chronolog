@@ -1,8 +1,6 @@
-import { bytesToHex, sha256Sync, compileWasm, instantiateWasm } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
-import { RECEIPT_VERIFIER_METERED_SHA256, RECEIPT_VERIFIER_SHA256 } from './receipt-verifier-artifact.js'
-import { HostFaultError, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
-import { FuelMeter, FuelExhaustedError, hostBytesFuel, instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
+import { instantiateWasm } from '@chronolog/canonical'
+import { HostFaultError } from './sandbox-errors.js'
+import { FuelMeter, FuelExhaustedError, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_INSTRUCTIONS_PER_FUEL, WASM_MAX_CALL_DEPTH, WasmStackExhaustedError } from './wasm-sandbox.js'
 export interface ReceiptProof {
   readonly receipt: Uint8Array
   readonly journal: Uint8Array
@@ -19,27 +17,8 @@ interface VerifierExports extends WebAssembly.Exports {
   readonly chronolog_zk_verify_image: (receipt: number, receiptLength: number, journal: number, journalLength: number, image: number) => number
 }
 
-/** The pinned receipt checker (`receipt-verifier.wasm`). It says that the journal is an image's; what the journal states is the caller's to check. */
-export async function createReceiptVerifier(wasm: Uint8Array | undefined, options: {
-  readonly precompiledModules?: Readonly<Record<string, WebAssembly.Module>>
-} = {}): Promise<{ verify(input: ReceiptProof, limits?: ReceiptLimits): void }> {
-  let module = options.precompiledModules?.[RECEIPT_VERIFIER_METERED_SHA256]
-  if (module === undefined) {
-    if (wasm === undefined || bytesToHex(sha256Sync(wasm)) !== RECEIPT_VERIFIER_SHA256) throw new Error('WASI_PROCESS_PROOF_VERIFIER_MISMATCH')
-    try {
-      const instrumented = instrumentWasmModule(wasm)
-      if (bytesToHex(sha256Sync(instrumented.bytes)) !== RECEIPT_VERIFIER_METERED_SHA256) throw new Error('WASI_PROCESS_PROOF_INSTRUMENTATION_MISMATCH')
-      module = await compileWasm(instrumented.bytes, 'receipt-verifier')
-    } catch (error) {
-      const failure = new UnsupportedReducerRuntimeError('The receipt verifier cannot be compiled here', {
-        ...DEFAULT_RUNTIME_MANIFEST,
-        builtins: { ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:receipt-verifier': `sha256-${RECEIPT_VERIFIER_METERED_SHA256}` },
-      }, DEFAULT_RUNTIME_MANIFEST)
-      failure.cause = error
-      throw failure
-    }
-  }
-  const compiled = module
+/** The pinned receipt checker, metered (`wasi-process-verifier.ts` loads it). It says that the journal is an image's; what the journal states is the caller's to check. */
+export function createReceiptVerifier(module: WebAssembly.Module): { verify(input: ReceiptProof, limits?: ReceiptLimits): void } {
   const requiredExports = { memory: 'memory', chronolog_zk_alloc: 'function', chronolog_zk_free: 'function', chronolog_zk_verify: 'function', chronolog_zk_verify_image: 'function', [WASM_FUEL_GLOBAL_EXPORT]: 'global', [WASM_DEPTH_GLOBAL_EXPORT]: 'global', [WASM_GROW_REFUSED_GLOBAL_EXPORT]: 'global' }
   const actualExports = new Map(WebAssembly.Module.exports(module).map(item => [item.name, item.kind]))
   if (Object.entries(requiredExports).some(([name, kind]) => actualExports.get(name) !== kind)) throw new Error('WASI_PROCESS_PROOF_ABI_INVALID')
@@ -54,7 +33,7 @@ export async function createReceiptVerifier(wasm: Uint8Array | undefined, option
       // buffer that another worker can change during verification.
       const proof = { receipt: Uint8Array.from(receiptInput), journal: Uint8Array.from(journalInput) }
       // Each verification gets isolated bounded memory; a trap cannot poison the next verification.
-      const exports = instantiateWasm(compiled).exports as unknown as VerifierExports
+      const exports = instantiateWasm(module).exports as unknown as VerifierExports
       const counter = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
       const depth = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
       fuel.charge(hostBytesFuel(proof.receipt.length + proof.journal.length))

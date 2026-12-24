@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest, decodeAnyEntry, withoutSeal } from '@chronolog/kernel'
+import { closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest, decodeAnyEntry, withoutSeal } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 type Step = string | number | Uint8Array
@@ -195,9 +195,12 @@ describe('vectors/entry-v2.json', () => {
     const settled = said[1]!.agreements[2]!
     expect(hex(settled.after)).toBe(file.votes.settlements[0]!.digest)
     expect(settled).toMatchObject({ span: null, settles: { number: 1, places: [{ topic: 'account/ada', answer: hexToBytes('82'.repeat(32)) }, { topic: 'account/ben', answer: NEXT_CLOSING }] } })
-    expect(said[5]).toEqual({ under: NO_STEP, list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], came: null, places: [], agreements: [] })
+    expect(said[5]).toEqual({ under: NO_STEP, list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], came: null, signs: [], places: [], agreements: [] })
     const at = 1_766_500_000_000, span = { afterMs: at - 1_001, throughMs: at - 5 }
-    expect(said.at(-1)!.came).toEqual({ from: at - 1_000, group: 3, span, digest: closingDigest(span, [0x81, 0x82].map(n => new Uint8Array(32).fill(n))) })
+    // The one before the last names whom it puts out; the last does it without a root
+    expect(said.at(-1)).toBeNull()
+    expect(said.at(-2)!.out).toEqual({ devices: [0xd1, 0xd2].map(n => new Uint8Array(32).fill(n)), place: new Uint8Array(32).fill(0xd3) })
+    expect(said.at(-3)!.came).toEqual({ from: at - 1_000, group: 3, span, digest: closingDigest(span, [0x81, 0x82].map(n => new Uint8Array(32).fill(n))) })
     // A root at a cut, and two early ones: they close nothing
     expect([1, 6, 11].map(i => said[i]!.root).map(r => [r!.through, r!.authority, hex(r!.root).slice(0, 2)])).toEqual([[1_766_499_999_995, 1_766_499_999_993, '93'], [null, 1_766_499_999_993, '97'], [null, null, '98']])
     // One names what its signer made of that state besides
@@ -205,12 +208,10 @@ describe('vectors/entry-v2.json', () => {
     expect([said[6]!.closed, said[11]!.closed]).toEqual([null, null])
     // The step stands once in the vote and goes for each of its questions: on the same place another word is no lie under another step
     const step = { number: 2, hash: '9a'.repeat(32) }, other = { number: 2, hash: '9d'.repeat(32) }, first = { number: 1, hash: '9e'.repeat(32) }
-    expect(said.map(v => v?.under ?? NO_STEP)).toEqual([...Array.from({ length: 7 }, () => NO_STEP), step, step, other, first, NO_STEP, NO_STEP, NO_STEP])
+    expect(said.map(v => v?.under ?? NO_STEP)).toEqual([...Array.from({ length: 7 }, () => NO_STEP), step, step, other, first, ...Array.from({ length: 5 }, () => NO_STEP)])
     expect(said[7]!.places).toEqual([{ ...said[1]!.places[0], under: step, entry: new Uint8Array(32).fill(0x81) }])
     expect(said[1]!.places[0]!.entry).not.toEqual(said[7]!.places[0]!.entry)
-    // Whom the step names, they agree on where everything goes on, and nobody names a first word there
-    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: hexToBytes(step.hash), from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], span: { afterMs: 1_766_499_400_000, throughMs: 1_766_499_999_995 } }])
-    expect([said[8]!, said[1]!].map(v => byStep(v.agreements[0]!))).toEqual([true, false])
+    expect(said[8]!.agreements).toEqual([{ ...said[1]!.agreements[0]!, under: step }])
     // Neither the same number nor a lower one makes it the same step or a wrong one
     expect([said[9]!, said[10]!].map(v => v.places)).toEqual([[{ ...said[1]!.places[0], under: other }], [{ ...said[7]!.places[0], under: first }]])
     expect([[step, { ...step }], [step, other], [step, first], [step, NO_STEP]].map(([a, b]) => sameStep(a!, b!))).toEqual([true, false, false, false])

@@ -2,12 +2,12 @@
  * What a session does for an entry that somebody approves (`log-approver.ts`), and for the rule that asks for it (docs/APPROVALS.md).
  * A file of its own: most pages never load it.
  */
-import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { draftParts, encodeEntry, readEntry, type EntryDraft, type RootVote } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { ApprovalObject } from './approval.js'
 import { writeStatement } from './authority-relations.js'
-import { admitKeyringAs, approversOf, AUTHORITY_DOMAIN, said, type ApprovalRule, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
+import { admitKeyringAs, approversOf, AUTHORITY_DOMAIN, displayNameKey, said, type ApprovalRule, type AuthorityAssertion, type AuthoredEntry, type AuthorityRegisters } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { votesDomain } from './entry-log.js'
 import { alsoApproved, sealApproved, signsAlso, type ApprovedSigner, type Approver } from './log-approver.js'
@@ -79,10 +79,13 @@ export function ruleChanges(regs: AuthorityRegisters | undefined, rule: Approval
 
 /** What the approval window wants to look at, as far as the log has it (`LogApplicationSession.approvalObject`). */
 export async function approvalObjectOf(session: LogSession, what: ApprovalObject): Promise<Uint8Array | null> {
-  if ('row' in what) return session.removalShown(what.row)
   if ('module' in what) return session.readContentRange(what.module, 0, Number.MAX_SAFE_INTEGER)
   if ('entry' in what) return session.heldEntries(AUTHORITY_DOMAIN)?.find(e => e.said.id === what.entry)?.entry ?? null
   const registers = session.authority?.latest().registers
+  if ('name' in what) {
+    const name = registers?.displayNames.get(displayNameKey(what.name, registers.accounts.get(what.name as PrincipalId))) ?? registers?.joinRequests.get(what.name as PrincipalId)?.displayName
+    return name === undefined ? null : utf8(name)
+  }
   if ('program' in what) {
     const bound = [...registers?.bindings.values() ?? []].find(b => b.programHash === what.program)
     return bound === undefined ? null : programBytes(bound)

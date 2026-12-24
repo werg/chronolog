@@ -57,14 +57,14 @@ const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readon
   { by: [passkey, code], changes: [{ remove: [phone] }, { admit: tablet, lists: { roots: 1 }, until: 30_000_000 }, { admit: desk, lists: { 'closings:später': 300 } }] },
   { by: [passkey, code], changes: [{ proofs: { [passkey]: 'passkey', [paper]: 'code' }, helpers: { weights: { [ann]: 1, [ben]: 2 }, threshold: 2 } }, { by: [service], waitMs: 0 }] },
   { by: [passkey, paper], changes: [{ list: 'roots', settings: { quorum: 1, least: 1, liars: 0, spanMs: 5_000_000_000, tie: 'out' } }, { service, with: another }] },
-  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { by: [], waitMs: USUAL_WAIT_MS }] },
+  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { goesOn: { notes: [1_900_000_000_000, [desk, phone, tablet].sort()], später: [0, []] } }, { by: [], waitMs: USUAL_WAIT_MS }] },
   { by: [passkey, paper], changes: [{ proofs: {}, helpers: null }, { admit: phone, lists: { roots: 1, closings: 1 } }, { need: 3 }] },
   { by: [phone, desk, tablet], changes: [{ remove: [laptop] }, { need: 3 }] },
   { by: [tablet, phone, desk], changes: [{ need: null }, { proofs: { [passkey]: 'passkey' }, helpers: null }] },
 ]
 
 function make(): Vectors {
-  const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
+  const state: SignersState = { signers: undefined as never, lists: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (...keys: string[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(keys.map(k => [k, { weight: 1, until: NO_END, since: 0 }]))) as SignerList
   state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: [service], waitMs: USUAL_WAIT_MS, need: null, handed: {} },
     [['roots', list(phone, laptop, service)], ['closings', list(phone, laptop)], ['closings:später', list(laptop)]], state)
@@ -77,7 +77,7 @@ function make(): Vectors {
     const before = { number: state.signers.step.number, hash: state.signers.step.hash }, ask = id(`ask ${i}`)
     const kindOf = (key: string) => key === orderer ? 'orders' as const : [phone, laptop, tablet, desk].includes(key) ? 'device' as const : null
     let out = askSigners(LOG, state, ask, first!, changes, before, 1000 + 10 * i, kindOf)
-    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, id(`word ${i} ${j}`), key, { yes: {} }, before, 1001 + 10 * i + j, kindOf)
+    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, id(`word ${i} ${j}`), key, { yes: true }, before, 1001 + 10 * i + j, kindOf)
     if (typeof out === 'string' || 'code' in out) throw new Error(`step ${i + 1}: ${JSON.stringify(out)}`)
     const row = state.steps.get(String(i + 1))!
     const step = { changes: hashed('signer-changes', changes), ...now(), step: hashed('signers-step', { log: LOG, number: i + 1, before: before.hash, changes: row.changes, lists: row.lists }) }
@@ -127,14 +127,14 @@ const CHAINS = new URL('../vectors/signer-chains-v1.json', import.meta.url)
 
 describe('the vectors of random chains', () => {
   const said = (chain: Chain): string[] => chain.facts.map(({ out }) => typeof out === 'string' ? out : 'refused' in out ? out.refused : 'step')
-  const usual = chainFile(1, 24, 40), rare = Array.from({ length: 5000 }, (_, i) => 1000 + i).find(seed => said(randomChain(seed, 40)).includes('SIGNERS_FULL'))!
-  const made = { ...usual, chains: [...usual.chains, randomChain(rare, 40)] }
+  const usual = chainFile(1, 24, 40), seeds = Array.from({ length: 5000 }, (_, i) => 1000 + i), rare = ['SIGNERS_FULL', 'confirmed'].map(way => seeds.find(seed => said(randomChain(seed, 40)).includes(way))!)
+  const made = { ...usual, chains: [...usual.chains, ...rare.map(seed => randomChain(seed, 40))] }
   if (process.env['SIGNERS_VECTORS'] === 'write') writeFileSync(CHAINS, `${JSON.stringify(made)}\n`)
 
   it('are what the log makes of them, with every way a fact can go', () => {
     expect(JSON.parse(readFileSync(CHAINS, 'utf8'))).toEqual(made)
     const ways = new Set(made.chains.flatMap(said))
-    expect([...ways].sort()).toEqual(['SIGNERS_ASK_UNKNOWN', 'SIGNERS_FULL', 'SIGNERS_INVALID', 'SIGNERS_STEP_TAKEN', 'SIGNERS_UNAUTHORIZED', 'SIGNERS_WAITS', 'step', 'stopped', 'waits'])
+    expect([...ways].sort()).toEqual(['SIGNERS_ASK_UNKNOWN', 'SIGNERS_FULL', 'SIGNERS_INVALID', 'SIGNERS_STEP_TAKEN', 'SIGNERS_UNAUTHORIZED', 'SIGNERS_WAITS', 'confirmed', 'step', 'stopped', 'waits'])
     // Some of the steps took the place of another one
     expect(made.chains.flatMap(({ facts }) => facts.filter((f, i) => typeof f.out === 'object' && 'step' in f.out && i > 0 && f.under.hash !== facts[i - 1]!.has.step)).length).toBeGreaterThan(0)
   })

@@ -31,7 +31,7 @@ export default {
   reduce(state, tx, ctx) {
     const result = derive({
       fn: ctx.config.derive.descriptors[0],
-      inputs: { args: ['tool'], env: {}, stdin: tx.payload.text, intentId: tx.opId, timeMs: tx.authorTimestampMs },
+      inputs: { args: ['tool'], env: {}, stdin: tx.payload.text, intentId: tx.opId, timeMs: tx.clockMs },
       context: null,
     })
     if (result.rejected) return { ok: false, code: result.rejected }
@@ -50,12 +50,25 @@ The descriptor links its program, so whoever keeps the descriptor keeps the code
 | `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is always the start directory. |
 | `cwd` | The absolute directory the program starts in, `/mnt` if left out. |
 | `stdin`, `stdinBase64` or `stdinRef` | Standard input: text, bytes, or a blob in the content store (`cas:sha256-…`, for example `chronolog:cas.put`'s or an earlier run's `stdoutRef`), at most 4 MiB. `stdinRef` goes before `stdinBase64`, and that before `stdin`. |
-| `timeMs` | What the clock shows, 0 if left out. |
+| `timeMs` | What the clock shows, 0 if left out: `tx.clockMs`, see [below](#a-run-that-takes-long). |
 | `intentId` | What `random_get` is seeded with. |
 | `maxFuel` | A lower fuel limit than the descriptor's. |
 | `packages`, `writes` | More packages under `/pkg`, and the topics the run may write to. |
 
 `context` is the drive the run sees at `/mnt` and its accounts (`ctx.views`), or `null`.
+
+#### A run that takes long
+
+An entry is dated when it goes out, after its programs ran on the author's device. The clock that the run saw (`tx.clockMs`) stands beside the date, and may be as much older as the topic's
+binding allows: `config: { clockBehindMs: 86_400_000 }` for a day. **Give each topic that runs programs this, and the drives they write to.** One without it is given the date as its clock, and
+doesn't hold up the others in the same write. Only if it runs something itself that goes by the time, the whole write keeps the date it began with: then a run that takes longer than its signers wait
+is refused as too late, and runs again.
+
+- With it a run is made once, however long it takes, and whatever others write meanwhile. It runs again only if somebody changed what it read.
+- The same goes for a write that waited offline, and for a simulation that the person looked at for a while: `submit({ ...asked, from: trial })`.
+- `timeMs: tx.authorTimestampMs` makes the date part of what the run asks for, and each new date another run. Take `tx.clockMs`.
+- **Rules go by the date**, never by the clock, since the author picks the clock: `ctx.before(until)`, not `tx.clockMs < until`. A topic whose binding allows nothing gets the date as its
+  `tx.clockMs`, also from a program that has an older one.
 
 The output is `{ exitCode, stdout, stderr, commands, writes, usage }`: `commands` are the changes to
 the drive, `writes` those to other topics, and nothing of either has happened until the reducer
@@ -105,6 +118,9 @@ claimed answers itself by default; a checkpoint takes them as claimed unless
 `modules.derive.verify` says otherwise ([lazy replicas](#lazy-replicas)).
 In a private domain a run works in the same way and comes to the same. What it writes is sealed
 for the readers of the domain when a write or a state names it ([copies of content](STATE_TREE.md)).
+A long input, or an answer from the web for a program that waits for one, goes in as private content of the write:
+`const { hash } = await putBlobDag(app.cas, bytes, 'private')`, then `submit({ updates, content: [hash] })` with `casRef(hash)` where the command names it
+(a run's `stdinRef`, say). Every member's device can read it then.
 
 ## Lazy replicas
 
@@ -320,7 +336,7 @@ The v3 process host and its WASI continuations provide `wasi_ext` by default. Ea
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.
 - A proc-tree quantum also answers `fd_pread` on files (`SPIPE` on stdio, pipes and sockets) and `path_readlink` on drive links. It keeps no times a process can set: `fd_filestat_set_times` and `path_filestat_set_times` answer `NOTSUP`.
 - A proc-tree process mounts packages read-only at `/pkg/<name>`, through the same package view as a one-shot run: the descriptor's `packages` with the process's `spawn` `packages` over them. They are step inputs and part of the process's `stateRoot`, so a replay and a fork read the same bytes, and a narrowed `vfsAllow` does not hide them. Reading them records no drive read. A package file open across a suspension is reopened from the package on resume and never copied into the checkpoint. Creating or truncating under `/pkg` answers `ROFS`, writing to a package file `BADF`. Outside `/mnt` and `/pkg` only the root directory exists: a missing path there is `NOENT` (a program probing a search path such as `/usr/lib/python3.13` moves on), and creating one is `ROFS` (`INVAL` in a one-shot run, whose namespaces are its own).
-- In a proc-tree quantum `CLOCK_REALTIME` (0) is the operation's time, like a one-shot run's, and the CPU clocks (2, 3) count the fuel the process has used across all its steps, one microsecond a unit. `CLOCK_MONOTONIC` (1) is the later of the operation's time and every earlier operation time the process read it at, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork continues from its parent's checkpoint. Replays read the same values.
+- In a proc-tree quantum `CLOCK_REALTIME` (0) is `tx.clockMs`, like a one-shot run's, but never earlier than at the process's last step, since two people's clocks may differ. A sleeping process wakes by that clock. The CPU clocks (2, 3) count the fuel the process has used across all its steps, one microsecond a unit. `CLOCK_MONOTONIC` (1) is the later of the operation's time and every earlier operation time the process read it at, plus the CPU clock: a loop polling it sees it advance with the work it does, a wait sees it advance by the time between the operations that resume it, and a fork continues from its parent's checkpoint. Replays read the same values.
 - `mmap(hint, length, prot, flags, fd, offset, addrOut)` ignores the hint. Reserve space at the **top of existing linear memory**, outside the guest allocator. Regions descend in 4 KiB pages. Use Linux `MAP_PRIVATE | MAP_ANONYMOUS` (34), file `MAP_PRIVATE` (2) or `MAP_SHARED` (1) with a 4 KiB-aligned offset. `mprotect(addr, length, prot)` and `munmap(addr, length)` operate on whole mappings. Protection cannot intercept direct Wasm loads or stores. `msync(addr, length, flags)` requires `PROT_WRITE` (2) for shared writeback, does not extend files and never writes private pages. Sync before unmapping.
 - `sock_open(domain, type, fdOut)` accepts `AF_UNIX` (1) or `AF_INET` (2) and `SOCK_STREAM` (1) or `SOCK_DGRAM` (2). `sock_bind(fd, addr, len)` and `sock_connect(fd, addr, len)` use absolute Unix paths or literal `127.0.0.1:port` UTF-8 strings. Stream servers call `sock_listen(fd, backlog)` then `sock_accept(fd, fdOut)`. `sock_poll(fds, count, readyOut)` checks `{i32 fd, i16 events, i16 revents}` records without blocking; masks are `POLLIN` (1), `POLLOUT` (4), `POLLERR` (8), `POLLHUP` (16) and `POLLNVAL` (32).
 
@@ -424,7 +440,7 @@ A one-shot run and a proc-tree process can make the `chronolog_proc` calls `sql_
 - Codes: `chronolog:unauthorized` for a query by a descriptor without `queriesLog`, or a SQL write to a topic outside the run's `writes` (one-shot) or `topicWrites` (proc-tree); `chronolog:invalid_request`, `chronolog:unknown_call`, `db:invalid_topic`, `vm:read_after_write` (a query of a topic the run has written), `chronolog:too_many_writes` (proc-tree, when [the step has no room](#drive-files-in-wasi-proc-v3) for it), and a topic's own query error. A refused call asks nothing and records no read.
 - Each request costs what the matching one-shot import costs: one host call plus its bytes (`HOST_CALL_FUEL + hostBytesFuel(request bytes)`), refused or not. Bytes that make no request cost only the write. In a proc-tree process a `sql_exec` request keeps the import's bounds (128-byte topic, 8 KiB request).
 - `http` is `await_http` ([process HTTP](PROC_HTTP.md)): `request` holds the import's fields without `format`: `method`, `url`, optional `also`, `accept`, `body` or `bodyRef`, `secret`, and `id`. Without an `id` the host makes one from the operation that writes the request and the request itself, so a replay asks under the same id. The host checks the request as the import does (`chronolog:invalid_request` otherwise). A read before the owner's `chronolog-http-response/v2` receipt is delivered answers `AGAIN` and suspends the process at its next poll point with the import's wait: `httpRequest` is the import's request and `waitReason` is `http:<id>`, so the OS sees and serves it as any other wait. Retry the read after the resume. Once the receipt is in the inbox, the read takes it and the descriptor holds the answer: a JSON line `{"value": {"status", "headers", "sha256", "length"}}` followed by exactly `length` raw response bytes, then end of file. An inline receipt (`base64`) and a stored one (`bodyRef`, a content-addressed blob of up to 8 MiB that the host reads from the store by its hash) read the same way; a stream reader needs no base64 and no second call. A receipt that refused or failed the request answers `{"error": "http:<receipt error>"}` (`http:denied`, `http:network`, …), and bytes that do not hash to the receipt's `sha256` answer `http:body_mismatch`. The wait and its receipt are the process's inputs, so a trusting replica and a replay read the same bytes. A one-shot run has no `await_http` and answers `chronolog:unavailable`. With `also` the value holds `parts` (each `status`, `headers` and `length`, or `error`), and the bodies follow one after the other. A checkpoint made while a stored body is being read names it and copies nothing.
-- `link` (proc-tree only) takes `{"from": "/pkg/<package>/<dir>", "to": "/mnt/<dir>"}` and answers `{"value": {"files": n}}`. Every file below `from` is at once a file below `to` for the process, read through its blob, and the step stages them as one `writeTree` ([drive files](#drive-files-in-wasi-proc-v3)); a later write, delete or link of the same path wins. The call costs one host call and the bytes of each file's path. Codes: `link:no_source` when `from` is no package directory, `chronolog:unauthorized` when `to` is outside the process's scope, `link:not_a_directory` when `to` or a directory above it is a file, `link:too_many_files` past 65,536, and `chronolog:unavailable` in a one-shot run (whose output names each file it writes) or a process without a drive tree.
+- `link` (proc-tree only) takes `{"from": "/pkg/<package>/<dir>", "to": "/mnt/<dir>", "skip"?: n}` and answers `{"value": {"files": n, "left"?: n}}`. With `left`, the step had no room for the others: ask again with `skip` raised by `files`, until it is gone. Every file below `from` is at once a file below `to` for the process, read through its blob, and the step stages them as one `writeTree` ([drive files](#drive-files-in-wasi-proc-v3)); a later write, delete or link of the same path wins. The call costs one host call and the bytes of each file's path. Codes: `link:no_source` when `from` is no package directory, `chronolog:unauthorized` when `to` is outside the process's scope, `link:not_a_directory` when `to` or a directory above it is a file, `link:too_many_files` past 65,536, and `chronolog:unavailable` in a one-shot run (whose output names each file it writes) or a process without a drive tree.
 - An answer is part of the step's reads exactly as an import's is: `reads.log` lists each topic query with the digest of its answer, so a trusting replica checks it against its own view and a replay asks the same. Neither host suspends on a query: when a run has no answer yet, the host fetches it in the view of the step and runs the attempt again, so the call completes within the step. An answer not yet read stays in the descriptor, and a proc-tree checkpoint keeps it (and a request written in part); a resumed process reads the answer its own step recorded, whatever its later view would say.
 
 ## Exceptions
@@ -590,9 +606,12 @@ room for says so: `NOSPC` for a control file, which keeps the commands for its n
 `chronolog:too_many_writes` for a call. Commands of one sync that alone hold more get `FBIG`. What a
 process sends as it ends is not refused, though the step is, as any whose output does not fit.
 
-A process that changed 800 paths of the drive (files written or removed, directories made, renames)
-goes on in a next step the same way, so unpacking a large archive is several steps. The fold applies a
-step's changes in one call, whose fuel (the domain's `factFuel`) takes some 1,300 files by default.
+A process that changed as many paths of the drive as one fact can pay for goes on in a next step the
+same way, so unpacking a large archive is several steps. The fold applies a step's changes in one call
+with the fuel of its domain (`factFuel`), and the process tree allows a path for each 1,600 of it: 625
+by default, at most 5,000. What counts is each file written, linked or removed, each directory made, and
+two for each entry a rename moves. A directory that holds more than one step may move is not renamed:
+`path_rename` answers `EXDEV`, as between two file systems, and `mv` copies it file by file.
 
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
@@ -810,8 +829,8 @@ fails.
 A run reads its store synchronously and restarts on a node the store does not hold yet. A fault
 inside a content tree the run reads whole (a package's library, a package file it reads, a drive
 file's pages or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
-starts again, so a cold run restarts about once per tree instead of once per node; a resident
-process does the same for each step. A lookup of a package file outside its `/lib` (a `stat`, or
+starts again, so a cold run restarts about once per tree instead of once per node. A resident
+process's step loads the same, but goes on where it is ([below](#a-step-pauses-where-it-lacks-content)). A lookup of a package file outside its `/lib` (a `stat`, or
 an open for its size: CPython resolving `sys.executable`) loads only the file's root node, with the
 roots of the files beside it, each alone; a read of the file then loads that file, never the rest of
 the package (`wasi-proc-v3-pkg-lookup.test.ts`). The loaded nodes are retained for the run (beyond the
@@ -830,6 +849,31 @@ the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cac
 one). A resident process's program is read from the store once and reused across steps. A side
 module whose file the store has not loaded interrupts the step like any other fault; it never
 fails the `dlopen`, so a cold device records what a warm one does.
+
+### A step pauses where it lacks content
+
+A step of a resident process that opens, looks at, lists or reads what this device has in its store
+but not in memory pauses in that call, and the call is made again once the content is loaded
+(`wasm-paused-reads.ts`). So a step that
+walks many files repeats none of its work for them. The engine keeps the stack
+(`WebAssembly.Suspending` and `promising`: Chrome 137, Firefox 153, Safari 27, Node 24), so programs
+need no other build. The step starts again from its checkpoint, as before:
+
+- in an engine without these;
+- for a miss in any other call (a write into a stored file, `dlopen`, `mmap`, the program of a child);
+- where a function of the host lies below the call on the stack: a constructor that `dlopen` runs, or
+  calls nested deeper than one chunk ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md#calls-nested-deeply));
+- for content that is not in this device's store. The session gets it from the log between two runs of
+  the step; while nobody gives it, the process stays before the step.
+
+A one-shot run always starts again.
+
+Nothing tells which of these happened: output, fuel, reads and checkpoints are the same. For that a call that may
+pause changes nothing of the host's before it has read all it reads, and what it charged is given back
+before it is made again (`wasi-proc-v3-paused-reads.test.ts`, between devices
+`paused-reads-replicas.test.ts`, and between browsers `pnpm test:paused-reads`).
+
+### Packages
 
 A run never loads a mounted package whole. Its root node (the package
 and its file list) and its library's index are read alone, without what they link: a `stat` of

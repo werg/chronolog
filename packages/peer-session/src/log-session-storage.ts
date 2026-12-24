@@ -119,4 +119,6 @@ export interface StoredLogMeta extends StoredGenesis {
   readonly restored?: true
   /** Some of the content that the log names never came (`lackedContent`). */
   readonly lacks?: true
+  /** `CopiesCompared.since`. */
+  readonly since?: Readonly<Record<string, number>>
 }

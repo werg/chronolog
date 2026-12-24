@@ -105,10 +105,12 @@ A domain that needs an order agreed by a committee, not the order its authors si
 
 ### Page-log checkpoints: readers start from them
 
-On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint whose root enough of the log's signers voted for. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint bundle (`exportCheckpoint`) holds:
-- the header: the root of the domain's state and where its top part lies (`StateRef`), the cut, and for the authority its registers;
+On a page log (`LogSession`, `LogApplicationSession`), a reader starts each domain from the newest checkpoint whose root enough of the log's signers voted for. It then fetches and folds only the facts after that checkpoint. This is the default, and it does not change in a refactor. A checkpoint (`exportCheckpoint`) consists of:
+- the header, which is content of its own (in a private domain it is sealed): the root of the domain's state and where its top part lies (`StateRef`), the cut, and for the authority its registers;
 - the top parts of the state, up to 96 KB (`FIRST_PARTS_BYTES`): a small state is there whole;
 - the content of the programs the domain runs, so that a reader need not ask for it.
+
+Only the header is new content. The checkpoint gives the names of the rest (`CheckpointParts`): parts of the state and programs lie at the service under their hashes anyway, programs since a binding named them. So a checkpoint sends what changed, and no program again. A new device gets all of it with the service's first answer, but for the standard programs that its store has already. A device that comes back gets no programs: it has them, and asks for a changed one in one request. A peer sends what it has of it with the checkpoint.
 
 The state itself is a tree ([state tree](STATE_TREE.md)) whose parts lie at the service one by one, each under its hash. The publisher puts there what is new since the last one. A reader opens the state from its root: it loads the names of the topics and what it needs to judge the next fact, and a topic's state when somebody reads or changes it. Every part is checked against the root.
 
@@ -168,7 +170,8 @@ The SQL execution profile provides:
   - `defineSqlReducer({ content: { photos: ['image'] }, … })` for a program of your own, or `withContent(db, state, columns, input)` before its `db.commit()`.
   - A cell holds a `cas:sha256-…` reference, a description of a file as JSON, or any text or JSON with such in it.
   - Content that is new there has to be declared by the write, so that everybody can get it: in a public domain what the input names is, in a private one name it in
-    `submit({ updates, content: [id] })`. Otherwise the write ends as `content:undeclared`.
+    `submit({ updates, content: [id] })`. Otherwise the write ends as `content:undeclared`. Content of your own you store as private first, and the write brings sealed copies of it
+    ([content you bring yourself](STATE_TREE.md#content-you-bring-into-a-private-domain)).
   - Give a renamed table its new name in `content` (`CONTENT_TABLE_RENAMED`). A table that is dropped lets go of its content.
   - **What stands in any other column is a text like any other, and the log doesn't keep the content for it.**
 - Three execution modes enforced by SQLite's C authorizer:

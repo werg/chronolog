@@ -11,7 +11,7 @@ pub mod hash;
 mod rule;
 
 pub use hash::{changes_hash, list_hash, now_hash, start_hash, step_hash};
-pub use rule::{ask, goes_over, list_of, say, Refused};
+pub use rule::{ask, goes_over, list_of, say, stands_alone, Refused};
 
 use alloc::{collections::BTreeMap, collections::BTreeSet, string::String, vec::Vec};
 
@@ -34,6 +34,9 @@ pub const MAX_WEIGHT: u64 = u32::MAX as u64;
 pub const MAX_FORMER: usize = 4;
 /// The most steps of any kind that can be gone back over at a time.
 pub const MAX_BEFORE: u64 = 64;
+
+/// The end of the time in which a step that a sign-in alone made can be gone back over: there is none.
+pub const NEVER: u64 = (1 << 53) - 1;
 
 /// A step by its number and its hash.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,7 +133,7 @@ pub struct Signers {
     pub step: Step,
     /// The keys behind the last step, by which it stands against another one after the same list.
     pub keys: Keys,
-    /// Steps without both proofs that a stronger one can still take the place of, and until when.
+    /// Steps without both proofs that a stronger one can still take the place of, and until when. `NEVER`: nothing but a sign-in stands behind it (`stands_alone`).
     pub former: Vec<Former>,
     pub now: Now,
 }
@@ -162,6 +165,8 @@ pub enum Change {
     },
     /// Who orders these domains, in canonical bytes written as hex. It only counts for the hash here.
     Orders(BTreeMap<String, String>),
+    /// Up to when the votes named decide a domain whose voters are too few by now. The log itself looks after it.
+    GoesOn(BTreeMap<String, (u64, Vec<Id>)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +208,8 @@ pub struct Ask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Before {
     pub hash: Id,
+    /// The fact that asked for the step.
+    pub ask: Id,
     pub keys: Keys,
     pub at: u64,
     pub signers: Signers,
@@ -239,5 +246,7 @@ impl State {
 pub enum Outcome {
     Waits,
     Stopped,
+    /// A late yes, to a step that nothing but a sign-in stood behind.
+    Confirmed,
     Step(Step),
 }
