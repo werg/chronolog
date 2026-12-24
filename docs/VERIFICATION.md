@@ -104,6 +104,7 @@ pnpm verify:all
 | `pnpm test:protocols` | Rust tests of both engine cores (step ABI, checkpoints and the Stateright models) and of the WASI proof core (its file namespace and jet sources) |
 | `pnpm test:verify-determinism --require-browser` | Two independent Node processes and real Chromium with identical observations and verification outputs |
 | `pnpm test:quickjs-stack --require-all` | Identical stack boundaries on Node, Chromium, Firefox, WebKit and workerd. A missing host fails the check |
+| `pnpm test:paused-reads --require-all` | One log on Node and on two devices each in Chromium, Firefox and WebKit, one that pauses a step where it lacks content and one without `WebAssembly.Suspending` that starts it again: same state, fuel, outputs and reads. A browser that is missing or can't pause fails the check |
 | `pnpm test:session-webrtc` | Real Chromium worker and native peer, reconnect, host shutdown, offline writes, content, signals, local reopen and checkpoint |
 | `pnpm verify:all` | Commit checks, all four layers, the full serial suite including fuzz cases, protocol and browser checks and the build |
 

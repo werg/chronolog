@@ -851,8 +851,8 @@ A one-shot run always starts again.
 
 Nothing tells which of these happened: output, fuel, reads and checkpoints are the same. For that a call that may
 pause changes nothing of the host's before it has read all it reads, and what it charged is given back
-before it is made again (`wasi-proc-v3-paused-reads.test.ts`, and between devices
-`paused-reads-replicas.test.ts`).
+before it is made again (`wasi-proc-v3-paused-reads.test.ts`, between devices
+`paused-reads-replicas.test.ts`, and between browsers `pnpm test:paused-reads`).
 
 ### Packages
 
