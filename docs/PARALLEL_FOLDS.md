@@ -48,7 +48,8 @@ A program may send commands to other topics of its domain with the write it is h
 
 - **The author's rights count,** as for a direct write: they need `write` on each topic.
 - **A topic says whose commands it takes:** `config.takesFrom` of its binding lists topics (`releases`) or templates (`procs/*`). Without it a topic takes none (`APPLY_NOT_TAKEN:<topic>`). Otherwise any program somebody runs could write anywhere they may.
-- **`tx.from` says who sent them:** `{ topic, program }`, the program by its hash. Only the fold sets it, and it is missing in every other call.
+- **`tx.from` says who sent them:** `{ topic, program, opId }`, the program by its hash, and the id of the command that sent them. Only the fold sets it, and it is missing in every other call. What a program keeps to say what made a thing names `tx.from.opId`, and its own `tx.opId` where nobody sent the command: the `opId` of a file on a drive (`chronolog/vfs`) and of a ref in a repository (`chronolog/source`) is that of the run that wrote it.
+- **A trial says what would be sent:** the outcomes of `simulate`, and of `submit` on a local branch, have `applies` as the fold handed it on. A write in a log has none in its outcome, and nothing keeps it.
 - **Only the fold hands them over.** An entry that names `applyFrom` itself, as its command or in its input, is refused (`APPLY_ONLY_BY_FOLD:<topic>`).
 - **Nothing is left in the state.** What is sent exists only in this call, so nobody can apply it a second time, whatever they call their request. What has to wait for days, like a proposal, stays in the state as a thing of its own: the approving command names it by its hash, sends it once and marks it as done.
 - **One step far:** a topic that takes commands sends none on (`APPLY_NOT_FINAL`), so programs can't call each other in a circle. A part names at most 64 topics (`APPLY_INVALID`), and what it returns has the size and depth of any answer (16 MiB, 32 levels).

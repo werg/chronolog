@@ -40,6 +40,8 @@ export interface CommandOutcomeRecord {
   readonly result?: unknown
   /** What a batch program answered. */
   readonly answer?: Uint8Array
+  /** What it sent to other topics, where the row asked (`FoldRow.applies`). The engine keeps none of it. */
+  readonly applies?: readonly TopicCommands[]
 }
 
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
@@ -415,8 +417,8 @@ export interface DomainFoldContext {
   readonly request: EntryRequest
   /** This command's own id, the same however often its request is signed (`tx.opId`, `commandIdOf`). */
   readonly opId: string
-  /** With `applyFrom` alone: the topic whose program sent these commands, and that program's hash (`tx.from`). */
-  readonly from?: { readonly topic: string; readonly program: string }
+  /** With `applyFrom` alone: the topic whose program sent these commands, that program's hash, and the id of the command it sent them with (`tx.from`). */
+  readonly from?: { readonly topic: string; readonly program: string; readonly opId: string }
   /**
    * The fact's command parts in order (`tx.updates`), and which of them this one is
    * (`tx.updateIndex`): two updates of one topic in one write are two updates.
@@ -515,6 +517,8 @@ export interface FoldRow {
   readonly committed?: (folded: FoldedFact) => void
   /** What it came to before. It is taken over, and given to `committed` as that very object, where all it read is as it was; else the fact runs. */
   readonly folded?: FoldedFact
+  /** Its outcomes say what each command sent to other topics (`CommandOutcomeRecord.applies`): for a trial, never for a log's own entry. */
+  readonly applies?: true
   /** Its outcomes, once it is folded: at its turn, or ahead of it when it rests on nothing unfinished. */
   readonly shown?: (outcomes: readonly CommandOutcomeRecord[]) => void
 }
@@ -1360,8 +1364,8 @@ export class DomainFoldEngine {
     if (run.change?.author != null) this.#at.once.pass(row.decidedMs ?? timeOf(row))
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
-      const { result, ...outcome } = rec
-      this.#outcomes.set(`${rec.factId}:${rec.index}`, result === undefined ? rec : outcome)
+      const { result, applies, ...outcome } = rec
+      this.#outcomes.set(`${rec.factId}:${rec.index}`, result === undefined && applies === undefined ? rec : outcome)
     }
   }
 
@@ -2111,7 +2115,7 @@ export class DomainFoldEngine {
                 factId: ctx.factId,
                 request: ctx.request,
                 opId: commandIdOf(row.entry, index, applyUpdates.length - 1),
-                from: { topic, program: progHash! },
+                from: { topic, program: progHash!, opId: ctx.opId },
                 updates: [...applyUpdates],
                 updateIndex: applyUpdates.length - 1,
                 expects: ctx.expects,
@@ -2154,6 +2158,7 @@ export class DomainFoldEngine {
               status: res.continuation !== undefined ? 'yielded' : 'accepted',
               ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
               ...(res.result !== undefined ? { result: res.result } : {}),
+              ...(row.applies === true && applies.size > 0 ? { applies: [...applies].map(([topic, commands]) => ({ topic, commands })) } : {}),
               usage: meter.snapshotUsage(),
               totalFuel: meter.totalFuel,
             }
