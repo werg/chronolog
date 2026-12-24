@@ -134,6 +134,15 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
     })
     for (const n of held.keys()) out.push({ path: ['results', topic, n], gone: true })
   }
+  // Most domains have no deadlines, and then no such member either
+  const topics = [...after.deadlines.changedSince(before.deadlines)]
+  if (topics.length > 0 && before.deadlines.size === 0) out.push({ path: ['deadlines'], value: new Map(topics.map(topic => [topic, new Map(after.deadlines.get(topic)!.map(t => [t, true]))])) })
+  else for (const topic of topics) {
+    const was = new Set(before.deadlines.get(topic)), now = new Set(after.deadlines.get(topic)), path = ['deadlines', topic]
+    if (was.size === 0 || now.size === 0) { out.push(now.size === 0 ? { path, gone: true } : { path, value: new Map([...now].map(t => [t, true])) }); continue }
+    for (const t of now) if (!was.has(t)) out.push({ path: [...path, t], value: true })
+    for (const t of was) if (!now.has(t)) out.push({ path: [...path, t], gone: true })
+  }
   for (const author of after.authors.changedSince(before.authors)) {
     const head = after.authors.get(author), path = ['last', hexToBytes(author)]
     out.push(head === undefined ? { path, gone: true } : { path, value: [hexToBytes(head.opId), head.authorTimestampMs] })
@@ -259,9 +268,9 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log] = await Promise.all([
+      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, deadlines] = await Promise.all([
         this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
-        this.#at(tree, ['log'], 'whole', null),
+        this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null),
       ])
       if ((trees as string[]).length > 0) await this.#topics.ready()
       const states = new TopicState()
@@ -285,6 +294,11 @@ export class DomainTree {
         guests: new SharedMap(entriesOf(guests).map(([who, row]): [string, Uint8Array] => {
           if (typeof who !== 'string' || !(row instanceof Uint8Array) || (row.length !== ALLOWANCE_BYTES && row.length !== 2 * ALLOWANCE_BYTES)) throw damaged('what a guest has spent')
           return [who, row]
+        })),
+        deadlines: new SharedMap(deadlines === null ? [] : entriesOf(deadlines).map(([topic, times]): [string, readonly number[]] => {
+          const all = entriesOf(times).map(([t]) => t)
+          if (typeof topic !== 'string' || !all.every((t): t is number => Number.isSafeInteger(t))) throw damaged('the deadlines of a topic')
+          return [topic, all.sort((a, b) => a - b)]
         })),
       }
       return this.#opened = this.#keep({ rows, log: log === null ? null : readLog(log), tree })

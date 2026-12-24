@@ -94,6 +94,14 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   /** The id of what this command sets off: made of its entry's id, its place there and `slot`. */
   effectId(slot: string): string
   /**
+   * Whether this entry's date is before `timeMs`. Every rule with a time limit asks this and never compares `tx.authorTimestampMs` itself: anybody can date an entry
+   * back, so a limit holds only because the voters close the domain past it, and they do that for the times asked here. A time in the command's own input becomes a deadline by
+   * asking. One from the state has to be one already (`DEADLINE_NOT_SET` otherwise).
+   */
+  before(timeMs: number): boolean
+  /** Makes `timeMs`, which the program worked out, a deadline of this topic, and gives it back: `state.until = ctx.deadline(tx.authorTimestampMs + 86_400_000)`. */
+  deadline(timeMs: number): number
+  /**
    * What this topic's newest commands returned as their `result`, oldest first. For a query an
    * application asks; null in a command and in a query a program asks: no write depends on results.
    */
@@ -122,6 +130,8 @@ export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
       /** What the command answers; the topic keeps the newest (`config.results` of them). */
       readonly result?: ReducerJsonValue
       readonly events?: readonly ReducerEvent[]
+      /** Times to come that are deadlines of this topic from now on, as with `ctx.deadline`: for a program that can't call that. */
+      readonly deadline?: number | readonly number[]
       /** Commands for other topics of the domain, which get them right after this one, or the whole write is refused. */
       readonly applies?: readonly { readonly topic: string; readonly commands: readonly { readonly command: string; readonly arguments: ReducerJsonValue }[] }[]
     }

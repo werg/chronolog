@@ -70,6 +70,41 @@ export function closesThrough({ quietMs }: VotePace, open: readonly OpenDate[], 
 /** A voter's clock and an entry's date closer than this are as good as the same: it waits longer than that for what is on its way. */
 export const CLOCK_NOISE_MS = 250
 
+/** Most deadlines a service keeps of one person and of one domain, and how often a domain with more of them is closed. */
+export const DEADLINES_EACH = 256, DEADLINES_KEPT = 1_024
+const MINUTE = 60_000
+
+/** The deadlines of a domain that a voter without its content was told: each with who told it, ascending. `manyUntilMs`: there are more than it keeps, up to then. */
+export interface ToldDeadlines { readonly kept: readonly (readonly [t: number, by: string])[]; readonly manyUntilMs?: number }
+
+/**
+ * `had` with `times`, told by `by`. Whoever has too many shares only among their own: of the two closest the earlier one is closed with the later one. A domain with too many
+ * leaves out the farthest, and is closed once a minute as long as that lasts.
+ */
+export function keepDeadlines({ kept, manyUntilMs }: ToldDeadlines, times: readonly number[], by: string): ToldDeadlines {
+  const known = new Set(kept.map(([t]) => t)), own = kept.filter(k => k[1] === by).map(([t]) => t), fresh = [...new Set(times)].filter(t => !known.has(t))
+  const mine = [...own, ...fresh].sort((a, b) => a - b)
+  while (mine.length > DEADLINES_EACH) {
+    let closest = 0
+    for (let i = 1; i + 1 < mine.length; i++) if (mine[i + 1]! - mine[i]! < mine[closest + 1]! - mine[closest]!) closest = i
+    mine.splice(closest, 1)
+  }
+  const all = [...kept.filter(k => k[1] !== by), ...mine.map(t => [t, by] as const)].sort((a, b) => a[0] - b[0]), last = Math.max(manyUntilMs ?? 0, all.length > DEADLINES_KEPT ? all.at(-1)![0] : 0)
+  return { kept: all.slice(0, DEADLINES_KEPT), ...(last > 0 ? { manyUntilMs: last } : {}) }
+}
+
+/** The dates for `voteDueAt` that come of deadlines, ascending, in a domain closed through `closed`: the last one that has passed, and the next. Up to `manyUntilMs` every minute is one. */
+export function deadlineDates(times: readonly number[], manyUntilMs: number | undefined, closed: number, nowMs: number): OpenDate[] {
+  let passed = Number.NEGATIVE_INFINITY, next = Number.POSITIVE_INFINITY
+  for (const t of times) if (t <= nowMs) passed = t; else { next = t; break }
+  if (manyUntilMs !== undefined && manyUntilMs > closed) {
+    const minute = Math.floor(nowMs / MINUTE) * MINUTE
+    passed = Math.max(passed, minute)
+    if (minute < manyUntilMs) next = Math.min(next, minute + MINUTE)
+  }
+  return [passed, next].flatMap(t => (Number.isFinite(t) && t > closed ? [{ t, knownMs: t, unlisted: false, asked: true }] : []))
+}
+
 /** How often one person may have a voter vote sooner than it would: so many times at once, and once more each `intervalMs`. */
 const ASKS_AT_ONCE = 8
 /** What each person has asked of the voters of a log. Whoever asks without pause at most doubles how often they vote. */

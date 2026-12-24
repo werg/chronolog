@@ -40,7 +40,7 @@ import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDe
 import { voteWeights } from './vote-decision.js'
 import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
 import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowing } from './log-late-writes.js'
-import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
+import { AskBudget, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, voteDueAt } from './vote-due.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
@@ -664,6 +664,8 @@ const MIN_MARGIN_MS = 1_000
 /** The service's clock as its first answer tells it is off by what the answer took: only one further away than this says something about the clock here. */
 const FAR_CLOCK_MS = 5_000
 /** Entries remembered that somebody waits for. */
+/** How long after a deadline a device waits for the voters to close it, before it asks them. */
+const DEADLINE_PATIENCE_MS = 2_000
 const MAX_ASKED = 256
 /** The longest a timer can wait. */
 const MAX_TIMER_MS = 2 ** 31 - 1
@@ -6544,6 +6546,8 @@ export class LogSession {
     if (afterBoot === undefined) this.#boxless.clear()
     return this.#requested(async () => {
       const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined)
+      for (const domain of this.#ownUndecided.keys()) this.#tellDeadlines(domain)
+      this.#lookAtDeadlines()
       // Steps left pending past `deferUnclaimedMs` run here now
       await this.#resolveDuePending()
       // What the fold ran for others, attested and sent in the same sync
@@ -7242,6 +7246,7 @@ export class LogSession {
   /** Hand entries to the service. */
   async #submitEntries(domain: string, items: readonly SubmittedEntry[], { content, ...more }: Omit<SubmitEntriesParams, 'domain' | 'items'> = {}): Promise<readonly SubmitEntryResult[]> {
     let sentMs = this.#now()
+    this.#tellDeadlines(domain)
     const results = await this.#giveSigned(items, (some, again) => {
       sentMs = this.#now()
       return this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items: some, ...more, ...(content !== undefined && !again ? { content } : {}) }))
@@ -9825,6 +9830,25 @@ export class LogSession {
     return this.#blindOn(domain) || (label !== 'public' && !this.#sealsAt(label, this.getGroupKey(label)!.epoch, Number.MAX_SAFE_INTEGER))
   }
 
+  /** The dates at which `domain` has to be closed for the sake of its deadlines, once it is closed through `closed`. A device that can't read it learns of them by being asked. */
+  #deadlineDates(domain: string, closed: number): readonly OpenDate[] {
+    const open = (this.#engines.get(domain)?.ahead.deadlines ?? []).filter(t => t > closed)
+    return open.length === 0 ? open as [] : deadlineDates(open.slice(0, DEADLINES_KEPT), open.length > DEADLINES_KEPT ? open.at(-1) : undefined, closed, this.#now())
+  }
+
+  /**
+   * Whether `entry` is dated before a deadline it goes by, and came here only after that had passed: nobody can tell whether it was written then. This device
+   * shuts it out, unless another voter had it in time.
+   */
+  #afterDeadline(domain: string, copy: string, entry: LogEntry): boolean {
+    const engine = this.#engines.get(domain)?.ahead, known = this.#knownSince.get(domain)?.get(copy)
+    if (known === undefined || engine === undefined || engine.deadlines.length === 0) return false
+    const first = commandTopics(entry).reduce((t, _, i) => Math.min(t, engine.getOutcome(entry.id, i)?.deadlines?.first ?? Number.POSITIVE_INFINITY), Number.POSITIVE_INFINITY)
+    if (first === Number.POSITIVE_INFINITY) return false
+    const inTime = first + this.#settlement(domain)!.quietMs
+    return known > inTime && this.#votes.held(domain)?.othersListed(copy, this.#votes.self, inTime) !== true
+  }
+
   /**
    * Whether this device's next vote lists this copy for the first time. One whose content isn't here isn't listed: it is closed over all the same,
    * so it doesn't hold up the others.
@@ -9834,6 +9858,7 @@ export class LogSession {
     // Listed without its date, it is listed again where that turns out later than the vote
     if (at === null ? book?.listedBy(self, copy) === true : book?.vote(self, copy, at) === 'accept') return false
     if (domain === AUTHORITY_DOMAIN && !('row' in entry) && entry.says.some(said => assertionOf(said)?.relation === 'present') && this.#presence()?.rightly(entry)?.rightly !== true) return false
+    if (!('row' in entry) && domain !== AUTHORITY_DOMAIN && this.#afterDeadline(domain, copy, entry)) return false
     return (!('row' in entry) || this.#mayStand(domain, entry)) && this.#contentHere(domain, entry)
   }
 
@@ -9887,6 +9912,7 @@ export class LogSession {
     }
     // Also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more
     for (const { throughMs: t, heardMs } of asks(domain)) if (t > closed) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true })
+    if (domain !== AUTHORITY_DOMAIN) open.push(...this.#deadlineDates(domain, closed))
     // Whoever had a right until then could still date something before that
     if (this.#authorityView !== null) for (const end of openEnds(authorityGenesisOf(this.#genesis!), this.#authorityView.latest().registers, domain, closed)) open.push({ ...end, unlisted: false })
     // The next voters wait for these
@@ -9899,6 +9925,7 @@ export class LogSession {
       const byTopic = this.#byTopic(d)
       for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t) })
       for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true })
+      if (!byTopic && this.#sequencePolicy(d) === null) open.push(...this.#deadlineDates(d, from))
     }
     // Whoever lost the right to write could still date something before that
     else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t) })
@@ -10044,23 +10071,79 @@ export class LogSession {
   /** Entries this device waits for that the service doesn't have yet, by copy: it asks as soon as they are there. */
   readonly #asksWaiting = new Map<string, string>()
 
-  /** Ask all who vote on `domain` to close the date `at` of the entry `factId` soon, whether they have it or not. */
-  #askThrough(domain: string, factId: string, at: number, service = true): void {
+  /** Ask all who vote on `domain` to close `at` soon, the date of the entry `factId` or a deadline, whether they have anything of that date or not. */
+  #askThrough(domain: string, factId: string | null, at: number, service = true): void {
     const mine = () => this.#asksOf(domain).find(a => a.own && (a.throughMs === at || (a.throughMs > at && a.throughMs <= this.#now())))
     // Of one that hides its date the others hear only that it lies before now
-    const hidden = domain !== AUTHORITY_DOMAIN && this.#copiesOf(domain, [factId]).some(copy => this.#entries.row(domain, copy)?.at === 0)
+    const hidden = factId !== null && domain !== AUTHORITY_DOMAIN && this.#copiesOf(domain, [factId]).some(copy => this.#entries.row(domain, copy)?.at === 0)
     if (mine() === undefined) this.heardAsk(domain, hidden ? Math.max(at, this.#now()) : at, this.identity.id)
     const ask = mine()
     if (ask === undefined || ask.sent || !service || this.host === null || !this.#online) return
     ask.sent = true
     // One the service didn't hear is said again when this device next looks
-    void this.#askHost(domain, ask.throughMs).catch(() => { ask.sent = false })
+    void this.#askHost(domain, [ask.throughMs]).catch(() => { ask.sent = false })
   }
 
-  async #askHost(domain: string, throughMs: number): Promise<void> {
+  /** Tell the service which times are to be closed: those that have come soon, the others once they have. */
+  async #askHost(domain: string, times: readonly number[]): Promise<void> {
     if (domain === AUTHORITY_DOMAIN) await this.ownWritesSettled()
     if (this.#closing !== null) return
-    await this.#withHostClock(() => this.host!.askClosing(this.logId, this.#request('ask_closing', this.logId, { domain, throughMs })))
+    await this.#withHostClock(() => this.host!.askClosing(this.logId, this.#request('ask_closing', this.logId, { domain, times })))
+  }
+
+  /** This device's writes whose deadlines the service was told, or that set none. */
+  readonly #deadlinesTold = new WeakSet<LogEntry>()
+  /** Whether a service votes on `domain`, or on the authority, which no domain is final past. */
+  #serviceVotes(domain: string): boolean {
+    const devices = this.#authorityView?.latest().registers.devices
+    return this.host !== null && devices !== undefined && [domain, AUTHORITY_DOMAIN].some(d => this.#settlement(d)?.keys.some(key => !devices.has(key)) === true)
+  }
+
+  /**
+   * Tell the service the deadlines that this device's own writes set (`Deadlines`): it can't read them itself where a domain is private, and has to close the domain past
+   * each when perhaps nobody is there any more. They go with the write. Those that didn't arrive go again with the next sync, until the write is final.
+   */
+  #tellDeadlines(domain: string): void {
+    const engine = this.#engines.get(domain)?.ahead, own = this.#ownUndecided.get(domain)
+    if (engine === undefined || own === undefined || !this.#online || this.#byTopic(domain) || !this.#serviceVotes(domain)) return
+    const entries: LogEntry[] = [], times = new Set<number>()
+    for (const id of own) {
+      const entry = this.#entries.known.get(domain)?.get(id)
+      if (entry === undefined || this.#deadlinesTold.has(entry) || engine.getOutcome(id, 0)?.status !== 'accepted') continue
+      this.#deadlinesTold.add(entry)
+      const set = commandTopics(entry).flatMap((_, i) => engine.getOutcome(id, i)?.deadlines?.set ?? []).filter(t => t > this.#now())
+      if (set.length > 0) entries.push(entry)
+      for (const t of set) times.add(t)
+    }
+    const all = [...times].sort((a, b) => a - b)
+    for (let i = 0; i < all.length; i += DEADLINES_EACH) void this.#askHost(domain, all.slice(i, i + DEADLINES_EACH)).catch(() => { for (const entry of entries) this.#deadlinesTold.delete(entry) })
+  }
+
+  /** By domain, the last deadline this device asked for once it had passed. */
+  readonly #deadlinesAsked = new Map<string, number>()
+  #deadlineTimer: ReturnType<typeof setTimeout> | null = null
+  /**
+   * Where a deadline has passed and nobody closed the domain past it in the seconds after, this device asks for it: the voters may not have heard of it, or can't read the
+   * domain. Otherwise it looks again after the next one.
+   */
+  #lookAtDeadlines(): void {
+    let next = Number.POSITIVE_INFINITY
+    const now = this.#now()
+    for (const domain of this.#domainSpecs.keys()) {
+      const times = this.#engines.get(domain)?.ahead.deadlines ?? []
+      if (times.length === 0 || this.#settlement(domain) === null || this.#byTopic(domain)) continue
+      const passed = times.findLast(t => t + DEADLINE_PATIENCE_MS <= now), coming = times.find(t => t + DEADLINE_PATIENCE_MS > now)
+      if (coming !== undefined) next = Math.min(next, coming)
+      if (passed === undefined || passed <= Math.max(this.#deadlinesAsked.get(domain) ?? Number.NEGATIVE_INFINITY, this.#decisions.get(domain)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) continue
+      this.#deadlinesAsked.set(domain, passed)
+      this.#askThrough(domain, null, passed)
+    }
+    if (this.#deadlineTimer !== null) clearTimeout(this.#deadlineTimer)
+    this.#deadlineTimer = null
+    if (!Number.isFinite(next) || this.#closing !== null) return
+    // Not all who have the page open at the same moment
+    this.#deadlineTimer = setTimeout(() => { this.#deadlineTimer = null; if (this.#closing === null) this.#lookAtDeadlines() }, Math.min(MAX_TIMER_MS, next + DEADLINE_PATIENCE_MS * (1 + Math.random()) - now))
+    ;(this.#deadlineTimer as { unref?: () => void }).unref?.()
   }
 
   /** `askClosing` for the newest entry of `topic` that isn't final yet: who acts on a program's final state waits for that one. */

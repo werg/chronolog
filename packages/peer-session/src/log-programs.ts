@@ -6,7 +6,7 @@
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex } from '@chronolog/canonical'
-import { APPLY, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
+import { APPLY, DEADLINES_PER_COMMAND, decodeAnyEntry, lazyRecord, readEntry, TopicState, TopicTree, topicView, type WriteResult, FoldInterruptedError, RESULTS_MAX, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type EntryDraft, type DomainFoldHeads, type Given, type DomainProgram, type LogEntry, type TopicCommands, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { programStart, type ProgramStart } from '@chronolog/materializer/program-start'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
@@ -371,13 +371,14 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       // `applies`: commands for other topics, which the fold hands them right after this part and checks (derived applies)
       const applies = rec['applies'] as unknown as readonly TopicCommands[] | undefined
       // `keep: true`: the state is as it was; `result`: what the command answers, which the topic keeps
-      const { keep, result } = rec
+      const { keep, result, deadline } = rec
       if (keep !== undefined && keep !== true) throw new ProgramRejectedError('vm:invalid_reducer_return', 'keep')
       return {
         state: keep === true || rec['state'] === undefined ? null : rec['state'],
         ...(keep === true ? { keep: true } : {}),
         ...(result !== undefined ? { result } : {}),
         ...(applies !== undefined ? { applies } : {}),
+        ...(deadline === undefined ? res.deadlines === undefined ? {} : { deadlines: res.deadlines } : { deadlines: { set: [...res.deadlines?.set ?? [], ...timesOf(deadline)], relied: res.deadlines?.relied ?? [] } }),
       }
     },
     async query(state, input, queryOptions) {
@@ -396,6 +397,13 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       return res.value
     },
   }
+}
+
+/** `deadline` in an answer: a time, or several. */
+function timesOf(deadline: JsonValue): readonly number[] {
+  const times = Array.isArray(deadline) ? deadline : [deadline]
+  if (times.length > DEADLINES_PER_COMMAND || !times.every((t): t is number => Number.isSafeInteger(t))) throw new ProgramRejectedError('vm:invalid_reducer_return', 'deadline')
+  return times
 }
 
 /** What a write shows of another log, for a program that takes JSON: bytes as lowercase hex, and a whole number beyond what JSON holds as text. */

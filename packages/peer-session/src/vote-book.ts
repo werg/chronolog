@@ -569,6 +569,12 @@ export class VoteBook implements Votes {
     return places === undefined || places.length === 0 ? null : { first: u!.c.dates[places[0]!.place]!, last: u!.c.dates[places.at(-1)!.place]! }
   }
 
+  /** Whether somebody other than `self` listed the copy `id` by `atMs`, in a vote that counts. */
+  othersListed(id: string, self: string, atMs: number): boolean {
+    for (const by of this.#chains.keys()) if (by !== self && (this.datesListed(by, id)?.first ?? Number.POSITIVE_INFINITY) <= atMs) return true
+    return false
+  }
+
   /** Whether a vote that counts lists the copy `id`. */
   lists(id: string): boolean {
     for (const by of this.#chains.keys()) if (this.listedBy(by, id)) return true

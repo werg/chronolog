@@ -66,6 +66,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | `results` | By topic: the results it keeps, by their numbers |
 | `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
 | `last` | By author: the last accepted write |
+| `deadlines` | By topic: the times its programs named ([deadlines](FINALITY.md#deadlines)), those long past left out. Absent while no topic has one |
 | `guests` | What guests used up in the current window: `all`, `key:<id>`, `account:<name>` ([guest limits](FINALITY.md#guest-limits)) |
 | `once` | What counts once: requests with an end, and rows of other logs that were taken. By the day the end falls on, or `ever` for those without one, then by log and domain, then the mark ([Entry format §3](ENTRY_FORMAT.md)) with the id of the entry that counts. A day goes whole, once nothing dated on it or before can come in any more |
 | `out` | By receiver and id: messages to another log or to the world, until the receiver has them |

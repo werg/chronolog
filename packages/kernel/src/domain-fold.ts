@@ -42,6 +42,8 @@ export interface CommandOutcomeRecord {
   readonly answer?: Uint8Array
   /** What it sent to other topics, where the row asked (`FoldRow.applies`). The engine keeps none of it. */
   readonly applies?: readonly TopicCommands[]
+  /** The times to come that it set as deadlines, and the first of all that it went by (`Deadlines`). */
+  readonly deadlines?: { readonly set: readonly number[]; readonly first: number }
 }
 
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
@@ -79,6 +81,8 @@ export interface FactChange {
   readonly guests?: ReadonlyMap<string, Uint8Array | null>
   /** What counts once by it, and never again (`markName`). */
   readonly marks: readonly string[]
+  /** The deadlines it set, by topic. */
+  readonly deadlines?: ReadonlyMap<string, readonly number[]>
 }
 
 /**
@@ -202,6 +206,7 @@ const programKey = (topic: string): string => `${topic}\0program`
 const authorKey = (principal: string): string => `${principal}\0author`
 const importKey = (factId: string): string => `${factId}\0import`
 const onceKey = (name: string): string => `${name}\0once`
+const deadlinesKey = (topic: string): string => `${topic}\0deadlines`
 /** Entries that may ask for the same mark, as far as that shows before one is judged. */
 const askedKey = (what: unknown): string => `${bytesToHex(encodeKernelCbor(what))}\0asked`
 /** The keys committing `change` writes. */
@@ -212,7 +217,7 @@ const keysOf = (change: FactChange | undefined): readonly string[] => change ===
   ...(change.topics.size > 0 ? [NAMES] : []),
   ...(change.importedId !== null ? [importKey(change.importedId)] : []),
   ...(change.guests !== undefined ? [GUESTS] : []),
-  ...change.marks.map(onceKey),
+  ...change.marks.map(onceKey), ...[...change.deadlines?.keys() ?? []].map(deadlinesKey),
 ]
 
 /**
@@ -240,12 +245,14 @@ export interface DomainRows {
   readonly once: OnceMarks
   /** Each topic's newest results. */
   readonly results: SharedMap<TopicResults | TopicPage<TopicResults>>
+  /** Each topic's deadlines (`ctx.before`), ascending, those long past left out. The voters close the domain past each (docs/FINALITY.md). */
+  readonly deadlines: SharedMap<readonly number[]>
 }
 /** The rows of a domain that begins. */
-export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap() })
+export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap(), deadlines: new SharedMap() })
 const copyRows = (cut: DomainRows): DomainRows => ({
   topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
-  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(),
+  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(), deadlines: cut.deadlines.copy(),
 })
 /** The state of a batch program's topic. One with nothing in it is as one that never was. */
 const treeAt = (cut: DomainRows, topic: string): TopicTree => { const state = cut.states.raw(topic); return state instanceof TopicTree ? state : EMPTY_TREE }
@@ -274,7 +281,13 @@ function applyTo(cut: DomainRows, change: FactChange): void {
     const all = [...kept, record], gone = Math.max(0, all.length - keep)
     cut.results.set(topic, { first: first + gone, kept: all.slice(gone) })
   }
+  for (const [t, set] of change.deadlines ?? []) {
+    const open = (cut.deadlines.get(t) ?? []).filter(at => at > change.head.authorTimestampMs - DEADLINE_KEPT_MS)
+    cut.deadlines.set(t, [...new Set([...open, ...set])].sort((a, b) => a - b))
+  }
 }
+/** An order may take an entry that is dated before the one ahead of it: so long a topic knows what its deadlines were. */
+const DEADLINE_KEPT_MS = 86_400_000
 /** Whether there is a topic of this name. Everything that asks goes through here, so a name can be loaded when it is asked for. */
 const isTopic = (rows: DomainRows, topic: string): boolean => rows.topics.has(topic)
 /** Tables read as a whole: the same while they hold the same. */
@@ -290,6 +303,7 @@ function valueIn(cut: DomainRows, key: string): unknown {
     case '\0author': return cut.authors.get(name)?.opId ?? null
     case '\0import': return cut.imported.has(name)
     case '\0once': return cut.once.peek(name)
+    case '\0deadlines': return cut.deadlines.get(name)
     case HEADS: return new WholeRead([cut.writes.copy(), cut.authors.copy()])
     case NAMES: return new WholeRead([cut.topics.copy()])
     case GUESTS: return new WholeRead([cut.guests.copy()])
@@ -358,8 +372,18 @@ export interface DomainProgram {
      * earlier updates of its own fact (`ctx.resultOf`).
      */
     readonly result?: unknown
+    /** The times it compared the entry's date with (`Deadlines`). */
+    readonly deadlines?: Deadlines
   }>
 }
+
+/**
+ * What a command did with times that are still to come at its entry's date. `set`: from now on they are deadlines of its topic. `relied`: it did what it did because they
+ * hadn't passed. Anybody can date an entry back, so that holds only where the voters close the domain past such a time: one that nobody set before refuses the command.
+ */
+export interface Deadlines { readonly set: readonly number[]; readonly relied: readonly number[] }
+/** So many deadlines a command may set: each stays in the topic until it has passed. */
+export const DEADLINES_PER_COMMAND = 256
 
 /** The command by which the fold hands a topic what another one sent it. No entry may carry it. */
 export const APPLY = 'applyFrom'
@@ -907,6 +931,8 @@ export interface DomainFoldState {
   readonly once?: readonly (readonly [string, readonly (readonly [string, string])[]])[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
   readonly results?: readonly (readonly [string, TopicResults])[]
+  /** `[topic, times]`: each topic's deadlines (absent when none has one). */
+  readonly deadlines?: readonly (readonly [string, readonly number[]])[]
   /** `[topic, state, what waits]` of batch programs' topics, by topic (absent when none has one). */
   readonly trees?: readonly (readonly [string, TreeState | null, readonly Uint8Array[]])[]
 }
@@ -1170,6 +1196,15 @@ export class DomainFoldEngine {
     return results === undefined ? [] : residentValue(results).kept
   }
 
+  #deadlines: { readonly of: DomainRows['deadlines']; readonly times: readonly number[] } | null = null
+  /** The deadlines of all topics, ascending. */
+  get deadlines(): readonly number[] {
+    const now = this.#at.deadlines
+    if (now.size === 0) return []
+    if (this.#deadlines === null || now.changedSince(this.#deadlines.of).next().done !== true) this.#deadlines = { of: now.copy(), times: [...new Set([...now].flatMap(([, times]) => times))].sort((a, b) => a - b) }
+    return this.#deadlines.times
+  }
+
   /** `getTopicResults` of every topic, as they are now. */
   topicResults(): (topic: string) => readonly WriteResult[] {
     const results = this.#at.results.copy()
@@ -1196,6 +1231,7 @@ export class DomainFoldEngine {
       ...(this.#at.guests.size > 0 ? { guests: [...this.#at.guests] } : {}),
       ...(this.#at.once.size > 0 ? { once: [...this.#at.once.entries()].map(([map, marks]) => [map, [...marks]] as const) } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
+      ...(this.#at.deadlines.size > 0 ? { deadlines: [...this.#at.deadlines] } : {}),
       ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state, tree.waiting] as const) } : {}),
     }
   }
@@ -1247,6 +1283,7 @@ export class DomainFoldEngine {
   importState(state: DomainFoldState): void {
     this.#clear()
     for (const [topic, results] of state.results ?? []) this.#at.results.set(topic, results)
+    for (const [topic, times] of state.deadlines ?? []) this.#at.deadlines.set(topic, times)
     for (const id of state.imported ?? []) {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
       this.#at.imported.add(id)
@@ -1845,6 +1882,9 @@ export class DomainFoldEngine {
         /** The topics whose state its commands left as it was: written, with nothing changed. */
         const kept = new Set<string>()
         const stagedResults: { readonly topic: string; readonly keep: number; readonly record: WriteResult }[] = []
+        const stagedDeadlines = new Map<string, readonly number[]>()
+        /** Those of the part that runs. */
+        let asked: CommandOutcomeRecord['deadlines']
         const reduceStaged = async (prog: DomainProgram, topic: string, before: unknown, command: string, input: unknown, rctx: DomainFoldContext) => {
           let res = await prog.reduce(cloneTopicState(before), command, input, rctx)
           const keep = prog.results ?? RESULTS_KEPT
@@ -1855,6 +1895,15 @@ export class DomainFoldEngine {
             // Those before it are there when this fact commits
             if (keep > 0) this.getTopicResults(topic)
             if (keep > 0) stagedResults.push({ topic, keep, record: { factId, operationId: rctx.request.id, authorHex: rctx.authorHex, timeMs: rctx.effectiveTimeMs, result } })
+          }
+          if (res.deadlines !== undefined) {
+            note(deadlinesKey(topic))
+            const { set, relied } = res.deadlines, known = [...set, ...stagedDeadlines.get(topic) ?? [], ...this.#at.deadlines.get(topic) ?? []]
+            const lacking = relied.find(t => !known.includes(t))
+            if (lacking !== undefined) throw new ProgramRejectedError(`DEADLINE_NOT_SET:${topic}`, `nobody set ${new Date(lacking).toISOString()} as a deadline, so an entry could still be dated before it after it has passed. The command that puts a time into the state sets it: ctx.before(time) where the time is in its input, ctx.deadline(time) where it is worked out`)
+            const ahead = set.filter(t => t > rctx.effectiveTimeMs)
+            asked = { set: [...asked?.set ?? [], ...ahead], first: [...ahead, ...relied].reduce((a, b) => Math.min(a, b), asked?.first ?? Number.POSITIVE_INFINITY) }
+            if (ahead.length > 0) stagedDeadlines.set(topic, [...stagedDeadlines.get(topic) ?? [], ...ahead])
           }
           this.#keeps.set(`${prog.hash}\0${command}`, res.keep === true)
           const next = res.keep === true ? before : keptOutput(prog, res.state, topic)
@@ -2076,6 +2125,7 @@ export class DomainFoldEngine {
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
             meter.charge('jsTicks', 5)
+            asked = undefined
             const { res, commit } = await reduceStaged(prog, topic, prevState, command, input, ctx)
             commit()
             // Derived applies (docs/PARALLEL_FOLDS.md): the commands this part sends to other topics of
@@ -2159,6 +2209,7 @@ export class DomainFoldEngine {
               ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
               ...(res.result !== undefined ? { result: res.result } : {}),
               ...(row.applies === true && applies.size > 0 ? { applies: [...applies].map(([topic, commands]) => ({ topic, commands })) } : {}),
+              ...(asked !== undefined ? { deadlines: asked } : {}),
               usage: meter.snapshotUsage(),
               totalFuel: meter.totalFuel,
             }
@@ -2196,7 +2247,7 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }) }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }) }
           run.writes = keysOf(run.change)
         } else if (guests !== undefined) {
           run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }

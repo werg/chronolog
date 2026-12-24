@@ -147,10 +147,42 @@ never hear of, so it asks them again, each time after twice as long.
 A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
 also where nobody else writes ([the wait](#late-writes-keep-their-order)).
 
-Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it, and only for a time that has come. A signer votes at most once each `quietMs`, whoever
+Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it. A time still to come is a [deadline](#deadlines). A signer votes at most once each `quietMs`, whoever
 asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
 how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
 well by writing.
+
+#### Deadlines
+
+An offer is open until Friday 18:00. On Sunday somebody accepts it, with an entry dated Friday 17:59. If nobody wrote in between, no voter has closed Friday yet, and the
+entry would count. So a time limit holds only if the voters close the domain past it. They do that by themselves, within a second after it has passed, for each time
+that a program names:
+
+- **`ctx.before(time)`** says whether this entry's date is before `time`. Every rule with a time limit asks this and never compares `tx.authorTimestampMs` itself. A time to
+  come in the command's own input becomes a deadline of the topic by asking.
+- **`ctx.deadline(time)`** names a time that the program works out, and gives it back: `until: ctx.deadline(tx.authorTimestampMs + 86_400_000)`.
+- **`deadline`** in the answer, a time or a list of them, does the same for a program that can't call either, such as a WASM one.
+
+A command that does what it does because a time hasn't passed yet, which nobody has named, is refused: `DEADLINE_NOT_SET:<topic>`. Its author sees that at the first try, and
+not when somebody uses the gap. A program that replaces another one and finds times in the old state has to name them with a command first.
+The deadlines of a topic belong to the domain's state, so whoever starts from a checkpoint has them (`deadlines` in [PROVEN_LOGS.md](PROVEN_LOGS.md)).
+
+**Who closes it.** A device that votes has the deadlines from its own fold. A service doesn't run programs, and in a private domain it can't read a thing. So the device
+of whoever wrote the command tells it the time, by the same request that [asks for a closing](#asking-for-it): `askClosing` with a time to come. The service hears when, in which domain, and
+from whom, not what for. Where a deadline has passed and nobody closed the domain in the next seconds, a device that has the page open asks for it.
+
+**What it costs.** One vote for the domain and one for the authority at each deadline, and nothing before. A domain without deadlines costs nothing. A service keeps 256
+of each person, and whoever names more shares those among their own: of two that lie close together the earlier is closed with the later. All guests count as one person. Of a domain it keeps
+1,024. Where there are more, it closes the domain once a minute as long as that lasts, so nobody's deadline is open for longer than a minute. A voting device does the same.
+
+**A voter that was away** closes the deadline first when it is back, and takes entries dated before it only then. A device that votes also shuts out an entry that
+goes by a deadline and reached it only after that, unless another voter had listed it in time.
+
+So where only devices vote and none was there at the deadline, somebody who was in time can be refused: nobody can tell their entry from one that was dated back.
+**For authors of apps:** where a time limit matters, let the service vote too, since it is always there. If only people's devices vote, tell your users that
+an answer counts once it is final, not once it is sent.
+
+In a domain that is [ordered](CONSENSUS_ENGINES.md) or settles each topic by itself nobody has to name anything to the service: there time closes by itself.
 
 **One key signs one chain,** however often its device stops or its page is open. Each vote stands in a journal in the
 device's store before it goes out (`OwnVotes`, `ProtocolStepJournal`), and whoever opens the journal last is the one who votes. Where
@@ -1087,6 +1119,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | How old the word of another log may be (`age`, `old` of a source) | `state-tree/src/shown.ts`, `authority-sources.ts` | Fold | The entry's author time, against the times under that log's signed root |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
+| Time limits in a program's own rules (`ctx.before`, `ctx.deadline`) | `command-deadlines.ts`, `domain-fold.ts`, `vote-due.ts` | Fold | Author time with votes that close the domain past each limit ([deadlines](#deadlines)) |
 | Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |
 | How much of guests the service stores | `log-service-runtime.ts` | Local | The service's clock, entries and uploads together, twice the limits |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |

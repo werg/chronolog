@@ -41,7 +41,7 @@ async function page(grants?: [], device = false) {
     return votes
   }
   const ask = (signer: LogPrincipalIdentity, throughMs: number, domain = 'app') =>
-    service.askClosing(genesis.logId, signHostRequest({ to: service.address, action: 'ask_closing', logId: genesis.logId, body: { domain, throughMs }, issuedAtMs: now(), signer }))
+    service.askClosing(genesis.logId, signHostRequest({ to: service.address, action: 'ask_closing', logId: genesis.logId, body: { domain, times: [throughMs] }, issuedAtMs: now(), signer }))
   const write = async () => { const { id } = await apps.one.write('t', 'add', null); await apps.one.sync(); return id }
   /** The date of an entry of the first device. */
   const dateOf = (id: string) => apps.one.session.knownFact('app', id)!.head.at!
