@@ -3062,7 +3062,7 @@ function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, p
   // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
   const named = registryNameRefusal(regs, verifier, 'finality', position) ?? usesRefusal(domainUsesAt(regs, domain, position), verifier, domain)
   if (named !== null) return named
-  // The program that name runs judges certificates of the policy's kind, or anchor statements
+  // The program that name runs judges certificates of the policy's kind, or votes
   const { profile } = registryAt(regs, verifier, position)!
   return (isSequencePolicy(policy) ? profile !== sequenceProfile(policy.kind) : SEQUENCE_KINDS.some(kind => profile === sequenceProfile(kind)))
     ? reject('DOMAIN_LANE_FINALITY_MISMATCH', `${verifier} runs ${profile}`) : null

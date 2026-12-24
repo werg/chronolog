@@ -5,8 +5,9 @@ import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
 import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
 import type { ExportedViewCut, QuorumState } from './log-signatures.js'
-import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { DomainDecisions, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
+import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
@@ -15,6 +16,7 @@ import type { WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
+import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -674,6 +676,11 @@ export interface FoldedCut {
   readonly settledCount: number
   /** The provisional facts folded after them, in fold order. */
   readonly provisional: readonly LogEntry[]
+  /**
+   * What its votes had decided when this was folded: the one record of how far this device has worked the domain out.
+   * Whatever a reader can ask goes by it, so that what counts as final is in the state too. `null`: nobody decides there.
+   */
+  readonly decided: DomainDecisions | null
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
   readonly engine: DomainFoldEngine
 }
@@ -773,6 +780,12 @@ export interface LogSessionOptions {
    * orderer in place of another (default: ten minutes). What it isn't shown by then falls away.
    */
   readonly gatherMs?: number
+  /**
+   * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
+   * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.
+   * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
+   */
+  readonly engine?: (kind: CommitteeKind) => Promise<ProtocolEngineFactory>
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
@@ -1124,5 +1137,6 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
   return finality.policy !== null || finality.sequence !== undefined
 }
 
+/** `accepted`: its signers accepted it and it is folded here, but the cut has not passed it. One that a stopped fold hasn't got to is `provisional`. */
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 

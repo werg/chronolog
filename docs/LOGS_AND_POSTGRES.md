@@ -155,7 +155,7 @@ An hour is a sensible start; for money, minutes. In a quiet log the signers sign
 is online, answers grow too old, and the app sees "too old", not a wrong yes.
 
 **How new.** A header dated more than 60 seconds after the reader's own clock is refused and not kept, whoever signed it. The log's
-service already does this with batches and statements (`maxFutureSkewMs`). Namlu's clock is that of its checking worker. In a
+service already does this with batches and votes (`maxFutureSkewMs`). Namlu's clock is that of its checking worker. In a
 log the clock is the time of the fact that carries the answer. So a signer with a fast clock, or a bad one, can put others off
 by a minute at most.
 

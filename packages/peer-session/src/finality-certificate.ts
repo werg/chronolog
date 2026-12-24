@@ -34,7 +34,7 @@
  * changed lanes is not covered (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
  */
 import { bytesToHex, hexToBytes, type PrincipalId } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type ClosingSpan } from '@chronolog/kernel'
 import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
@@ -46,10 +46,12 @@ import { isSequencePolicy, type SequenceCertificate, type SequenceChain } from '
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { type KeyOf, keyInNode, keysBeside, putKeys, wholeKeys } from './log-keys.js'
 import { entryHolds, readOpened, signersOf, votesDomain, type OpenedEntry } from './entry-log.js'
-import { resolveSettlement, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { resolveSettlement, stretchesOf, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import { byFact, copiesOf } from './log-session-finality.js'
-import { VoteBook, voteOf, type Vote } from './vote-book.js'
+import { agreeingOf, VoteBook, voteOf, type Vote } from './vote-book.js'
 import { decideVotes } from './vote-decision.js'
+import type { AgreeingVote } from './vote-agreements.js'
+import { Closings } from './vote-closings.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, genesisRecordOf } from './log-session-genesis.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -276,8 +278,8 @@ export async function readHeldFacts(cas: ContentAddressedStore, root: string): P
 /**
  * The binding the reference recognizes: the domain's settlement as an `anchor-quorum` verifier (keys
  * weighing more than 1 as `{ key, weight }`, the role holders' weight), with the equivocating weight it tolerates as declared
- * (none declared counts as 0, as `equivocatorsOf` and the verifier count it): the refusal quorum
- * `W - q + 1 + e` depends on it, so policies that differ only there bind differently.
+ * (none declared counts as 0): what accepts and what refuses depends on it, so policies that differ only
+ * there bind differently.
  */
 export function anchorQuorumBinding(policy: ResolvedSettlement): unknown {
   const keys = policy.keys.map(key => { const weight = policy.weights.get(key) ?? 1; return weight === 1 ? key : { key, weight } })
@@ -331,21 +333,36 @@ function anchorSegments(genesis: DomainLogGenesis, view: LogAuthorityView, domai
 interface SegmentDecision { readonly accepted: Set<string>; readonly refused: Set<string>; cut: number | null }
 
 /** Votes whose signatures were found right: a certificate made here is checked again with the same ones. */
-const CHECKED = new WeakMap<OpenedEntry, Vote>()
+const CHECKED = new WeakMap<OpenedEntry, HeldVote>()
+interface HeldVote { readonly vote: Vote; readonly agreeing: AgreeingVote | null }
 
 /** An evidence item as a vote on `domain`; null for one of somebody who never was a voter there, which counts for nothing. */
-function voteIn(item: OpenedEntry, logId: string, domain: string, voters: ReadonlySet<PrincipalId>, keyOf: KeyOf): Vote | null {
+function voteIn(item: OpenedEntry, logId: string, domain: string, voters: ReadonlySet<PrincipalId>, keyOf: KeyOf): HeldVote | null {
   const known = CHECKED.get(item)
   if (known !== undefined) return known
-  let vote: Vote | null
+  let held: HeldVote
   try {
     const opened = readOpened(logId, votesDomain(domain), item)
     if (!voters.has(bytesToHex(opened.entry.head.by) as PrincipalId)) return null
-    vote = entryHolds(opened, keyOf) ? voteOf({ id: opened.id, head: opened.entry.head, parts: opened.entry.parts }) : null
-  } catch { vote = null }
-  if (vote === null) return fail('evidence-vote')
-  CHECKED.set(item, vote)
-  return vote
+    const entry = { id: opened.id, head: opened.entry.head, parts: opened.entry.parts }, vote = entryHolds(opened, keyOf) ? voteOf(entry) : null
+    if (vote === null) return fail('evidence-vote')
+    held = { vote, agreeing: agreeingOf(entry) }
+  } catch { return fail('evidence-vote') }
+  CHECKED.set(item, held)
+  return held
+}
+
+/** The cut of `bindings`: a later segment's counts once every earlier one is final through its end. */
+function reachedThrough(bindings: readonly AnchorSegment[], segmentOf: (b: AnchorSegment) => SegmentDecision): { readonly finalThroughMs: number | null; readonly reached: readonly AnchorSegment[] } {
+  let finalThroughMs: number | null = null
+  const reached: AnchorSegment[] = []
+  for (const b of bindings) {
+    if (reached.length > 0 && (finalThroughMs === null || finalThroughMs < b.from - 1)) break
+    reached.push(b)
+    const { cut } = segmentOf(b)
+    if (cut !== null && (finalThroughMs === null || cut > finalThroughMs)) finalThroughMs = cut
+  }
+  return { finalThroughMs, reached }
 }
 
 /** The domain decided from the evidence, each binding over its own segment as the session does it; null: it has no verifier. */
@@ -384,14 +401,42 @@ function decide(input: DecisionInput): Decision | null {
   if (bindings === null) return null
   const voters = new Set(anchorSegments(input.genesis, view, input.domain, authority ? null : ceiling)!.flatMap(({ policy, from }) => view.signerSegments(policy, from).flatMap(s => s.signers)))
   const refusedNow = (): Set<string> => new Set(bindings!.flatMap(b => [...segmentOf(b).refused]))
+  const genesisMs = input.genesis.createdAtMs, closings = new Closings(), agreeing: AgreeingVote[] = [], timeOf = new Map(all.flatMap(f => f.copies.map(copy => [copy, f.t] as const)))
+  const segmentsOf = (policy: ResolvedSettlement, from: number) => view.signerSegments(policy, from)
+  /** The next closing that the votes show now. What it says of its span is decided. */
+  const close = (): boolean => {
+    if (!bindings!.some(b => (b.policy.equivocators ?? 0) > 0)) return false
+    const next = closings.next({
+      votes: book, stretches: stretchesOf(bindings!, segmentsOf, genesisMs), genesisMs, signersKnownThrough: authority ? Number.POSITIVE_INFINITY : ceiling,
+      finalThroughMs: reachedThrough(bindings!, segmentOf).finalThroughMs, timeOf: copy => timeOf.get(copy), withdrawn: copy => withdrawn.has(copy),
+      ...(authority ? {
+        untilIf: (from: number, span: ClosingSpan, taken: readonly string[]) => {
+          const before = view.excluded
+          view.exclude(new Set([...before, ...facts.filter(f => f.t > span.afterMs && f.t <= span.throughMs && !taken.includes(f.id)).map(f => f.id)]))
+          try { return stretchesOf(inForce()!, segmentsOf, genesisMs).find(s => s.from === from)?.untilMs ?? from - 1 } finally { view.exclude(before) }
+        },
+      } : {}),
+    })
+    if (next === null) return false
+    const { closing: { span, in: taken } } = next, i = bindings!.findLastIndex(b => b.from <= span.throughMs), segment = segmentOf(bindings![i]!)
+    for (const { copies, t } of facts) if (t > span.afterMs && t <= span.throughMs) for (const copy of copies) {
+      segment.accepted.delete(copy)
+      segment.refused.delete(copy)
+      ;(taken.includes(copy) ? segment.accepted : segment.refused).add(copy)
+      decidedElsewhere.add(copy)
+    }
+    segment.cut = Math.max(segment.cut ?? Number.NEGATIVE_INFINITY, span.throughMs)
+    return true
+  }
   for (const item of input.evidence) {
-    const vote = voteIn(item, input.genesis.logId, input.domain, voters, input.keyOf)
-    if (vote === null) continue
-    book.add(vote)
+    const read = voteIn(item, input.genesis.logId, input.domain, voters, input.keyOf)
+    if (read === null) continue
+    book.add(read.vote)
+    if (read.agreeing !== null) closings.read((agreeing.push(read.agreeing), agreeing))
     // The proposal: every held fact not yet decided; a decided fact keeps its decision, but stays
     // held (its listings must not block the cut as an unheld fact's would). The authority domain
     // decides to a fixpoint (a refused fact leaves the fold).
-    for (let round = 0; round < 8; round++) {
+    do for (let round = 0; round < 8; round++) {
       for (const [i, { from, policy }] of bindings.entries()) {
         // Its own later segments wait until everything before them is final
         if (authority && i > 0 && (segmentOf(bindings[i - 1]!).cut ?? Number.NEGATIVE_INFINITY) < from - 1) break
@@ -399,12 +444,12 @@ function decide(input: DecisionInput): Decision | null {
         const until = i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
         const result = decideVotes({
           votes: book, policy, facts: copiesOf(facts.filter(f => f.t >= from && f.t <= until)),
-          segments: view.signerSegments(policy, from), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
+          segments: view.signerSegments(policy, from), decidedElsewhere, genesisMs,
           signersKnownThrough: authority || policy.roles.length === 0 ? Number.POSITIVE_INFINITY : ceiling,
           ceiling: authority ? until : Math.min(ceiling, until),
           ...(authority ? { selfDetermined: policy.roles.length > 0 } : {}),
-          // Listings before this segment belong to the one before it
-          ...(i > 0 ? { floor: from - 1 } : {}),
+          // Listings before this segment belong to the one before it, and those a closing settled count no more
+          ...(i > 0 || closings.throughMs >= from ? { floor: Math.max(from - 1, closings.throughMs) } : {}),
         })
         for (const [id, d] of result.decisions) {
           if (segment.accepted.has(id) || segment.refused.has(id)) continue
@@ -415,17 +460,9 @@ function decide(input: DecisionInput): Decision | null {
       }
       if (!authority || !view.exclude(refusedNow())) break
       bindings = inForce()!
-    }
+    } while (close())
   }
-  // Its cut: a later segment's counts once every earlier one is final through its end
-  let finalThroughMs: number | null = null
-  const reached: AnchorSegment[] = []
-  for (const b of bindings) {
-    if (reached.length > 0 && (finalThroughMs === null || finalThroughMs < b.from - 1)) break
-    reached.push(b)
-    const { cut } = segmentOf(b)
-    if (cut !== null && (finalThroughMs === null || cut > finalThroughMs)) finalThroughMs = cut
-  }
+  const { finalThroughMs, reached } = reachedThrough(bindings, segmentOf)
   const accepted = new Set<string>(), refused = new Set<string>(), none = new Map<string, never>()
   for (const [i, b] of bindings.entries()) {
     const d = segmentOf(b), until = i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY

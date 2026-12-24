@@ -735,6 +735,33 @@ export class ContentAddressedStore {
     return { hashes, stop: () => { this.#writeRecords.delete(hashes) } }
   }
 
+  /** Who waits for a node to be written (`whenWritten`), by its hash. */
+  readonly #awaited = new Map<string, Set<() => void>>()
+
+  /**
+   * Call `came` once one of `hashes` is written through this instance, whoever writes it, and can be
+   * read. Once at most; the returned function ends the wait. Writes look here only while somebody waits.
+   */
+  whenWritten(hashes: Iterable<string>, came: () => void): () => void {
+    const awaited = new Set(hashes)
+    const stop = () => {
+      for (const hash of awaited) {
+        const waiting = this.#awaited.get(hash)
+        if (waiting?.delete(told) === true && waiting.size === 0) this.#awaited.delete(hash)
+      }
+      awaited.clear()
+    }
+    const told = () => { stop(); came() }
+    for (const hash of awaited) this.#awaited.set(hash, (this.#awaited.get(hash) ?? new Set()).add(told))
+    return stop
+  }
+
+  #tellWritten(nodes: readonly WriteNode[]): void {
+    const told = new Set<() => void>()
+    for (const { hash } of nodes) for (const tell of this.#awaited.get(hash) ?? []) told.add(tell)
+    for (const tell of told) try { tell() } catch { /* Its failure is its own: the nodes are written */ }
+  }
+
   /** Encoded bytes this instance has written to its store (a monotonic counter; GC never lowers it). */
   get bytesWritten(): number { return this.#bytesWritten }
 
@@ -905,7 +932,11 @@ export class ContentAddressedStore {
     for (const hashes of this.#writeRecords) for (const node of input) hashes.add(node.hash)
     const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
     this.#writeTail = task.then(() => {}, () => {})
-    try { return await task } finally {
+    try {
+      const written = await task
+      if (this.#awaited.size > 0) this.#tellWritten(input)
+      return written
+    } finally {
       if (this.#reading.size) for (const item of input) this.#reading.delete(this.#key(item.partition, item.hash))
       if (publication !== undefined) publication.pending--
     }

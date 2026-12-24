@@ -28,7 +28,7 @@
  */
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, hexToBytes, NO_STEP, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import type { AgreementStep, VoteQuestion } from '@chronolog/kernel'
+import type { AgreementStep, ClosingSpan, VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, systemClock, type AgreementKind, type AgreementMessage, type CommitteeClock } from './agreement.js'
 import { ByteReader, ByteWriter } from './finality-call.js'
@@ -161,6 +161,9 @@ export function decodeBatchFrame(bytes: Uint8Array, committee: string, members: 
   if (pol >= round || certificateProblem({ v: 1, logId, domain, batch, proof: new Uint8Array() }) !== null) throw new Error('COMMITTEE_FRAME_INVALID: batch')
   return done({ signed: { kind, height, round, member, answer: sequenceBatchDigest(logId, domain, batch), backed: pol < 0 ? null : pol, batch, signature } })
 }
+
+/** A batch stands for itself, not for a stretch of time. */
+const atOnce = (atMs: number): ClosingSpan => ({ afterMs: atMs, throughMs: atMs })
 
 /** The height this member takes part in. */
 interface Joined {
@@ -539,7 +542,7 @@ export class BatchVoter {
     const word = { ...at.question, try: m.round, answer: m.answer }
     return {
       id: hexToBytes(idOf(this.#committee, m)), by: hexToBytes(this.#ids[m.member]!), places: [],
-      agreements: [m.kind === 'proposal' ? { ...word, step: 'propose', answer: hexToBytes(m.answer!), backed: m.backed, votes: [], throughMs: m.batch!.atMs } : { ...word, step: STEP[m.kind], answer: m.answer === null ? null : hexToBytes(m.answer) }],
+      agreements: [m.kind === 'proposal' ? { ...word, step: 'propose', answer: hexToBytes(m.answer!), backed: m.backed, votes: [], span: atOnce(m.batch!.atMs) } : { ...word, step: STEP[m.kind], answer: m.answer === null ? null : hexToBytes(m.answer) }],
     }
   }
 
@@ -560,7 +563,7 @@ export class BatchVoter {
     if (batch === null || batch === 'app-state') return null
     const digest = sequenceBatchDigest(this.#options.logId, this.#options.domain, batch)
     at.batches.set(digest, batch)
-    return { answer: hexToBytes(digest), votes: [], throughMs: batch.atMs }
+    return { answer: hexToBytes(digest), votes: [], span: atOnce(batch.atMs) }
   }
 
   async #judge(question: VoteQuestion, digest: string): Promise<'valid' | 'invalid' | 'wait'> {

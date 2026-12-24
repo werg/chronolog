@@ -259,7 +259,7 @@ A checkpoint is a header with the root of a domain's state at its final cut, sig
 - **The first parts travel with the header**, up to 96 KB: those that the page's first queries read, in that order (`firstQueries`), then from the top down. They are a hint. A useless one costs
   a new device another request, and changes nothing it shows.
 - **The next checkpoint** uploads the parts that are new.
-- **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the statement that a quiet log is
+- **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the word that a quiet log is
   still up to date, stands in the signed header and not under the root.
 - Beside the root the header has what a device needs to go on with the signers' votes (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
 

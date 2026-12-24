@@ -70,7 +70,7 @@ comes after the one named and doesn't count, so the fact is accepted. Nobody has
 signer's own device is such a device, when it was offline and is demoted before its statement got out.
 
 A signer that hides its statements on purpose is outside what the default policy tolerates already
-([equivocating signers](FINALITY.md#equivocating-signers)): today the same signer can split two devices in the
+([signers that lie](FINALITY.md#signers-that-lie)): today the same signer can split two devices in the
 same way, alone. It signs two statements at one position: one lists a fact, and with the other
 administrator's vote that accepts it; one leaves it out past the window, and that refuses it.
 

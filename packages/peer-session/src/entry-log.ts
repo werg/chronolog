@@ -7,7 +7,7 @@
  * What an entry says is no business of this file: it checks that one belongs where it is, that its author's
  * signature holds, and opens it.
  */
-import { bytesToHex, equalBytes, hexToBytes, KEY_SCHEME, throwHostFault } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, KEY_SCHEME, throwHostFault, type PrincipalId } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
   copyBySealing, decodeAnyEntry, decodeEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest,
@@ -44,6 +44,9 @@ export function readOpened(logId: string, domain: string, { entry: bytes, sealin
 
 /** The group `label` as an entry names it: `default` is 32 zero bytes. */
 const groupOf = (label: FactLabel): Uint8Array => label === 'default' ? new Uint8Array(32) : hexToBytes(label)
+
+/** A sealed copy as somebody without the group's key sees it. `at` is null where its author hides, and `by` a pseudonym then. */
+export interface SealedCopy { readonly row: KeptEntry; readonly by: PrincipalId; readonly at: number | null; readonly epoch: number }
 
 export interface OuterEntry { readonly entry: Entry | SentEntry; readonly id: Uint8Array; readonly copy: Uint8Array }
 
@@ -363,7 +366,7 @@ export class EntryLogs {
   readonly #unsent = new Map<string, KeptEntry>()
   /** Held for others: this device lacks a key to read it, the group's or that of somebody who signed it. */
   /** `missing`: `group`, or the id of the key. */
-  readonly #unread = new Map<string, { readonly domain: string; readonly missing: string }>()
+  readonly #unread = new Map<string, { readonly domain: string; readonly missing: string; head?: SealedCopy }>()
   #sending: Promise<unknown> = Promise.resolve()
   readonly #listeners = new Set<(domain: string, entries: readonly LogEntry[]) => void>()
 
@@ -413,6 +416,22 @@ export class EntryLogs {
     }
     return undefined
   }
+
+  /** The entries of `domain` here that this device can't open for want of the group's key: what anybody sees of them. */
+  * sealed(domain: string): Generator<SealedCopy> {
+    for (const [copy, of] of this.#unread) {
+      if (of.domain !== domain || of.missing !== 'group') continue
+      if (of.head === undefined) {
+        const row = this.row(domain, copy)!, outer = decodeAnyEntry(row.entry!)
+        if (!('sealing' in outer)) continue
+        of.head = { row, by: bytesToHex(outer.head.by) as PrincipalId, at: outer.head.at, epoch: outer.sealing.epoch }
+      }
+      yield of.head
+    }
+  }
+
+  /** One of them. */
+  sealedCopy(domain: string, copy: string): KeptEntry | undefined { return this.#unread.get(copy)?.missing === 'group' ? this.row(domain, copy) : undefined }
 
   /** Whose keys those that wait may need. */
   keysMissing(): string[] {

@@ -1,6 +1,6 @@
 import { principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
+import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type ClosingSpan, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -70,7 +70,7 @@ export class VoteNetwork {
   /** How far a voter's clock is ahead. */
   readonly ahead = new Map<number, number>()
   /** The one closing everybody finds right, for the domain's own history. */
-  closing: { readonly answer: Uint8Array; readonly throughMs: number } | null = null
+  closing: { readonly answer: Uint8Array; readonly span: ClosingSpan } | null = null
   readonly #votes = new WeakMap<Uint8Array, ReturnType<VoteNetwork['read']>>()
   /** How long each message to or from a voter takes, in ms. */
   readonly slow = new Map<number, number>()
@@ -174,7 +174,7 @@ export class VoteNetwork {
       },
       judge: (q, proposal, by) => {
         fails('judge')
-        if (q.topic === null) return this.closing !== null && proposal.throughMs === this.closing.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
+        if (q.topic === null) return this.closing !== null && proposal.span?.throughMs === this.closing.span.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
         const judged = judgeForPlace(this.#asking(voter, q), proposal, id => voter.log.has(id) ? this.#first(voter, q).find(v => v.id === id) ?? null : undefined)
         if (judged.verdict === 'wait') voter.asked.push({ of: this.voters.findIndex(v => bytesToHex(v.id) === bytesToHex(by)), missing: judged.missing })
         return judged.verdict
@@ -230,8 +230,8 @@ export class VoteNetwork {
   }
   /** The closing by which `voters` end, up to where the next ones begin. Enough of them agree on it. */
   close(voters: SignerSegment<string>, until: number, question: VoteQuestion = { under: NO_STEP, topic: null, after: HISTORY_START, from: voters.from }): SegmentShown {
-    const closing = { throughMs: until - 1, count: 0, root: HISTORY_START }
-    const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.throughMs, closing.count, closing.root) }]
+    const closing = { span: { afterMs: START - 1, throughMs: until - 1 }, count: 0, root: HISTORY_START }
+    const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.span, closing.count, closing.root) }]
     const votes = this.voters.filter(v => voters.signers.includes(bytesToHex(v.id))).map(v => this.read(this.sign(v, { agreements }))!)
     return { voters, question, closing, votes }
   }

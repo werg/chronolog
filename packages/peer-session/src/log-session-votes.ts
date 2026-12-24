@@ -2,14 +2,15 @@
  * The votes of a session (docs/FINALITY.md): the books that count them, one for each domain, and this
  * device's own chain where it is a voter. What to say is the session's business (`LogSession.publishVotes`).
  */
-import { bytesToHex, hexToBytes, type StepName } from '@chronolog/canonical'
-import { entryId, type EntrySealing, type LogEntry } from '@chronolog/kernel'
+import { bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { entryId, type AgreementStep, type EntrySealing, type LogEntry } from '@chronolog/kernel'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './agreement.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 import { OwnVotes, type OwnVote, type OwnVotesHost, type SayVote } from './own-votes.js'
-import { VoteBook, voteOf } from './vote-book.js'
+import type { AgreeingVote } from './vote-agreements.js'
+import { agreeingOf, VoteBook, voteOf } from './vote-book.js'
 import type { VoteEvidence } from './vote-decision.js'
 
 /** So long a session leaves the voting to another one that took the journal over (another tab), before it looks whether anything it owes is still undone. */
@@ -39,6 +40,7 @@ export class SessionVotes {
   readonly #host: SessionVotesHost
   readonly #books = new Map<string, VoteBook>()
   readonly #own = new Map<string, Promise<OwnVotes>>()
+  readonly #agreeing = new Map<string, { readonly ids: Set<string>; readonly votes: AgreeingVote[] }>()
   #journal: Promise<ProtocolStepJournal> | null = null
   /** Another session has the journal: until then it votes and this one doesn't. */
   #leftUntil = Number.NEGATIVE_INFINITY
@@ -56,15 +58,20 @@ export class SessionVotes {
   /** The book of `domain`, if anybody has voted there. */
   held(domain: string): VoteBook | undefined { return this.#books.get(domain) }
   forget(domain: string): void { this.#books.delete(domain) }
+  /** The votes on `domain` with a step on a closing, in the order they came. */
+  agreeing(domain: string): readonly AgreeingVote[] { return this.#agreeing.get(domain)?.votes ?? [] }
 
   /** Count these, whose signatures were right. Whether any decision could change. */
   take(domain: string, entries: readonly LogEntry[]): boolean {
-    const book = this.book(domain), before = book.version
+    const book = this.book(domain), before = book.version, agreeing = this.#agreeing.get(domain) ?? { ids: new Set<string>(), votes: [] }, known = agreeing.votes.length
     for (const entry of entries) {
+      const steps = agreeing.ids.has(entry.id) ? null : agreeingOf({ ...entry, id: hexToBytes(entry.id) })
+      if (steps !== null) { agreeing.ids.add(entry.id); agreeing.votes.push(steps) }
       const vote = voteOf({ ...entry, id: hexToBytes(entry.id) })
       if (vote !== null) book.add(vote)
     }
-    if (book.version === before) return false
+    if (agreeing.votes.length > known) this.#agreeing.set(domain, agreeing)
+    else if (book.version === before) return false
     this.#taken++
     return true
   }
@@ -87,8 +94,10 @@ export class SessionVotes {
   get votes(): boolean { return this.#error === null && this.#host.clock.now() >= this.#leftUntil }
 
   /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, another session votes for this key, or the clock is behind this key's last vote. */
-  async vote(domain: string, say: SayVote): Promise<OwnVote | null> {
-    if (!this.votes || !await this.#pastLast(domain)) return null
+  async vote(domain: string, say: SayVote): Promise<OwnVote | null> { return this.votes && await this.#pastLast(domain) ? this.#say(domain, say) : null }
+
+  async #say(domain: string, say: SayVote): Promise<OwnVote | null> {
+    if (!this.votes) return null
     try {
       return await (await this.#ownVotes(domain)).vote(say)
     } catch (err) {
@@ -103,6 +112,17 @@ export class SessionVotes {
       if (/^CONSENSUS_/u.test(why)) this.#error = why
       throw err
     }
+  }
+
+  /** Give these steps on a closing in one vote; its id, or null where another session votes for this key. They answer for themselves, whatever the log's last step is, and nobody waits for them: they go out once the clock allows. */
+  async agree(domain: string, agreements: readonly AgreementStep[]): Promise<string | null> {
+    return (await this.#say(domain, () => ({ under: NO_STEP, agreements })))?.id ?? null
+  }
+
+  /** The journal of all this key signs in this log. */
+  journal(): Promise<ProtocolStepJournal> {
+    this.#journal ??= this.#openJournal()
+    return this.#journal.catch((err: unknown) => { this.#journal = null; throw err })
   }
 
   /** No two votes of a key have the same date, and none is dated ahead of the clock. */
@@ -126,8 +146,7 @@ export class SessionVotes {
 
   async #open(domain: string): Promise<OwnVotes> {
     const { logId, identity, clock } = this.#host
-    this.#journal ??= this.#openJournal()
-    const journal = await this.#journal.catch((err: unknown) => { this.#journal = null; throw err })
+    const journal = await this.journal()
     return OwnVotes.open({ logId, domain, key: identity, journal, host: this.#ownHost(domain), clock })
   }
 

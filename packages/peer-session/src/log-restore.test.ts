@@ -317,7 +317,7 @@ describe('restoring a log onto its service', () => {
     clock.ms += 10
     await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
     await device.syncWithHost()
-    clock.ms += 1_001
+    clock.ms += 1_051
     await device.syncWithHost()
     const before = votesBy(device, 'feed', owner.publicKeyHex)
     expect(before.length).toBeGreaterThanOrEqual(2)
@@ -369,7 +369,7 @@ describe('restoring a log onto its service', () => {
       const write = await app.write('notes', 'add', { resource: ref(withdrawn) })
       await app.sync()
       // The device's own word on its seat came between, and a device dates what it signs one after the other
-      clock.ms += 1_002
+      clock.ms += 1_052
       await app.sync()
       await app.sync()
       expect((await write.finalized()).outcome).toBe('accepted')

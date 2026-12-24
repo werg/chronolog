@@ -165,11 +165,14 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         for (const round of faults.rounds) {
           for (const i of round.nodes) blocked.delete(hashes[i]!)
           for (const i of round.crashes) crashing.delete(i)
+          // A step that crashed three times rests until somebody asks for it
+          await faulty.session.retryFold('app')
           await faulty.sync()
           agrees()
         }
         blocked.clear()
         crashing.clear()
+        await faulty.session.retryFold('app')
         await faulty.sync()
         agrees()
         expect(faulty.status.interruptedFolds).toEqual([])

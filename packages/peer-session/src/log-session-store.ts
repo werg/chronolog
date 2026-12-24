@@ -79,7 +79,10 @@ export interface OwnMove {
   readonly reason: string
 }
 
-/** Why a write of this device doesn't count, kept past its entry: it was written again, or a later checkpoint took its place (`LogSession.settleOwnWrites`). */
+/**
+ * Why a write of this device doesn't count, kept past its entry and a restart: it was refused for good, it was written again, or a later checkpoint took
+ * its place (`LogSession.settleOwnWrites`).
+ */
 export interface StoredRefusal {
   readonly domain: string
   readonly factId: string

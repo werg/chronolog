@@ -102,7 +102,7 @@ export class LogAuthorityView {
   #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
   /** Every authority entry this replica holds, by entry id. */
   readonly #entries = new Map<string, LogEntry>()
-  /** Facts refused as late (`decideDomain`): never folded. */
+  /** Facts refused as late (`decideVotes`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
   #fold: AuthorityFoldSession | undefined
@@ -245,6 +245,9 @@ export class LogAuthorityView {
     this.#version++
     return true
   }
+
+  /** The entries left out as refused. */
+  get excluded(): ReadonlySet<string> { return this.#excluded }
 
   /** Leave out entries refused as late; returns whether the fold changed. */
   exclude(refused: ReadonlySet<string>): boolean {
