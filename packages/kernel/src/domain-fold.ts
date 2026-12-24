@@ -1702,7 +1702,7 @@ export class DomainFoldEngine {
   /** Who writes `row` as a guest that is counted, or undefined. */
   #guestOf(row: FoldRow): (GuestStanding & { readonly limits: GuestLimits }) | undefined {
     const writing = writingOf(row.entry), topic = writing.commands[0]?.topic
-    const standing = topic === undefined ? undefined : row.authority.guest?.(writing, topic, row.authorityPosition, clockOf(row))
+    const standing = topic === undefined ? undefined : row.authority.guest?.(writing, topic, row.authorityPosition, timeOf(row))
     return standing === undefined || standing.joins !== undefined || standing.limits === undefined ? undefined : { ...standing, limits: standing.limits }
   }
 
@@ -1776,7 +1776,7 @@ export class DomainFoldEngine {
     if (this.#at.imported.has(taken.id)) return `FAMILY_IMPORT_DUPLICATE:${taken.id}`
     // Taking over is writing: whoever does it writes each topic as a joined member, never as a guest
     for (const { topic } of taken.commands) {
-      if (authority.guest?.(entry, topic, authorityPosition, clockOf(row)) !== undefined || !authority.can(entry.by, 'write', topic, authorityPosition)) return `UNAUTHORIZED_IMPORT:${topic}`
+      if (authority.guest?.(entry, topic, authorityPosition, timeOf(row)) !== undefined || !authority.can(entry.by, 'write', topic, authorityPosition)) return `UNAUTHORIZED_IMPORT:${topic}`
     }
     return null
   }
@@ -1952,7 +1952,7 @@ export class DomainFoldEngine {
           // as a member only where the page is open to it (`joins`: its write joins the page), else
           // only as a guest, even where `@anyone` holds `write` on the topic. Whose entry was taken
           // over is judged as if it wrote here
-          const standing = row.authority.guest?.(writing, topic, row.authorityPosition, clockOf(row))
+          const standing = row.authority.guest?.(writing, topic, row.authorityPosition, timeOf(row))
           const joins = standing?.joins
           const guest = joins !== undefined ? undefined : standing
           const writer = joins !== undefined || (guest === undefined && row.authority.can(authorHex, 'write', topic, row.authorityPosition))
@@ -2090,7 +2090,7 @@ export class DomainFoldEngine {
               note(target)
               const closedTarget = openTopic(target, APPLY)
               if (closedTarget !== null) throw new ProgramRejectedError(closedTarget)
-              const targetStanding = row.authority.guest?.(writing, target, row.authorityPosition, clockOf(row))
+              const targetStanding = row.authority.guest?.(writing, target, row.authorityPosition, timeOf(row))
               const targetJoins = targetStanding?.joins
               const targetGuest = targetJoins !== undefined ? undefined : targetStanding
               if (targetJoins === undefined && targetGuest === undefined && !row.authority.can(authorHex, 'write', target, row.authorityPosition)) {

@@ -44,7 +44,7 @@
 //! `u8 3, u8 valid, [32] digest` for a check.
 //!
 //! Rules. A certificate extends the chain only at `height + 1`, over the current head, with an `atMs`
-//! past the last one's, an `authorityMs` not before it, `authorityMs <= atMs`, distinct ids and a valid proof; anything else changes
+//! past the last one's, an `authorityMs` not before it, distinct ids and a valid proof; anything else changes
 //! nothing. Its `authorityMs` is not before the binding itself (`epoch - 1`), and one that names ids is at most `windowMs` behind its
 //! `atMs`: whoever makes batches cannot go by an authority from long ago. Its ids are the header's: as many, under its root. It carries a state exactly when the
 //! context says so. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
@@ -272,7 +272,6 @@ impl Header {
     fn well_formed(&self, ctx: &Context) -> bool {
         self.height > 0
             && self.step == ctx.step
-            && self.authority <= self.at
             && self.authority >= add(ctx.epoch, -1)
             && (self.count == 0 || self.authority >= add(self.at, -ctx.window))
             && self.count as usize <= MAX_BATCH

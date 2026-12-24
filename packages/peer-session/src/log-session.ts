@@ -81,7 +81,7 @@ import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealing
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, expiriesBefore, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { openEnds } from './authority-ends.js'
@@ -6303,7 +6303,7 @@ export class LogSession {
     return { id: requestId(hexToBytes(this.logId), person, name, ends), ends }
   }
 
-  /** `placeMs`: the changes it goes by, for an entry settled in a batch; without it those up to the time asked for. */
+  /** `placeMs`: the changes it goes by, for an entry settled in a batch; without it those up to the time asked for. That time is the entry's date, and says which of its author's rights had run out. */
   #makeAuthorityOracle(placeMs?: number): AuthorityOracle {
     return {
       reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position, placeMs) ?? false,
@@ -10872,7 +10872,7 @@ export class LogSession {
       const place = ms === undefined ? undefined : placeMs, authority = oracles.get(place) ?? this.#makeAuthorityOracle(place)
       oracles.set(place, authority)
       return {
-        entry, authority, authorityPosition: ms ?? t, placeMs, ...(ms === undefined ? {} : { atMs: ms }),
+        entry, authority, authorityPosition: t, placeMs, ...(ms === undefined ? {} : { atMs: ms }),
         ...(lane !== undefined && row.rank !== undefined ? { decidedMs: reachedBy(lane, row.rank) } : {}),
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
         ...(taken !== undefined ? { folded: taken } : {}),
@@ -10943,11 +10943,11 @@ export class LogSession {
     if (view === null || a.ms === b.ms && from === to) return true
     if (a.ms === undefined || b.ms === undefined) return a.ms === b.ms
     const registers = view.registersAt(from)
-    if (registers !== view.registersAt(to) || expiriesBefore(registers, a.ms) !== expiriesBefore(registers, b.ms)) return false
+    if (registers !== view.registersAt(to)) return false
     return a.ms === b.ms || !this.#timeCounts(domain, a.id, to)
   }
 
-  /** Whether what an entry comes to depends on the time of its batch: a batch program is told it, and a guest's sign-in ends by it. */
+  /** Whether what an entry comes to depends on the time of its batch: a batch program is told it, and it says in which window a guest's entry is counted. */
   #timeCounts(domain: string, id: string, placeMs: number): boolean {
     const entry = this.#entries.known.get(domain)?.get(id), view = this.#authorityView!
     if (entry === undefined || view.account(entry.by, placeMs) === undefined && !isJoined(view.registersAt(placeMs), entry.by)) return true

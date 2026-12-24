@@ -469,8 +469,8 @@ export class LogAuthorityView {
   }
 
   /**
-   * The authority as of `placeMs`, its rights that end by the clock judged at `timeMs`. A batch gives both: it
-   * goes by the changes up to its `authorityMs`, at its own time (docs/SOVEREIGN_DOMAINS.md §3). Everywhere else they are one.
+   * The authority as of `placeMs`, its rights that end by the clock judged at `timeMs`. An entry that a batch settled goes by the changes up to
+   * the batch's `authorityMs`, and by its own date for what had run out (docs/SOVEREIGN_DOMAINS.md §2). Everywhere else they are one.
    */
   atTime(timeMs: number, placeMs = timeMs): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs

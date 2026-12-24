@@ -304,7 +304,6 @@ function placeProblem(b: Omit<SequenceBatch, 'ids'>): string | null {
   if (!Number.isSafeInteger(b.height) || b.height < 1) return 'height'
   if (!isHash(b.prev)) return 'prev'
   for (const t of [b.atMs, b.authorityMs]) if (!Number.isSafeInteger(t) || t < 0 || t >= 1e15) return 'time'
-  if (b.authorityMs > b.atMs) return 'time'
   const step = b.step as StepName | null | undefined
   if (step === null || typeof step !== 'object' || Object.keys(step).length !== 2 || !isU32(step.number) || !isHash(step.hash) || (step.number === 0) !== (step.hash === NO_STEP.hash)) return 'step'
   if (!isHash(b.programs)) return 'programs'

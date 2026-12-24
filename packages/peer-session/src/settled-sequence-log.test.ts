@@ -517,24 +517,74 @@ describe('batches and the authority', () => {
     for (const s of [a, n, q]) expect(accepted(s)).toEqual(['first', 'y', 'x'])
   }, 120_000)
 
-  it('judges a right that ends by the clock at the time of the batch, also on a log that was quiet for a week', async () => {
-    for (const quiet of [0, 7 * 24 * 60 * 60_000]) {
-      const { clock, writer, a, m, w, q } = await governedLog()
-      const ends = clock.t + SLACK + 100
-      expect(await m.submitAuthority([{ relation: 'revoke_grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page' }, { relation: 'grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page', untilMs: ends }])).toMatchObject({ ok: true })
-      await gossip(a, m, w, q)
-      await settle(clock, SLACK + 10, a, m, w, q)
-      expect(q.finality(AUTHORITY_DOMAIN).finalThroughMs!).toBeLessThan(ends)
-      clock.t = ends - 1
-      const x = await write(w, 'x')
-      clock.t = ends + 1 + quiet
-      await write(a, 'y')
-      if (quiet > 0) for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, w, q)
-      else await order(clock, 1, a, m, w, q)
-      for (const s of [a, w, q]) {
-        expect(accepted(s)).toEqual(['first', 'y'])
-        expect(refused(s)).toEqual([x])
-      }
+  it.each([0, 7 * 24 * 60 * 60_000])('judges a right that ends by the clock at the date of the entry, also on a log that was quiet for %i ms', async quiet => {
+    const { clock, writer, a, m, w, q } = await governedLog(), ends = clock.t + SLACK + 100
+    expect(await m.submitAuthority([{ relation: 'revoke_grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page' }, { relation: 'grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page', untilMs: ends }])).toMatchObject({ ok: true })
+    await gossip(a, m, w, q)
+    await settle(clock, SLACK + 10, a, m, w, q)
+    clock.t = ends - 1
+    await write(w, 'in time')
+    clock.t = ends + 1 + quiet
+    const late = await write(w, 'too late')
+    await write(a, 'y')
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, w, q)
+    for (const s of [a, w, q]) {
+      expect(accepted(s)).toEqual(['first', 'in time', 'y'])
+      expect(refused(s)).toEqual([late])
+    }
+  }, 120_000)
+
+  it.each(['final', 'on its way'])('takes nothing from a removed one that comes while the removal is %s, also where the domain was quiet for longer than its window', async removal => {
+    const { clock, writer, a, m, w, q } = await governedLog()
+    clock.t += 5
+    // Dated so that the batch which can still take it is dated before the removal
+    const x = held(w, 'notes', await write(w, 'x'))!
+    clock.t += WINDOW + SLACK
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    const removedMs = m.authority!.latestTimeMs
+    expect(x.said.head.at! + WINDOW).toBeLessThan(removedMs)
+    const [{ height }, close] = [q.finality('notes').sequence!, async () => { for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m) }]
+    if (removal === 'final') await close()
+    await give(q, 'notes', [x])
+    await gossip(a, m, q)
+    if (removal !== 'final') {
+      expect(await q.publishBatches()).toEqual([])
+      expect(q.finality('notes').sequence!.height).toBe(height)
+      await close()
+    }
+    await order(clock, 1, a, m, q)
+    for (const s of [a, m, q]) {
+      expect(s.sequenceCertificates('notes').at(-1)!.batch.authorityMs).toBeGreaterThanOrEqual(removedMs)
+      expect(accepted(s)).toEqual(['first'])
+      expect(refused(s)).toEqual([x.said.id])
+    }
+  }, 120_000)
+
+  it('takes no entry dated before its author was let in, keeps nobody waiting for it, and refuses it once its window has passed', async () => {
+    const { clock, genesis, a, m, q } = await governedLog(), late = createLogIdentity(), n = open(genesis, late, clock)
+    await gossip(a, n)
+    clock.t += 5
+    const x = held(n, 'notes', await write(n, 'x'))!
+    clock.t += 5
+    expect(await m.submitAuthority(admitAs(late.publicKeyHex, 'writer'))).toMatchObject({ ok: true })
+    await give(q, 'notes', [x])
+    // The change that lets its author in is on its way, then final
+    await write(a, 'y')
+    await order(clock, 1, a, m, q)
+    expect(accepted(q)).toEqual(['first', 'y'])
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, q)
+    clock.t += 5
+    await write(a, 'z')
+    await order(clock, 1, a, m, q)
+    expect(accepted(q)).toEqual(['first', 'y', 'z'])
+    expect(q.factStatus('notes', x.said.id)).toBe('provisional')
+    const due = q.nextVoteDueAt()!
+    expect(due).toBeLessThanOrEqual(x.said.head.at! + WINDOW + 1)
+    clock.t = x.said.head.at! + WINDOW + 1
+    await order(clock, 0, a, m, q)
+    for (const s of [a, m, q]) {
+      expect(s.factStatus('notes', x.said.id)).toBe('refused')
+      expect(accepted(s)).toEqual(['first', 'y', 'z'])
     }
   }, 120_000)
 
