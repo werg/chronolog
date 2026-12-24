@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
+import type { PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
@@ -32,6 +33,9 @@ import {
 } from '@chronolog/peer-session'
 
 const LOG = 'e'.repeat(64)
+/** What a device doesn't have yet that only signed in as somebody, until more than the host's word says it is theirs. */
+const ONLY_CONFIRMED = ['admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'moderate']
+const waits = (regs: AuthorityRegisters, device: PrincipalId, cap: string): boolean => regs.settledJoins.get(device) === false && ONLY_CONFIRMED.includes(cap)
 const ACCOUNTS = ['mail:ada', 'mail:bob', 'mail:eve'] as const
 type Role = 'reader' | 'writer' | 'courier' | 'admin'
 const ROLES: readonly Role[] = ['reader', 'writer', 'courier', 'admin']
@@ -101,7 +105,7 @@ describe('account-bound invitations (Layer 3)', () => {
             expect(regs.devices.has(device.id)).toBe(false)
             expect(capable(genesis, regs, device.id, 'read', 'page', t)).toBe(false)
           } else {
-            for (const c of CAPS) expect(capable(genesis, regs, device.id, c, 'page', t), `${role} ${c}`).toBe(capsOfRole(role).includes(c))
+            for (const c of CAPS) expect(capable(genesis, regs, device.id, c, 'page', t), `${role} ${c}`).toBe(capsOfRole(role).includes(c) && !waits(regs, device.id, c))
             expect(regs.accounts.get(device.id)).toBe(bound)
           }
         }
@@ -294,6 +298,7 @@ describe('open pages and organization group grants (Layer 3)', () => {
         }
         for (const [i, device] of devices.entries()) {
           const want = capsFor(i, joined.get(i))
+          for (const c of CAPS) if (waits(regs, device.id, c)) want.delete(c)
           for (const c of CAPS) expect(capable(genesis, regs, device.id, c, 'page', t), `${label}: device ${i} ${c}`).toBe(want.has(c))
           const role = STANDARD_ROLES.find(r => r.caps.length > 0 && r.caps.every(c => want.has(c)))?.name ?? null
           expect(pageRoleOf(genesis, regs, device.id, t), `${label}: device ${i}`).toBe(role)
