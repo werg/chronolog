@@ -1,6 +1,6 @@
 import { opensWrites, type GuestEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
-import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
+import { keysInside, sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
 import { hexToBytes, bytesToHex } from '@chronolog/canonical'

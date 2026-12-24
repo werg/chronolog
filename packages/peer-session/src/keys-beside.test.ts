@@ -1,8 +1,10 @@
 /** A signature names its signer by the key's id. The key itself goes along only to somebody who may lack it, and whoever lacks it after all asks. */
-import { KEY_SCHEME, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, principalIdHexSync, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { keysBeside } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { keysInside } from './entry-log.js'
 import { give, sealed, written } from './entries.fixture.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { addGroupPseudonyms, buildLogGenesis, createLog, createLogIdentity, createPseudonym, groupEpoch, LogSession, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
@@ -179,6 +181,60 @@ describe('without a key', () => {
     // And who asks for a key has to be somebody who reads who is on the log
     await expect(p.at.host.service.keys(p.logId, [p.member.id])).rejects.toThrow()
   })
+})
+
+it('of who signed inside a sealed entry the key lies under the seal: a reader needs to ask nobody, and who carries the entry learns nothing', async () => {
+  const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), member = createLogIdentity(), [ours, theirs] = [createPseudonym(), createPseudonym()]
+  const policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 } as const
+  const { genesis, entries } = buildLogGenesis({
+    creator: owner, createdAtMs: clock.t, finality: policy, initialAuthority: admitAs(member.id, 'writer'), initialGroups: [groupEpoch(GROUP, KEY, 1, [ours.publicKey, theirs.publicKey])],
+    domains: [{ domain: 'hidden', isDefaultDomain: true, topics: ['a'], finality: policy, privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+  }), { logId } = genesis, store = new MemoryBytesStore()
+  const open = async (keys = true, own?: MemoryBytesStore) => {
+    const session = await LogSession.open({ logId, identity: owner, genesis, domains: genesis.domains, now, ...(own === undefined ? {} : { store: own }) }), told: (readonly PrincipalId[])[] = []
+    onTestFinished(() => session.close())
+    if (keys) session.setGroupKey(GROUP, 1, KEY)
+    session.askForKeys(ids => { told.push(ids) })
+    await give(session, AUTHORITY_DOMAIN, entries)
+    return { session, told }
+  }
+  clock.t += 10
+  const own = written(member, { logId, domain: 'hidden', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] }), seal = { group: GROUP, epoch: 1, key: KEY, hidden: theirs.seed }
+  const [bare, whole] = [await sealed(own, member, seal), await sealed(own, member, { ...seal, inside: [[KEY_SCHEME, member.publicKey]] })]
+
+  const without = await open()
+  expect(await give(without.session, 'hidden', [bare])).toMatchObject({ rejected: 0 })
+  expect([without.session.knownFact('hidden', own.said.id), without.told]).toEqual([undefined, [[member.id]]])
+
+  const reader = await open(true, store)
+  expect(await give(reader.session, 'hidden', [whole])).toMatchObject({ rejected: 0 })
+  expect(reader.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect(reader.told).toEqual([])
+  // It can now show it to others, and knows it again after a restart
+  expect(reader.session.keyOf(member.id)).toEqual(member.publicKey)
+  await reader.session.close()
+  const again = await open(true, store)
+  expect(again.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect([again.session.keyOf(member.id), again.told]).toEqual([member.publicKey, []])
+
+  // Who has no key of the group sees nobody's name but the pseudonym's
+  const carrier = await open(false)
+  await give(carrier.session, 'hidden', [whole])
+  expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([null, []])
+
+  // The key comes later: then the same
+  carrier.session.setGroupKey(GROUP, 1, KEY)
+  await expect.poll(() => carrier.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([member.publicKey, []])
+})
+
+it('an entry takes under its seal the keys that the log may lack, and no others', () => {
+  const [author, known, unknown, absent] = Array.from({ length: 4 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+  const entry = { ...written(author, { logId: '11'.repeat(32), domain: 'notes', at: 1, commands: [{ topic: 'a', command: 'add', input: 1 }] }).said, along: [known, unknown, absent].map(({ publicKey }) => principalIdSync(publicKey)) }
+  const keyOf = keysBeside([author, known, unknown].map(({ publicKey }) => [KEY_SCHEME, publicKey] as const))
+  expect(keysInside(entry, entry.head.by, keyOf, id => id === known.id)).toEqual([[KEY_SCHEME, unknown.publicKey]])
+  // Around a hidden author's stands a pseudonym
+  expect(keysInside(entry, principalIdSync(known.publicKey), keyOf, () => false)).toEqual([[KEY_SCHEME, author.publicKey], [KEY_SCHEME, unknown.publicKey]])
 })
 
 it('the key of a pseudonym is stored like any other, and with nothing of the member behind it', async () => {

@@ -6,6 +6,7 @@
 import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
+import { idOfKey, type WholeKey } from './keys.js'
 
 export const ENTRY_FORMAT = 2
 /** Entries signed together at most, and so the parts' and their way's bound too. */
@@ -59,7 +60,7 @@ export class EntryError extends Error {
 
 /** The key of one use of BLAKE3 in this format. */
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
-const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'), PROGRAM_ID = entryUse('id/program'),
+const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'),
   REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
 const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
@@ -162,11 +163,6 @@ export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8A
 export function entryId(head: EntryHead, root: Uint8Array): Uint8Array {
   if (!isDigest(root)) throw new EntryError('ENTRY_ROOT', 'a root has 32 bytes')
   return hashPair(ID, blake3Sync(headBytes(head)), root)
-}
-
-/** The id of an entry that a program vouches for: one part, which everybody has who has the entry. */
-export function programEntryId(head: EntryHead, payload: Uint8Array): Uint8Array {
-  return hashPair(PROGRAM_ID, blake3Sync(headBytes(head)), blake3Sync(encodeKernelCbor(['do/0', payload])))
 }
 
 /** What an entry asks for. */

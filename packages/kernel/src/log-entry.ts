@@ -23,7 +23,7 @@ export interface LogEntry {
   /** `head.by` in hex. */
   readonly by: PrincipalId
   readonly parts: readonly EntryPart[]
-  /** Null only in an entry nobody signs (`enters: program`) and where its value is wrong. */
+  /** Null only where its value is wrong. */
   readonly request: EntryRequest | null
   readonly commands: readonly EntryCommand[]
   readonly says: readonly EntryStatement[]
