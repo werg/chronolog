@@ -593,7 +593,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await settle(app)
     const store = new MemoryBytesStore()
     const id = createLogIdentity()
-    const trusting = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now })
+    const trusting = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now, checkpoints: { checkEntries: 0 } })
     const replaying = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
     await trusting.caughtUp()
     // Three more past the checkpoint, final too: the trusting reader folds only these
@@ -629,7 +629,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     }
     await trusting.close()
     // Reopened from its store: the same evidence, warm
-    const reopened = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now })
+    const reopened = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now, checkpoints: { checkEntries: 0 } })
     expect((await evidenceOf(reopened)).evidence).toEqual(read.evidence)
     await reopened.close()
     await replaying.close()
@@ -659,7 +659,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const store = new MemoryBytesStore()
     const id = createLogIdentity()
     resetPerfCounters()
-    const reader = await LogApplicationSession.open({ genesis, identity: id, host: watched, store, syncIntervalMs: 0, now })
+    const reader = await LogApplicationSession.open({ genesis, identity: id, host: watched, store, syncIntervalMs: 0, now, checkpoints: { checkEntries: 0 } })
     await reader.caughtUp()
     const base = reader.session.checkpointBaseOf('app')!
     expect(base.throughMs).toBe(latest.throughMs)
