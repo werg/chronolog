@@ -12612,6 +12612,19 @@ export class LogSession {
     })
   }
 
+  // --- What links tell each other of (`have`) ---
+
+  /** Those of them that this device lacks. */
+  peerMisses(domain: string, set: 'f' | 'v', copies: readonly string[]): string[] {
+    return copies.filter(copy => !this.#entries.knows(set === 'v' ? votesDomain(domain) : domain, copy))
+  }
+  /** What a link was asked for a moment ago: no other is asked meanwhile. */
+  readonly peerAsked = new Set<string>()
+  /** Whether all of these are here by way of links alone, and none is by `peer`, who gives its own to everybody at once. */
+  cameByLinks(domain: string, set: 'f' | 'v', copies: readonly string[], peer: PrincipalId | undefined): boolean {
+    return copies.every(copy => this.#entries.cameByLink(set === 'v' ? votesDomain(domain) : domain, copy, peer))
+  }
+
   /** What this device can give of the votes on `domain` dated after `fromMs`. */
   peerVoteItems(domain: string, fromMs = -1): NegentropyItem[] { return this.#entries.items(votesDomain(domain)).filter(item => item.timestamp > fromMs) }
   /** The whole keys of who signed `entries`, votes among them, each once, as far as this device has them. */

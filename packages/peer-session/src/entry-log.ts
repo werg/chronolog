@@ -408,6 +408,8 @@ export class EntryLogs {
     return (this.#copies.get(domain)?.get(id) ?? []).map(copy => this.#held.get(domain)!.get(copy)!.row)
   }
   row(domain: string, copy: string): KeptEntry | undefined { return this.#held.get(domain)?.get(copy)?.row }
+  /** Whether this copy is here, or came and waits for something. */
+  knows(domain: string, copy: string): boolean { return this.row(domain, copy) !== undefined || this.#waiting.has(copy) }
   /** What a copy says, where it is here and can be read. */
   entry(domain: string, copy: string): LogEntry | undefined { return this.#held.get(domain)?.get(copy)?.entry ?? undefined }
 
@@ -568,6 +570,12 @@ export class EntryLogs {
   /** Holds copies of the store that nobody could read here yet. */
   restoreUnread(domain: string, rows: readonly KeptEntry[]): void {
     for (const row of rows) if (this.row(domain, row.copy) === undefined) { this.hold(domain, row, null); this.#unread.set(row.copy, { domain }) }
+  }
+
+  /** Whether links alone brought it so far, and it isn't by `except`. */
+  cameByLink(domain: string, copy: string, except: string | undefined): boolean {
+    const held = this.#held.get(domain)?.get(copy)
+    return held?.byPeer === true && (held.entry === null || bytesToHex(held.entry.head.by) !== except)
   }
 
   /** Drops copies nobody needs any more, here and in the store. A link or the service may bring one again. */

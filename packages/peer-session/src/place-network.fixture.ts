@@ -61,7 +61,10 @@ export class Device {
     this.net.count(said, entry.length)
     return { id: bytesToHex(id), bytes: entry }
   }
-  async vote(said: Said): Promise<{ readonly id: string }> {
+  /** One after another, as `OwnVotes` does it: two at once would follow the same vote. */
+  vote(said: Said): Promise<{ readonly id: string }> { return this.#voting = this.#voting.then(() => this.#vote(said)) }
+  #voting: Promise<{ readonly id: string }> = Promise.resolve({ id: '' })
+  async #vote(said: Said): Promise<{ readonly id: string }> {
     const { id, bytes } = await this.sign(said)
     this.take(bytes)
     this.net.send(this, { vote: bytes })
