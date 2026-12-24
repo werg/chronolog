@@ -1,11 +1,11 @@
 /** What an entry of the log's authority changes, as the approval window shows it (docs/APPROVALS.md). One statement each: two would hide one behind the other. */
 import type { SignerChange } from '@chronolog/authority'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement } from '@chronolog/kernel'
+import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement, type RootVote } from '@chronolog/kernel'
 import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
 import { readSourceRule } from '@chronolog/state-tree/shown'
-import type { EntryReader } from './approval-entry.js'
-import type { ShownChange, ShownWrite } from './approval-view.js'
+import { MAX_APPROVAL_SKEW_MS, type EntryReader, type ReadWrite as Write } from './approval-entry.js'
+import type { ShownChange } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
 import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { readStatement } from './authority-relations.js'
@@ -13,7 +13,6 @@ import type { AuthorityAssertion } from './datalog-authority.js'
 import { readProgram, readProposal, readRelease, type BoundProgram } from './named-bytes.js'
 
 type Said<Relation extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: Relation }>
-type Write = ShownWrite & { readonly yes: string }
 
 const inWords = (of: unknown): string => JSON.stringify(of, (_, v: unknown) => (v instanceof Uint8Array ? bytesToHex(v) : typeof v === 'bigint' ? String(v) : v), 2) ?? 'nothing'
 /** A value as its text, where it is another than before. */
@@ -122,15 +121,38 @@ async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: Obj
     ;({ changes, step } = said)
     no = 'no' in a.word
   }
+  // Only that some sign no more and others do in their place
+  const swaps = !no && changes.every(change => 'remove' in change || 'admit' in change) && { out: changes.flatMap(change => ('remove' in change ? change.remove : [])), in: changes.flatMap(change => ('admit' in change ? [change.admit] : [])) }
   return {
+    ...(swaps !== false ? { swaps } : {}),
     title: no ? 'Stop this change of who signs?' : 'Change who signs for this log?', yes: no ? 'Stop it' : 'Change it',
     facts: [...changes.flatMap(signerChange), ['After change number', String(step.number)]], warnings: no ? [] : [KEYS],
   }
 }
 
+/**
+ * A vote of the owner's passkey: every log that goes by this one puts out the devices it names, at once, and lets one in for the asking one's lost place (docs/SHOWN.md §1).
+ * Nothing else that stands in the state it votes for counts anywhere by it.
+ */
+function lockout({ out, root: { through, authority } }: RootVote, now: number): Write {
+  if (out === undefined || out.devices.length === 0) throw new NotShown('The page doesn\'t say whom this locks out. Nothing was approved.')
+  // A state of tomorrow would go over what the owner does until then
+  if (authority !== through || through > now + MAX_APPROVAL_SKEW_MS) throw new NotShown('This is about another time than now. Check the clock of this device. Nothing was approved.')
+  const devices = out.devices.map(bytesToHex), place = out.place === null ? [] : [bytesToHex(out.place)], one = devices.length === 1
+  return {
+    swaps: { out: devices, in: place }, title: `Lock out ${one ? 'this device' : `these ${devices.length} devices`}, everywhere, now?`, yes: one ? 'Lock it out' : 'Lock them out',
+    facts: [[one ? 'Device' : 'Devices', list(devices)], ['Where', 'here, and wherever people come in by this log'], ...place.map(id => ['Takes its place', id] as const)],
+    warnings: [
+      'This window knows devices only by their numbers. Look on the devices that you still have: none of them may have this number.',
+      ...(place.length === 0 ? [] : ['The device that takes its place gets in wherever the other one was. That has to be the one in your hand.']),
+    ],
+  }
+}
+
 const statementOf = ({ relation, value }: EntryStatement) => readStatement(relation, value)
 
-export const readAuthority: EntryReader = async ({ log, domain, entry, object }) => {
+export const readAuthority: EntryReader = async ({ log, domain, entry, object, now }) => {
+  if (entry.vote !== null) return domain === `votes/${AUTHORITY_DOMAIN}` ? lockout(entry.vote, now) : null
   if (entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
   if (domain !== AUTHORITY_DOMAIN) {
     const [{ relation, value }] = entry.says as [EntryStatement], said = relation === 'source' ? readSourceRule(value) : null, { name: _, ...rule } = (value ?? {}) as Readonly<Record<string, unknown>>

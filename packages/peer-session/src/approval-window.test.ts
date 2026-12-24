@@ -1,4 +1,4 @@
-import { bytesToHex, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { decodeEntry, draftParts, encodeEntry, encodeKernelCbor, sealHolds } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -175,6 +175,33 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     expect(app.approval()).toBeNull()
   } finally { await app.close(); await setup.close() }
 }, 120_000)
+
+it('shows whom a vote locks out and who comes in, with the step that does the same as one thing', async () => {
+  const [phone, laptop, tablet] = ['1', '2', '3'].map(n => n.repeat(64)) as [string, string, string], under = { number: 1, hash: '9'.repeat(64) }, now = Date.now()
+  const vote = { after: null, under, root: { through: now, authority: now, root: new Uint8Array(32).fill(5) } }, out = (devices: readonly string[], place: string | null = null) => ({ ...vote, out: { devices: devices.map(hexToBytes), place: place === null ? null : hexToBytes(place) } })
+  const step = (...changes: readonly object[]) => ({ domain: 'authority', says: [writeStatement({ relation: 'signers_ask', step: under, changes } as Parameters<typeof writeStatement>[0])] })
+  const admit = (device: string) => ({ admit: device, lists: { settle: { weight: 1 } } })
+  const asks = (...drafts: readonly (Parameters<typeof draftParts>[0] & { readonly domain?: string })[]) => kind.show({
+    origin: ORIGIN, object: checkedObjects(async () => null), of: drafts.map(({ domain = 'votes/authority', ...draft }) => ({ log: LOG, creator: CREATOR, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) })),
+  })
+  const seen = ({ yes, writes }: Shown) => [yes, ...writes.map(w => { const facts = Object.fromEntries(w.facts); return [w.title, facts['Device'] ?? facts['Devices'], facts['Takes its place'], facts['No longer signs'], facts['New device that signs']] })]
+  const one = 'Lock out this device, everywhere, now?', changes = 'Change who signs for this log?'
+
+  expect(seen((await asks({ vote: out([phone]) })).shown)).toEqual(['Lock it out', [one, phone, undefined, undefined, undefined]])
+  const { shown, yes } = await asks({ vote: out([phone], tablet) }, step(admit(tablet), { remove: [phone] }))
+  expect(seen(shown)).toEqual(['Lock it out', [one, phone, tablet, phone, tablet]])
+  expect((await yes(testPasskey(1))).then!.times).toBe(2)
+  expect(seen((await asks({ vote: out([phone, laptop]) }, step({ remove: [laptop] }))).shown)).toEqual(['Lock them out', ['Lock out these 2 devices, everywhere, now?', `${phone}\n${laptop}`, undefined, laptop, undefined]])
+  // A step that does more than the vote stands by itself
+  for (const more of [step({ remove: [phone, laptop] }), step({ remove: [phone] }, { need: null }), step(admit(laptop), { remove: [phone] })]) {
+    const { shown } = await asks({ vote: out([phone], tablet) }, more)
+    expect([shown.yes, shown.writes.map(w => w.title)]).toEqual(['Approve all 2', [one, changes]])
+  }
+  // No button for a vote that names nobody, for a state of another time, or for a vote anywhere else
+  const root = { ...vote.root, through: now + 3_600_000, authority: now + 3_600_000 }
+  for (const bad of [vote, { ...out([phone]), root }, { ...out([phone]), root: { ...vote.root, authority: now - 1 } }]) await expect(asks({ vote: bad })).rejects.toThrow(NotShown)
+  for (const domain of ['votes/app', 'authority', 'app']) await expect(asks({ vote: out([phone]), domain })).rejects.toThrow(NotShown)
+})
 
 it('where two keys are asked for, a window that has one of them gets nothing into the log that the other didn\'t sign', async () => {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), owner = createLogIdentity()

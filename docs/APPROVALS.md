@@ -73,8 +73,8 @@ button.onclick = async () => {
 
 `submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setSource` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
 
-- `removeDevice(device, { approved })` locks a lost device out ([shown rows](SHOWN.md) §1). It asks for two entries under one yes: a vote for the state in which that device is gone, and what the passkey says of who
-  signs for the log. For the vote the window asks `object` for `{ row }`, the rows of whoever is gone under the root that it signs. Without a fitting row it asks nobody.
+- `removeDevice(device, { approved })` locks a lost device out ([shown rows](SHOWN.md) §1). It asks for two entries under one yes: a vote that names the device, and the device that comes in for it, and what the passkey says
+  of who signs for the log. The window shows both as one thing, "Lock out this device, everywhere, now?", with the devices' numbers. What the vote doesn't name counts nowhere by it.
 - `object` hands over bytes the window wants to look at. `app.approvalObject` has what the log has. Git objects and published files are the page's to find.
 - `writes: 2` asks for two writes in one window with one yes, such as a merge and the release made from it.
   A single call that makes several entries counts as one write: it marks each but the last with `more` in its `ApprovalAsk`.

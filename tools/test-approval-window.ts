@@ -119,6 +119,16 @@ async function run(name: keyof typeof engines): Promise<void> {
     await popup.click(yes)
     assert.deepEqual(await answerOf('two'), { answer: [key, key] })
 
+    // A lost device is locked out by name. A page that has a yes for one can't use it for two
+    for (const what of ['lock', 'more']) {
+      popup = await ask(what)
+      await popup.waitForSelector(yes)
+      assert.equal(await popup.locator('h1').textContent(), 'Lock out this device, everywhere, now?')
+      assert.deepEqual(await popup.locator('.approval-facts dd').allTextContents(), ['1'.repeat(64), 'here, and wherever people come in by this log', '3'.repeat(64)])
+      await popup.click(yes)
+      assert.deepEqual(await answerOf(what), what === 'lock' ? { answer: key } : { code: 'the seal does not hold' })
+    }
+
     // In a log: the owner's device alone gets nothing in, the window does, and everybody reads it
     popup = await ask('log')
     await popup.waitForSelector(yes)
@@ -130,7 +140,7 @@ async function run(name: keyof typeof engines): Promise<void> {
     popup = await ask('merge')
     await popup.click('.approval-no:enabled')
     assert.deepEqual(await answerOf('merge'), { code: 'declined' })
-    for (const [what, says] of [['lie', /something else/u], ['unknown', /can't show/u]] as const) {
+    for (const [what, says] of [['lie', /something else/u], ['nobody', /doesn't say whom/u], ['unknown', /can't show/u]] as const) {
       popup = await ask(what)
       assert.deepEqual(await answerOf(what), { code: 'unknown' })
       assert.match((await popup.locator('main').textContent())!, says)

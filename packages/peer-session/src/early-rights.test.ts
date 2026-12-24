@@ -11,13 +11,15 @@ import { votesDomain } from './entry-log.js'
 import type { ApprovalAsk, Approver } from './log-approver.js'
 import { LogEntrance } from './log-entrance.js'
 import { signedVote } from './votes.fixture.js'
+import { approvalPurpose } from './approval-entry.js'
+import { testApprovalWindow, testPasskey } from './approved-by.js'
 
 afterEach(closeAll)
 
 const [passkey, code] = [createLogIdentity(), createLogIdentity()]
 /** Olga's Home, for which her phone signs, with a second and a third device of hers that don't, on somebody else's page. */
-async function olgas(there = service(), here = there) {
-  const phone = createLogIdentity(), all = await both(there, here, { owner: phone, pageOwner: createLogIdentity(), begins: { creatorAccountId: 'olga', signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } } } })
+async function olgas(there = service(), here = there, passkeyFor: (creator: string) => LogPrincipalIdentity | Promise<LogPrincipalIdentity> = () => passkey) {
+  const phone = createLogIdentity(), proof = await passkeyFor(phone.id), all = await both(there, here, { owner: phone, pageOwner: createLogIdentity(), begins: { creatorAccountId: 'olga', signers: { proofs: { [proof.id]: 'passkey', [code.id]: 'code' } } } })
   const [laptop, tablet, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], { home, page, ann, ben, joins, writes } = all
   for (const who of [laptop, tablet]) await says(home.owner, { relation: 'admit', principalHex: who.id, accountId: 'olga' })
   await says(home.owner, { relation: 'admit', principalHex: cem.id }, grant(`pid:${cem.id}`, 'writer'))
@@ -130,6 +132,15 @@ it('the passkey in the approval window is asked once for the word and the step, 
   expect([stands, yes.sealed()]).toEqual([{ in: 'everywhere', waitsFor: [] }, 2])
   // One key alone: the step waits for its days
   expect(refusedFromMs).toBeGreaterThan(Date.now() + 86_400_000)
+  await hears([phone, tablet, ben], [false, true, true])
+}, 90_000)
+
+it('the window says itself whom it locks out and who comes in, and nothing else counts by its yes', async () => {
+  const { ben, phone, tablet, alone, hears } = await olgas(undefined, undefined, async creator => createLogIdentity({ signingSeed: await testPasskey(1).derive(approvalPurpose(creator)) })), t = await alone(tablet)
+  const window = testApprovalWindow({ origin: 'https://namlu.example' })
+  expect((await t.removeDevice(phone.id, { approved: window.approver })).stands).toEqual({ in: 'everywhere', waitsFor: [] })
+  const facts = window.shown.map(({ yes, writes }) => [yes, writes.map(w => { const is = Object.fromEntries(w.facts); return [w.title, is['Device'], is['Takes its place'], is['No longer signs'], is['New device that signs']] })])
+  expect(facts).toEqual([['Lock it out', [['Lock out this device, everywhere, now?', phone.id, tablet.id, phone.id, tablet.id]]]])
   await hears([phone, tablet, ben], [false, true, true])
 }, 90_000)
 

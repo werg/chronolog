@@ -5,7 +5,7 @@ import { alongMessage, copyBySealing, decodeEntry, decodeKernelCbor, draftOf, dr
 import { readRows } from '@chronolog/state-tree/shown'
 import { sha1Hex } from '@chronolog/records'
 import { NO_SEED, type ApprovalObject } from './approval.js'
-import type { ShownWrite } from './approval-view.js'
+import type { Shown, ShownWrite } from './approval-view.js'
 import { NotShown, type ApprovalKind, type ObjectReader } from './approval-window.js'
 import { programRef } from './program-bodies.js'
 import type { PasskeyPurpose } from './passkey.js'
@@ -22,11 +22,15 @@ export interface EntryAsked {
   readonly log: string
   readonly domain: string
   /** What it says, without its author and date. */
-  readonly entry: Pick<LogEntry, 'commands' | 'says' | 'notes' | 'expects' | 'content'>
+  readonly entry: Pick<LogEntry, 'commands' | 'says' | 'notes' | 'expects' | 'content' | 'vote'>
   readonly object: ObjectReader
+  /** By this device's clock. */
+  readonly now: number
 }
+/** What the window shows of one entry. `swaps`: it does nothing but put the first keys out and let the others in, so another entry that does no more than that is shown with it as one thing. */
+export type ReadWrite = ShownWrite & { readonly yes: string; readonly swaps?: { readonly out: readonly string[]; readonly in: readonly string[] } }
 /** What this entry does, for whoever has to agree. Null: another reader's. Whatever it doesn't fully understand is `NotShown`. */
-export type EntryReader = (asked: EntryAsked) => Promise<(ShownWrite & { readonly yes: string }) | null>
+export type EntryReader = (asked: EntryAsked) => Promise<ReadWrite | null>
 
 /** Whether `bytes` are what the hash names. */
 export function objectHolds(what: ApprovalObject, bytes: Uint8Array): boolean {
@@ -50,34 +54,42 @@ const isDigest = (v: unknown): v is Uint8Array => v instanceof Uint8Array && v.l
 const MAX_WRITES = 8
 const unreadable = () => new NotShown('The page asks for something that can\'t be read.')
 
-interface ReadEntry { readonly log: string; readonly creator: string; readonly domain: string; readonly entry: LogEntry; readonly shown: ShownWrite & { readonly yes: string } }
+interface ReadEntry { readonly log: string; readonly creator: string; readonly domain: string; readonly entry: LogEntry; readonly shown: ReadWrite }
 
 /** Whether it counts only once, however often it is asked for (`EntryRequest.ends`). */
 const once = ({ request }: LogEntry): (readonly [string, string])[] =>
   request?.ends === undefined ? [] : [['Counts once', request.ends === null ? 'whenever it is asked for again' : `if it is asked for again until ${new Date(request.ends).toISOString()}`]]
 
 /** What a page asks for, as it would stand in the log. `dated`: another key approved it already, so it says who, when and for which page. */
-async function readAsked(readers: readonly EntryReader[], of: unknown, object: ObjectReader, dated?: { readonly origin: string }): Promise<ReadEntry> {
+async function readAsked(readers: readonly EntryReader[], of: unknown, object: ObjectReader, now: number, dated?: { readonly origin: string }): Promise<ReadEntry> {
   const { log, creator, domain, parts, by = NO_SEED, at = 0, seed = NO_SEED } = (of ?? {}) as Record<string, unknown>
   if (!isId(log) || !isId(creator) || typeof domain !== 'string' || !(parts instanceof Uint8Array) || !isDigest(by) || !isDigest(seed) || !Number.isSafeInteger(at)) throw unreadable()
   // Decoded here, so nothing the page still holds can change it. Whose it is and when comes later where nobody approved it yet: neither says what it does
   const entry = readEntry({ head: { log: hexToBytes(log), domain, by: Uint8Array.from(by), at: at as number }, seed: Uint8Array.from(seed), parts: decodeKernelCbor(Uint8Array.from(parts)) as EntryPart[] })
-  const { commands, says, notes, expects, content } = entry
+  const { commands, says, notes, expects, content, vote } = entry
   // A write for other logs too, one of another log, or with more than one key beside its author's
   if (entry.wrong !== null || entry.approved !== (dated !== undefined) || (dated !== undefined && entry.askedFrom !== dated.origin) || entry.family !== null || entry.takes !== null || entry.along.length > 1 || entry.shown.length > 0 || notes.length > 0) throw unreadable()
   for (const reader of readers) {
-    const shown = await reader({ log, domain, entry: { commands, says, notes, expects, content }, object })
+    const shown = await reader({ log, domain, entry: { commands, says, notes, expects, content, vote }, object, now })
     if (shown !== null) return { log, creator, domain, entry, shown: { ...shown, facts: [...shown.facts, ...once(entry), ...entry.along.map(key => ['Signs along', bytesToHex(key)] as const), ...entry.signers.map(key => ['Holds a signature of', bytesToHex(key)] as const), ['Log', log]] } }
   }
   throw new NotShown('This window can\'t show what that would do, so it can\'t be approved here.')
 }
 
+/** A vote that locks some devices out, and the step that takes the same ones off the lists, are one thing to whoever says yes. */
+function asOne([a, b, ...more]: readonly ReadWrite[]): readonly ReadWrite[] {
+  const does = a?.swaps, also = b?.swaps
+  if (a === undefined || b === undefined || does === undefined || also === undefined || more.length > 0 || !also.out.every(key => does.out.includes(key)) || !also.in.every(key => does.in.includes(key))) return [a, b, ...more].filter(w => w !== undefined)
+  return [{ ...a, facts: [...a.facts, ...b.facts] }]
+}
+
 /** All that one yes is for. */
-async function readTogether(readers: readonly EntryReader[], of: unknown, object: ObjectReader, dated?: { readonly origin: string }): Promise<Pick<ReadEntry, 'log' | 'creator'> & { readonly writes: readonly ReadEntry[]; readonly yes: string }> {
+async function readTogether(readers: readonly EntryReader[], of: unknown, object: ObjectReader, now: number, dated?: { readonly origin: string }): Promise<Pick<ReadEntry, 'log' | 'creator'> & { readonly writes: readonly ReadEntry[]; readonly shown: Shown }> {
   if (!Array.isArray(of) || of.length === 0 || of.length > MAX_WRITES) throw unreadable()
-  const writes = await Promise.all(of.map(one => readAsked(readers, one, object, dated))), [{ log, creator, shown: first }] = writes as [ReadEntry]
+  const writes = await Promise.all(of.map(one => readAsked(readers, one, object, now, dated))), [{ log, creator }] = writes as [ReadEntry]
   if (writes.some(w => w.log !== log || w.creator !== creator)) throw new NotShown('The page asks for several logs at once. Each is approved by itself.')
-  return { writes, log, creator, yes: writes.length === 1 ? first.yes : `Approve all ${writes.length}` }
+  const shown = asOne(writes.map(w => w.shown))
+  return { writes, log, creator, shown: { writes: shown, yes: shown.length === 1 ? shown[0]!.yes : `Approve all ${shown.length}` } }
 }
 
 /** Writes of one log that `readers` can show. */
@@ -85,9 +97,9 @@ export function entryKind(readers: readonly EntryReader[], now: () => number = D
   return {
     kind: 'entry',
     async show({ origin, of, object }) {
-      const { writes, log, creator, yes } = await readTogether(readers, of, object)
+      const { writes, log, creator, shown } = await readTogether(readers, of, object, now())
       return {
-        shown: { writes: writes.map(w => w.shown), yes },
+        shown,
         async yes(secret) {
           const seed = await secret.derive(approvalPurpose(creator)), publicKey = mldsa65PublicKeyFromSeedSync(seed), by = principalIdSync(publicKey), left = new Set(writes)
           return {
@@ -118,10 +130,10 @@ export function alsoKind(readers: readonly EntryReader[], now: () => number = Da
   return {
     kind: 'also',
     async show({ origin, of, object }) {
-      const { writes, creator, yes } = await readTogether(readers, of, object, { origin })
+      const { writes, creator, shown } = await readTogether(readers, of, object, now(), { origin })
       if (writes.some(({ entry }) => Math.abs(entry.head.at! - now()) > MAX_APPROVAL_SKEW_MS)) throw new NotShown('The first approval is too long ago. Ask for both again.')
       return {
-        shown: { writes: writes.map(({ entry, shown }) => ({ ...shown, facts: [...shown.facts, ['Approved already by', entry.by]] })), yes },
+        shown: { ...shown, writes: shown.writes.map(w => ({ ...w, facts: [...w.facts, ['Approved already by', [...new Set(writes.map(({ entry }) => entry.by))].join('\n')]] })) },
         async yes(secret) {
           const seed = await secret.derive(approvalPurpose(creator)), key = bytesToHex(principalIdSync(mldsa65PublicKeyFromSeedSync(seed)))
           try {
