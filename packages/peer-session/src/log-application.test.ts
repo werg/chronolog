@@ -2872,7 +2872,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     const ph = await open(phone)
     await ph.join(attested(phone, 'acct:owner'))
     await keysOut(a)
-    for (const s of [ag, gu, ph]) await s.sync()
+    // Each starts from the signed state, which is read beside the sync
+    for (const s of [ag, gu, ph]) await s.caughtUp()
     expect(ag.topic('notes')).toEqual([{ text: 'ours' }])
     expect(gu.topic('notes')).toEqual([{ text: 'ours' }])
     expect(ph.topic('diary')).toEqual([{ text: 'mine' }])
