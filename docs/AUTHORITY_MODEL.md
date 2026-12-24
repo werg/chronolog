@@ -716,6 +716,20 @@ the key in with it.
 **Two hints in `admit`** decide nothing about rights. `hostHeld: false` says that the service never had this keyring's secret. Left out, it has. Such a keyring can stand on the list
 of a Home, and it can't be one of the owner's proofs (§2.11). `hostKey` is a second key of the device, by which a service knows it that is not to know the page's people.
 
+### 2.14 Rights that end by the clock
+
+A grant or a membership may have an end (`untilMs`), and so has everything that somebody has by another log with `age`. Nobody writes anything for it to end. But the date of an
+entry is its author's word, so on a page where nothing happens somebody whose right has ended could still write and date it before the end.
+
+**So the end closes the domain.** Those who vote on it close it past the end, and from then on nothing dated before it gets in ([FINALITY](FINALITY.md)). `endsIn` works out the ends of each domain
+from the registers: only those at which somebody can do something for the last time.
+
+- **Ends wait for each other.** One vote closes past all that have passed, at the latest an hour after the first of them (`END_WAIT_MS`). **For so long can somebody still date back.** Where every device
+  is approved (`approvalScope: 'every'`) the vote comes at once. A vote for anything else that happens before does it too.
+- **No vote** for an end that was moved before it came, for whoever may go on by another right, and for a sign-in that runs out: whoever signs in again may do the same. A thousand guests a day cost
+  nothing, and a thousand people a day with an end of their own at most 24 votes.
+- **What was written in time and arrives after that** waits on its author's device, visibly, and goes in once they may write again. Being out counts more than the date.
+
 ## 3. Mapping every authority relation
 
 Every assertion has exactly one check, `can(author, cap, target)`, plus dominance where marked

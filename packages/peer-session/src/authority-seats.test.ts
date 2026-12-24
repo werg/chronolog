@@ -1,15 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
   ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, UNNAMED,
-  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, can, cohortUntil, cohortsOf, directCohort, jobCohort, } from '@chronolog/authority'
+  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, can, cohortUntil, cohortsOf, directCohort, jobCohort, } from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberLasting } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
-  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, seatDevices,
+  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, memberIndex, seatDevices,
   signInviteRedeem, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
 } from './datalog-authority.js'
 import { HOUR, MIN, START, LOG, grant, revoke, member, STAYS, secretOf, nextOf, commitmentTo, pid, lend, accept, responsible, only, page, type Page, expectReplay } from './authority-page.fixture.js'
+import { endsIn } from './authority-ends.js'
 import { registerRowChanges } from './authority-index.js'
 import { genesisSigners } from './authority-signers.js'
 import { AuthorityRoots } from './authority-roots.js'
@@ -89,6 +90,15 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
   }
 }
 
+/** The ends for whoever closes a domain are exactly those at which somebody can do something for the last time. */
+function expectEnds(p: Page, everybody: readonly string[]): void {
+  const regs = p.regs(), state = p.state(), caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(c => c !== 'read')
+  for (const [domain, targets] of Object.entries({ public: ['domain:public', 'topic:notes'], team: ['domain:team', 'topic:plans'], authority: [PAGE, 'domain:public', 'domain:team', 'topic:notes', 'topic:plans', G] })) {
+    const ends = [...memberIndex(regs).ends.keys()].filter(end => everybody.some(who => targets.some(t => caps.some(cap => can(state, who, cap, t, end) && !can(state, who, cap, t, end + 1)))))
+    expect([domain, endsIn(p.genesis, regs, domain)]).toEqual([domain, ends.sort((a, b) => a - b)])
+  }
+}
+
 describe('seats and audiences', () => {
   it('say the same as `can`, over random facts', async () => {
     const ids = Array.from({ length: 9 }, createLogIdentity), workers = Array.from({ length: 14 }, createLogIdentity), everybody = [...ids, ...workers]
@@ -150,6 +160,7 @@ describe('seats and audiences', () => {
         tree.release()
         tree = after
         expectRows(p, everybody, before, tree)
+        if (step % 10 === 9) expectEnds(p, [...everybody.map(pid), ...accounts.map(accountSubject), ...jobs.map(accountSubject), SIGNED_IN, ANYONE, 'org:github-org:x'])
         // Once let in to work for somebody, a key never becomes anything else
         for (const [who, w] of before.worksFor) if (who.startsWith('pid:')) expect(p.regs().worksFor.get(who)).toEqual(w)
       }
