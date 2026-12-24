@@ -325,6 +325,8 @@ const SHARED_TOPIC_WAIT_MS = 300
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
+/** Whoever orders asks the voters of the authority again at least this often, while an entry waits for them. */
+const ASK_AGAIN_MAX_MS = 600_000
 /** Whether the chain only waits for its next certificate. One that names an unknown step may be a forgery, and holds nobody up. */
 const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'step'
 /** Where a batch stands: of two at one place, one is a lie. */
@@ -9250,9 +9252,7 @@ export class LogSession {
     if (authorityMs < Math.max(0, view.startsAtMs)) return null
     // Those dated after a lane's end are for the next one, once this one ends
     const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
-    // The authority is final too little: its voters may not know that an entry waits here
-    const waits = due.length === 0 ? ready[0]?.t ?? Number.POSITIVE_INFINITY : Number.POSITIVE_INFINITY
-    if (waits > reached && waits <= this.#now()) this.#askThrough(AUTHORITY_DOMAIN, ready[0]!.id, waits)
+    if (due.length === 0 && ready.length > 0 && ready[0]!.t > reached && ready[0]!.t <= this.#now()) this.#askAuthority(domain, ready[0]!)
     const atMs = due.length > 0 ? namingMs : latestMs
     if (due.length > 0 && authorityMs < atMs && this.#heldUntil(domain, chain.height + 1, due.map(f => f.entry), policy.windowMs, atMs, authorityMs) !== null) return null
     const returns = due.length === 0 ? due : this.#givenBack(domain, due)
@@ -9269,6 +9269,17 @@ export class LogSession {
       if (!turns && !ends && !closes && !expires && !shows) return null
     }
     return { height: chain.height + 1, prev: chain.head, atMs, authorityMs, ids }
+  }
+
+  /** By domain, the entry whose date the authority isn't final near enough to for a batch, and when its voters are asked again. */
+  readonly #authorityAsked = new Map<string, { readonly t: number; readonly waitMs: number; readonly againMs: number }>()
+  /** The voters of the authority may not know that an entry waits here. They are asked for its date, and again if they don't answer, each time after twice as long. */
+  #askAuthority(domain: string, { id, t }: { readonly id: string; readonly t: number }): void {
+    const now = this.#now(), before = this.#authorityAsked.get(domain), again = before?.t === t
+    if (again && now < before.againMs) return
+    const waitMs = again ? Math.min(2 * before.waitMs, ASK_AGAIN_MAX_MS) : 2 * this.#patience(AUTHORITY_DOMAIN) + 1
+    this.#authorityAsked.set(domain, { t, waitMs, againMs: now + waitMs })
+    this.#askThrough(AUTHORITY_DOMAIN, id, t)
   }
 
   /** When this device first saw that it orders `domain` under a step, by both. */
@@ -9888,7 +9899,7 @@ export class LogSession {
     const closes = Number.isFinite(last) && last >= chain.floorMs ? last + policy.windowMs + 1 : Number.POSITIVE_INFINITY
     const ceiling = this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null)
     const shows = Number.isFinite(ceiling) && this.#owesState(domain, policy, chain, Math.max(chain.authorityMs, Math.min(ceiling, this.#now()))) ? chain.atMs + policy.quietMs : Number.POSITIVE_INFINITY
-    const due = Math.min(closes, shows)
+    const asks = this.#authorityAsked.get(domain)?.againMs ?? 0, due = Math.min(closes, shows, asks > this.#now() ? asks : Number.POSITIVE_INFINITY)
     return Number.isFinite(due) ? Math.max(earliest, due) : null
   }
 
@@ -10414,7 +10425,8 @@ export class LogSession {
 
   /**
    * `by` waits until `throughMs` is closed, or somebody the service has checked (null). Counts only for who may write in the domain, so often
-   * (`AskBudget`), and for no later time than an entry could have now. Whoever asks hears nothing back.
+   * (`AskBudget`), and for no later time than an entry could have now. The authority also for who only reads: whoever orders a domain waits for it.
+   * Whoever asks hears nothing back.
    */
   heardAsk(domain: string, throughMs: number, by: PrincipalId | null): void {
     if (this.#closing !== null || (domain !== AUTHORITY_DOMAIN && !this.#domainSpecs.has(domain))) return
@@ -10425,7 +10437,7 @@ export class LogSession {
     if (asks.some(a => (a.own || !own) && (a.throughMs === throughMs || (a.throughMs > throughMs && a.throughMs <= now)))) return
     if (by !== null) {
       const registers = this.#authorityView?.latest().registers
-      if (registers === undefined || !(this.#authorityView!.can(by, 'write', this.logId, now) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
+      if (registers === undefined || !(this.#authorityView!.can(by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', this.logId, now) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
       if (!this.#askBudget.take(registers.accountOf(by) ?? by, policy.intervalMs, now)) return
     }
     if (asks.length >= MAX_ASKED) asks.shift()
