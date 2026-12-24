@@ -373,6 +373,36 @@ describe('batches and the authority', () => {
     expect([batch.authorityMs, batch.atMs]).toEqual([until, clock.t])
   }, 120_000)
 
+  it('names an entry that is dated a little ahead as soon as its time comes, though nothing else happens', async () => {
+    const { clock, a, q } = await governedLog(), before = q.nextVoteDueAt()
+    await write(a, 'ahead', clock.t + 50)
+    await order(clock, 1, a, q)
+    expect([accepted(q), before === null || before > clock.t + 49, q.nextVoteDueAt()]).toEqual([['first'], true, clock.t + 49])
+    clock.t += 49
+    await q.publishBatches()
+    expect(accepted(q)).toEqual(['first', 'ahead'])
+  }, 120_000)
+
+  it('has the authority closed once in half a window, however many entries come, and none of them waits for that', async () => {
+    const { clock, a, m, w, q } = await governedLog(), votes = () => a.votesOn(AUTHORITY_DOMAIN).length
+    const start = a.finality(AUTHORITY_DOMAIN).finalThroughMs!, before = votes(), said = ['first']
+    const goesOn = async (untilMs: number, each: number) => {
+      for (let i = 0; clock.t + each < untilMs; i++) {
+        await write(w, `${untilMs} ${i}`)
+        said.push(`${untilMs} ${i}`)
+        await settle(clock, each, a, m, w, q)
+        expect(accepted(q)).toEqual(said)
+      }
+    }
+    await goesOn(start + WINDOW / 2, SLACK / 10)
+    expect([said.length > 2, votes()]).toEqual([true, before])
+    // Entries go on past the window of the first cut, and there is a later one by then
+    await goesOn(start + 2 * WINDOW, SLACK / 2)
+    expect(votes() - before).toBeGreaterThan(0)
+    expect(votes() - before).toBeLessThanOrEqual(4)
+    expect(q.sequenceCertificates('notes').at(-1)!.batch.authorityMs).toBeGreaterThan(start + WINDOW / 2)
+  }, 120_000)
+
   it('waits for a removal that is on its way; it counts from its place in the order on, whatever date the removed one gives its entries', async () => {
     const { clock, writer, a, m, w, q } = await governedLog()
     const early = await write(w, 'dated before')
@@ -455,6 +485,7 @@ describe('batches and the authority', () => {
     expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
     clock.t += 5
     await write(a, 'y')
+    await gossip(a, m, w, q)
     for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, w, q)
     const since = q.sequenceCertificates('notes').filter(c => c.batch.height > height)
     expect(since.filter(c => c.batch.authorityMs - m.authority!.latestTimeMs >= 0)).toHaveLength(since.length)

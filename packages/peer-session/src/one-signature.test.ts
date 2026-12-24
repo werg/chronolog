@@ -37,9 +37,9 @@ it('gives its votes of one moment on several domains one signature, that everybo
   expect(bare(authority)).toBe(0)
   expect(authority.flatMap(vote => ('parts' in vote ? signsOf(vote) : [])).length).toBe(others)
   // The service took them, and whoever hears of them now goes by them
-  await writer.sync()
   expect(final(owner)).not.toContain(null)
-  expect(final(writer)).toEqual(final(owner))
+  // The owner may vote once more meanwhile
+  await vi.waitFor(async () => { await writer.sync(); expect(final(writer)).toEqual(final(owner)) }, { timeout: 20_000, interval: 50 })
   expect(final(await open(2, false))[0]).toBe(final(owner)[0])
 }, 60_000)
 

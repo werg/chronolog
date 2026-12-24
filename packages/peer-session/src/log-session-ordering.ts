@@ -288,6 +288,7 @@ export class SessionOrdering {
     const latestMs = Math.max(last + 1, timely.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#s.now()))
     this.#tooEarly.set(domain, tooEarlyMs + policy.windowMs + 1)
     if (tooEarlyMs < latestMs - policy.windowMs) expires = true
+    this.#ahead.set(domain, ready.find(f => f.t > this.#s.now())?.t ?? 0)
     const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, authorityMs + policy.windowMs))
     // Those dated after a lane's end are for the next one, once this one ends
     const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
@@ -314,6 +315,9 @@ export class SessionOrdering {
 
   /** By domain, when the window of the first entry that came before its author's right has passed: a batch refuses it then. */
   readonly #tooEarly = new Map<string, number>()
+
+  /** By domain, the first date after now of an entry that waits: a clock may run ahead, and a device dates each entry after its last. A batch can name it then. */
+  readonly #ahead = new Map<string, number>()
 
   /** The latest change of the authority past `reached` that an entry which waits for one may wait for. */
   #changeBefore(waits: { readonly id: string; readonly t: number }, reached: number): { readonly id: string; readonly t: number } {
@@ -708,7 +712,8 @@ export class SessionOrdering {
     const closes = Number.isFinite(last) && last >= chain.floorMs ? last + policy.windowMs + 1 : Number.POSITIVE_INFINITY
     const ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
     const shows = Number.isFinite(ceiling) && this.#owesState(domain, policy, chain, Math.max(chain.authorityMs, ceiling)) ? chain.atMs + policy.quietMs : Number.POSITIVE_INFINITY
-    const early = this.#tooEarly.get(domain) ?? 0, due = Math.min(closes, shows, early > this.#s.now() ? early : Number.POSITIVE_INFINITY)
+    const later = [this.#tooEarly.get(domain) ?? 0, this.#ahead.get(domain) ?? 0].filter(t => t > this.#s.now())
+    const due = Math.min(closes, shows, ...later)
     return Number.isFinite(due) ? Math.max(earliest, due) : null
   }
 }
