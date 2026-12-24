@@ -221,7 +221,13 @@ declare module 'chronolog/reducer' {
      */
     readonly factId?: string
     readonly author: string
+    /** The date of the entry this belongs to. Deadlines, order and every other rule go by it. */
     readonly authorTimestampMs: number
+    /**
+     * What the author's clock said when this ran for them: the date, or earlier where the topic's binding allows it (`config.clockBehindMs`), since a long run
+     * is dated when it goes out. For what a person or a program reads as the time of day, and never for a rule: the author picks it.
+     */
+    readonly clockMs: number
     readonly operationId: string
     readonly payload: TPayload
     readonly logId?: string

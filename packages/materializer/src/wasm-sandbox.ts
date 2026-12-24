@@ -104,6 +104,8 @@ export interface WasmReducerInvocationInput {
     readonly opId: string
     readonly author: string
     readonly authorTimestampMs: number
+    /** What the author's clock said when this ran for them. Left out: the date. */
+    readonly clockMs?: number
     readonly operationId: string
   }
   readonly topics: Readonly<Record<string, JsonValue>>
@@ -494,7 +496,7 @@ export class WasmSandbox {
     const envelope = JSON.stringify({
       state: input.state,
       payload: input.payload,
-      tx: input.tx === undefined ? null : { ...input.tx, payload: input.payload },
+      tx: input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, payload: input.payload },
       topics: input.topics,
       config: input.config ?? null,
       logId: input.logId,

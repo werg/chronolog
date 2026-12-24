@@ -181,8 +181,6 @@ export interface FactAttestation {
   readonly steps: readonly DerivationStep[]
 }
 
-/** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
-const SIMULATION_REUSE_MS = 10_000
 import { previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
@@ -193,7 +191,7 @@ import { contentToPublish, type ContentToSend, namedMissing, PUBLICATION_READS, 
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
-  type LogSessionDerivationsAccess, type PreparedFold, type AttestedFold,
+  type LogSessionDerivationsAccess, type OwnDraft, type PreparedFold, type AttestedFold,
   ingestClaims,
   claimAllowed,
   canIAttest,
@@ -233,6 +231,7 @@ import {
   signAgain,
   publishDeclaredContent,
   unpublishedDeclaredRoots,
+  type WritingDate,
 } from './log-session-authoring.js'
 import { entriesNamed, type LogSessionReconcileAccess } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
@@ -675,6 +674,8 @@ const OWN_WRITES_WAIT_MS = 60_000
 const MAX_LATE_CHECKS = 256
 const NO_IDS: ReadonlySet<string> = new Set()
 const NO_TIMES: ReadonlySet<number> = new Set()
+/** Whether an entry says what its author's run found. */
+const claimed = ({ notes }: LogEntry): boolean => notes.some(({ relation }) => relation === 'claim')
 
 /** What `bindTopic` and `bindTopics` take for each topic. */
 export interface BindTopicParams {
@@ -994,7 +995,7 @@ export class LogSession {
   /** Index an entry's execution claims (kept until the derivation module loads). */
   #ingestClaims(domain: string, entry: LogEntry): void {
     ingestClaims(this.#derivationAccess, domain, entry)
-    if (entry.notes.some(note => note.relation === 'claim')) this.#retries.lift(domain)
+    if (claimed(entry)) this.#retries.lift(domain)
     const group = domainLabel(this.#domainSpecs.get(domain)) === 'public' ? resultRoots([entry]) : []
     if (group.length > 2) {
       for (const hash of group) this.#claimGroups.set(hash, group)
@@ -6015,17 +6016,6 @@ export class LogSession {
   }
 
   /**
-   * Whether `t`, the last author time this device took (`nextAuthorTime`), would still be taken
-   * now: nothing was authored, held or closed since that sorts at or after it. A
-   * simulation's time is reused by the matching submit only then (`LogApplicationSession.simulate`).
-   */
-  authorTimeStillNext(domain: string, t: number): boolean {
-    const newest = this.#votes.held(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
-    return t === this.#lastAuthored && t > newest && t > this.#newestAuthorityTime() && t > this.#newestHeldTime(domain) &&
-      t >= (this.#genesis?.createdAtMs ?? 0) && this.#now() - t <= SIMULATION_REUSE_MS
-  }
-
-  /**
    * Run a call that signs requests in the service's time. A device whose clock is off signs
    * requests the service finds stale: then take the service's time once and run it again (it signs
    * anew, with a fresh nonce). Every signed request to this session's service goes through here.
@@ -6387,8 +6377,8 @@ export class LogSession {
    * Fold `entry` on a copy of what this device shows, while the domain folds on, recording only
    * requests actually executed here. An answer taken from another writer is theirs.
    */
-  #attestDerivations(domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold> {
-    return attestDerivations(this.#derivationAccess, domain, entry, signal)
+  #attestDerivations(domain: string, entry: LogEntry, signal?: AbortSignal, known = false): Promise<AttestedFold> {
+    return attestDerivations(this.#derivationAccess, domain, entry, signal, known)
   }
 
   /**
@@ -8167,7 +8157,7 @@ export class LogSession {
 
   /** The sign-in that `entry` goes out with when it is written again: this device's present one, where that is the same account's. */
   #signInOf(entry: LogEntry): { readonly credential: ReturnType<typeof credentialOf>; readonly notes: readonly EntryStatement[] } {
-    const written = credentialOf(entry), now = this.#guestCredential, notes = entry.notes.filter(({ relation }) => relation !== 'claim')
+    const written = credentialOf(entry), now = this.#guestCredential, { notes } = entry
     if (written === null || now === null || now.accountId !== written.accountId) return { credential: written, notes }
     return { credential: { accountId: now.accountId, ...now.attestation }, notes: notes.map(note => note.relation === 'credential' ? credentialNote(now.accountId, now.attestation) : note) }
   }
@@ -8492,7 +8482,7 @@ export class LogSession {
     const written = await this.#withDomainLock(domain, async () => {
       const facts = this.#entries.known.get(domain)!
       // One being written now has its date already and must not come before these
-      if (this.#writing.has(domain) || this.#againAt(domain, factId) === null || this.withdrawal(domain, factId) !== 'none') return []
+      if (this.#writingNow(domain).length > 0 || this.#againAt(domain, factId) === null || this.withdrawal(domain, factId) !== 'none') return []
       const now = this.#ownWritesAfter(domain, factId)
       if (following.length > 0 && (now.length !== after.length || now.some((w, i) => w.id !== after[i]!.id || w.standing !== after[i]!.standing))) return []
       const renamed = new Map<string, string>(), made: { readonly from: LogEntry; readonly open: ReturnType<typeof openOwn> }[] = []
@@ -8505,16 +8495,18 @@ export class LogSession {
         else ids.push(id)
       }
       const ids = [factId, ...following.map(w => w.id)]
-      const first = this.#authorNow(domain, this.#lateRewritable(domain, factId) ? facts.get(factId) : undefined), ended = this.#startWriting(domain, first)
+      const first = this.#authorNow(domain, this.#lateRewritable(domain, factId) ? facts.get(factId) : undefined), writing = this.#startWriting(domain, first)
       // Whatever is written while these are signed is dated after all of them
       this.#lastAuthored = first + ids.length - 1
       try {
+        const again = await this.#runsAgain(domain, ids)
         for (const [i, id] of ids.entries()) {
           const from = facts.get(id)
           if (from === undefined) return []
-          // Claims are made again for the new entry; its previews stay with it. Of what it expects, one of these goes by its new id
-          const open = openOwn(this.#authoringAccess, domain, { ...draftOf(from), at: first + i, notes: this.#signInOf(from).notes,
+          // Of what it expects, one of these goes by its new id
+          const open = await again.of(from, { ...draftOf(from), at: first + i, notes: this.#signInOf(from).notes,
             expects: from.expects.map(e => ({ ...e, entry: e.entry === null ? null : renamed.get(e.entry) ?? e.entry })) })
+          if (open === null) return []
           renamed.set(id, open.entry.id)
           made.push({ from, open })
         }
@@ -8536,6 +8528,8 @@ export class LogSession {
           if (stored === null) { taken = true; return [] }
           ;({ forgotten, seqs } = stored)
         }
+        // What was claimed beside it went with it
+        for (const [i, m] of moves.entries()) if (m.serving.length > 0 || claimed(made[i]!.from) && !claimed(made[i]!.open.entry)) this.#deferredAttestFacts.add(items[i]!.factId)
         for (const m of moves) this.#noteMoved(domain, m.from, m.code, m.reason)
         for (const id of forgotten) this.#forgetOwn(domain, id)
         for (const [i, item] of items.entries()) {
@@ -8549,13 +8543,56 @@ export class LogSession {
         for (const m of moves) perfCount(`session.ownWrite.rewritten:${m.code}`)
         return items.map(item => item.factId)
       } finally {
-        ended()
+        writing.end()
       }
     })
     // One was handed out meanwhile, or a sibling tab was faster: take what the store has
     if (taken) await syncFromStore(this.#persistenceAccess)
     if (written.length > 0) this.#authoringAccess.notifyAuthored(domain, written)
     return written.length === 0 ? 0 : 1 + following.length
+  }
+
+  /**
+   * For writing `ids` again, one after the other: the entry that says the same again. What its run found stays with it, and the clock that run saw, as long
+   * as nothing it read has changed. Else it runs once more, by the clock of now. Null: what it rests on isn't folded yet.
+   */
+  async #runsAgain(domain: string, ids: readonly string[]): Promise<{ of(from: LogEntry, draft: OwnDraft): Promise<ReturnType<typeof openOwn> | null> }> {
+    const ran = (from: LogEntry): boolean => from.clock !== null || claimed(from) || (this.#factSteps.get(from.id)?.size ?? 0) > 0
+    const known = this.#entries.known.get(domain)!, engine = ids.some(id => ran(known.get(id)!)) ? await this.#foldWithout(domain, new Set(ids)) : null, authority = this.#makeAuthorityOracle()
+    const folds = async (entry: LogEntry): Promise<boolean | null> => {
+      // The run that is stopped before it begins is the one nobody has an answer for
+      this.#abortable.set(entry.id, AbortSignal.abort())
+      try {
+        await this.#fold(engine!, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority }])
+        return true
+      } catch (error) {
+        return error instanceof FoldInterruptedError && error.reason === 'fact-unfinished' ? null : false
+      } finally { this.#abortable.delete(entry.id) }
+    }
+    return {
+      of: async (from, draft) => {
+        const saw = from.clock ?? from.head.at!, topics = commandTopics(from)
+        const kept = ran(from) && topics.every(t => draft.at - saw <= (this.#engines.get(domain)?.clockBehindMs(t) ?? 0))
+        const unclaimed = draft.notes!.filter(n => n.relation !== 'claim')
+        // In a private domain what it claims is sealed for who could read at its date. Another epoch by now: it is claimed once more
+        const stays = this.#epochAt(domain, from.head.at!) === this.#epochAt(domain, draft.at)
+        const same = openOwn(this.#authoringAccess, domain, { ...draft, clock: kept ? saw : null, ...(stays ? {} : { notes: unclaimed }) })
+        if (engine === null) return same
+        const holds = await folds(same.entry)
+        if (holds !== false) return holds === null ? null : same
+        return openOwn(this.#authoringAccess, domain, { ...draft, clock: null, notes: unclaimed })
+      },
+    }
+  }
+
+  /** A copy of the domain's fold without `ids`, to try facts on. */
+  async #foldWithout(domain: string, ids: ReadonlySet<string>): Promise<DomainFoldEngine | null> {
+    if (!this.#heldRows(domain).rows.some(r => ids.has(r.id))) return this.#engines.get(domain)?.trial() ?? null
+    const past = await this.#pastProgramsReady(), { engine, pending } = await this.#foldAt(domain, { t: Number.MAX_SAFE_INTEGER, id: 'g' }, past, ids)
+    if (pending !== null) return null
+    await this.#swapPrograms(engine, domain, past, this.#modulePrograms)
+    await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+    return engine
   }
 
   /** The write `factId` was written again: it reads as refused, and the new entry stands for it (`revisedWrite`). */
@@ -9930,8 +9967,7 @@ export class LogSession {
     // Whoever lost the right to write could still date something before that
     else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t) })
     // None closes past this device's own write, dated and still being written: the vote after it lists it
-    const writing = this.#oldestWriting(domain)
-    if (writing !== undefined) open.push({ t: writing, knownMs: writing, unlisted: false, holdsMs: Number.POSITIVE_INFINITY })
+    for (const { at, untilMs } of this.#writingNow(domain)) open.push({ t: at, knownMs: at, unlisted: false, holdsMs: untilMs })
     if (Number.isFinite(until)) open.push({ t: until, knownMs: until + 1, unlisted: false })
     return open
   }
@@ -10607,8 +10643,8 @@ export class LogSession {
   #lastAuthored = 0
   #newestAuthority = { version: -1, t: 0 }
 
-  /** Per domain, the author times of this device's writes being written now (`commitAuthored`), by token. */
-  readonly #writing = new Map<string, Map<object, number>>()
+  /** Per domain, the dates of this device's writes being written now (`commitAuthored`), and until when no vote of this device closes past them. */
+  readonly #writing = new Map<string, Set<{ at: number; untilMs: number }>>()
 
   /**
    * This device's writes being written now and the peer entries being ingested, each settled when
@@ -10627,26 +10663,31 @@ export class LogSession {
     }
   }
 
-  #startWriting(domain: string, authorTime: number): () => void {
-    let times = this.#writing.get(domain)
-    if (times === undefined) this.#writing.set(domain, times = new Map<object, number>())
-    const token = {}
-    times.set(token, authorTime)
-    const ended = this.#startRunning()
-    return () => {
-      times.delete(token)
-      if (times.size === 0 && this.#writing.get(domain) === times) this.#writing.delete(domain)
-      ended()
+  #startWriting(domain: string, at: number, untilMs = Number.POSITIVE_INFINITY): WritingDate {
+    let all = this.#writing.get(domain)
+    if (all === undefined) this.#writing.set(domain, all = new Set())
+    const dates = all, one = { at, untilMs }, ended = this.#startRunning()
+    dates.add(one)
+    return {
+      still: () => one.untilMs > this.#now(),
+      keep: () => {
+        if (one.untilMs <= this.#now()) return false
+        one.untilMs = Number.POSITIVE_INFINITY
+        return true
+      },
+      take: date => { one.at = date; one.untilMs = Number.POSITIVE_INFINITY },
+      free: () => { one.untilMs = Number.NEGATIVE_INFINITY },
+      end: () => {
+        dates.delete(one)
+        if (dates.size === 0 && this.#writing.get(domain) === dates) this.#writing.delete(domain)
+        ended()
+      },
     }
   }
 
-  /** The oldest author time among this device's writes of `domain` still being written, if any. */
-  #oldestWriting(domain: string): number | undefined {
-    const times = this.#writing.get(domain)
-    if (times === undefined) return undefined
-    let oldest = Number.POSITIVE_INFINITY
-    for (const t of times.values()) if (t < oldest) oldest = t
-    return oldest
+  /** The dates of this device's writes of `domain` still being written that no vote of its own may close past. */
+  #writingNow(domain: string): readonly { readonly at: number; readonly untilMs: number }[] {
+    return [...this.#writing.get(domain) ?? []].filter(({ untilMs }) => untilMs > this.#now())
   }
 
   /** The newest author time among the domain's entries this device holds: its writes sort after what it saw. */
@@ -11904,9 +11945,9 @@ export class LogSession {
    * engine at or before the cut that folded exactly those entries (a kept copy of the live fold or of
    * an earlier read of the past, the live or settled engine, else the checkpoint or genesis), and
    * folds the rest with the past programs: nothing runs. A step those cannot answer stops the fold
-   * before its entry (`pending`). The engine's bindings are those as of the cut.
+   * before its entry (`pending`). The engine's bindings are those as of the cut. `without`: as if these weren't there.
    */
-  async #foldAt(domain: string, cut: { readonly t: number; readonly id: string }, past: ModulePrograms | null): Promise<{
+  async #foldAt(domain: string, cut: { readonly t: number; readonly id: string }, past: ModulePrograms | null, without: ReadonlySet<string> = NO_IDS): Promise<{
     readonly engine: DomainFoldEngine; readonly folded: FoldedCut; readonly pending: LogMomentPending | null; readonly reused: number; readonly refolded: number
   }> {
     const decided = this.#decisions.get(domain)
@@ -11916,7 +11957,7 @@ export class LogSession {
     let rows: LogRow[], finalCount = 0, position = cut.t
     if (lane !== undefined) {
       // The fold's own order: through the entry named, else every row up to the first at a later position
-      const all = this.#laneRows(domain, lane, withdrawn)
+      const held = this.#laneRows(domain, lane, withdrawn), all = { ...held, rows: held.rows.filter(r => !without.has(r.id)) }
       const named = all.rows.findIndex(r => r.id === cut.id)
       const end = named >= 0 ? named + 1 : all.rows.findIndex(r => positionOf(r) > cut.t)
       rows = end < 0 ? all.rows : all.rows.slice(0, end)
@@ -11925,7 +11966,7 @@ export class LogSession {
     } else {
       rows = [...(this.#entries.known.get(domain) ?? [])]
         .map(([id, entry]) => ({ id, entry, t: entry.head.at! }))
-        .filter(r => decided?.decisions.get(r.id) !== 'refused' && !withdrawn.has(r.id) && !(base && r.t <= base.throughMs) && compareAuthored(r, cut) <= 0)
+        .filter(r => decided?.decisions.get(r.id) !== 'refused' && !withdrawn.has(r.id) && !without.has(r.id) && !(base && r.t <= base.throughMs) && compareAuthored(r, cut) <= 0)
       rows.sort(compareAuthored)
       const through = decided?.finalThroughMs ?? null
       while (through !== null && finalCount < rows.length && rows[finalCount]!.t <= through) finalCount++
@@ -13099,7 +13140,7 @@ export class LogSession {
       settlement: domain => this.#settlement(domain),
       patience: domain => this.#patience(domain),
       pageTurns: () => this.#pageTurns(),
-      oldestWriting: domain => this.#oldestWriting(domain),
+      writingNow: domain => this.#writingNow(domain),
       seatIn: policy => this.#seatIn(policy),
       certifiesBlind: domain => this.#certifiesBlind(domain),
       sequences: domain => this.#sequences(domain),
@@ -13278,7 +13319,7 @@ export class LogSession {
       get service() { return session.host },
       get online() { return session.#online },
       withDomainLock: (...args) => this.#withDomainLock(...args),
-      writing: (domain, authorTime) => this.#startWriting(domain, authorTime),
+      writing: (domain, at) => this.#startWriting(domain, at, this.#now() + CLOCK_NOISE_MS),
       ownWrite: (domain, factId, origin) => this.#noteOwnWrite(domain, factId, origin),
       learnKey: publicKey => { this.keys.add(publicKey) },
       canIAttest: (...args) => this.#canIAttest(...args),

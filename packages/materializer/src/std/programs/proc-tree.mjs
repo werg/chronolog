@@ -136,6 +136,10 @@ function normalizeState(state) {
   };
 }
 
+// What the clock of whoever ran this said, as a process reads it: never less than at its step before, since two people's clocks may be apart. Whatever
+// a process keeps or waits for is of this clock. The date of the entry (`tx.authorTimestampMs`) is not for it: a long run is dated after it ran.
+const clockOf = (tx, proc) => Math.max(Number(tx.clockMs || 0), proc?.lastTimeMs ?? 0);
+
 function principalOf(tx) {
   return typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
 }
@@ -618,10 +622,9 @@ function killProc(existing, sig, signo, nowMs) {
 
 // Kill a process and the child processes below it; its parent, if it waits, learns how it ended.
 function killGroup(cur, pid, sig, signo, tx, ctx, events, chain) {
-  const nowMs = Number(tx.authorTimestampMs || 0);
   const changed = new Set();
   const kill = p => {
-    cur.procs[p.pid] = killProc(p, sig, signo, nowMs);
+    cur.procs[p.pid] = killProc(p, sig, signo, clockOf(tx, p));
     events.push({ type: 'proc.killed', payload: { pid: p.pid, signal: sig, exitCode: 128 + signo } });
     // It lets go of its pipe ends.
     for (const id of applyPipes(cur, cur.procs[p.pid], null)) changed.add(id);
@@ -669,7 +672,6 @@ function afterQuantum(cur, ran, tx, ctx, events, chain) {
   if (out.rewound === true) return { ok: true };
   const pipesChanged = applyPipes(cur, self, out);
   numberPids(cur, self, out);
-  const nowMs = Number(tx.authorTimestampMs || 0);
   if (self.command && self.parentPid !== null && cur.procs[self.parentPid] && !ended(cur.procs[self.parentPid])) {
     const shown = shownBy(out);
     if (shown.text || ran.stderrDelta.text) forwardOutput(cur, self, shown, ran.stderrDelta, tx);
@@ -679,7 +681,7 @@ function afterQuantum(cur, ran, tx, ctx, events, chain) {
     const parent = cur.procs[p.parentPid];
     if (!parent || ended(parent) || parent.waitReason !== 'child' || parent.waitPid !== p.guestPid) break;
     let next = parent;
-    for (const signo of signals) next = queueSignal(next, signalName(signo), tx, nowMs);
+    for (const signo of signals) next = queueSignal(next, signalName(signo), tx, clockOf(tx, next));
     cur.procs[parent.pid] = next;
     p = next;
   }
@@ -786,7 +788,7 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   const pid = parent.pid + '.' + spawn.pid;
   if (!PID_RE.test(pid)) return { ok: false, code: 'proc:invalid_pid' };
   if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
-  const nowMs = Number(tx.authorTimestampMs || 0);
+  const nowMs = clockOf(tx, parent);
   const limit = lifetimeLimit(parent) ?? (parent.halt.fuelPolicy === 'lifetime' ? BigInt(parent.halt.maxFuel) : null);
   const renews = limit === null;
   const left = renews ? null : limit - BigInt(parent.fuelUsed) - reservedFuel(parent);
@@ -879,7 +881,7 @@ function reap(cur, child, tx, ctx, events, chain) {
   if (!child.command || child.parentPid === null) return { ok: true };
   const parent = cur.procs[child.parentPid];
   if (!parent || ended(parent)) return { ok: true };
-  const nowMs = Number(tx.authorTimestampMs || 0);
+  const nowMs = clockOf(tx, parent);
   const signo = Number.isSafeInteger(child.signal) && child.signal > 0 ? child.signal : 0;
   const status = signo > 0 ? signo & 0x7f : ((child.exitCode ?? 0) & 255) << 8;
   let next = {
@@ -914,7 +916,8 @@ function stepIf(cur, proc, input, tx, ctx, events) {
 }
 
 // Terminal input or a message for a job, delivered to the child process in its foreground.
-function deliverTo(cur, target, kind, input, tx, ctx, nowMs) {
+function deliverTo(cur, target, kind, input, tx, ctx) {
+  const nowMs = clockOf(tx, target);
   if (target.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
   const data = typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
   const delivery = { kind, data, author: principalOf(tx), opId: tx.opId, timestampMs: nowMs };
@@ -1045,13 +1048,13 @@ function stepInputs(cur, proc, quantumFuel, tx) {
     },
     // The packages are inputs: a replay or a fork reads the same `/pkg` bytes.
     ...(proc.packages ? { packages: proc.packages } : {}),
-    timeMs: Number(tx.authorTimestampMs || 0),
+    timeMs: clockOf(tx, proc),
     intentId: tx.opId,
   };
 }
 
 function runOneQuantum(cur, proc, tx, ctx, opts) {
-  const nowMs = Number(tx.authorTimestampMs || 0);
+  const nowMs = clockOf(tx, proc);
   const requestedFuel = Number.isSafeInteger(opts?.quantumFuel) && opts.quantumFuel > 0
     ? Math.min(opts.quantumFuel, proc.halt.maxFuel)
     : proc.halt.quantumFuel;
@@ -1199,7 +1202,6 @@ export const procTreeComponent = {
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const action = typeof input.action === 'string' ? input.action : 'step';
     const cur = normalizeState(state);
-    const nowMs = Number(tx.authorTimestampMs || 0);
 
     if (action === 'spawn') {
       if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
@@ -1293,8 +1295,8 @@ export const procTreeComponent = {
         lastSignal: null,
         nextDeadlineMs: null,
         vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
-        createdAtMs: nowMs,
-        lastTimeMs: nowMs,
+        createdAtMs: clockOf(tx),
+        lastTimeMs: clockOf(tx),
         /** @type {string | null} */
         stateRoot: null,
       };
@@ -1334,6 +1336,7 @@ export const procTreeComponent = {
     const pid = typeof input.pid === 'string' ? input.pid : '';
     const existing = Object.hasOwn(cur.procs, pid) ? cur.procs[pid] : null;
     if (!existing) return { ok: false, code: 'proc:unknown_pid' };
+    const nowMs = clockOf(tx, existing);
 
     if (action === 'setPermissions') {
       // The owner or an administrator, on a process that has not ended; its child processes follow
@@ -1417,7 +1420,7 @@ export const procTreeComponent = {
         const target = foreground(cur, existing).at(-1);
         if (target !== existing) {
           cur.procs[pid] = withInput(existing, tx);
-          return deliverTo(cur, target, kind, input, tx, ctx, nowMs);
+          return deliverTo(cur, target, kind, input, tx, ctx);
         }
       }
       if (kind === 'http') {
@@ -1495,7 +1498,7 @@ export const procTreeComponent = {
       const chain = foreground(cur, existing);
       const front = chain[chain.length - 1];
       if (front.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
-      for (const p of chain) cur.procs[p.pid] = queueSignal(cur.procs[p.pid], sig, tx, nowMs);
+      for (const p of chain) cur.procs[p.pid] = queueSignal(cur.procs[p.pid], sig, tx, clockOf(tx, cur.procs[p.pid]));
       // An interrupt key is typed input: it moves the prompt as a line would
       if (typed) cur.procs[pid] = withInput(cur.procs[pid], tx);
       const events = chain.map(p => ({ type: 'proc.signaled', payload: { pid: p.pid, signal: sig, signo } }));

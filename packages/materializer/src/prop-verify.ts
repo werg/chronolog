@@ -237,6 +237,7 @@ export function runPropSuite(targetMod, suiteMod, payload) {
         const makeTx = () => Object.freeze({
           author,
           authorTimestampMs: 1700000000000 + step * 1000,
+          clockMs: 1700000000000 + step * 1000,
           opId,
           operationId: 'op-' + seed + '-' + run + '-' + step,
           visibility: 'public',

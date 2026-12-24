@@ -117,7 +117,7 @@ nothing happens costs nothing, and when a vote closes which time is up to the vo
 
 - **Half a second after the last entry it heard of** (`quietMs`) it gives one vote that lists what is new and closes the time
   through the latest date. The half second is for what is still on its way.
-- **While entries keep coming** it votes every ten seconds (`intervalMs`), and closes through what it has known for half a second.
+- **Otherwise not sooner than ten seconds after its last vote** (`intervalMs`). So while entries keep coming it votes every ten seconds, and closes through what it has known for half a second.
 - **Where somebody waits**, half a second after the entry they wait for ([below](#asking-for-it)).
 - **An entry whose content isn't there yet** is not listed. It holds back the closing for `intervalMs` at most.
 - **One dated ahead of its clock** waits until the clock is there, and holds up nothing else. More than `maxFutureSkewMs` ahead it isn't taken.
@@ -228,7 +228,8 @@ late write on a copy of the state, then its own newer writes to those topics on 
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
 them was still in time under its old date. `tx.factId` and `tx.authorTimestampMs` are those
-of the new fact, while `tx.opId` and `tx.operationId` stay. A program that names a record by `tx.opId` gives it the same name
+of the new fact, while `tx.opId` and `tx.operationId` stay, and so do `tx.clockMs` and what a run of it came to
+([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). A program that names a record by `tx.opId` gives it the same name
 again. Don't name one by `tx.operationId`: another author can use the same. `op.inspect().revisions` lists the
 old fact with the code `late`, or `moved` where it was in time.
 

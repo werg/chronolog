@@ -73,6 +73,7 @@ entries.push(await entry('public, shows rows of another log', headOf(), fill(0x6
   await entry('private, shows rows of another log, with the keys of who signed there', headOf({ domain: 'secret' }), fill(0x6e), shows,
     [first, { ...second, keys: keys => keys.slice(1) }, { ...second, keys: keys => [...keys, [KEY_SCHEME, ada.key]] }, { ...second, keys: keys => [...keys].reverse() }]))
 entries.push(await entry('public, naming the one before it, in a domain without chains', headOf(), fill(0x6c), [...one, ['after', fill(0x78)]], [null]))
+entries.push(await entry('public, what its author\'s clock said when its programs ran, a minute before its date', headOf(), fill(0x73), [...one, ['clock', headOf().at! - 60_000]], [null]))
 entries.push(await entry('private, the author hidden behind a pseudonym', headOf({ domain: 'secret', by: cleo.id, at: null }), fill(0x69), [innerValue], [first], [], cleo))
 
 const e1 = fill(0x81), e2 = fill(0x82), then = historyAfter(HISTORY_START, e1), cash = { under: NO_STEP, topic: 'account/ada', from: 1_766_400_000_000 }, shop = { ...cash, topic: 'account/ben' }

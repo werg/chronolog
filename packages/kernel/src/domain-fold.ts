@@ -347,6 +347,8 @@ export interface DomainProgram {
   readonly takesFrom?: readonly string[]
   /** What it returns holds no half of a character (a module's: the sandbox sees to it), so the fold needn't look. */
   readonly wellFormed?: boolean
+  /** How much older than an entry's date the clock may be that its author's run saw (`LogEntry.clock`), in ms; without it, not at all. */
+  readonly clockBehindMs?: number
   /** How many of its topic's newest results the fold keeps (`result`; default `RESULTS_KEPT`, 0: none). */
   readonly results?: number
   readonly hash: string
@@ -460,7 +462,10 @@ export interface DomainFoldContext {
   readonly content: readonly string[]
   /** What the entry shows of other logs, checked (`tx.shown`). */
   readonly shown: readonly Given[]
+  /** The entry's date (`tx.authorTimestampMs`): all rules go by it. */
   readonly effectiveTimeMs: number
+  /** What the author's clock said when this ran for them (`tx.clockMs`): the date, or up to `DomainProgram.clockBehindMs` before it. */
+  readonly clockMs: number
   /** The domain the command folds in, and its label. */
   readonly domain: string
   readonly label: FactLabel
@@ -1497,7 +1502,7 @@ export class DomainFoldEngine {
 
   /** Why the domain refuses a batch program's command before it runs, or null. */
   #refusedBefore(row: FoldRow, batch: BatchPlan, note: (key: string) => void): string | null {
-    const { entry } = row, assumed = this.#refusedRequest(row, entry, note) ?? this.#failedExpectation(entry.expects, note)
+    const { entry } = row, assumed = this.#refusedRequest(row, entry, note) ?? this.#refusedClock(entry, note) ?? this.#failedExpectation(entry.expects, note)
     if (assumed !== null) return assumed
     if (batch.refused !== undefined) return batch.refused
     if (entry.shown.length > 0) return `SHOWN_NOT_READ:${batch.topic}`
@@ -1790,6 +1795,24 @@ export class DomainFoldEngine {
     return null
   }
 
+  /** How much older than its date the clock of an entry may be that writes `topic`. */
+  clockBehindMs(topic: string): number {
+    return this.#programs.get(this.programAt(topic) ?? '')?.clockBehindMs ?? 0
+  }
+
+  /** Why the clock that `written` saw is too old for what it writes, or null. */
+  #refusedClock(written: LogEntry, note: (key: string) => void): string | null {
+    if (written.clock === null) return null
+    for (const { topic } of written.commands) {
+      const name = this.#at.programs.has(topic) ? topic : templateOf(topic) ?? topic, hash = this.#at.programs.get(name)
+      note(programKey(name))
+      // It is refused for that, or this device lacks the program and can't decide
+      if (hash === undefined || !(this.#programs.has(hash) || this.#batches.has(hash))) continue
+      if (written.head.at! - written.clock > this.clockBehindMs(topic)) return `CLOCK_BEHIND:${topic}`
+    }
+    return null
+  }
+
   /** Why the request of `writing` can't count, if it may count only once. */
   #refusedRequest(row: FoldRow, writing: LogEntry, note: (key: string) => void): string | null {
     for (const mark of requestMarks(row, writing)) {
@@ -1846,7 +1869,7 @@ export class DomainFoldEngine {
           run.writes = keysOf(run.change)
           return
         }
-        const refusal = entry.wrong !== null ? `ENTRY_VALUE_WRONG:${entry.wrong}` : (taken === null ? null : this.#refusedTaking(row, taken, note)) ?? this.#refusedRequest(row, writing, note) ?? this.#failedExpectation(writing.expects, note)
+        const refusal = entry.wrong !== null ? `ENTRY_VALUE_WRONG:${entry.wrong}` : (taken === null ? null : this.#refusedTaking(row, taken, note)) ?? this.#refusedRequest(row, writing, note) ?? this.#refusedClock(taken ?? entry, note) ?? this.#failedExpectation(writing.expects, note)
         if (refusal !== null) {
           for (const [index, { topic }] of (entry.wrong !== null ? [{ topic: '' }] : writing.commands).entries()) outcomes.push({ factId, index, topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 })
           return
@@ -2062,6 +2085,7 @@ export class DomainFoldEngine {
             content: writing.content,
             shown: given,
             effectiveTimeMs,
+            clockMs: writing.clock ?? effectiveTimeMs,
             domain: this.domain,
             label: this.label,
             topic,
@@ -2173,6 +2197,8 @@ export class DomainFoldEngine {
                 content: ctx.content,
                 shown: ctx.shown,
                 effectiveTimeMs: ctx.effectiveTimeMs,
+                // A topic that goes by the date alone is given nothing else
+                clockMs: writing.clock !== null && (entry.takes?.entry ?? entry).head.at! - writing.clock <= (targetProg.clockBehindMs ?? 0) ? writing.clock : effectiveTimeMs,
                 domain: ctx.domain,
                 label: ctx.label,
                 topic: target,

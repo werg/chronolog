@@ -44,7 +44,7 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     reportUsage: true,
     onCasRead: (hash: string) => { reads.add(hash) },
   }
-  const run = async (command: string, args: Record<string, unknown>, account?: string, as?: number) => {
+  const run = async (command: string, args: Record<string, unknown>, account?: string, as?: number, clockMs?: number) => {
     seq = as ?? seq + 1
     const opId = seq.toString(16).padStart(64, '0')
     const batch = cas.beginBatch()
@@ -53,7 +53,7 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
       method: 'reduce',
       state,
       payload: { command, arguments: args } as JsonValue,
-      tx: { logId: LOG, opId, author: 'c'.repeat(64), authorTimestampMs: 1_700_000_000_000 + seq, operationId: opId, ...(account === undefined ? {} : { account }) },
+      tx: { logId: LOG, opId, author: 'c'.repeat(64), authorTimestampMs: 1_700_000_000_000 + seq, ...(clockMs === undefined ? {} : { clockMs }), operationId: opId, ...(account === undefined ? {} : { account }) },
       readOnly: false,
     })
     await cas.flushBatch(batch)
@@ -188,6 +188,20 @@ describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
     const full = await h.query<unknown[]>('readdir', { path: '/many' })
     expect(full).toHaveLength(300)
   })
+})
+
+it('gives a file the time its author\'s clock said, and one that replaces another at least that one\'s', async () => {
+  const h = await vfsHarness(), time = async (path: string) => (await h.query<{ updatedAtMs: number }>('stat', { path })).updatedAtMs
+  await h.run('writeFile', { path: '/a', text: 'a' }, undefined, undefined, 5_000)
+  expect(await time('/a')).toBe(5_000)
+  // By somebody whose clock is behind: `make` takes an older file for one that hasn't changed
+  await h.run('writeFile', { path: '/a', text: 'b' }, undefined, undefined, 3_000)
+  expect(await time('/a')).toBe(5_000)
+  await h.run('writeFile', { path: '/b', text: 'c' }, undefined, undefined, 4_000)
+  await h.run('move', { from: '/b', to: '/a', overwrite: true }, undefined, undefined, 4_500)
+  expect(await time('/a')).toBe(5_000)
+  await h.run('writeFile', { path: '/a', text: 'd' }, undefined, undefined, 6_000)
+  expect(await time('/a')).toBe(6_000)
 })
 
 it('keeps a modification time a program set until the file is written again, and refuses one it cannot record', async () => {

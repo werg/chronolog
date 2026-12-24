@@ -296,9 +296,12 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const results = (binding.config as { results?: unknown } | null)?.results
   // `config.takesFrom`: the topics whose writes this one takes (kernel `DomainProgram.takesFrom`)
   const takesFrom = (binding.config as { takesFrom?: unknown } | null)?.takesFrom
+  // `config.clockBehindMs`: how old the clock may be that a run saw (kernel `DomainProgram.clockBehindMs`)
+  const clockBehindMs = (binding.config as { clockBehindMs?: unknown } | null)?.clockBehindMs
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     ...(Array.isArray(takesFrom) && takesFrom.every((v): v is string => typeof v === 'string') ? { takesFrom } : {}),
+    ...(Number.isSafeInteger(clockBehindMs) && (clockBehindMs as number) > 0 ? { clockBehindMs: clockBehindMs as number } : {}),
     hash: binding.programHash,
     parallel: true,
     wellFormed: true,
@@ -333,6 +336,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           factId: ctx.factId,
           author: ctx.authorHex,
           authorTimestampMs: ctx.effectiveTimeMs,
+          clockMs: ctx.clockMs,
           operationId: ctx.request.id,
           intent: command,
           visibility: ctx.label === 'public' ? 'public' : 'encrypted',

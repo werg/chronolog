@@ -24,6 +24,7 @@ import type {
   LogHistoryPage,
   LogReadEventsOptions,
   LogSimulation,
+  LogTrial,
   OpenedCell,
   LogInvitation,
   LogMaterialized,
@@ -798,7 +799,7 @@ export interface RemoteLogApplication {
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
-  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogSimulation>
+  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogTrial>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: Parameters<LogApplicationSession['publishRelease']>[0]): Promise<void>
   unpublishRelease(branch: string, options?: ApprovedBy): Promise<void>
@@ -1407,7 +1408,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
     exportHistory: request => call('exportHistory', request),
-    simulate: submission => abortableCall<LogSimulation>('simulate', submission),
+    simulate: submission => abortableCall<LogTrial>('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: (branch, how) => call('unpublishRelease', branch, ...(how === undefined ? [] : [how])),

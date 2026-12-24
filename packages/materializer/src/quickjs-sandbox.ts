@@ -413,6 +413,8 @@ export interface ReducerInvocationInput {
     readonly factId?: string
     readonly author: string
     readonly authorTimestampMs: number
+    /** What the author's clock said when this ran for them. Left out: the date. */
+    readonly clockMs?: number
     readonly operationId: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
@@ -790,7 +792,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
-  return input.tx === undefined ? null : { ...input.tx, payload: input.payload }
+  return input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, payload: input.payload }
 }
 
 /**
@@ -2805,7 +2807,7 @@ export class QuickJsSandbox {
                     createdBy: existing !== null && typeof existing.createdBy === 'string' ? existing.createdBy : author,
                     createdAtMs: existing !== null && typeof existing.createdAtMs === 'number' ? existing.createdAtMs : nowMs,
                     updatedBy: author,
-                    updatedAtMs: nowMs,
+                    updatedAtMs: Math.max(nowMs, Number(existing?.updatedAtMs) || 0),
                   })),
                 })
               }

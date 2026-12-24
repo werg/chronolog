@@ -30,7 +30,7 @@ export default {
         : { ok: true, state: (state ?? 0) + 1 };
     }
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
-    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: [tx.payload.useFactId ? tx.factId : 'echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.authorTimestampMs }, context: null });
+    const result = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: [tx.payload.useFactId ? tx.factId : 'echo'], stdinRef: stdin, intentId: tx.opId, timeMs: tx.clockMs }, context: null });
     if (result.rejected) return { ok: false, code: result.rejected };
     const text = result.stdout;
     return { ok: true, state: { count: (state?.count ?? 0) + 1, operationId: tx.operationId, opId: tx.opId, text, result } };
@@ -60,7 +60,7 @@ async function setup(context: TestContext, publish: boolean | 'own' = false) {
   }, 'public')
   for (const topic of ['process', 'publication']) {
     expect((await app.session.bindTopic({ domain: 'os', topic, module: module.ref, imports: {},
-      config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      config: { clockBehindMs: 60_000, derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   }
   await app.sync()
   return { app, store, genesis, owner, host, descriptor, programHash: wasm.hash }
@@ -175,32 +175,28 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(run).toHaveBeenCalledTimes(4)
   })
 
-  it('reuses the run of a simulation without ids by the submit right after it, and runs again once anything was written in between', async context => {
+  it('a simulation is submitted as itself: several may wait, whatever is written in between, and each that still holds runs nothing again', async context => {
     const { app } = await setup(context, true)
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
-    const simulation = await app.simulate({ updates: updates('implicit') })
-    expect(simulation.operationId).toMatch(/^sim\./u)
-    expect(run).toHaveBeenCalledTimes(1)
-    const write = await app.submit({ updates: updates('implicit') })
-    expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
-    // The same request: its run answered the write, and the state is what the simulation showed
-    expect(run).toHaveBeenCalledTimes(1)
-    expect(await app.query('process', null)).toEqual(simulation.states['process'])
-    expect(await app.operations.get(simulation.operationId!)).not.toBeNull()
-
-    // A write in between: the simulation's time no longer sorts last, so the submit is a new request
-    const stale = await app.simulate({ updates: updates('stale') })
+    const one = { updates: updates('one') }, two = { updates: updates('two') }
+    const first = await app.simulate(one), second = await app.simulate(two)
+    expect(first.operationId).toMatch(/^sim\./u)
     expect(run).toHaveBeenCalledTimes(2)
-    expect(await (await app.submit({ updates: updates('between') })).finalized()).toMatchObject({ outcome: 'accepted' })
-    const after = await app.submit({ updates: updates('stale') })
-    expect(await after.finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(await app.operations.get(stale.operationId!)).toBeNull()
-    expect(run).toHaveBeenCalledTimes(4)
-    // Other updates than simulated: no reuse either
-    await app.simulate({ updates: updates('one') })
-    expect(await (await app.submit({ updates: updates('two') })).finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(run).toHaveBeenCalledTimes(6)
+    const op = await app.submit({ ...two, from: second })
+    expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(await app.query('process', null)).toEqual(second.states['process'])
+    // Twice is once
+    expect((await app.submit({ ...two, from: second })).id).toBe(op.id)
+
+    // The other's program runs by nothing that has changed
+    expect(await (await app.submit({ ...one, from: first })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0one', operationId: first.operationId })
+    // Without it, it is another write
+    expect(await (await app.submit(one)).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(run).toHaveBeenCalledTimes(3)
   })
 
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {

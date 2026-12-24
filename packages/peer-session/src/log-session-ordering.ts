@@ -76,7 +76,7 @@ export interface LogSessionOrderingAccess {
   settlement(domain: string): ResolvedSettlement | null
   patience(domain: string): number
   pageTurns(): readonly PageTurn[]
-  oldestWriting(domain: string): number | undefined
+  writingNow(domain: string): readonly { readonly at: number }[]
   /** This device's place among a policy's members, and whether it certifies a domain blindly or alone. */
   seatIn(policy: SequencePolicy): number
   certifiesBlind(domain: string): boolean
@@ -651,8 +651,8 @@ export class SessionOrdering {
 
   /** Whether a write of this device's own, dated and still being signed or folded, would fall behind the window of a batch made now. */
   #writingBehind(domain: string): boolean {
-    const writing = this.#s.oldestWriting(domain), policy = this.#s.laneRecord(domain)?.policy
-    return writing !== undefined && policy != null && writing + policy.windowMs < this.#s.now()
+    const policy = this.#s.laneRecord(domain)?.policy
+    return policy != null && this.#s.writingNow(domain).some(({ at }) => at + policy.windowMs < this.#s.now())
   }
 
   /** When this device next owes a batch as a sequencer (its clock), or null. */
