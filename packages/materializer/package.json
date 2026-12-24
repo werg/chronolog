@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/materializer",
-  "version": "0.3.10",
+  "version": "0.3.11",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",

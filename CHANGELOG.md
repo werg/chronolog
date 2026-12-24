@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.3.11] - 2026-12-24
+
+### Outer shell
+
 - **A device that opens a page for the first time can write one round trip sooner:** joining no longer waits for a second look at the log.
 
 ### On-log modules
