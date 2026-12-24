@@ -794,6 +794,12 @@ it('links a package directory onto the drive by reference: readable at once, sta
   const linked = await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])
   expect(linked).toMatchObject({ status: 'suspended', stdout: '{"value":{"files":2}}\nprint(1)',
     commands: [command] })
+  // The library among them is named for whoever builds it ahead (`BuildsAhead`), outside the output.
+  const d = await deviceDescriptors(cas, linkGuest(link('/pkg/wheels/pkg', '/mnt/note/site'), null))
+  expect((await executeWasiProcV3({
+    cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
+    inputs: { quantum: { entry: '_start', quantumFuel: 50_000 } },
+  })).libraries).toEqual([casRef(computeBlobDagHash(big))])
   // The list the command names is stored with the answer, and a replay stages the same.
   expect(await cas.get(parseCasRef(command.arguments.tree as string), 'public')).not.toBeNull()
   expect(await step(link('/pkg/wheels/pkg', '/mnt/note/site'), '/mnt/note/site/a.py', ['/mnt/note'])).toEqual(linked)
