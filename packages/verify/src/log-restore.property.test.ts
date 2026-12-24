@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex } from '@chronolog/canonical'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeKernelCbor, withoutSeal } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
   LOG_SERVICE_METHODS,
@@ -70,7 +70,8 @@ async function served(service: LogService, genesis: DomainLogGenesis, reader: Lo
       })
       expect(page.entries.length).toBeLessThanOrEqual(2)
       entries.push(...page.entries)
-      votes.push(...page.votes.map(canon))
+      // Whether a vote has a signature of its own or a later one's depends on what came in one answer
+      votes.push(...page.votes.map(row => canon({ ...row, entry: withoutSeal(row.entry!) })))
       if (!page.more) break
       cursor = page.next
       votesAfter = page.nextVotes

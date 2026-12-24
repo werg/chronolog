@@ -11,7 +11,7 @@ export function errorMessage(err: unknown): string {
 export const MAX_LOCKBOX_PRESENCE = 4096
 
 /** Maximum entries per restore request. */
-export const RESTORE_PAGE_ENTRIES = 1024
+export const COPY_PAGE_ENTRIES = 1024
 
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
@@ -168,7 +168,7 @@ const TAG_BLOCK_LOGS = 1024
  *    could deliver the same keys knows without asking that they are there; absent when there are none, `null`
  *    past `NOTICE_MAX_ENTRIES`;
  *  - `votes`: when it stored certificates, which aren't named: a linked member that took no new vote since the notice syncs for them;
- *  - `asked`: for readers only, the entries somebody waits for, by domain and copy (`askClosing`): who votes there votes soon.
+ *  - `asked`: for readers only, the times somebody waits for to be closed, by domain (`askClosing`): who votes there votes soon.
  * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
  * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
  * nor how many entries they took. A member with links that holds every tag need not sync: its
@@ -180,7 +180,7 @@ export interface LogChangeNotice {
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: readonly string[] | null
   readonly votes?: true
-  readonly asked?: readonly (readonly [domain: string, copy: string])[]
+  readonly asked?: readonly (readonly [domain: string, throughMs: number])[]
 }
 
 /** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`, nothing `asked`. */
@@ -212,18 +212,17 @@ export const LOG_SERVICE_METHODS = [
   'putCertificates',
   'submitEntries',
   'submitTogether',
-  'reconcileUnsequenced',
+  'compareCopies',
   'entriesNamed',
   'keys',
   'genesisOf',
-  'beginRestore',
-  'restoreRecords',
-  'completeRestore',
-  'abortRestore',
+  'giveCopy',
   'deleteLog',
+  'copySize',
   'putContent',
   'getContent',
   'holdsContent',
+  'contentSize',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]

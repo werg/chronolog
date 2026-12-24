@@ -1,6 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { contentInStore } from './content-host.js'
 import { LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_READ_AHEAD } from './log-session-wire-limits.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 
@@ -63,7 +64,7 @@ async function hosted(options: { readonly batches?: true } = {}) {
   const root = await image.put(utf8('image'), [...pages, text].sort(), 'public')
   const shared = options.batches === true ? batched(inner) : remote(inner)
   const nodes = new Set([root, text, ...pages])
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store: shared.store, holdsWhole: async h => h === root } })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [contentInStore({ store: shared.store, whole: async hashes => hashes.map(h => h === root) })] })
   const genesis = await createLog(host, { creator: createLogIdentity() })
   return { host, logId: genesis.logId, inner, shared, root, text, pages, nodes }
 }
@@ -166,7 +167,7 @@ it('shares a pending transfer across clients without sharing their buffers', asy
   const hash = await image.put(utf8('shared image'), [], 'public')
   const shared = remote(inner)
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(),
-    sharedContent: { store: shared.store, holdsWhole: async h => h === hash } })
+    content: [contentInStore({ store: shared.store, whole: async hashes => hashes.map(h => h === hash) })] })
   const { logId } = await createLog(host, { creator: createLogIdentity() })
   const [a, b] = await Promise.all([host.getContent(logId, [hash]), host.getContent(logId, [hash])])
   expect(shared.reads.get('cas/pub/' + hash)).toBe(1)

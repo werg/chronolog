@@ -24,8 +24,8 @@ import {
   type DomainLogGenesis,
   type LogPrincipalIdentity,
   type LogServiceApi,
-  type RestorePage,
-  type RestoreStep,
+  type CopyPage,
+  type CopyStep,
   type StoredLogEntry,
 } from './log-session.js'
 import { restoreLog } from './log-restore.js'
@@ -84,8 +84,9 @@ function deviceSession(host: LogServiceApi, genesis: DomainLogGenesis, who: LogP
 const HERE = 'http://service.test'
 const pullRequest = (logId: string, domain: string, signer: LogPrincipalIdentity = owner) =>
   signHostRequest({ to: HERE, action: 'read', logId, body: null, issuedAtMs: now(), signer })
-const restoreRequest = (logId: string, step: RestoreStep, signer: LogPrincipalIdentity = owner) =>
-  signHostRequest({ to: HERE, action: 'restore_log', logId, body: { step }, issuedAtMs: now(), signer })
+/** Give `service` a page, as the owner unless said otherwise; `end`: what ends with it (`CopyStep`). */
+const give = (service: Pick<LogServiceApi, 'giveCopy'>, logId: string, page: CopyPage, end: CopyStep['end'] = 'log', signer: LogPrincipalIdentity = owner) =>
+  service.giveCopy(logId, page, signHostRequest({ to: HERE, action: 'give_copy', logId, body: { domain: page.domain, end }, issuedAtMs: now(), signer }))
 
 /** Every entry of every domain a service holds, as its readers get them, in authored order. */
 async function historyOf(service: Pick<LogServiceApi,'pullAfter'>, genesis: DomainLogGenesis) {
@@ -405,17 +406,41 @@ describe('restoring a log onto its service', () => {
     }
   }, 300_000)
 
-  it('resumes a restore that stopped part way', async () => {
+  it('goes on where it stopped, and nobody finds the log before it is all there', async () => {
     const service = new LogService({ origins: [HERE], identity: sequencer, store: new MemoryBytesStore(), now })
-    const logId = genesis.logId
-    await service.beginRestore({ genesis, request: restoreRequest(logId, 'begin') })
-    const auth = before.get('authority')!
-    await service.restoreRecords(logId, { domain: 'authority', entries: auth.entries.slice(0, 3), keys: auth.keys }, restoreRequest(logId, 'records'))
-    // A page sent again is taken as already staged
-    const progress = await service.restoreRecords(logId, { domain: 'authority', entries: auth.entries.slice(0, 3), keys: auth.keys }, restoreRequest(logId, 'records'))
-    expect(progress['authority']).toBe(3)
+    const logId = genesis.logId, auth = before.get('authority')!, some = { genesis, domain: 'authority', entries: auth.entries.slice(0, 3), keys: auth.keys }
+    await give(service, logId, some, 'page')
+    // The same page again changes nothing
+    await give(service, logId, some, 'page')
+    await expect(service.genesisOf(logId)).rejects.toThrow(/LOG_NOT_FOUND/u)
+    await give(service, logId, { genesis, domain: 'authority', entries: auth.entries.slice(3), keys: auth.keys }, 'domain')
+    await expect(service.genesisOf(logId)).rejects.toThrow(/LOG_NOT_FOUND/u)
     await restoreLog({ service, history: sourceOf(genesis, before), signer: owner, now })
-    expect((await historyOf(service, genesis)).get('feed')!.entries.map(wire)).toEqual(before.get('feed')!.entries.map(wire))
+    for (const [domain, h] of before) expect((await historyOf(service, genesis)).get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
+  }, 300_000)
+
+  it('another host that the page lists gives it as well, and brings back none that was deleted here', async () => {
+    const listed = createLogIdentity(), first = new LogService({ origins: [HERE], identity: sequencer, store: new MemoryBytesStore(), now })
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] }), { logId } = g
+    const app = await LogApplicationSession.open({ genesis: g, identity: owner, host: swappable(first).api, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+    await app.sync()
+    const givenBy = async (service: LogService, signer: LogPrincipalIdentity) => restoreLog({ service: swappable(service).api, history: sourceOf(g, await historyOf(first, g)), signer, now })
+    const other = new LogService({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore(), now })
+    await expect(givenBy(other, listed)).rejects.toThrow(/COPY_UNAUTHORIZED/u)
+    clock.ms += 1
+    expect((await app.session.submitAuthority([{ relation: 'hosts', hosts: [{ address: 'https://one.test/', keeps: 'all', key: sequencer.id }, { address: 'https://two.test/', keeps: 'all', key: listed.id }] }])).ok).toBe(true)
+    await givenBy(other, listed)
+    expect((await other.genesisOf(logId)).logId).toBe(logId)
+    // It gives what came to it later too: also to one that never lost the log
+    await app.session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'one' } })
+    await app.sync()
+    await givenBy(other, listed)
+    expect((await historyOf(other, g)).get('feed')!.entries).toHaveLength(1)
+    await other.deleteLog(signHostRequest({ to: HERE, action: 'delete_log', logId, body: {}, issuedAtMs: now(), signer: owner }))
+    await expect(givenBy(other, listed)).rejects.toThrow(/LOG_DELETED/u)
+    await givenBy(other, owner)
+    expect((await other.genesisOf(logId)).logId).toBe(logId)
+    await app.close()
   }, 300_000)
 
   it('an application session reports that its service lost the log, and restores it', async () => {
@@ -446,63 +471,63 @@ describe('restoring a log onto its service', () => {
 
   describe('refuses', () => {
     const logId = () => genesis.logId
-    /** A fresh service with the sequencer's identity, a restore begun, and the authority staged. */
-    async function begun(stageAuthority = true, store = new MemoryBytesStore()) {
-      const service = new LogService({ origins: [HERE], identity: sequencer, store, now })
-      await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
-      if (stageAuthority) {
-        const auth = before.get('authority')!
-        await service.restoreRecords(logId(), { domain: 'authority', entries: auth.entries, keys: auth.keys }, restoreRequest(logId(), 'records'))
-      }
-      return service
-    }
-    const records = (service: LogService, page: RestorePage) => service.restoreRecords(logId(), page, restoreRequest(logId(), 'records'))
-    const feed = () => before.get('feed')!
+    const service = (store = new MemoryBytesStore()) => new LogService({ origins: [HERE], identity: sequencer, store, now })
+    const held = (domain: string) => { const { entries, keys } = before.get(domain)!; return { entries, keys } }
+    const authority = (): CopyPage => ({ genesis, domain: 'authority', ...held('authority') })
+    const feed = () => held('feed')
 
     it('a tampered entry', async () => {
-      const service = await begun()
+      const taker = service()
+      await expect(give(taker, logId(), { domain: 'feed', ...feed() })).rejects.toThrow(/LOG_NOT_FOUND/u)
+      await give(taker, logId(), authority())
       const entries = feed().entries.map((e, i) =>
         i === 1 ? { ...e, entry: badlySigned({ entry: e.entry!, keys: [] }).entry } : e,
       )
-      await expect(records(service, { domain: 'feed', entries, keys: feed().keys })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+      await expect(give(taker, logId(), { domain: 'feed', entries, keys: feed().keys })).rejects.toThrow(/COPY_ENTRY_INVALID/u)
       // Its id, copy and time are read from its bytes, whatever stands beside them
-      await records(service, { domain: 'feed', entries: feed().entries.map(e => ({ ...e, id: 'ab'.repeat(32), copy: 'cd'.repeat(32), at: e.at + 1 })), keys: feed().keys })
-      await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
-      expect((await historyOf(service, genesis)).get('feed')!.entries).toEqual(feed().entries)
+      await give(taker, logId(), { domain: 'feed', entries: feed().entries.map(e => ({ ...e, id: 'ab'.repeat(32), copy: 'cd'.repeat(32), at: e.at + 1 })), keys: feed().keys })
+      expect((await historyOf(taker, genesis)).get('feed')!.entries).toEqual(feed().entries)
     })
 
-    it('a requester who is not an admin of the restored log', async () => {
-      const service = new LogService({ origins: [HERE], identity: sequencer, store: new MemoryBytesStore(), now })
-      await expect(restoreLog({ service, history: sourceOf(genesis, before), signer: member, now })).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
-      // An admin completes what was staged
-      await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
-      expect((await service.genesisOf(logId())).logId).toBe(logId())
+    it('a giver who does not govern the log, and keeps nothing of theirs', async () => {
+      const store = new MemoryBytesStore(), taker = service(store)
+      await expect(restoreLog({ service: taker, history: sourceOf(genesis, before), signer: member, now })).rejects.toThrow(/COPY_UNAUTHORIZED/u)
+      const left: string[] = []
+      for await (const e of store.iteratePrefix(LogStoreKeys.log(logId()))) left.push(e.key)
+      expect(left).toEqual([])
+      await give(taker, logId(), authority())
+      expect((await taker.genesisOf(logId())).logId).toBe(logId())
+      // Nor to a log that is there
+      await expect(give(taker, logId(), { domain: 'feed', ...feed() }, 'log', member)).rejects.toThrow(/COPY_UNAUTHORIZED/u)
     }, 300_000)
 
-    it('a log the service holds; a service with another identity takes it back', async () => {
-      await expect(original.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })).rejects.toThrow(/LOG_EXISTS/u)
-      // No service key is pinned in the genesis: any service may store the log for its owners
+    it('a page signed for another domain, or twice', async () => {
+      const taker = service(), page = authority(), sign = (domain: string) => signHostRequest({ to: HERE, action: 'give_copy', logId: logId(), body: { domain, end: 'log' as const }, issuedAtMs: now(), signer: owner })
+      await expect(taker.giveCopy(logId(), page, sign('feed'))).rejects.toThrow(/REQUEST_MISMATCH/u)
+      const once = sign('authority')
+      await taker.giveCopy(logId(), page, once)
+      await expect(taker.giveCopy(logId(), page, once)).rejects.toThrow(/REQUEST_REPLAYED/u)
+    }, 120_000)
+
+    it('no service: any may keep the log for its owners', async () => {
+      // No service key is pinned in the genesis
       const other = new LogService({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       await restoreLog({ service: other, history: sourceOf(genesis, before), signer: owner, now })
       expect((await historyOf(other, genesis)).get('feed')!.entries.map(wire)).toEqual(before.get('feed')!.entries.map(wire))
     }, 120_000)
 
-    it('an incomplete restore, and drops it on abort', async () => {
-      const store = new MemoryBytesStore()
-      const service = await begun(true, store)
-      /** The log's records other than its meta row: what a restore must find gone before it begins. */
-      const left = async () => {
-        const keys: string[] = []
-        for await (const e of store.iteratePrefix(LogStoreKeys.log(logId()))) if (e.key !== LogStoreKeys.meta(logId())) keys.push(e.key)
-        return keys
-      }
-      expect((await left()).length).toBeGreaterThan(1)
-      await expect(service.abortRestore(logId(), restoreRequest(logId(), 'abort', member))).rejects.toThrow(/RESTORE_UNAUTHORIZED/u)
-      while (!(await service.abortRestore(logId(), restoreRequest(logId(), 'abort'))).done) { /* next batch */ }
-      expect(await left()).toEqual([])
-      // Begun again from nothing
-      const progress = await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
-      expect(progress['authority']).toBe(0)
+    it('to keep for long what was not given to the end', async () => {
+      const store = new MemoryBytesStore(), taker = service(store)
+      const left = async () => { let n = 0; for await (const _ of store.iteratePrefix(LogStoreKeys.log(logId()))) n++; return n }
+      await give(taker, logId(), authority(), 'domain')
+      await taker.sweepContent()
+      expect(await left()).toBeGreaterThan(before.get('authority')!.entries.length)
+      clock.ms += 26 * 3_600_000
+      await taker.sweepContent()
+      expect(await left()).toBe(0)
+      let marks = 0
+      for await (const _ of store.iteratePrefix('given/')) marks++
+      expect(marks).toBe(0)
     }, 120_000)
   })
 })

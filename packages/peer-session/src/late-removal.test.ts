@@ -5,7 +5,7 @@
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { beforeEach, describe, expect, it, onTestFinished } from 'vitest'
 import { assertionOf, createAuthorityEntry, AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -15,6 +15,10 @@ import { stateRootOf } from './domain-tree.js'
 
 const GROUP = 'd4'.repeat(32), LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 const SLACK = 1_000, MINUTE = 60_000, HOUR = 60 * MINUTE
+/** A service that is out of reach refuses at once, or takes a call and fails it late. */
+const OUT = [['refuses at once', 0], ['hangs', 250]] as const
+let hangsMs = 0
+beforeEach(() => { hangsMs = 0 })
 
 /** Three owners' devices (two of them make a change final), a writer and the one to go, all on a page with a private list. */
 async function page() {
@@ -38,7 +42,7 @@ async function page() {
   const open = async (n: typeof names[number]) => {
     const api = new Proxy(host, { get(target, name) {
       const value = Reflect.get(target, name) as unknown
-      return typeof value !== 'function' ? value : async (...args: unknown[]) => { if (off.has(n)) throw new Error('OFFLINE'); return (value as (...a: unknown[]) => unknown).apply(target, args) }
+      return typeof value !== 'function' ? value : async (...args: unknown[]) => { if (off.has(n)) { if (hangsMs > 0) await new Promise(resolve => setTimeout(resolve, hangsMs)); throw new Error('OFFLINE') } return (value as (...a: unknown[]) => unknown).apply(target, args) }
     } }) as unknown as LogServiceApi
     const app = await LogApplicationSession.open({ genesis, identity: who[n], host: api, store: stores.get(n)!, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     onTestFinished(() => app.close())
@@ -85,7 +89,9 @@ async function page() {
   }
 }
 
-describe('a removal by a device that is out of reach', () => {
+describe.each(OUT)('a removal by a device that is out of reach: the service %s', (_, ms) => {
+  beforeEach(() => { hangsMs = ms })
+
   it('after an hour it takes effect, is shown as waiting until then, and what was written meanwhile stays', async () => {
     const p = await page()
     p.off.add('ann')
@@ -269,7 +275,42 @@ describe('a removal by a device that is out of reach', () => {
   }, 60_000)
 })
 
-describe('somebody is let in, had the key, and the log refused it', () => {
+it('a change that names what neither the device nor the service has is refused at once, and one made out of reach as soon as the service is asked', async () => {
+  const p = await page(), { session } = p.apps.ann, module = `cas:sha256-${'ab'.repeat(32)}`, bind = (topic: string) => session.bindTopic({ domain: 'open', topic, module, initialState: null })
+  await expect(bind('slip')).rejects.toThrow(/^CONTENT_/u)
+  expect(p.apps.ann.ownChanges()).toEqual([])
+  expect(p.registers('ann').bindings.has('slip')).toBe(false)
+  // Out of reach nobody can say so yet. A removal made after it is made all the same
+  p.off.add('ann')
+  await bind('later')
+  await p.apps.ann.removeDevice(p.who.gone.id)
+  expect(p.apps.ann.ownChanges()).toMatchObject([{ state: 'here' }, { state: 'here' }])
+  expect(p.registers('ann').revoked.has(p.who.gone.id)).toBe(true)
+  p.off.delete('ann')
+  await p.go(MINUTE)
+  // The removal is in force for everybody by now, so nothing waits any more
+  expect(p.apps.ann.ownChanges()).toMatchObject([{ state: 'refused', refusal: { code: expect.stringMatching(/^CONTENT_/u) as unknown } }])
+  expect(p.registers('ann').bindings.has('later')).toBe(false)
+  expect(p.registers('ben').revoked.has(p.who.gone.id)).toBe(true)
+  // A program that only the service has comes with the next sync
+  const there = await p.apps.ben.cas.put(utf8(`${LIST}\n`), [], 'public')
+  await p.apps.ben.session.publishContent([there])
+  p.off.add('ann')
+  await session.bindTopic({ domain: 'open', topic: 'theirs', module: `cas:sha256-${there}`, initialState: [] })
+  p.off.delete('ann')
+  await p.go(MINUTE)
+  await p.apps.ann.write('theirs', 'add', 'x')
+  await p.go(MINUTE)
+  expect(await p.list('ben', 'theirs')).toEqual(['x'])
+  // What is made after it goes on as ever
+  await p.apps.ann.setDisplayName('Ann')
+  await p.go(MINUTE)
+  expect(p.registers('ben').displayNames.size).toBe(1)
+}, 60_000)
+
+describe.each(OUT)('somebody is let in, had the key, and the log refused it: the service %s', (_, ms) => {
+  beforeEach(() => { hangsMs = ms })
+
   /** Ann, out of reach, lets a stranger in; the others close that time without it. */
   const admitted = async (p: Awaited<ReturnType<typeof page>>) => {
     const stranger = createLogIdentity()

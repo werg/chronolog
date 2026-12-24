@@ -457,13 +457,34 @@ describe('while a later write may be with somebody', () => {
     expect(p.a.status.pendingOperations).toBe(0)
   }, 120_000)
 
-  it.each([['the signers are away', false], ['nobody writes, so they have nothing to say', true]] as const)('does not wait for good: after a minute all goes out as it is, and the early one is named once they answer (%s)', async (_, there) => {
+  it('where nobody else writes, the signers close its date because they are asked: all go in their old order within seconds, and meanwhile the early one says what it waits for', async () => {
+    const p = await waiting()
+    await p.write(p.a, 'three')
+    await p.a.sync(); await pushed(p.a)
+    const one = await p.a.operations.get(p.one.operationId), said: unknown[] = []
+    expect(await one!.inspect()).toMatchObject({ status: 'provisional', pending: { reason: 'voters' }, materialized: null, finalized: false })
+    const until = new AbortController(), heard = (async () => { for await (const now of p.a.operations.subscribe({ operationId: p.one.operationId, signal: until.signal })) said.push([now.status, now.pending]) })()
+    p.clock.t += SLACK + 10
+    await p.host.vote(p.logId)
+    await p.a.sync(); await pushed(p.a); await p.a.sync()
+    expect(await sent(p)).toEqual(['first', 'one', 'two', 'three'])
+    await p.settle(p.a, p.b)
+    expect([await p.list(p.a), await p.list(p.b)]).toEqual(Array(2).fill(['first', 'one', 'two', 'three']))
+    expect(await one!.inspect()).toMatchObject({ status: 'final', pending: null, finalized: true })
+    await p.a.recheckOwnWrites()
+    expect([await p.a.refusals(), p.a.status.pendingOperations]).toEqual([[], 0])
+    until.abort()
+    await heard.catch(() => undefined)
+    expect(said[0]).toEqual(['provisional', { reason: 'voters' }])
+    expect(said.at(-1)).toEqual(['final', null])
+  }, 120_000)
+
+  it('does not wait for good for signers who are away: after a minute all goes out as it is, and the early one is named once they answer', async () => {
     const p = await waiting()
     await p.write(p.a, 'three')
     await p.a.sync()
     expect(await sent(p)).toEqual(['first'])
     p.clock.t += LATE_HOLD_MS + 10
-    if (there) await p.host.vote(p.logId)
     await p.a.sync(); await pushed(p.a); await p.a.sync()
     expect(await sent(p)).toEqual(['first', 'two', 'three'])
     await p.write(p.a, 'four')

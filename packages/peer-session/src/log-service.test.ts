@@ -11,6 +11,7 @@ import { notaryPolicy } from './log-anchors.js'
 import { admitAs, createAuthorityEntry } from './datalog-authority.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
+import { contentInStore } from './content-host.js'
 import {
   LogSession,
   LogService,
@@ -249,12 +250,15 @@ describe('hosted log service', () => {
       expect(response.headers.get('cache-control')).toBe('no-store')
     }
     call.mockClear()
-    for (const bad of ['', 'h=abc', 'l=&h=abc', 'l=log&a=1', 'l=log&c=2', 'l=log&unknown=1']) {
+    for (const bad of ['', 'e=deflate-raw', 'l=&h=abc', 'l=log&a=1', 'l=log&c=2', 'l=log&unknown=1']) {
       const refused = await getQuery(bad)
       expect(refused.status).toBe(400)
       expect(refused.headers.get('cache-control')).toBe('no-store')
     }
     expect(call).not.toHaveBeenCalled()
+    // Without a log: content that belongs to none
+    await getQuery(encodeCompactContentQuery(null, [hash]))
+    expect(call).toHaveBeenCalledWith('getContent', [null, [hash]])
   })
 
   it('always uses compact GET for getContent and auto-chunks >64 hashes into parallel cacheable GETs', async () => {
@@ -561,7 +565,7 @@ describe('hosted log service', () => {
       const reader = signPull()
       await host.pullAfter(logId, 'inner', '', { reader })
       await host.pullAfter(logId, 'inner', '', { reader })
-      await host.reconcileUnsequenced(logId, 'inner', { v: 1, ranges: [] }, { reader: signPull() })
+      await host.compareCopies(logId, { inner: { v: 1, ranges: [] } }, { reader: signPull() })
       await host.entriesNamed(logId, 'inner', [], { reader: signPull() })
       const box = { group: 'team', epoch: 'ab'.repeat(32), recipientHex: owner.id }
       await host.fetchLockbox(logId, signHostRequest({ to: HERE, ...signed, action: 'fetch_lockbox', body: box }))
@@ -576,7 +580,7 @@ describe('hosted log service', () => {
   it('a warm transfer cannot grant another log access or expose mutable cache bytes', async () => {
     const owner = createLogIdentity()
     const host = new LogService({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore(),
-      sharedContent: { store: new MemoryBytesStore(), holdsWhole: async () => false } })
+      content: [contentInStore({ store: new MemoryBytesStore(), whole: async hashes => hashes.map(() => false) })] })
     const { logId } = await createLog(host, { creator: owner })
     const other = await createLog(host, { creator: createLogIdentity() })
     const bytes = Uint8Array.of(17)
@@ -767,7 +771,7 @@ describe('hosted log service', () => {
     expect(res!.status).toBe(413)
   })
 
-  it('requires reader auth for reconcileUnsequenced on private domains', async () => {
+  it('requires reader auth for compareCopies on private domains', async () => {
     const host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
@@ -777,11 +781,11 @@ describe('hosted log service', () => {
         { domain: 'priv', privacy: { content: { group: 'ee'.repeat(32) } }, isDefaultDomain: false, topics: ['secret'] },
       ],
     })
-    const emptyMsg = { v: 1 as const, ranges: [] }
-    await expect(host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg)).rejects.toThrow('PULL_UNAUTHORIZED')
+    const emptyMsg = { priv: { v: 1 as const, ranges: [] } }
+    await expect(host.compareCopies(genesis.logId, emptyMsg)).rejects.toThrow('PULL_UNAUTHORIZED')
     const reader = signHostRequest({ to: HERE, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: owner })
-    const rec = await host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg, { reader })
-    expect(rec.haveIds).toEqual([])
+    const rec = await host.compareCopies(genesis.logId, emptyMsg, { reader })
+    expect(rec.domains['priv']!.haveIds).toEqual([])
   })
 
   it('fails a call the service never answers with LOG_SERVICE_TIMEOUT, so the next sync can retry', async () => {
@@ -1297,8 +1301,8 @@ it('serves unsigned cold-start boot over cacheable GET and keeps signed/cursor b
   expect(badCursor.status).toBe(400)
 })
 
-it('reads sharedContent before the log\'s own store in LogService.getContent', async () => {
-  const { parentLogSharedContentSource } = await import('./log-service.js')
+it('reads shared content before the log\'s own store in LogService.getContent', async () => {
+  const { contentOfLog } = await import('./log-service.js')
   const parentStore = new MemoryBytesStore()
   const parentHost = new LogService({ origins: [HERE], identity: createLogIdentity(), store: parentStore })
   const owner = createLogIdentity()
@@ -1325,7 +1329,7 @@ it('reads sharedContent before the log\'s own store in LogService.getContent', a
   const childHost = new LogService({
     identity: createLogIdentity(),
     store: childStore,
-    sharedContent: parentLogSharedContentSource({ logId: parent.logId, store: parentStore }),
+    content: [contentOfLog({ logId: parent.logId, store: parentStore })],
   })
   const child = await createLog(childHost, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
   childCasGets = 0

@@ -417,6 +417,30 @@
    "bytes": "8273646f6d61696e5f67756573745f6c696d697473a166646f6d61696e63617070"
   },
   {
+   "relation": "hosts",
+   "fields": {
+    "hosts": [
+     [
+      "https://one.test/log",
+      "all",
+      {
+       "hex": "49915e0d7d4b402e3017d010bc1c0e83cac6c797d6c16e66340fe3268693a6a1"
+      }
+     ],
+     [
+      "https://files.test/",
+      "content"
+     ]
+    ]
+   },
+   "bytes": "8265686f737473a165686f73747382837468747470733a2f2f6f6e652e746573742f6c6f6763616c6c582049915e0d7d4b402e3017d010bc1c0e83cac6c797d6c16e66340fe3268693a6a1827368747470733a2f2f66696c65732e746573742f67636f6e74656e74"
+  },
+  {
+   "relation": "hosts",
+   "fields": {},
+   "bytes": "8265686f737473a0"
+  },
+  {
    "relation": "approval",
    "fields": {
     "approval": {

@@ -12,6 +12,8 @@ export interface ProcessPrefetchAccess {
   readonly closed: boolean
   readonly sandbox: unknown
   readonly hostHolds: (hashes: readonly string[]) => void
+  /** A program names this image (`DerivationTableOptions.imageNamed`). */
+  readonly imageNamed: (hash: string) => Promise<void>
 }
 
 export class ProcessPrefetch {
@@ -72,6 +74,7 @@ export class ProcessPrefetch {
     if (desc.image !== undefined || desc.packages !== undefined) {
       tasks.push((async () => {
         const imgHash = desc.image === undefined ? undefined : CAS_REF_HEX.exec(desc.image)?.[1]
+        if (imgHash !== undefined) await this.#at.imageNamed(imgHash)
         if (imgHash !== undefined && await cas.get(imgHash, 'public') === null) {
           await fetch([imgHash], { links: false })
         }

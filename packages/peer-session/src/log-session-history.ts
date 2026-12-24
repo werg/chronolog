@@ -1,6 +1,6 @@
 import { checkedEntry, type CheckedEntry } from './log-entries.js'
-import { entryHolds, entryRow, openEntry, votedOn } from './entry-log.js'
-import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
+import { entryRow, openEntry, votedOn, votesStanding } from './entry-log.js'
+import { keysBeside, type WholeKey } from './log-keys.js'
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
 import { decodeAnyEntry, type LogEntry } from '@chronolog/kernel'
@@ -177,7 +177,8 @@ export async function verifyLogHistory(
     facts.push({ factId: entry.id, domain, entry, author: entry.by, authorTimeMs: entry.head.at, operationId: entry.request!.id, settlement: byId.get(`${domain}@${entry.id}`) ?? null })
   }
 
-  const votes = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote, keyOf) ?? [])
+  const given = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote) ?? []), standing = votesStanding(given.map(({ outer }) => outer), keyOf)
+  const votes = given.flatMap(({ row, outer }) => (standing.has(outer) ? [row] : []))
   return {
     logId,
     genesis,
@@ -187,13 +188,11 @@ export async function verifyLogHistory(
   }
 }
 
-/** The row of a vote, or null for anything else. */
-function givenVote(genesis: DomainLogGenesis, entry: Uint8Array, keyOf: KeyOf): StoredLogEntry | null {
+/** A vote of this log, or null for anything else. Its signature is not looked at. */
+function givenVote(genesis: DomainLogGenesis, entry: Uint8Array): ReturnType<typeof entryRow> | null {
   try {
     const { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : genesisRecordOf(genesis, domain)
-    if (record === undefined) return null
-    const { row, outer } = entryRow(genesis.logId, record, entry)
-    return entryHolds(outer, keyOf) ? row : null
+    return record === undefined ? null : entryRow(genesis.logId, record, entry)
   } catch (err) {
     throwHostFault(err)
     return null
