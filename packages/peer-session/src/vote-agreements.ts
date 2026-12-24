@@ -18,7 +18,8 @@ import { bytesToHex, compareBytes, hexToBytes, sameStep, sha256Sync, type StepNa
 import { byStep, encodeKernelCbor, HISTORY_START, overClosing, type AgreementStep, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import { Agreement, agreementPlace, agreementQuorum, ROUND_WINDOW, sameWord, systemClock, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict, type CommitteeClock } from './agreement.js'
+import { Agreement, agreementPlace, agreementQuorum, ROUND_WINDOW, sameWord, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict } from './agreement.js'
+import { systemClock, type CommitteeClock } from './committee-clock.js'
 import { signerWeight, voteWeight, type SignerSegment } from './log-anchors.js'
 
 /** A vote that is its author's, as far as an agreement goes. */

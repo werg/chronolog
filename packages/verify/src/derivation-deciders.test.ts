@@ -50,7 +50,7 @@ async function setup(context: TestContext) {
   const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time. Invitation
   // only: every grant (and so every decider) below is explicit
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: owner, creatorAccountId: 'owner',
     grants: [],
     trustedIssuers: [issuer.publicKeyHex],

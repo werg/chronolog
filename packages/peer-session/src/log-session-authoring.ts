@@ -3,7 +3,7 @@ import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
-import { hexToBytes, bytesToHex, principalIdHexSync, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { hexToBytes, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
 import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftOf, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, sealingDigest, showPart,
@@ -49,7 +49,6 @@ export interface LogSessionAuthoringAccess {
   /** Who began the log. */
   readonly creator: () => PrincipalId
   /** An approver, with this device's key beside it where the log takes two (`ApprovalRule.need`). */
-  readonly withSecondKey: (approver: Approver) => Promise<Approver>
   /** Keep the whole key of somebody whose entry goes out from here. */
   learnKey(publicKey: Uint8Array): void
   readonly service: LogServiceApi | null
@@ -211,7 +210,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     if (params.authorTimeMs !== undefined && params.datedByClock !== true) throw new Error('APPROVAL_DATED: whoever approves a write dates it')
     const signers = session.engines.get(params.domain)?.signersOf(openOwn(session, params.domain, { ...said, at: session.authorNow(params.domain) }).entry) ?? []
     if (signers.length > 0) await haveKeys(session, signers)
-    const { draft, signer } = await askApprover(session, approver, params.domain, { ...said, ...(signers.length > 0 ? { signers } : {}) })
+    const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(session, approver, params.domain, { ...said, ...(signers.length > 0 ? { signers } : {}) })
     params.signal?.throwIfAborted()
     return commitAuthored(session, params.domain, { ...draft, at: session.authorNow(params.domain) }, {
       signer, attest: false,
@@ -230,16 +229,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
     ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
   })
-}
-
-/** Ask `approver` for an entry that says `said`. `draft`: what to write now, just as it was asked. */
-export async function askApprover(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'creator' | 'learnKey' | 'withSecondKey'>, asked: Approver, domain: string, said: EntryDraft): Promise<{ readonly draft: EntryDraft; readonly signer: ApprovedSigner }> {
-  const approver = await session.withSecondKey(asked)
-  const label = domainLabel(session.domainSpecs.get(domain)) ?? 'public'
-  const draft = { ...said, request: said.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) }, content: declarations(label, said, [...said.content ?? []]) }
-  const signer = await approver.ask({ log: session.logId, creator: session.creator(), domain, draft })
-  if (approver.also !== undefined) session.learnKey(approver.also)
-  return { draft: { ...draft, approved: { from: signer.askedFrom }, ...(approver.also === undefined ? {} : { along: [principalIdSync(approver.also)] }) }, signer }
 }
 
 export interface AuthoredWrite {
@@ -331,7 +320,7 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
   const { signer } = own[0]!
   /** By the author: this device, or whoever signs for it. */
   const byAuthor = async (copies: readonly Uint8Array[], sealing?: Uint8Array): Promise<EntrySeal[]> =>
-    signer === undefined ? sealAll(copies, signingSeed) : copies.length === 0 ? [] : [await (await import(/*! @chronolog-lazy */ './log-approver.js')).sealApproved(signer, own[0]!.open, sealing && { copy: copies[0]!, sealing })]
+    signer === undefined ? sealAll(copies, signingSeed) : copies.length === 0 ? [] : [await (await import(/*! @chronolog-lazy */ './session-approvals.js')).sealApproved(signer, own[0]!.open, sealing && { copy: copies[0]!, sealing })]
   const inClear = async (which: readonly number[], field: 'entry' | 'unsealed'): Promise<Map<number, KeptEntry>> => {
     const seals = await byAuthor(which.map(i => ids[i]!))
     return new Map(which.map((i, n) => [i, { ...row(i, ids[i]!, ids[i]!, own[i]!.open.head.at!), [field]: encodeEntry({ ...own[i]!.open, seal: seals[n]! }) }]))

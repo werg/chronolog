@@ -139,6 +139,8 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
       throw error
     }
     if (session.domainOfTopic(config.source.topic) !== domain) return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
+    // Whoever releases an effect waits for the last decision about one: not for what else is written in the domain
+    session.askTopicClosing(domain, topic)
     const read = await session.queryFinal(domain, topic, input)
     if (read.kind !== 'final') return { kind: 'pending', reason: `final-${read.reason}` }
     if (read.binding.programHash !== bound.programHash) return { kind: 'pending', reason: 'effect-program-not-final' }

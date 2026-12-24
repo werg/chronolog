@@ -56,10 +56,11 @@ describe('Chronolog-as-Git release channels', () => {
     } finally { await session.close() }
   }, 30000)
 
-  it('runs the full dev -> staging -> production pipeline on one co-located domain, plans upgrades, and performs schema-safe emergency roll-forward yank', async () => {
+  // With 20 ms nearly every date is closed past before its entry has gone round: it is written again by itself, and what refers to it still finds it
+  it.each([500, 20])('runs the full dev -> staging -> production pipeline on one co-located domain, plans upgrades, and performs schema-safe emergency roll-forward yank (voters wait %i ms)', async quietMs => {
     const svcId = createLogIdentity()
     const host = new LogService({ identity: svcId, store: new MemoryBytesStore() })
-    const finality = notaryPolicy(svcId.publicKeyHex, { slackMs: 500, intervalMs: 0 })
+    const finality = notaryPolicy(svcId.publicKeyHex, { quietMs, intervalMs: 0 })
 
     const m1 = createLogIdentity()
     const m2 = createLogIdentity()
@@ -67,9 +68,7 @@ describe('Chronolog-as-Git release channels', () => {
     const builder2 = createLogIdentity()
     const stagingVerifier = createLogIdentity()
 
-    // A proposal that both signers see later than this is refused, and with it all that builds on it: on a busy
-    // machine half a second was too short
-    const channelFinality = { signers: { keys: [m1.id, m2.id] }, quorum: 2, slackMs: 30_000, intervalMs: 0 }
+    const channelFinality = { signers: { keys: [m1.id, m2.id] }, quorum: 2, quietMs, intervalMs: 0 }
     const channelGenesis = await createReleaseChannelLog(host, { creator: m1, finality: channelFinality })
     await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: m2.id, role: 'admin' })
     await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder1.id, role: 'writer' })

@@ -13,7 +13,7 @@ import { keptLockbox } from './log-testing.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 })
 
 /** Keys go out on the final authority: learn what the others published, wait until it is final, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {

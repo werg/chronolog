@@ -6,9 +6,9 @@
  * mesh on, the default settlement policy and default sync settings, each member holding one pushed
  * stream (`watchSignals`, a hibernating WebSocket in Tendriller). Simulated time (fake timers):
  *  - setup (reported, not gated): the minute after opening, then until the setup window closed (the
- *    owner's closing vote for the setup facts, `slackMs` after them, and each member's one sync
+ *    owner's closing vote for the setup facts, `quietMs` after them, and each member's one sync
  *    after it): a one-off cost per page, in requests per member, store reads and writes,
- *  - idle: `BENCH_LOAD_MINUTES` minutes (default 5) with nothing written or sent, from then on,
+ *  - idle: `BENCH_LOAD_MINUTES` minutes (default 15) with nothing written or sent, from then on,
  *  - active: as many minutes with one write a minute (round robin) and one signal per member a minute.
  * Per phase it records requests, HTTP-wire bytes (sent, received, pushed), held sockets and held
  * plain calls, service store reads and writes, and link frames and bytes, each per member-minute,
@@ -29,7 +29,7 @@ import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMet
 import { BUDGET } from './budgets.js'
 
 const SIZES = (process.env.BENCH_LOAD_SIZES ?? '2,6,12').split(',').map(Number)
-const MINUTES = Number(process.env.BENCH_LOAD_MINUTES ?? 5)
+const MINUTES = Number(process.env.BENCH_LOAD_MINUTES ?? 15)
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 /** Calls the page Durable Object serves in Tendriller (the relay); the rest are the Worker and R2. */
 const DO_METHODS = new Set(['relaySignalFrame', 'sendSignal'])
@@ -157,7 +157,7 @@ async function scenario(members: number) {
 
   const begin = () => { for (const m of meters) resetMeter(m); store.resetCounts(); resetLinks(links) }
   // The setup window, measured and reported apart (`setup`): the opening settles (first votes,
-  // presence), and the owner owes a closing vote `slackMs` after the last fact it holds (the
+  // presence), and the owner owes a closing vote `quietMs` after the last fact it holds (the
   // setup facts, any opening facts). It hands that in, the service pushes a change notice and each
   // member syncs once (at once, or deferred up to `CHANGE_SYNC_LINKED_MS` while its links carry
   // news). The window has closed once no voter owes a vote and every member synced after the

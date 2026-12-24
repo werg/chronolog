@@ -4,7 +4,7 @@
  * until then its decisions go by votes alone, which never say anything else.
  */
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import type { CommitteeClock } from './agreement.js'
+import type { CommitteeClock } from './committee-clock.js'
 import type { FactDecision, DomainDecisions, HeldFact } from './log-anchors.js'
 import type { SessionVotes } from './log-session-votes.js'
 import type * as VoteClosings from './vote-closings.js'

@@ -34,6 +34,7 @@ import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
+import type { CommitteeClock } from './committee-clock.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -383,7 +384,8 @@ export interface SelfAdmitted {
 
 /** `deduplicated`: the log says it already, in another entry, and this one was not stored. */
 export type SubmitEntryResult =
-  | { readonly ok: true; readonly entry: EntryReceipt; readonly page?: PullAfterResponse; readonly deduplicated?: true }
+  /** `clock`: what the service's clock said when the entry came, where its date is another; `by`: it votes on the domain, by this name (`LogSession.noteVoterClock`). */
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly page?: PullAfterResponse; readonly deduplicated?: true; readonly clock?: { readonly by?: PrincipalId; readonly at: number } }
   | AuthorityRefusal
   | {
       readonly ok: false
@@ -837,6 +839,8 @@ export interface LogSessionOptions {
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
+  /** How voters wait for each other in an agreement; whoever gives a `now` that stands still gives this too. Defaults to the system's timers. */
+  readonly after?: CommitteeClock['after']
   /**
    * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
    * signatures of a batch of peer or service facts are checked there first

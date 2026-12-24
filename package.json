@@ -50,6 +50,7 @@
     "demo:build": "node examples/playground/build.mjs",
     "bench": "tsx bench/sync.bench.ts",
     "bench:check": "tsx tools/check-bench-regression.ts && vitest run --config vitest.bench.config.ts",
+    "bench:finality": "tsx bench/finality-pace.bench.ts",
     "bench:agreements": "node --expose-gc --import tsx bench/vote-agreements.bench.ts",
     "test:pq-platforms": "node tools/test-post-quantum-platforms.mjs",
     "test:protocols": "node tools/protocol-cargo.mjs test --locked --manifest-path protocols/Cargo.toml && node tools/protocol-cargo.mjs test --locked --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-proof-core && node tools/protocol-cargo.mjs test --locked --release --manifest-path rust/core/Cargo.toml",

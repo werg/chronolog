@@ -152,6 +152,8 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
   })
   try {
     await app.sync()
+    // An app opened before may have sent some of its writes with its votes
+    const count = async () => Number(await app.session.query('fast', 'counter', { kind: 'n' }) ?? 0), before = await count()
     const write = async (by: number) => {
       const t0 = performance.now()
       const res = await app.session.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by } })
@@ -176,7 +178,7 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
     const ingested = await give(app.session, 'fast', [fixture.peerFact])
     const ingestAt = ms(t0)
     expect(ingested.added).toHaveLength(1)
-    const n = await app.session.query('fast', 'counter', { kind: 'n' })
+    const n = await count() - before
     const queryAt = ms(t0)
     const during: number[] = []
     for (let i = 0; i < 5; i++) during.push(await write(1))
@@ -184,7 +186,7 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
     const res = await slow
     expect(res.provisionalOutcome?.status).toBe('accepted')
     expect(await app.session.query('slow', call.topic, null)).toMatchObject(call.expected)
-    return { startedAt, ingestAt, queryAt, writeAt, slowDone, n, idle, during, finalN: await app.session.query('fast', 'counter', { kind: 'n' }) }
+    return { startedAt, ingestAt, queryAt, writeAt, slowDone, n, idle, during, finalN: await count() - before }
   } finally {
     await app.close()
   }

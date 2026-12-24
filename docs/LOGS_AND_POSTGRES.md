@@ -167,7 +167,7 @@ by a minute at most.
 | May something start from it? | Yes: links to new signers, claims | No. It may never become final |
 | Ends | When a newer final one comes | When a final one comes whose time is not before its own: by then the log has decided every fact up to there. At `p_max_age` in any case |
 
-**An early header may take a right away and never give one.** Final state is about ten minutes behind, which is too slow for a removal.
+**An early header may take a right away and never give one.** Final state is about a second behind while the log's voters are there, and stands still while too few of them are. A removal can't wait for that.
 1. The device of whoever removes a member hands Namlu the early header *and the path that shows the right gone* for that key. About
    7 KB. A header alone does nothing.
 2. Namlu notes it for that key only. From then on a final root that still shows the right does not help. Nobody else has to

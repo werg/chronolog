@@ -20,7 +20,7 @@ async function page(options: { readonly code?: boolean; readonly passkey?: boole
   const [laptop, passkey, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const proofs = { ...(options.passkey === false ? {} : { [passkey.id]: 'passkey' as const }), ...(options.code === true ? { [code.id]: 'code' as const } : {}) }
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
+    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { subject: 'acct:acct:ben', role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }], signers: { proofs },
   })
   const all: LogApplicationSession[] = []

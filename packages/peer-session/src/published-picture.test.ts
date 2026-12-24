@@ -35,7 +35,7 @@ async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boole
   const [owner, admin, reader] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const kept = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store: kept, now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'], ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(GROUP, key)] } : {}),
   })

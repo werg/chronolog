@@ -36,7 +36,7 @@ async function split(options: Partial<LogSessionOptions> = {}) {
   await write(a, 'after')
   /** The thief orders what `w` has; from the owner both have the closings alone. */
   const thief = async () => {
-    clock.t += TIMES.slackMs + 10
+    clock.t += TIMES.quietMs + 10
     await a.publishVotes()
     for (const s of [w, q]) await giveVotes(a, s)
     await gossip(w, q)
@@ -148,7 +148,7 @@ describe('a log that goes on from before what was final here', () => {
       initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }],
     })
     const [a, w, q, n] = [open(owner), open(writer), open(orderer), open(next, null)]
-    const sync = async (...on: LogSession[]) => { for (let i = 0; i < 4; i++) { clock.t += TIMES.slackMs + 10; for (const s of on) await s.syncWithHost() } }
+    const sync = async (...on: LogSession[]) => { for (let i = 0; i < 4; i++) { clock.t += TIMES.quietMs + 10; for (const s of on) await s.syncWithHost() } }
     /** `n` hears of the log from the owner's device, which keeps the thief's batches from it. */
     const tell = async () => {
       await give(n, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
@@ -297,7 +297,7 @@ describe('the next orderer', () => {
     await write(n, 'new')
     await write(w, 'one')
     await write(a, 'two')
-    clock.t += TIMES.slackMs + 10
+    clock.t += TIMES.quietMs + 10
     await a.publishVotes()
     for (const s of [w, q, twin]) await giveVotes(a, s)
     await gossip(w, q)

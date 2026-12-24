@@ -1,6 +1,6 @@
 import { bindingProgramHash, proposalBytes, releaseDigest } from './named-bytes.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalIdSync, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -58,7 +58,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { draftParts, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type ShownCheck, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
+import { encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type ShownCheck, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
 import {
   GENESIS_POSITION,
   hasOrder,
@@ -84,7 +84,6 @@ import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, typ
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
-import type { Approver } from './log-approver.js'
 import type { SourceRecord } from '@chronolog/state-tree/shown'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
@@ -1380,10 +1379,23 @@ export interface ReleaseRegister {
   readonly author: string
 }
 
-const said = (a: AuthorityAssertion): EntryStatement => {
+/** An assertion as an entry says it. */
+export const said = (a: AuthorityAssertion): EntryStatement => {
   const [relation, value] = writeStatement(a)
   return { relation, value }
 }
+/** What only lets somebody in, or says something about them: nothing that was written before means anything else through it. */
+const LETS_IN: ReadonlySet<string> = new Set<AuthorityAssertion['relation']>([
+  'admit', 'accept', 'grant', 'capability', 'join', 'open_join', 'invite', 'redeem', 'approve_join', 'decline_join', 'group_epoch', 'group_pseudonyms', 'wrap_key', 'member_wrap_key',
+  'seat_secret', 'new_seat', 'refresh', 'display_name', 'guardians', 'recovery_request', 'recovery_share', 'cancel_recovery', 'propose', 'endorse', 'withdraw_proposal', 'audience',
+])
+/**
+ * Whether every domain is to be closed past this entry: what was written before it can come out differently after it (a right was taken, a program
+ * bound, a rule changed), or others vote from there on (it gives one of the `voting` roles), and those before them close their part.
+ */
+export const turnsPage = (entry: Pick<LogEntry, 'says'>, voting: ReadonlySet<string>): boolean =>
+  entry.says.some(({ relation, value }) => !LETS_IN.has(relation) || (relation === 'grant' && voting.has((value as { readonly role?: string }).role!)))
+
 /** The assertion one statement of an entry makes, or null: it is none. */
 export const assertionOf = ({ relation, value }: EntryStatement): Said | null => readStatement(relation, value)
 
@@ -1405,15 +1417,6 @@ export function createAuthorityEntry(params: {
   const { logId, author, authorTimeMs: at, assertions, request, shown, along = [] } = params
   const [entry] = signDrafts(author, [{ log: hexToBytes(logId), domain: AUTHORITY_DOMAIN, at, says: assertions.map(said), ...(shown === undefined ? {} : { shown: shown.rows }), ...(request === undefined ? {} : { request }) }], along)
   return { entry: encodeEntry(entry!), keys: [...[author, ...along].map(({ publicKey }): WholeKey => [KEY_SCHEME, publicKey]), ...shown?.keys ?? []], said: readEntry(entry!) }
-}
-
-/** The same, said and dated once `approver` agreed, and signed by them. */
-export async function createApprovedAuthorityEntry(params: { readonly logId: string; readonly creator: PrincipalId; readonly approver: Approver; readonly now: () => number; readonly assertions: readonly AuthorityAssertion[] }): Promise<AuthoredEntry> {
-  const { logId: log, creator, approver, now, assertions } = params, says = { request: { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) }, says: assertions.map(said) }
-  const signer = await approver.ask({ log, creator, domain: AUTHORITY_DOMAIN, draft: says }), along = approver.also === undefined ? [] : [approver.also], seed = globalThis.crypto.getRandomValues(new Uint8Array(32))
-  const open = { head: { log: hexToBytes(log), domain: AUTHORITY_DOMAIN, by: principalIdSync(signer.publicKey), at: now() }, seed, parts: draftParts({ ...says, along: along.map(key => principalIdSync(key)), approved: { from: signer.askedFrom } }, seed) }
-  const { sealApproved } = await import(/*! @chronolog-lazy */ './log-approver.js'), entry = { ...open, seal: await sealApproved(signer, open) }
-  return { entry: encodeEntry(entry), keys: [signer.publicKey, ...along].map(key => [KEY_SCHEME, key] as const), said: readEntry(entry) }
 }
 
 // ---------------------------------------------------------------------------
@@ -5564,6 +5567,7 @@ export type HostRequestAction =
   | 'list_lockboxes'
   | 'lockbox_presence'
   | 'standing'
+  | 'ask_closing'
 
 export interface SignedHostRequest<B = unknown> {
   readonly action: HostRequestAction

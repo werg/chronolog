@@ -41,7 +41,7 @@ function anchoringHost() {
   const now = () => clock.t++
   const identity = createLogIdentity()
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
-  const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
+  const settlement = notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })
   /** List what the service holds of `logId`, let the window pass, and close it: what it holds is final. */
   const finalize = async (logId: string) => {
     await host.vote(logId)

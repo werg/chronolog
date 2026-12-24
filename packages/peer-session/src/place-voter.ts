@@ -9,7 +9,8 @@ import { bytesToHex, compareBytes, hexToBytes, NO_STEP, utf8 } from '@chronolog/
 import { NEXT_CLOSING, settlementDigest, type AgreementStep, type SettledPlace, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { AnswerVerdict, CommitteeClock } from './agreement.js'
+import type { AnswerVerdict } from './agreement.js'
+import type { CommitteeClock } from './committee-clock.js'
 import { sameStretch, voteWeight, type Stretch } from './log-anchors.js'
 import type { Groups } from './member-groups.js'
 import { closingAt, mayStand, votesIn, wordOn, wordsOn, type Place, type PlaceHistories } from './place-histories.js'
@@ -201,6 +202,8 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
       if (place === null) { keeps = true; continue }
       topics.set(topic, { place, held: [...topics.get(topic)?.held ?? [], entry] })
       if (entry.atMs > place.closesMs && !mayStand(place, entry, times)) { wantsMs = Math.max(wantsMs, closingBefore(host, entry.atMs)); keeps = true; continue }
+      // It could have stood before a closing that is due by now, and this voter didn't name it in time: it comes after it
+      if (entry.atMs > place.closesMs && place.closesMs <= dueMs && !mine.has(entry.id)) { wantsMs = Math.max(wantsMs, place.closesMs); keeps = true; continue }
       const says = may(entry, place)
       if (says === false) never = true
       // One that nobody here can judge keeps the closing no longer than it keeps others from their place

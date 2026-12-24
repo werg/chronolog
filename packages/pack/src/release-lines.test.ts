@@ -45,7 +45,7 @@ async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
     return app
   }
   const [maker, owner, writer, reader] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-  const finality = notaryPolicy(host.info().voterId, { slackMs: 200, intervalMs: 0 })
+  const finality = notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 })
   const lineGenesis = await createReleaseChannelLog(host, { creator: maker, finality }), line = await session(lineGenesis, maker), channel = await ReleaseChannelClient.bind(line)
   const genesis = await createLog(host, {
     creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }),

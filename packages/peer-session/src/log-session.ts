@@ -27,19 +27,21 @@ import { laneSegments, reachedBy, SessionLanes, type LaneRecord, type LaneSegmen
 import { CONTACT_MS, ContactClock, type ContactTime, type GivenUp } from './contact-clock.js'
 import { sequenceBindingRef, type HeldSince, type SequenceWait, type Since, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
 import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
-import { systemClock } from './agreement.js'
+import { systemClock, type CommitteeClock } from './committee-clock.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { SessionClosings, withSettled, type HeldNow, type Settled } from './log-session-closings.js'
 import { SessionPlaces, type UsedEntry } from './log-session-places.js'
 import { CHAIN, DRAW_MS, groupCount, openersAt, ownNumber } from './member-groups.js'
-import { closingFrom } from './voting-periods.js'
+import { settlingTimes } from './voting-periods.js'
 import { holdsFromMs, nextCall, votersFixedMs, VOTING_PERIODS } from './periods.js'
-import { changeOf, HEARD_MS, presentSegment, rightly, turnMs, TURN_MS, type PresenceChange } from './member-presence.js'
+import { changeOf, presentSegment, rightly, turnMs, TURN_MS, type PresenceChange } from './member-presence.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
-import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, closableThrough, closesAt, settlementOf, stretchesOf } from './log-anchors.js'
+import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, settlementOf, stretchesOf, voteWeight } from './log-anchors.js'
+import { voteWeights } from './vote-decision.js'
 import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
-import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
+import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowing } from './log-late-writes.js'
+import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, SequenceCut, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
@@ -80,9 +82,10 @@ import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealing
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, enrolledIn, votersFrom, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createApprovedAuthorityEntry, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings } from './datalog-authority.js'
+import { ASKED_ANEW_MS, enrolledIn, votersFrom, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
+import { openEnds } from './authority-ends.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -599,7 +602,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'after', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -633,11 +636,18 @@ const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKern
 /** Lockboxes from links kept while their epoch is not on this device's authority yet. */
 const MAX_HELD_PEER_LOCKBOXES = 256
 
-/**
- * Times one write of this device refused as late is written again (`#lateRewritable`): a clock so
- * far off that every new date is late again ends there, the write refused for good.
- */
-const MAX_LATE_REWRITES = 3
+/** So long after its date a write that waited here is taken for one that may be late by now: what the voters said is read before it goes out. One from before this device was last away is so once the voters may have closed past it. */
+const STALE_MS = 10_000
+/** Dates remembered of when this device came to know of an entry, for each domain: more than any voter leaves open for long. */
+const MAX_KNOWN_SINCE = 8_192
+/** Copies whose sending is remembered: what a voter says about its clock comes a moment later. */
+const MAX_SENT_TIMES = 256
+/** By so much a write that comes too late for no known reason is dated ahead first; twice that the next time. */
+const MIN_MARGIN_MS = 1_000
+/** The service's clock as its first answer tells it is off by what the answer took: only one further away than this says something about the clock here. */
+const FAR_CLOCK_MS = 5_000
+/** Entries remembered that somebody waits for. */
+const MAX_ASKED = 256
 /** The longest a timer can wait. */
 const MAX_TIMER_MS = 2 ** 31 - 1
 /** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
@@ -684,8 +694,8 @@ function bindContent(params: Omit<BindTopicParams, 'domain' | 'topic'>): readonl
   return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
 }
 
-/** How long the links wait at most for a change that a service is being asked about. */
-const LINKS_WAIT_MS = 3_000
+/** How long the links wait for a change that a service is being asked about. Longer, and those who sign may have closed its date by then where others write. */
+const LINKS_WAIT_MS = 1_000
 
 /** A change made here that this device has nothing more to do with. */
 const doneWith = ({ mine: _, unsent: __, ...kept }: KeptEntry): KeptEntry => kept
@@ -730,6 +740,9 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
 
 /** What a voter may list (`#votable`): the entry, or what is seen of one that this device can't open. */
 interface Votable { readonly copy: string; readonly t: number; readonly last: number; readonly at: number | null; readonly entry: LogEntry | SealedCopy }
+/** The policy a device votes under, and until when: +Infinity while it is a signer. `here`: it says only that it is there. */
+interface Voting { readonly policy: ResolvedSettlement; readonly until: number; readonly here?: boolean }
+interface VotingDuty extends Voting { readonly domain: string }
 
 /** Uncommitted public commands. A scheduling hint only, never a proof or an entry. */
 export interface OperationHint {
@@ -1545,19 +1558,19 @@ export class LogSession {
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
-    this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key))
-    this.keys.add(hexToBytes(options.identity.publicKeyHex))
+    this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key), hexToBytes(options.identity.publicKeyHex))
     this.#entries = new EntryLogs(this.#entryHost())
     this.#votes = new SessionVotes(this.#votesHost(options.store ?? null), this.identity.id)
-    const { engine } = options
+    const { engine } = options, clock = { now: () => this.#now(), after: options.after ?? ((ms, run) => systemClock.after(ms, run)) } satisfies CommitteeClock
     this.#closings = new SessionClosings({
-      votes: this.#votes, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) }, engine: engine === undefined ? null : () => engine('bft-qc'),
+      votes: this.#votes, clock, engine: engine === undefined ? null : () => engine('bft-qc'),
       mayVote: () => this.#votesRead && this.#votes.votes,
       ready: domains => this.#whileOpen(() => this.#refold(domains)),
-      given: () => { void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
+      // No sync follows it: the others wait for it now
+      given: () => { this.#votesGoOut(); void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
     })
     this.#places = new SessionPlaces({
-      votes: this.#votes, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) }, engine: engine === undefined ? null : () => engine('bft-qc'),
+      votes: this.#votes, clock, engine: engine === undefined ? null : () => engine('bft-qc'),
       mayVote: () => this.#votesRead && this.#votes.votes,
       ready: domains => this.#whileOpen(() => this.#refold(domains)),
       given: () => { this.#votesGoOut(); void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
@@ -1768,6 +1781,7 @@ export class LogSession {
     await Promise.all([preloadMLDSA65(), preloadStateTree()])
     const session = new LogSession(options)
     await session.#restore()
+    session.keys.keepOwn()
     // What was final before is so from the start
     await session.#closings.loaded()
     await session.#places.loaded()
@@ -2284,6 +2298,7 @@ export class LogSession {
   }
 
   setOnline(online: boolean): void {
+    if (online && !this.#online) this.#awayUntil = this.#now()
     this.#online = online
   }
 
@@ -2312,7 +2327,7 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      this.#authorityView = new LogAuthorityView(genesis, undefined, () => this.#sources)
+      this.#authorityView = new LogAuthorityView(genesis, id => { this.#noteKnown(AUTHORITY_DOMAIN, id) }, () => this.#sources)
       // Folds made without the log's authority are redone under it
       this.#dropFolds()
     }
@@ -5015,16 +5030,9 @@ export class LogSession {
     return gained
   }
 
-  /** This device signs along where an approval takes two keys and nobody else was named. */
-  async #withSecondKey(approver: Approver): Promise<Approver> {
-    const regs = this.authority?.latest().registers
-    if ((regs?.approval?.need ?? 1) === 1 || approver.also !== undefined || !(this.identity.id in regs!.signers.devices)) return approver
-    const { alsoApproved, signsAlso } = await import(/*! @chronolog-lazy */ './log-approver.js')
-    return alsoApproved(approver, signsAlso(this.identity))
-  }
-
   async #approvedChange(approver: Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthoredEntry> {
-    return createApprovedAuthorityEntry({ logId: this.logId, creator: (await this.#logGenesis()).creator, approver: await this.#withSecondKey(approver), now: () => this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    const { creator } = await this.#logGenesis(), { createApprovedAuthorityEntry, withDevice } = await import(/*! @chronolog-lazy */ './session-approvals.js')
+    return createApprovedAuthorityEntry({ logId: this.logId, creator, approver: withDevice(approver, this.authority?.latest().registers, this.identity), now: () => this.#authorNow(AUTHORITY_DOMAIN), assertions })
   }
 
   /** Settle authority assertions signed by another principal: one whose keys this device holds (a keyring publishing its wrap key), or an approver. */
@@ -5227,8 +5235,7 @@ export class LogSession {
         await this.#refold([AUTHORITY_DOMAIN])
         if (!asks) return { ok: true, entry: receiptOf(row), factId: id, sent: false }
         // An answer that takes long is waited for, but the links get it meanwhile
-        // Before it is late: then it would have to be said again first
-        const letOut = setTimeout(() => this.#letOut(id), Math.min(LINKS_WAIT_MS, (this.#authoritySlack() ?? Number.POSITIVE_INFINITY) / 2))
+        const letOut = setTimeout(() => this.#letOut(id), LINKS_WAIT_MS)
         let answer: SubmitEntryResult | null
         try { answer = await this.#handInChange(this.#entries.row(AUTHORITY_DOMAIN, id)!) } catch (err) {
           if (this.closed) throw err
@@ -5340,21 +5347,15 @@ export class LogSession {
     return rejected
   }
 
-  /** How long after an entry of the authority those who sign it leave its time open. */
-  #authoritySlack(): number | undefined { return this.#settlement(AUTHORITY_DOMAIN)?.slackMs ?? this.#sequencePolicy(AUTHORITY_DOMAIN)?.windowMs }
-
   /** Whether the time a change was made at may be closed for those who sign the authority. */
   #isPast(row: KeptEntry): boolean {
-    const slackMs = this.#authoritySlack()
-    return slackMs !== undefined && row.at + slackMs <= this.#hostNow()
+    return this.#aged(AUTHORITY_DOMAIN, row.at, this.#now())
   }
 
-  /** Whether a change made here came too late: they closed its time without it, or may have, and nobody else has it. */
+  /** Whether a change made here came too late: they closed its time without it. */
   #isLate(row: KeptEntry): boolean {
     if (row.mine === undefined || row.mine.refused !== undefined) return false
-    const decision = this.#decisions.get(AUTHORITY_DOMAIN)?.decisions.get(row.id)
-    if (decision !== undefined) return decision === 'refused'
-    return this.#isOnlyHere(row) && this.#isPast(row) && row.mine.dated !== true && this.#entries.entry(AUTHORITY_DOMAIN, row.copy)?.by === this.identity.id
+    return this.#decisions.get(AUTHORITY_DOMAIN)?.decisions.get(row.id) === 'refused'
   }
 
   /** The changes made here that aren't in force for everybody yet, or never will be, the oldest first. */
@@ -6017,15 +6018,13 @@ export class LogSession {
 
   /**
    * Whether `t`, the last author time this device took (`nextAuthorTime`), would still be taken
-   * now: nothing was authored or held since that sorts at or after it, and it is well inside the
-   * domain's settlement slack (a write dated before a closed window is refused as late). A
+   * now: nothing was authored, held or closed since that sorts at or after it. A
    * simulation's time is reused by the matching submit only then (`LogApplicationSession.simulate`).
    */
   authorTimeStillNext(domain: string, t: number): boolean {
     const newest = this.#votes.held(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
-    const slack = this.#settlement(domain)?.slackMs ?? Number.POSITIVE_INFINITY
     return t === this.#lastAuthored && t > newest && t > this.#newestAuthorityTime() && t > this.#newestHeldTime(domain) &&
-      t >= (this.#genesis?.createdAtMs ?? 0) && this.#now() - t <= Math.min(SIMULATION_REUSE_MS, slack / 2)
+      t >= (this.#genesis?.createdAtMs ?? 0) && this.#now() - t <= SIMULATION_REUSE_MS
   }
 
   /**
@@ -7256,9 +7255,17 @@ export class LogSession {
 
   /** Hand entries to the service. */
   async #submitEntries(domain: string, items: readonly SubmittedEntry[], { content, ...more }: Omit<SubmitEntriesParams, 'domain' | 'items'> = {}): Promise<readonly SubmitEntryResult[]> {
-    const results = await this.#giveSigned(items, (some, again) =>
-      this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items: some, ...more, ...(content !== undefined && !again ? { content } : {}) })))
-    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!.entry)
+    let sentMs = this.#now()
+    const results = await this.#giveSigned(items, (some, again) => {
+      sentMs = this.#now()
+      return this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items: some, ...more, ...(content !== undefined && !again ? { content } : {}) }))
+    })
+    for (const [i, res] of results.entries()) if (res.ok) {
+      this.#handIn(domain, res.entry.copy, items[i]!.entry)
+      if (this.#asksWaiting.delete(res.entry.copy)) void this.#askHost(domain, res.entry.copy).catch(() => undefined)
+      this.noteSent([res.entry.copy], sentMs)
+      if (res.clock !== undefined) this.noteVoterClock(res.clock.by ?? null, res.entry.copy, res.clock.at)
+    }
     return results
   }
 
@@ -7716,10 +7723,10 @@ export class LogSession {
   #decideByTopic(domain: string, authority: DomainDecisions | null): DomainDecisions {
     const base = this.#checkpointBases.get(domain), bindings = this.#finalityBindings(domain), known = this.#entries.known.get(domain), view = this.#authorityView
     const policyAt = (ms: number): ResolvedSettlement | null => { const b = bindings.findLast(({ from }) => from <= ms); return b === undefined ? null : settlementOf(b.verifier) }
-    const { closingEveryMs, slackMs, maxFutureSkewMs } = settlementOf(bindings[0]!.verifier)!, facts: HeldFact[] = []
+    const { closingEveryMs, quietMs, maxFutureSkewMs } = settlementOf(bindings[0]!.verifier)!, facts: HeldFact[] = []
     for (const [id, entry] of known ?? []) if (base === undefined || entry.head.at! > base.throughMs) facts.push({ id, copies: this.#copiesOf(domain, [id]), t: entry.head.at! })
     return this.#places.decide(domain, {
-      genesisMs: this.#genesis!.createdAtMs, startsMs: base === undefined ? this.#genesis!.createdAtMs : base.throughMs + 1, times: { everyMs: closingEveryMs!, waitMs: slackMs, aheadMs: maxFutureSkewMs },
+      genesisMs: this.#genesis!.createdAtMs, startsMs: base === undefined ? this.#genesis!.createdAtMs : base.throughMs + 1, times: { everyMs: closingEveryMs!, waitMs: quietMs, aheadMs: maxFutureSkewMs },
       authorityFinalMs: this.#authorityFinal(authority), facts,
       votersAt: ms => {
         const policy = policyAt(ms)
@@ -7979,17 +7986,13 @@ export class LogSession {
   /**
    * Whether this device's write `factId` of `domain`, refused by its signers, is written again
    * (`#requeueNow`): refused as late (not dated before the log's genesis), dated by the clock (not
-   * at a time asked for), not written again yet, and written again fewer than `MAX_LATE_REWRITES`
-   * times. A write that took longer than its window to reach a signer (a device offline, or loaded)
-   * is the user's still: it goes into the open window, unless it would undo a newer write of this
-   * device (`#undoesNewer`, asked before it is written).
+   * at a time asked for) and not written again yet. A write that reached the signers after they closed its
+   * date (a device offline, slow or loaded) is the user's still: it is dated anew, as often as it takes, unless it would
+   * undo a newer write of this device (`#undoesNewer`, asked before it is written).
    */
   #lateRewritable(domain: string, factId: string): boolean {
     const entry = this.#entries.known.get(domain)?.get(factId)
-    if (entry === undefined || (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused' && !this.#madeWhileOut(domain, entry)) || !this.#movable(domain, factId)) return false
-    // The first of them is dated when it was made, each later one is not
-    const origin = this.#origins.get(factId)!
-    return this.#ownEntriesOf(entry.request?.id, domain).filter(f => this.#origins.has(f.factId) && f.t !== origin).length < MAX_LATE_REWRITES
+    return entry !== undefined && (this.#decisions.get(domain)?.decisions.get(factId) === 'refused' || this.#madeWhileOut(domain, entry)) && this.#movable(domain, factId)
   }
 
   /**
@@ -8145,6 +8148,8 @@ export class LogSession {
   readonly #heldElsewhere = new Set<string>()
   /** Whether the service answered this session's last requests: only then does a new write count as given to it at once. */
   #serviceAnswers = true
+  /** When this device was last away from the service: what is dated before waited for it. */
+  #awayUntil = Number.NEGATIVE_INFINITY
 
   #noteHeld(domain: string, factId: string): void {
     if (!this.#origins.has(factId) || this.#heldElsewhere.has(factId)) return
@@ -8195,8 +8200,9 @@ export class LogSession {
    * answer last, read what the signers said and settle the late ones. When this looked.
    */
   async #checkLateWrites(): Promise<number> {
-    const at = this.#hostNow()
+    const at = this.#now()
     if (this.host === null || !this.#online) return at
+    if (!this.#serviceAnswers || this.#awayUntil === Number.NEGATIVE_INFINITY) this.#awayUntil = at
     const old = new Set(this.#pendingOutbox.filter(item => this.#agedAt(item, at)).map(item => item.domain))
     // A request that says nothing about the writes goes first: while it fails, none of them counts as given away
     if (old.size > 0 || (!this.#serviceAnswers && this.#pendingOutbox.length > 0)) {
@@ -8219,10 +8225,14 @@ export class LogSession {
     return at
   }
 
-  /** Whether an outbox item's window had passed at `at` (the service's clock), so its signers may have refused it. */
+  /** Whether an outbox item had waited so long at `at` that its signers may well have closed its date. Asking first only saves sending it in vain. */
   #agedAt(item: PendingOutboxItem, at: number): boolean {
-    const slackMs = this.#settlement(item.domain)?.slackMs ?? this.#sequencePolicy(item.domain)?.windowMs
-    return slackMs !== undefined && this.#origins.get(item.factId) != null && item.entry.head.at! + slackMs <= at
+    return this.#origins.get(item.factId) != null && this.#aged(item.domain, item.entry.head.at!, at)
+  }
+
+  #aged(domain: string, t: number, at: number): boolean {
+    const policy = this.#settlement(domain) ?? this.#sequencePolicy(domain)
+    return policy != null && t + (t < this.#awayUntil ? Math.min(policy.quietMs, STALE_MS) : STALE_MS) <= at
   }
 
   /** Where this device's write stands (`OwnStanding`), or null: refused for good, it is none any more. */
@@ -8237,10 +8247,9 @@ export class LogSession {
     if (decision === 'accepted' || this.#origins.get(factId) == null) return 'taken'
     // Listed in a vote of this device's own, its id went out
     if (this.#unsent.has(factId) && !this.#copiesOf(domain, [factId]).some(copy => this.#votes.held(domain)?.listedBy(this.#votes.self, copy) === true)) return 'free'
-    // Somebody has it, and it is in time: the signers will take it
-    const slackMs = this.#settlement(domain)?.slackMs ?? this.#sequencePolicy(domain)?.windowMs ?? 0
-    const elsewhere = this.#heldElsewhere.has(factId) || !queued.has(factId)
-    return elsewhere && entry.head.at! + slackMs > this.#hostNow() ? 'taken' : 'out'
+    // An order's window says that it is in time. A voter's word is known only once it is given
+    const windowMs = this.#sequencePolicy(domain)?.windowMs ?? 0
+    return (this.#heldElsewhere.has(factId) || !queued.has(factId)) && entry.head.at! + windowMs > this.#hostNow() ? 'taken' : 'out'
   }
 
   /** This device's writes made after its write `factId` on its topics, followed from write to write (`writesFollowing`). */
@@ -8261,7 +8270,7 @@ export class LogSession {
    * What becomes of the late write `factId`:
    * - `again`: written again now, and with it `following`, its later writes, in their old order. `after`: the later ones it was judged by;
    * - `waits`: a later one may be with somebody. Until its signers decided it, `following` is kept back (`#heldBackWrites`);
-   * - `stays`: refused for good. It would undo a write the log has, or one this log's windows are too long to wait for;
+   * - `stays`: refused for good. It would undo a write the log has;
    * - `soon`: asked again shortly. `gone`: nothing to do any more.
    */
   async #judgeLate(domain: string, factId: string): Promise<{ readonly kind: 'again'; readonly following: readonly OwnWrite[]; readonly after: readonly OwnWrite[] } | { readonly kind: 'waits'; readonly following: readonly OwnWrite[] } | { readonly kind: 'stays' } | { readonly kind: 'soon' } | { readonly kind: 'gone' }> {
@@ -8289,7 +8298,7 @@ export class LogSession {
       }
       from = until
     }
-    if (after.some(w => w.standing === 'out')) return { kind: lateHoldMs(this.#settlement(domain)) === null ? 'stays' : 'waits', following: after }
+    if (after.some(w => w.standing === 'out')) return { kind: this.#settlement(domain) === null ? 'stays' : 'waits', following: after }
     // Under its old date a later one may still count where a new one would not
     if (free.length > 0 && (!this.#mayWriteNow(domain, free.flatMap(w => w.topics)) || !this.#expectationsHold(domain, factId, free))) return { kind: 'stays' }
     return { kind: 'again', following: free, after }
@@ -8340,7 +8349,7 @@ export class LogSession {
         else ids.push(id)
       }
       const ids = [factId, ...following.map(w => w.id)]
-      const first = this.#authorNow(domain), ended = this.#startWriting(domain, first)
+      const first = this.#authorNow(domain, this.#lateRewritable(domain, factId) ? facts.get(factId) : undefined), ended = this.#startWriting(domain, first)
       // Whatever is written while these are signed is dated after all of them
       this.#lastAuthored = first + ids.length - 1
       try {
@@ -8449,11 +8458,10 @@ export class LogSession {
   /**
    * The author times of this device's writes of `domain` kept back now: those past the limit for guests
    * (`#againAt`), the late ones not settled yet and those behind them. While a later one may be with somebody, only its signers' decision
-   * says whether all can go in their old order; it comes within `lateHoldMs`, or the wait ends.
+   * says whether all can go in their old order. The later ones are kept back for `LATE_HOLD_MS` at most.
    */
   #heldBackTimes(domain: string, note?: (until: number) => void): ReadonlySet<number> {
     const undecided = this.#ownUndecided.get(domain), decisions = this.#decisions.get(domain)?.decisions
-    const settlement = this.#settlement(domain)
     let held: Set<number> | null = null
     const engine = this.#engines.get(domain)
     for (const id of undecided ?? []) {
@@ -8464,29 +8472,24 @@ export class LogSession {
       if (at === 0 && this.#pastLimit(domain, id) === null) continue
       held ??= new Set()
       held.add(entry.head.at!)
-      if (at > 0 && Number.isFinite(at)) note?.(this.#hostNow() + at - this.#now())
+      if (at > 0 && Number.isFinite(at)) note?.(at)
     }
-    const late = decisions === undefined ? [] : [...undecided ?? []].filter(id => decisions.get(id) === 'refused')
+    const late = decisions === undefined || this.#settlement(domain) === null ? [] : [...undecided ?? []].filter(id => decisions.get(id) === 'refused')
       .map(id => ({ id, place: this.#origins.get(id) ?? 0 })).sort((x, y) => x.place - y.place)
     // A late one behind an earlier one kept back waits with it, as do those behind both
     const behind = new Set<string>()
     for (const { id } of late) {
       if (behind.has(id)) continue
-      const holdMs = lateHoldMs(settlement)
-      if (holdMs === null) break
       // One the log may have withdrawn holds up nothing
       if (!this.#lateRewritable(domain, id) || this.withdrawal(domain, id) !== 'none') continue
-      if (!this.#lateSince.has(id)) this.#lateSince.set(id, this.#hostNow())
-      const after = this.#ownWritesAfter(domain, id)
-      const until = lateHoldEnds(after, holdMs) ?? this.#lateSince.get(id)! + holdMs
-      if (until <= this.#hostNow()) continue
-      note?.(until)
+      if (!this.#lateSince.has(id)) this.#lateSince.set(id, this.#now())
+      const until = this.#lateSince.get(id)! + LATE_HOLD_MS
       held ??= new Set()
-      // The late write counts nowhere any more. Sent once the others' windows are over, it gives the
-      // service something new to state, and that statement decides them, also where nobody else writes
-      const asks = lateAsksAt(after, settlement!)
-      if (asks !== null && asks > this.#hostNow()) note?.(asks)
-      if (asks === null || asks > this.#hostNow()) held.add(this.#entries.known.get(domain)!.get(id)!.head.at!)
+      // It counts nowhere any more: nobody is given it
+      held.add(this.#entries.known.get(domain)!.get(id)!.head.at!)
+      const after = this.#ownWritesAfter(domain, id)
+      if (until <= this.#now()) { for (const w of after) behind.add(w.id); continue }
+      note?.(until)
       for (const w of after) {
         behind.add(w.id)
         if (w.standing !== 'taken') held.add(w.entry.head.at!)
@@ -8516,9 +8519,9 @@ export class LogSession {
     else this.#heldBack.delete(domain)
     if (Number.isFinite(until) && this.#closing === null) {
       // One domain's may be days away, another's soon
-      if (this.#heldBackTimer !== null) { clearTimeout(this.#heldBackTimer); until = Math.min(until, Math.max(this.#heldBackDue, this.#hostNow())) }
+      if (this.#heldBackTimer !== null) { clearTimeout(this.#heldBackTimer); until = Math.min(until, Math.max(this.#heldBackDue, this.#now())) }
       this.#heldBackDue = until
-      this.#heldBackTimer = setTimeout(() => { this.#heldBackTimer = null; this.#scheduleRequeue() }, Math.min(MAX_TIMER_MS, Math.max(50, until - this.#hostNow())))
+      this.#heldBackTimer = setTimeout(() => { this.#heldBackTimer = null; this.#scheduleRequeue() }, Math.min(MAX_TIMER_MS, Math.max(50, until - this.#now())))
       ;(this.#heldBackTimer as { unref?: () => void }).unref?.()
     }
     const free = [...before ?? []].filter(id => !held.has(id) && this.#pendingOutbox.some(item => item.factId === id))
@@ -8545,6 +8548,7 @@ export class LogSession {
       // An earlier one of another guest may still take its place within the limits
       if (decision === 'accepted' && this.factStatus(domain, id) !== 'final' && (guest ??= this.guestAllowance(domain) !== null)) continue
       ids.delete(id)
+      if (decision === 'accepted') this.#easeMargin(domain)
       if (decision === 'refused' && this.revisedWrite(id) === undefined) {
         perfCount(`session.ownWrite.refused:${this.refusalOf(id)?.code ?? 'refused'}`)
       }
@@ -8601,7 +8605,7 @@ export class LogSession {
         behind.add(w.id)
         if (this.withdrawal(domain, w.id) === 'open') this.#withdrawalOpen.set(w.id, domain)
       }
-      if (verdict.kind === 'waits') continue
+      if (verdict.kind === 'waits') { this.askClosing(domain, latestOut(verdict.following)!.id); continue }
       const wrote = await this.#writeAgain(domain, id, verdict.following, verdict.after)
       // Something changed since it was judged
       if (wrote === 0) waiting = true
@@ -9963,7 +9967,7 @@ export class LogSession {
    * votes up to then count, and where the others are too few nothing after its last closing would be
    * final without it. Null once it has closed that.
    */
-  #votingPolicy(domain: string): { readonly policy: ResolvedSettlement; readonly until: number; /** It says only that it is there. */ readonly here?: true } | null {
+  #votingPolicy(domain: string): Voting | null {
     const bindings = this.#finalityBindings(domain), closed = this.#closedHere(domain)
     for (let i = bindings.length - 1; i >= 0; i--) {
       const policy = settlementOf(bindings[i]!.verifier)
@@ -9985,6 +9989,18 @@ export class LogSession {
     if (at.callMs < genesis.createdAtMs) return null
     const { registers } = view.latest()
     return { ...at, policy, oneLiarIn: policy.oneLiarIn, genesis: authorityGenesisOf(genesis), registers, voters: votersFrom(registers, policy, nowMs) }
+  }
+
+  /**
+   * Through what times the voters close the authority though nothing is dated there: whoever is there says so by it. And once the voters of the next period are fixed and drawn
+   * nobody changes them any more, so the first entry of that period doesn't wait for the authority, and no number is said that somebody could still go by.
+   */
+  #callTimes(): readonly number[] {
+    const call = this.#call()
+    if (call === null) return []
+    const { signers, liars } = presentSegment(call.voters, call.oneLiarIn)
+    const fixedMs = call.fixedMs - VOTING_PERIODS.periodMs
+    return [fixedMs, ...groupCount(signers.length, liars!) === 1 ? [] : [fixedMs + DRAW_MS], call.callMs]
   }
 
   /** Who said at the last call that they are there, and when this device first heard it. */
@@ -10027,7 +10043,7 @@ export class LogSession {
   /** Write who comes and who goes with the next period, if it is this device's turn (`turnMs`). */
   /**
    * The number that this device says next (member-groups.ts), and when: the one its chain begins with, as soon as there are enough voters for groups, or the next one where
-   * it is drawn. That one it says only once nobody would list an entry any more that changes who votes, for whoever knows the numbers could pick those people.
+   * it is drawn. That one it says only once the authority is final up to when they are fixed, for whoever knows the numbers could pick those people.
    */
   #opensDue(): { readonly from: number; readonly first: number; readonly atMs: number } | null {
     const call = this.#call(), me = this.identity.id
@@ -10037,7 +10053,8 @@ export class LogSession {
     if (known === undefined || call.from > known.first + CHAIN * periodMs) return { from: call.from, first: call.from, atMs: Math.max(nowMs, this.#opensAgainMs) }
     // Those of the period before the call's while there is time, or else, once its voters are fixed, those of the call's own
     for (const from of [call.from - periodMs, call.from]) {
-      const fixedMs = from - noticeMs, atMs = Math.max(closesAt(call.policy, fixedMs) + HEARD_MS, this.#opensAgainMs)
+      const fixedMs = from - noticeMs, atMs = Math.max(fixedMs + 1, this.#opensAgainMs)
+      if ((this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY) < fixedMs) continue
       if (nowMs <= fixedMs + DRAW_MS && atMs <= fixedMs + DRAW_MS && known.from < from && openersAt(registers, voters, from, VOTING_PERIODS).includes(me)) return { from, first: known.first, atMs }
     }
     return null
@@ -10083,7 +10100,7 @@ export class LogSession {
 
   /**
    * What a voter may still list of `domain` in a vote dated `atMs`: copies of held entries, with their times. One that hides its date (`at`) has any
-   * from the start to `last`, and counts as dated when this device first listed it (`t`).
+   * from the start to `last`, and counts as dated a moment after this device first knew of it (`t`): so far the clocks of two devices differ anyway.
    */
   * #votable(domain: string, atMs = this.#now()): Generator<Votable> {
     if (domain === AUTHORITY_DOMAIN) {
@@ -10106,7 +10123,8 @@ export class LogSession {
     for (const sealed of this.#entries.sealed(domain)) {
       const { at, row: { copy } } = sealed
       if (base && at !== null && at <= base.throughMs) continue
-      const t = at ?? book?.datesListed(this.#votes.self, copy)?.first ?? atMs
+      const known = this.#knownSince.get(domain)?.get(copy)
+      const t = at ?? (known === undefined ? book?.datesListed(this.#votes.self, copy)?.first ?? atMs : known + CLOCK_NOISE_MS)
       yield { copy, t, last: at ?? t + skew, at, entry: sealed }
     }
   }
@@ -10146,18 +10164,74 @@ export class LogSession {
     return key !== null && group.pseudonyms.get(epoch)?.has(pseudonymHash(key)) === true
   }
 
+  /** By domain, when this device came to know of each entry (its copy's id, an authority entry's own): voters wait a little for what else is on its way. One that isn't here it has known for long. */
+  readonly #knownSince = new Map<string, Map<string, number>>()
+  #noteKnown(domain: string, id: string): void {
+    let known = this.#knownSince.get(domain)
+    if (known === undefined) this.#knownSince.set(domain, known = new Map<string, number>())
+    if (known.has(id)) return
+    if (known.size >= MAX_KNOWN_SINCE) for (const old of [...known.keys()].slice(0, MAX_KNOWN_SINCE / 2)) known.delete(old)
+    known.set(id, this.#now())
+  }
+
+  /** The entries that somebody waits for (`askClosing`), by their copies, and when this device heard it: also before the entry itself is here. */
+  readonly #asked = new Map<string, number>()
+  readonly #askBudget = new AskBudget()
+
   /**
-   * What this device says about `domain` in a vote dated `atMs`: the copies it holds and has not
-   * listed, and that it has now listed all it ever will up to `atMs` less the window. Null where it
-   * has nothing to list, and nothing asks for that closing. More than one vote holds goes on in the
+   * What this device hasn't closed of `domain` as its voter. The authority is closed past the entries of every domain, since no domain is final
+   * further than it is. `until`: a voter that is none any more closes the time it was one for.
+   */
+  #openDates({ domain, policy: { intervalMs, quietMs }, until, here = false }: VotingDuty): OpenDate[] {
+    if (here) return [{ t: until, knownMs: until, unlisted: false, asked: true }]
+    const closed = this.#closedHere(domain), open: OpenDate[] = [], since = (d: string, id: string): number => this.#knownSince.get(d)?.get(id) ?? Number.NEGATIVE_INFINITY
+    for (const one of this.#votable(domain)) {
+      const { copy, t, last, entry } = one
+      if (last <= closed) continue
+      const known = since(domain, copy), whole = this.#contentHere(domain, entry)
+      if (t > closed) open.push({ t, knownMs: Math.max(known, t), unlisted: this.#unlisted(domain, one), asked: this.#asked.has(copy), ...(whole ? {} : { holdsMs: Math.max(known, t) + intervalMs }) })
+      if (last > t) open.push({ t: last, knownMs: Math.max(known, last), unlisted: this.#unlisted(domain, one) })
+    }
+    // Whoever had a right until then could still date something before that
+    if (this.#authorityView !== null) for (const end of openEnds(authorityGenesisOf(this.#genesis!), this.#authorityView.latest().registers, domain, closed)) open.push({ ...end, unlisted: false })
+    // The next voters wait for these
+    if (domain === AUTHORITY_DOMAIN) for (const t of this.#callTimes()) if (t > closed && t >= this.#genesis!.createdAtMs) open.push({ t, knownMs: t, unlisted: false, asked: true })
+    if (domain === AUTHORITY_DOMAIN) for (const d of this.#domainSpecs.keys()) {
+      // A batch settles an entry only once the authority is final past it: that asks for it at once
+      const ahead = this.#sequencePolicy(d) !== null ? quietMs : 0
+      if (ahead === 0 && this.#settlement(d) === null) continue
+      const from = Math.max(closed, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
+      // Those of a calendar everybody has known for long
+      const byTopic = this.#byTopic(d)
+      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t) - ahead, unlisted: false, asked: byTopic || this.#asked.has(copy) })
+    }
+    // Whoever lost the right to write could still date something before that
+    else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: this.#asked.has(id) })
+    // None closes past this device's own write, dated and still being written: the vote after it lists it
+    const writing = this.#oldestWriting(domain)
+    if (writing !== undefined) open.push({ t: writing, knownMs: writing, unlisted: false, holdsMs: Number.POSITIVE_INFINITY })
+    if (Number.isFinite(until)) open.push({ t: until, knownMs: until + 1, unlisted: false })
+    return open
+  }
+
+  #turns: { readonly of: number; readonly dates: readonly { readonly id: string; readonly t: number }[] } = { of: 0, dates: [] }
+  /** The authority's entries that every domain is closed past (`turnsPage`). */
+  #pageTurns(): readonly { readonly id: string; readonly t: number }[] {
+    const entries = this.#authorityView?.entries()
+    if (entries === undefined || entries.size === this.#turns.of) return this.#turns.dates
+    const voting = new Set([AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()].flatMap(d => this.#finalityBindings(d).flatMap(b => settlementOf(b.verifier)?.roles ?? [])))
+    this.#turns = { of: entries.size, dates: [...entries.values()].filter(e => turnsPage(e, voting)).map(({ id, head }) => ({ id, t: head.at! })) }
+    return this.#turns.dates
+  }
+
+  /**
+   * What this device says about `domain` in a vote dated `atMs`: the copies it holds and has not listed, and that it has now listed
+   * all it ever will that is dated up to `through`. Null where it has nothing to say. More than one vote holds goes on in the
    * next, and only the last one closes.
    */
-  #say(domain: string, { policy, until, here = false }: { readonly policy: ResolvedSettlement; readonly until: number; readonly here?: boolean }, closeThrough: number, atMs: number): Partial<Vote> | null {
-    const book = this.#votes.book(domain), closed = this.#closedHere(domain), writing = this.#oldestWriting(domain)
-    // This device's own write, dated and still being written, is listed by the next vote: none closes past it
-    const through = closableThrough(policy, Math.min(atMs - policy.slackMs, writing === undefined ? Number.POSITIVE_INFINITY : writing - 1))
+  #say(domain: string, { here = false }: VotingDuty, through: number, atMs: number): Partial<Vote> | null {
+    const book = this.#votes.book(domain), closed = this.#closedHere(domain)
     const list: { readonly copy: string; readonly t: number; readonly at: number | null }[] = []
-    let needsClose = closeThrough > closed || until <= through
     // A listing says nothing about a date later than its vote: before a hidden one is closed over, it is listed again
     const again: { readonly copy: string; readonly t: number; readonly at: null }[] = []
     for (const one of here ? [] : this.#votable(domain, atMs)) {
@@ -10167,11 +10241,10 @@ export class LogSession {
       if (last <= closed || t > atMs) continue
       if (this.#unlisted(domain, one)) list.push({ copy, t, at })
       else if (at === null && (book.datesListed(this.#votes.self, copy)?.last ?? Number.POSITIVE_INFINITY) < Math.min(last, through)) again.push({ copy, t, at })
-      if (last <= through || (t <= through && t > closed)) needsClose = true
     }
     // The oldest go first, since a later vote would be too late for them
     list.sort((a, b) => a.t - b.t || (a.copy < b.copy ? -1 : 1))
-    const closing = needsClose && through >= 0 && through > closed
+    const closing = through >= 0 && through > closed
     if (closing) list.push(...again)
     if (list.length === 0 && !closing) return null
     const closes = closing && list.length <= LISTED_AT_ONCE
@@ -10181,10 +10254,19 @@ export class LogSession {
     }
   }
 
+  /** The domains this device votes on, the authority first: no other is final further than it is. Topics settled singly have votes of their own (`SessionPlaces`). */
+  #duties(): readonly VotingDuty[] {
+    return [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()].flatMap(domain => { const voting = this.#byTopic(domain) ? null : this.#votingPolicy(domain); return voting === null ? [] : [{ domain, ...voting }] })
+  }
+
+  /** When this device next votes on `domain` (`voteDueAt`), or null. */
+  #voteDueOn(duty: VotingDuty): number | null {
+    return voteDueAt(duty.policy, this.#openDates(duty), this.#votes.held(duty.domain)?.tip(this.#votes.self)?.atMs ?? null, this.#now())
+  }
+
   /**
-   * Give the votes this device owes as a signer of each domain's policy, when due: it holds copies
-   * it has not listed whose window is open, or the window of a held fact passed and it has not
-   * closed that. Never twice within the policy's `intervalMs`. Returns them, by domain (they are
+   * Give the votes this device owes as a signer of each domain's policy, when due (`voteDueAt`): they list the copies it holds and has
+   * not listed, and close the time it has known the entries of. Returns them, by domain (they are
    * stored and on their way; a sync sends them again until the service has them).
    */
   async publishVotes(): Promise<readonly (OwnVote & { readonly domain: string })[]> {
@@ -10193,23 +10275,18 @@ export class LogSession {
     await this.#lookAgain()
     const given: (OwnVote & { readonly domain: string })[] = []
     try {
-      if (this.#votesRead) {
-        const duties = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()].flatMap(domain => { const voting = this.#byTopic(domain) ? null : this.#votingPolicy(domain); return voting === null ? [] : [{ domain, ...voting }] })
-        const closing = this.#closingDue(duties.map(d => d.policy)), call = this.#call()
-        for (const { domain, ...duty } of duties) {
-          const { policy } = duty, asked = domain === AUTHORITY_DOMAIN && call !== null && closesAt(policy, call.callMs) <= this.#now() ? call.callMs : Number.NEGATIVE_INFINITY
-          const tip = this.#votes.held(domain)?.tip(this.#votes.self)
-          if (tip !== undefined && this.#now() < tip.atMs + Math.max(policy.intervalMs, 1)) continue
-          // Declared content that lies here already counts at once
-          const closed = this.#closedHere(domain)
-          for (const { last, entry } of this.#votable(domain)) if (last > closed) this.#contentHere(domain, entry)
-          await this.#declaredContent.looked()
-          for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
-            const vote = await this.#votes.vote(domain, atMs => this.#say(domain, duty, Math.max(closing.get(policy)!, asked), atMs))
-            if (vote === null) break
-            given.push({ ...vote, domain })
-            last = vote.atMs
-          }
+      if (this.#votesRead) for (const duty of this.#duties()) {
+        const { domain, policy } = duty
+        // Declared content that lies here already counts at once
+        this.#openDates(duty)
+        await this.#declaredContent.looked()
+        const due = this.#voteDueOn(duty)
+        if (due === null || due > this.#now()) continue
+        for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
+          const vote = await this.#votes.vote(domain, atMs => this.#say(domain, duty, closesThrough(policy, this.#openDates(duty), atMs), atMs))
+          if (vote === null) break
+          given.push({ ...vote, domain })
+          last = vote.atMs
         }
       }
     } finally {
@@ -10225,72 +10302,86 @@ export class LogSession {
     return given
   }
 
-  /**
-   * For each policy, the latest held entry (of any domain) whose window has passed. Every domain this
-   * device votes on is closed past it, so an application domain's cut is not held back by a quiet
-   * authority domain. A newer entry it has not passed must not hide it, or writes that never pause
-   * that long would never be closed.
-   */
-  #closingDue(policies: readonly ResolvedSettlement[]): ReadonlyMap<ResolvedSettlement, number> {
-    const nowMs = this.#now(), closing = new Map(policies.map(policy => [policy, Number.NEGATIVE_INFINITY]))
-    if (closing.size > 0) for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
-      // A batch settles an entry only once the authority is final past it: a lane's entry asks for that at once
-      const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
-      if (slack === undefined) continue
-      for (const t of this.#heldTimes(domain)) for (const [policy, through] of closing) if (t > through && closesAt(policy, t, slack) <= nowMs) closing.set(policy, t)
-    }
-    return closing
-  }
-
-  /** The dates of what is held of `domain`, to close past. One that is hidden here has two: when it was listed, and the latest it can be. */
-  * #heldTimes(domain: string): Generator<number> {
-    if (domain === AUTHORITY_DOMAIN) { for (const f of this.#authorityView?.entries().values() ?? []) yield f.head.at!; return }
+  /** The dates of what is held of `domain`, to close past, each with its copy. One that is hidden here has two: when it was listed, and the latest it can be. */
+  * #heldTimes(domain: string): Generator<{ readonly copy: string; readonly t: number }> {
     if (this.#byTopic(domain)) {
-      // The authority has to be final up to when the voters of a period are fixed and drawn, and then as far as a closing goes
-      const { closingEveryMs, oneLiarIn } = this.#settlement(domain)!, everyMs = closingEveryMs!, genesisMs = this.#genesis!.createdAtMs
-      for (const { head } of this.#entries.known.get(domain)?.values() ?? []) {
-        const fixedMs = votersFixedMs(VOTING_PERIODS, genesisMs, head.at!)
-        yield fixedMs
-        if (oneLiarIn !== null) yield fixedMs + DRAW_MS
-        yield closingFrom({ everyMs }, head.at!)
-      }
+      const policy = this.#settlement(domain)!, genesisMs = this.#genesis!.createdAtMs
+      for (const { copy, head } of this.#entries.known.get(domain)?.values() ?? []) for (const t of settlingTimes(policy, genesisMs, head.at!)) yield { copy, t }
       return
     }
-    for (const f of this.#entries.known.get(domain)?.values() ?? []) yield f.head.at!
-    for (const { t, last } of this.#sealedVotable(domain)) { yield t; if (last > t) yield last }
+    for (const f of this.#entries.known.get(domain)?.values() ?? []) yield { copy: f.copy, t: f.head.at! }
+    for (const { copy, t, last } of this.#sealedVotable(domain)) { yield { copy, t }; if (last > t) yield { copy, t: last } }
   }
 
   /**
-   * When `publishVotes` next owes a vote (device clock), or null while it owes none: a held copy it
-   * has not listed (at its next interval), or an entry whose window will pass and that it has not
-   * closed (once the window passed). Nothing else wakes a quiet signer once the writes stop, so a
-   * session schedules a sync then.
+   * When `publishVotes` next owes a vote (device clock), or null while it owes none. Nothing else wakes a quiet signer once the
+   * writes stop, so a session schedules a sync then.
    */
   nextVoteDueAt(): number | null {
-    const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()], now = this.#now()
-    // The dates held by domain, with that domain's window: every domain this device votes on is closed past them
-    const times = domains.flatMap(domain => {
-      const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs, base = this.#checkpointBases.get(domain)?.throughMs ?? Number.NEGATIVE_INFINITY
-      return slack === undefined ? [] : [...this.#heldTimes(domain)].flatMap(t => (t > base ? [{ t, slack }] : []))
-    })
     let next = Number.POSITIVE_INFINITY
-    if (this.#votes.error === null) for (const domain of domains) {
-      const voting = this.#byTopic(domain) ? null : this.#votingPolicy(domain)
-      if (voting === null) continue
-      const { policy, until, here } = voting, closed = this.#closedHere(domain), tip = this.#votes.book(domain).tip(this.#votes.self)
-      const earliest = Math.max(tip === undefined ? now : tip.atMs + Math.max(policy.intervalMs, 1), this.#votes.leftUntil)
-      // A signer that is none any more closes its time
-      if (Number.isFinite(until)) next = Math.min(next, Math.max(earliest, closesAt(policy, until)))
-      if (here) continue
-      const call = domain === AUTHORITY_DOMAIN ? this.#call() : null
-      if (call !== null && closed < call.callMs) next = Math.min(next, Math.max(earliest, closesAt(policy, call.callMs)))
-      // Unlisted here: list it at the next interval, once its date and its content have come. Not closed: close past it once its window passed
-      for (const one of this.#votable(domain, now)) if (one.last > closed && this.#unlisted(domain, one)) next = Math.min(next, Math.max(earliest, one.t))
-      for (const { t, slack } of times) if (t > closed) next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack)))
+    if (this.#votes.error === null) {
+      for (const duty of this.#duties()) next = Math.min(next, this.#voteDueOn(duty) ?? Number.POSITIVE_INFINITY)
+      next = Math.min(Math.max(next, this.#votes.leftUntil), this.#closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#places.dueAt() ?? Number.POSITIVE_INFINITY)
     }
-    if (this.#votes.error === null) next = Math.min(next, this.#closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#places.dueAt() ?? Number.POSITIVE_INFINITY)
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY, this.#presentDueAt() ?? Number.POSITIVE_INFINITY, this.#opensDue()?.atMs ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null
+  }
+
+  /**
+   * Somebody here waits for the entry `factId` to be final: its voters are asked to vote soon, however busy the domain is (`onAsk`). That only
+   * makes it faster. An ask that is lost, or one too many, leaves the entry to their next vote, `intervalMs` later at most.
+   */
+  askClosing(domain: string, factId: string): void {
+    const copy = this.#entries.known.get(domain)?.get(factId)?.copy
+    if (copy === undefined || this.#asked.has(copy) || this.factStatus(domain, factId) === 'final') return
+    this.heardAsk(domain, copy, this.identity.id)
+    if (!this.#asked.has(copy) || this.host === null) return
+    if (this.#pendingOutbox.some(item => item.factId === factId)) this.#asksWaiting.add(copy)
+    else if (this.#online) void this.#askHost(domain, copy).catch(() => undefined)
+  }
+
+  /** Entries this device waits for that the service doesn't have yet, by copy: it asks as soon as they are there. */
+  readonly #asksWaiting = new Set<string>()
+  async #askHost(domain: string, copy: string): Promise<void> {
+    if (domain === AUTHORITY_DOMAIN) await this.ownWritesSettled()
+    if (this.#closing !== null) return
+    await this.#withHostClock(() => this.host!.askClosing(this.logId, this.#request('ask_closing', this.logId, { domain, copy })))
+  }
+
+  /** `askClosing` for the newest entry of `topic` that isn't final yet: who acts on a program's final state waits for that one. */
+  askTopicClosing(domain: string, topic: string): void {
+    const rows = this.#heldRows(domain).rows
+    for (let i = rows.length; i-- > 0;) {
+      const row = rows[i]!, at = this.factStatus(domain, row.id)
+      if (at === 'final') return
+      if (at !== 'refused' && commandTopics(row.entry).includes(topic)) { this.askClosing(domain, row.id); return }
+    }
+  }
+
+  readonly #askListeners = new Set<(domain: string, copy: string, own: boolean) => void>()
+  /** Hears which entries somebody waits for. `own`: this device, which then asks the others who vote, over links and at the service. */
+  onAsk(listener: (domain: string, copy: string, own: boolean) => void): () => void {
+    this.#askListeners.add(listener)
+    return () => { this.#askListeners.delete(listener) }
+  }
+
+  /**
+   * `by` waits for the entry with this copy to be final, or somebody the service has checked (null). Counts only for who may write in the domain,
+   * so often (`AskBudget`), and while the entry is here and open. Whoever asks hears nothing back.
+   */
+  heardAsk(domain: string, copy: string, by: PrincipalId | null): void {
+    if (this.#closing !== null || this.#asked.has(copy) || (domain !== AUTHORITY_DOMAIN && !this.#domainSpecs.has(domain))) return
+    const policy = this.#settlement(domain)
+    if (policy === null) return
+    if (by !== null) {
+      const registers = this.#authorityView?.latest().registers
+      if (registers === undefined || !(this.#authorityView!.can(by, 'write', this.logId, this.#now()) || (domainLabel(this.#domainSpecs.get(domain)) === 'public' && opensWrites(registers)))) return
+      if (!this.#askBudget.take(registers.accountOf(by) ?? by, policy.intervalMs, this.#now())) return
+    }
+    // Past `intervalMs` it has nothing left to ask for: the next vote is there by then
+    for (const [old, atMs] of this.#asked) if (this.#asked.size >= MAX_ASKED || atMs + 2 * policy.intervalMs < this.#now()) this.#asked.delete(old); else break
+    this.#asked.set(copy, this.#now())
+    for (const listener of this.#askListeners) listener(domain, copy, by === this.identity.id)
   }
 
   /**
@@ -10622,16 +10713,95 @@ export class LogSession {
     }
   }
 
-  #authorNow(domain: string): number {
-    return this.#lastAuthored = this.#nextTime(domain)
+  /** `late`: the entry of a write that came too late, and is dated anew now. */
+  #authorNow(domain: string, late?: LogEntry): number {
+    return this.#lastAuthored = this.#nextTime(domain, late)
   }
 
-  #nextTime(domain: string): number {
+  #nextTime(domain: string, late?: LogEntry): number {
     const newest = this.#votes.held(domain)?.newestClosed() ?? Number.NEGATIVE_INFINITY
     // After every authority entry this device holds too: a write right after its author's admission
     // (or a key rotation) sorts after it, whatever the clocks
     // and never before the genesis, whatever this device's clock says (an entry dated before it is refused)
-    return Math.max(this.#now(), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1, this.#genesis?.createdAtMs ?? 0)
+    return Math.max(this.#now() + this.#lead(domain, late), Number.isFinite(newest) ? newest + 1 : 0, this.#lastAuthored + 1, this.#newestAuthorityTime() + 1, this.#newestHeldTime(domain) + 1, this.#genesis?.createdAtMs ?? 0)
+  }
+
+  /**
+   * By voter, how far its clock was ahead of this device's when an entry of this device reached it, counted from when that was sent (`noteVoterClock`).
+   * `null`: the service's, which goes for a voter that said nothing yet. One that agrees with the dates says nothing.
+   */
+  readonly #voterOffsets = new Map<PrincipalId | null, number>()
+  /** By domain, how much further ahead this device dates, since its entries came too late all the same. Less with each write that is taken. */
+  readonly #margins = new Map<string, number>()
+  /** When the last copies first went out from here. */
+  readonly #sentAt = new Map<string, number>()
+  noteSent(copies: readonly string[], atMs = this.#now()): void {
+    for (const copy of copies.slice(-MAX_SENT_TIMES)) {
+      const before = this.#sentAt.get(copy)
+      if (before !== undefined && before <= atMs) continue
+      if (this.#sentAt.size >= MAX_SENT_TIMES) this.#sentAt.delete(this.#sentAt.keys().next().value!)
+      this.#sentAt.set(copy, atMs)
+    }
+  }
+
+  /**
+   * How far off its clock this device dates its entries of `domain`, so that they reach the voters when their clocks say the same: a slow line, a
+   * clock that is behind and one that is ahead are one thing here. It suits as many voters as an entry needs, so one
+   * whose clock is wrong moves nobody's dates.
+   */
+  #lead(domain: string, late?: LogEntry): number {
+    const policy = this.#settlement(domain)
+    if (policy === null) return 0
+    // Until a voter says something, a clock that is far from the service's is a first guess
+    const guess = Math.abs(this.#skewMs) > FAR_CLOCK_MS ? this.#skewMs : 0
+    const voters = this.#voterOffsets.size === 0 && guess === 0 ? undefined : this.#votersNow(policy), margin = this.#margins.get(domain) ?? 0
+    let lead = 0
+    if (voters !== undefined) {
+      const service = this.#voterOffsets.get(null) ?? guess, need = voteWeights(policy, voters).accept
+      const offsets = voters.signers.map((by, i) => ({ ms: by === this.identity.id ? 0 : this.#voterOffsets.get(by) ?? service, weight: voteWeight(voters, i) })).sort((a, b) => a.ms - b.ms)
+      let weight = 0
+      lead = Math.min(policy.maxFutureSkewMs, offsets.find(o => (weight += o.weight) >= need)?.ms ?? 0)
+    }
+    const sentMs = late === undefined ? undefined : this.#sentAt.get(late.copy)
+    // It came too late though it was dated by all that is known now: a voter gets it by somebody else, and says nothing about it
+    if (sentMs === undefined || lead + margin > late!.head.at! - sentMs + CLOCK_NOISE_MS) return Math.round(lead + margin)
+    const more = Math.min(policy.maxFutureSkewMs, Math.max(MIN_MARGIN_MS, 2 * margin))
+    this.#margins.set(domain, more)
+    return Math.round(Math.min(policy.maxFutureSkewMs, lead + more))
+  }
+
+  /** A write of this device was taken: a margin that was too large comes down again. */
+  #easeMargin(domain: string): void {
+    const ms = (this.#margins.get(domain) ?? 0) * 0.7
+    if (ms <= CLOCK_NOISE_MS) this.#margins.delete(domain)
+    else this.#margins.set(domain, ms)
+  }
+
+  /** Who votes under `policy` as of the latest authority held. */
+  #votersNow(policy: ResolvedSettlement): SignerSegment | undefined {
+    const view = this.#authorityView
+    return view?.signerSegments(policy, view.startsAtMs === Number.NEGATIVE_INFINITY ? view.startsAtMs : view.startsAtMs + 1).at(-1)
+  }
+
+  /** The voter `by` (null: a service without a vote) had `atMs` on its clock when this copy came, which went out from here. A little off is as good as right: voters wait longer for what is on its way. */
+  noteVoterClock(by: PrincipalId | null, copy: string, atMs: number): void {
+    const sentMs = this.#sentAt.get(copy)
+    if (sentMs === undefined) return
+    const ms = atMs - sentMs
+    this.#voterOffsets.set(by, Math.abs(ms) <= CLOCK_NOISE_MS ? 0 : ms)
+  }
+
+  /** What this voter tells `author`, who sent it these copies, where its date and this clock are apart: the newest one, and when it came. Null where they agree, or this device has no vote there. */
+  clockApart(domain: string, copies: readonly string[], author: PrincipalId): { readonly copy: string; readonly at: number } | null {
+    if (this.#votingPolicy(domain) === null) return null
+    let out: { readonly copy: string; readonly at: number } | null = null, newest = Number.NEGATIVE_INFINITY
+    for (const copy of copies) {
+      const entry = this.#entries.entry(domain, copy), at = this.#knownSince.get(domain)?.get(copy)
+      if (entry?.by !== author || at === undefined || entry.head.at! <= newest) continue
+      newest = entry.head.at!
+      out = Math.abs(at - newest) > CLOCK_NOISE_MS ? { copy, at } : null
+    }
+    return out
   }
 
   #lastAuthored = 0
@@ -12453,6 +12623,7 @@ export class LogSession {
       settled: (domain, copy, atMs) => this.#votes.held(domain)?.lists(copy) === true || this.#pastCut(domain, atMs),
       held: (domain, row, entry, isNew) => {
         this.#holdTag(domain, row.copy)
+        if (this.#domainSpecs.has(domain)) this.#noteKnown(domain, row.copy)
         if (!isNew || entry === null || !this.#domainSpecs.has(domain)) return
         this.#noteOwnRequest(domain, entry)
         this.#ingestClaims(domain, entry)
@@ -12974,7 +13145,7 @@ export class LogSession {
       heldBackWrites: domain => this.#heldBackWrites(domain),
       handOut: (domain, factIds) => this.#handOut(domain, factIds),
       agedAt: (item, at) => this.#agedAt(item, at),
-      hostNow: () => this.#hostNow(),
+      now: () => this.#now(),
       keepRefusal: (...args) => this.#keepRefusal(...args),
       entries: this.#entries,
       store: this.#store,
@@ -13189,7 +13360,6 @@ export class LogSession {
       identity: this.identity,
       logId: this.logId,
       creator: () => this.#genesis!.creator,
-      withSecondKey: approver => this.#withSecondKey(approver),
       get service() { return session.#host },
       get online() { return session.#online },
       withDomainLock: (...args) => this.#withDomainLock(...args),

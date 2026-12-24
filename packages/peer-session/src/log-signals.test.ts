@@ -213,7 +213,7 @@ describe('signals on the mesh and the relay', () => {
   }, 60_000)
 
   it('a signer closes a window once it passes, though nothing is written after it', async () => {
-    const page = await meshPage(2, { mesh: false, finality: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { mesh: false, finality: () => ({ signers: { roles: ['owner'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) })
     const [signer, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     const before = Date.now()
     void writer.write('feed', 'add', 'the last write')
@@ -249,7 +249,7 @@ describe('signals on the mesh and the relay', () => {
   }, 120_000)
 
   it('linked members that do not vote take the service\'s votes: a write on a page it votes on becomes final on both', async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { quietMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
     const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     expect([writer.session.nextVoteDueAt(), reader.session.nextVoteDueAt()]).toEqual([null, null])

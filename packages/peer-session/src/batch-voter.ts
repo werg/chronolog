@@ -29,7 +29,8 @@ import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, hexT
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { AgreementStep, ClosingSpan, VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, systemClock, type AgreementKind, type AgreementMessage, type CommitteeClock } from './agreement.js'
+import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, type AgreementKind, type AgreementMessage } from './agreement.js'
+import { systemClock, type CommitteeClock } from './committee-clock.js'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import type { SignerSegment } from './log-anchors.js'
 import {

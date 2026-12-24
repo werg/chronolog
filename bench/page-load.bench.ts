@@ -92,7 +92,7 @@ async function main() {
     const member = writers[2]!
     const genesis = await createLog(wire(), {
       creator: owner, creatorAccountId: 'owner',
-      finality: notaryPolicy(host.voterId, { slackMs: SLACK_MS, intervalMs: 0 }),
+      finality: notaryPolicy(host.voterId, { quietMs: SLACK_MS, intervalMs: 0 }),
       domains: [
         { domain: 'notes', isDefaultDomain: true, topics: ['notes'] },
         { domain: 'chat', isDefaultDomain: false, topics: ['chat'] },
@@ -187,7 +187,7 @@ async function main() {
     await writePage()
     await run('catchup', 'a.sqlite', 'admins')
     await run('warm', 'a.sqlite', 'admins')
-    const report = { at: new Date().toISOString(), node: process.version, pool: arg('pool') ?? null, facts: FACTS, gap: GAP, delayMs: DELAY_MS, slackMs: SLACK_MS, written: counts, held: await expected(), results }
+    const report = { at: new Date().toISOString(), node: process.version, pool: arg('pool') ?? null, facts: FACTS, gap: GAP, delayMs: DELAY_MS, quietMs: SLACK_MS, written: counts, held: await expected(), results }
     for (const a of apps) await a.close()
     if (JSON_PATH) writeFileSync(JSON_PATH, JSON.stringify(report, null, 2))
     console.log(JSON.stringify(results.map(r => {

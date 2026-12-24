@@ -14,7 +14,7 @@ import { said, signedVote, votesBy } from './votes.fixture.js'
 const SLACK = 1_000, T0 = 1_000_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'
 /** Owners and administrators sign, a majority. */
-const byRoles = (): SettlementPolicy => ({ signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 })
+const byRoles = (): SettlementPolicy => ({ signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 })
 
 /** `a` made the log and admitted `b` (`null`: nobody); both have signed what is there. */
 async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: string) => SettlementPolicy = byRoles) {
@@ -72,10 +72,10 @@ describe('a signer removed or demoted closes what it signed for', () => {
     else await A.revokeGrant({ subject: deviceSubjectOf(p.b.publicKeyHex), role })
     await A.caughtUp()
     p.clock.t += 5
-    const after = await p.write(A), left = p.clock.t
+    const after = await p.write(A), left = p.A.session.knownFact('app', after)!.head.at!
     await p.settle(A, B)
     expect(p.statusOf(A, before, after)).toEqual(['final', 'final'])
-    expect(A.session.finality(AUTHORITY_DOMAIN).finalThroughMs).toBeGreaterThan(left)
+    expect(A.session.finality(AUTHORITY_DOMAIN).finalThroughMs).toBeGreaterThanOrEqual(left)
     expect(A.session.finality(AUTHORITY_DOMAIN).signers).toEqual([p.a.id])
     const signed = p.votes(p.b.publicKeyHex)
     for (let i = 0; i < 3; i++) { await p.write(A); await p.settle(A, B) }
@@ -92,7 +92,7 @@ async function signs(p: Awaited<ReturnType<typeof shared>>, signer: LogPrincipal
 const put = (p: Awaited<ReturnType<typeof shared>>, domain: string, items: readonly GivenEntry[]) => p.host.submitEntries(p.genesis.logId, { domain: votesDomain(domain), items })
 
 describe('owners and administrators sign, and a service breaks their ties (`sharedPolicy`)', () => {
-  const withService = (key: string) => sharedPolicy(key, { slackMs: SLACK, intervalMs: 0 })
+  const withService = (key: string) => sharedPolicy(key, { quietMs: SLACK, intervalMs: 0 })
   const roleOf = (app: LogApplicationSession, key: string) => app.members().find(m => m.principalHex === key)?.role ?? null
 
   it.each([['admin', 'gone'], ['owner', 'gone'], ['admin', 'gone earlier'], ['admin', 'against it'], ['owner', 'against it']] as const)('one of two (%s) is removed, %s: everything turns final without them', async (role, how) => {

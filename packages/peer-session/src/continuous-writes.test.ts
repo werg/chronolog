@@ -25,7 +25,7 @@ const write = async (s: LogSession, name: string, i: number) => (await s.authorC
 
 it('one key signs domains with different windows: each turns final while writes go on in all of them', async () => {
   const clock = { t: START }, owner = createLogIdentity()
-  const notary = (slackMs: number) => notaryPolicy(owner.publicKeyHex, { slackMs, intervalMs: 0 })
+  const notary = (quietMs: number) => notaryPolicy(owner.publicKeyHex, { quietMs, intervalMs: 0 })
   const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notary(1000), domains: [domain('a', notary(100)), domain('b', notary(400))] })
   const s = open(genesis, owner, clock)
   await give(s, AUTHORITY_DOMAIN, facts)
@@ -44,7 +44,7 @@ it('says a statement is due only when it signs one then, and none once everythin
   const random = (n: number) => { seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648; return Math.floor(seed / 65_536) % n }
   for (let run = 0; run < 12; run++) {
     const clock = { t: START }, owner = createLogIdentity(), other = createLogIdentity()
-    const own = (slackMs: number, intervalMs: number, key = owner) => notaryPolicy(key.publicKeyHex, { slackMs, intervalMs })
+    const own = (quietMs: number, intervalMs: number, key = owner) => notaryPolicy(key.publicKeyHex, { quietMs, intervalMs })
     const windows = [100, 100, 400, 1000], window = () => windows[random(4)]!, interval = () => [0, 30, 250][random(3)]!
     const { genesis, entries: facts } = buildLogGenesis({
       creator: owner, createdAtMs: clock.t, finality: own(window(), interval()),
@@ -79,7 +79,7 @@ it('says a statement is due only when it signs one then, and none once everythin
 
 it('a signer replaced by a rotation is due once more, to close its part, and then never', async () => {
   const clock = { t: START }, owner = createLogIdentity(), next = createLogIdentity()
-  const policy = (key: typeof owner) => notaryPolicy(key.publicKeyHex, { slackMs: 200, intervalMs: 0 })
+  const policy = (key: typeof owner) => notaryPolicy(key.publicKeyHex, { quietMs: 200, intervalMs: 0 })
   const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: policy(owner), domains: [domain('a', policy(next))], initialAuthority: admitAs(next.publicKeyHex, 'writer') })
   const s = open(genesis, owner, clock), n = open(genesis, next, clock)
   await give(s, AUTHORITY_DOMAIN, facts)

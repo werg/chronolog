@@ -11,8 +11,8 @@ import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canoni
 import { HISTORY_START, type AgreementStep, type ClosingSpan, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { CommitteeClock } from './agreement.js'
-import { closesAt, segmentWeight, type Stretch } from './log-anchors.js'
+import type { CommitteeClock } from './committee-clock.js'
+import { segmentWeight, type Stretch } from './log-anchors.js'
 import { agreedBy, VoteAgreements, type AgreeingVote } from './vote-agreements.js'
 import type { VoteBook } from './vote-book.js'
 import { closingBy, digestOf, judgeClosing, proposeClosing, type Closing, type ClosingQuestion } from './vote-closing.js'
@@ -187,6 +187,8 @@ export class ClosingVoter {
   /** How many votes of others the driver was given on its question. */
   #given = 0
   #lookedMs = Number.NEGATIVE_INFINITY
+  /** What the votes left open though enough voters closed past it, and since when this device sees that. */
+  #left: { readonly next: number; readonly sinceMs: number } | null = null
   #looking: Promise<void> = Promise.resolve()
   #closed = false
 
@@ -198,8 +200,10 @@ export class ClosingVoter {
     if (at === null || !at.voters.signers.includes(this.#host.self) || at.voters.stopped?.includes(this.#host.self) === true) return null
     const all = segmentWeight(at.voters), next = finalMs(held) + 1
     const throughMs = Math.min(at.untilMs, held.signersKnownThrough, reachedBy(at.voters, by => held.votes.closedThrough(by), all - mayLie(at.policy, at.voters)))
-    // Whoever votes at its own pace has closed it by then
-    return { at, throughMs, dueMs: throughMs < next ? Number.POSITIVE_INFINITY : closesAt(at.policy, next) + at.policy.intervalMs + at.policy.roundMs }
+    if (throughMs < next) this.#left = null
+    else if (this.#left?.next !== next) this.#left = { next, sinceMs: this.#host.clock.now() }
+    // The votes of those who are there and heard of it a little later have come by then
+    return { at, throughMs, dueMs: this.#left === null ? Number.POSITIVE_INFINITY : this.#left.sinceMs + at.policy.quietMs }
   }
 
   /** When this device would ask for a closing if nothing else comes, or null. */

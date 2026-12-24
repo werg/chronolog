@@ -99,7 +99,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     const clock = { t: 1_700_000_000_000 }, now = () => clock.t
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false }), owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
+      creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
       domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],
     })
     const a = await device(host, genesis, owner, now), state = (s: LogSession) => s.getEngine('board').getTopicState('board')

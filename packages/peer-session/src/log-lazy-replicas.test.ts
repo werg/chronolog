@@ -47,7 +47,7 @@ async function page(context: TestContext) {
   const now = () => ms
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
-  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
+  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), domains: [
     { domain: 'd', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
   ] })
   const sandboxes: QuickJsSandbox[] = []

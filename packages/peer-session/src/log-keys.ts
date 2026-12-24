@@ -20,13 +20,25 @@ export class LogKeys {
   readonly #kept = new Map<PrincipalId, Uint8Array>()
   readonly #passing = new Map<PrincipalId, Uint8Array>()
   readonly #keep: (id: PrincipalId, key: WholeKey) => void
+  /** This device's own key, until it is known to be in the store. */
+  #own: PrincipalId | null = null
 
-  /** `keep`: called once with each key that is here for good (`add`). */
-  constructor(keep: (id: PrincipalId, key: WholeKey) => void = () => undefined) { this.#keep = keep }
+  /** `keep`: called once with each key that is here for good (`add`). `own`: this device's. */
+  constructor(keep: (id: PrincipalId, key: WholeKey) => void = () => undefined, own?: Uint8Array) {
+    this.#keep = keep
+    if (own !== undefined) this.#kept.set(this.#own = principalIdHexSync(own), own.slice())
+  }
 
   /** What the store had: nothing is written again. */
   restore(keys: Iterable<WholeKey>): void {
-    for (const key of keys) { const id = idOfKey(key); if (id !== null) this.#kept.set(id, key[1]) }
+    for (const key of keys) { const id = idOfKey(key); if (id === null) continue; this.#kept.set(id, key[1]); if (id === this.#own) this.#own = null }
+  }
+
+  /** After `restore`: the store gets this device's own key too, once and not at every opening. */
+  keepOwn(): void {
+    if (this.#own === null) return
+    this.#keep(this.#own, [KEY_SCHEME, this.#kept.get(this.#own)!])
+    this.#own = null
   }
 
   readonly get: KeyOf = id => { const hex = hexOf(id); return this.#kept.get(hex) ?? this.#passing.get(hex) ?? null }

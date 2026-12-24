@@ -12,6 +12,7 @@
 import type { ProtocolEffectKind, ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepController } from '@chronolog/materializer/protocol-step-controller'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
+import type { CommitteeClock } from './committee-clock.js'
 
 /** What a member makes of an answer. `wait`: not decidable yet (something is missing); it is asked again on `retry`. */
 export type AnswerVerdict = 'valid' | 'invalid' | 'wait'
@@ -28,20 +29,6 @@ export interface AgreementMessage {
 }
 /** Each member has one word here. If it gives another one it lies, and each counts for the answer it names. */
 export const agreementPlace = (m: Pick<AgreementMessage, 'kind' | 'round' | 'member'>): string => `${m.round}/${m.kind}/${m.member}`
-
-export interface CommitteeClock {
-  now(): number
-  /** Call `run` once in `ms`; the answer cancels it. */
-  after(ms: number, run: () => void): () => void
-}
-export const systemClock: CommitteeClock = {
-  now: () => Date.now(),
-  after: (ms, run) => {
-    const timer = setTimeout(run, ms)
-    ;(timer as { unref?: () => void }).unref?.()
-    return () => clearTimeout(timer)
-  },
-}
 
 export interface AgreementTiming {
   /** How long a round waits for its proposal, and for the rest of its votes once most are in. */

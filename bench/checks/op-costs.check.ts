@@ -21,9 +21,10 @@ import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
+import { sharedPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
-import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
+import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Gate, type Meter } from './page-harness.js'
 import { SigTrace, siteTable, type SigSummary } from './sig-trace.js'
 import { BUDGET } from './budgets.js'
 
@@ -63,12 +64,14 @@ interface Costs {
 
 async function makePage(n: number, options: { readonly mesh?: boolean; readonly presenceTtlMs?: number } = {}) {
   const serviceStore = new CountingBytesStore()
-  const service = new LogService({ identity: createLogIdentity(), store: serviceStore })
+  const service = new LogService({ identity: createLogIdentity(), store: serviceStore, autoVote: false })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
+    // Votes follow every entry half a second later, whatever is measured then. They have a budget of their own (`server-load.check.ts`), so none is due here, and the service doesn't look
+    finality: sharedPolicy(service.info().voterId, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
@@ -92,7 +95,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
   for (let i = 1; i < n; i++) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i === 1 ? 'writer' : 'reader' })
   const watchers = pushHub(service)
   const meters: Meter[] = identities.map(() => newMeter())
-  const gates = identities.map(() => ({ paused: false }))
+  const gates = identities.map((): Gate => ({ paused: false }))
   const stores = identities.map(() => new CountingBytesStore())
   const rtc = meteredRtcNetwork()
   const apps: LogApplicationSession[] = []
@@ -174,15 +177,22 @@ describe('signatures and bytes per page-log operation', () => {
       await writer.sync()
       await reader.sync()
 
-      const ids: string[] = []
-      record('authorPublic', await page.measure(REPS, async r => { ids.push((await writer.write('feed', 'add', `public ${r}`)).id) }))
+      /** What a write itself costs, `REPS` of them: it waits for no request, and what goes out behind it counts with the upload. */
+      const author = async (name: string, write: (rep: number) => Promise<unknown>) => {
+        let release!: () => void
+        page.gates[1]!.hold = new Promise(resolve => { release = resolve })
+        record(name, await page.measure(REPS, async r => { await write(r) }))
+        delete page.gates[1]!.hold
+        return release
+      }
+      const sendPublic = await author('authorPublic', r => writer.write('feed', 'add', `public ${r}`))
       // Per fact: one upload and one receipt carry the REPS facts
-      record('uploadPublic', perFact(await page.measure(1, async () => { await writer.sync() }), REPS))
+      record('uploadPublic', perFact(await page.measure(1, async () => { sendPublic(); await writer.sync() }), REPS))
       record('receivePublicViaService', perFact(await page.measure(1, async () => { await reader.sync() }), REPS))
       expect((await reader.query<unknown[]>('feed', null)).length).toBe(1 + REPS)
 
-      record('authorPrivate', await page.measure(REPS, async r => { await writer.write('notes', 'add', { text: `private ${r}` }) }))
-      record('uploadPrivate', perFact(await page.measure(1, async () => { await writer.sync() }), REPS))
+      const sendPrivate = await author('authorPrivate', r => writer.write('notes', 'add', { text: `private ${r}` }))
+      record('uploadPrivate', perFact(await page.measure(1, async () => { sendPrivate(); await writer.sync() }), REPS))
       record('receivePrivateViaService', perFact(await page.measure(1, async () => { await owner.sync() }), REPS))
       expect((await owner.query<unknown[]>('notes', null)).length).toBe(REPS)
 
@@ -290,15 +300,11 @@ describe('signatures and bytes per page-log operation', () => {
       expect(rtcBytes / rtcFrames).toBeLessThanOrEqual(4_900)
       // Each exchange is measured settled, so a window holds what its write caused and nothing of
       // the one before: neither end has a frame left to send when a write is measured, nor when it
-      // is done. The owner votes at most every `intervalMs` (a minute): the warm
-      // write's vote has reached the writer before the first window, and the next is due long
-      // after the last
+      // is done
       const settledLinks = async () => { await Promise.all([owner.peers.settled(), writer.peers.settled()]) }
       const votes = () => owner.session.peerVoteItems('feed').map(i => i.id).join()
-      const before = votes()
       await writer.write('feed', 'add', 'warm')
       await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
-      await waitFor(() => votes() !== before && writer.session.peerVoteItems('feed').map(i => i.id).join() === votes(), 20_000)
       await settledLinks()
       const signed = votes()
       // As deployed: the link carries the fact and the service's change notice still reaches the owner

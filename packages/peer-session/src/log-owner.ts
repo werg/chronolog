@@ -60,7 +60,6 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { LogCircle, SealedCell } from './circles.js'
 import type { ApprovalObject } from './approval.js'
 import type { Approver } from './log-approver.js'
-import { receiveApprover, sendApprover } from './approver-port.js'
 import type { OwnersKey, SignersAnswer, SignersWaiting, WhoSigns } from './signer-steps.js'
 import type { SignerChange } from '@chronolog/authority'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
@@ -149,6 +148,10 @@ export interface LogOwnerExtensions {
 
 /** Which methods an attachment may call: reads only, or reads and writes, or everything. */
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
+
+/** Whether a call's argument brings an approver, who is asked through a port of their own. */
+const asksSomebody = (arg: unknown): boolean => typeof ((arg as { readonly approved?: unknown } | null | undefined)?.approved ?? undefined) === 'object'
+const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 
 const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting',
   'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
@@ -658,7 +661,8 @@ export function serveLogApplication(
     }
     void (async () => {
       try {
-        const value = await (fn as (...a: readonly unknown[]) => unknown)(...(Array.isArray(req.args) ? receiveApprover(req.args as readonly unknown[]) : []))
+        const args = Array.isArray(req.args) ? req.args as readonly unknown[] : []
+        const value = await (fn as (...a: readonly unknown[]) => unknown)(...(args.some(asksSomebody) ? (await approverPort()).receiveApprover(args) : args))
         // A result that cannot be cloned must reject the call, not leave it pending.
         port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage)
       } catch (err) {
@@ -1038,11 +1042,12 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     const id = nextId++
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
+      const send = (sent: { readonly args: readonly unknown[]; readonly ports: MessagePort[] }): void => { port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, sent.ports) }
+      const failed = (error: unknown): void => { pending.delete(id); reject(error) }
       try {
-        const sent = sendApprover(args)
-        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args: sent.args } satisfies Request, sent.ports)
-      }
-      catch (error) { pending.delete(id); reject(error) }
+        if (args.some(asksSomebody)) approverPort().then(({ sendApprover }) => send(sendApprover(args))).catch(failed)
+        else send({ args, ports: [] })
+      } catch (error) { failed(error) }
     })
   }
 

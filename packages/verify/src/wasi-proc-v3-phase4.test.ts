@@ -197,7 +197,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const alice = createLogIdentity()
       // The service signs the anchors: writes are final SLACK_MS after their author time
-      const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+      const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
         creator: alice, creatorAccountId: 'alice',
         domains: [{ domain: 'd', isDefaultDomain: true, topics: ['tool'] }],
       })
@@ -248,7 +248,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const alice = createLogIdentity()
     const bob = createLogIdentity()
     // The service signs the anchors: writes are final SLACK_MS after their author time
-    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'] }],
     })
@@ -443,7 +443,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const alice = createLogIdentity()
     const bob = createLogIdentity()
     // The service signs the anchors: writes are final SLACK_MS after their author time
-    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
@@ -625,7 +625,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity()
     // The service signs the anchors: writes are final SLACK_MS after their author time
-    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
@@ -750,7 +750,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const alice = createLogIdentity()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     // The service signs the anchors: writes are final SLACK_MS after their author time
-    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice-tty',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })

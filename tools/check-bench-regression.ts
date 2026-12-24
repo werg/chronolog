@@ -478,7 +478,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    finality: notaryPolicy(host.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { quietMs: 1_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }

@@ -35,7 +35,7 @@ it.each([
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), key = new Uint8Array(32).fill(7), group = 'a1'.repeat(32)
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 10_000 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'], ...(open ? {} : { privacy: { content: { group } } }) }],
     ...(open ? {} : { initialGroups: [groupEpoch(group, key)] }),
   })
@@ -53,7 +53,9 @@ it.each([
   if (!open) apps[0]!.session.setGroupKey(group, key)
   const settle = async () => {
     for (const app of apps) await app.sync()
-    clock.t += SLACK + 1
+    // The service notes what came, and closes past it later
+    await host.vote()
+    clock.t += SLACK + 10
     await host.vote()
     for (const app of apps) await app.sync()
   }

@@ -3,7 +3,7 @@
  * their entries, and this device's own voice. The code is loaded once a policy asks for it.
  */
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import type { CommitteeClock } from './agreement.js'
+import type { CommitteeClock } from './committee-clock.js'
 import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
 import type { SessionVotes } from './log-session-votes.js'
 import type * as Histories from './place-histories.js'
