@@ -25,7 +25,7 @@ The answer travels inside an ordinary fact. The reader's kernel checks it before
 
 ## 2. What there was
 
-The first three rows are gone: rows shown under a signed root do their work ([SHOWN](SHOWN.md)).
+The first four rows are gone: rows shown under a signed root do their work ([SHOWN](SHOWN.md)).
 
 Line counts are source lines without tests. "Trust" is what the reader believes beyond hashes and signatures. What
 only looks alike (merging forks, key delivery, derivations) is in §6.

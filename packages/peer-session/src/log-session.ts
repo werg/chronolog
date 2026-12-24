@@ -11,7 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
+import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -11930,9 +11930,6 @@ export class LogSession {
 
   /** The votes on `domain` held here whose signature holds and that this device can read, in no order. */
   votesOn(domain: string): readonly LogEntry[] { return this.#entries.of(votesDomain(domain)) }
-
-  /** The same as somebody without the group's key can check them: for a certificate, a history given away. */
-  openedVotes(domain: string): Promise<OpenedEntry[]> { return this.#entries.opened(votesDomain(domain)) }
 
   /** Drop these copies of votes on `domain`, here and in the store: no link is offered them any more. */
   forgetVotes(domain: string, copies: readonly string[]): void {

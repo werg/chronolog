@@ -10,7 +10,7 @@
 import { bytesToHex, equalBytes, hexToBytes, throwHostFault, type PrincipalId } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  copyBySealing, decodeAnyEntry, decodeEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
+  copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
   signatureHolds, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
@@ -240,20 +240,6 @@ export function shownOpenly(row: KeptEntry): { readonly entry: Uint8Array; reado
 
 /** An entry with all that somebody without this log needs to read and check it: whose keys it takes, and what a private domain's copy has sealed. */
 export interface WholeEntry extends AuthoredEntry { readonly contents?: Uint8Array }
-
-/** As content to show others. The keys go beside all of it (`putKeys`). */
-export const encodeWholeEntry = ({ entry, contents }: WholeEntry): Uint8Array => encodeKernelCbor([entry, contents ?? null])
-
-/** One of `domain` that was handed over whole, checked with the keys beside it: null where it is none. */
-export async function decodeWholeEntry(whole: Uint8Array, logId: string, domain: string, keyOf: KeyOf): Promise<WholeEntry | null> {
-  try {
-    const [bytes, contents, ...more] = decodeKernelCbor(whole) as [Uint8Array, Uint8Array | null, ...unknown[]]
-    const entry = decodeAnyEntry(bytes), outer = { entry, ...entryIds(entry) }, sealed = 'sealing' in entry
-    if (more.length > 0 || sealed !== (contents !== null) || entry.head.at === null || entry.head.domain !== domain || bytesToHex(entry.head.log) !== logId || !hold(outerChecks(outer, keyOf))) return null
-    const opened = await openEntry(outer, async () => null, keyOf, contents)
-    return typeof opened === 'string' || 'missing' in opened ? null : { said: opened.entry, entry: bytes, keys: signerKeys([bytes], keyOf), ...(contents === null ? {} : { contents }) }
-  } catch (err) { throwHostFault(err); return null }
-}
 
 /** What a kept entry says. It was checked before it was kept. Null where this device couldn't read it yet. */
 export function keptEntry(row: KeptEntry): LogEntry | null {

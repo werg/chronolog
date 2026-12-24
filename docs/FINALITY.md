@@ -305,7 +305,8 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 - **It votes on the next one only if it knows how far the last one went.** Otherwise two closings could settle the same time.
 - **It needs the engine for that** (`engine` of `LogSession.open`, `loadCommitteeEngine` in Node). A device without it lists, closes and counts closings, and leaves
   the agreeing to the others. So does a service with a voting key.
-- **An offline certificate** counts closings from the same votes in the same way (`finality-certificate.ts`).
+- **Signers who were replaced close nothing past that,** also for somebody who starts with the genesis alone. But a quorum of them can hide that they were replaced, with a second chain of votes. Whoever
+  hears of nothing else can't tell, so a replaced quorum has to be trusted not to do that, or its keys destroyed.
 - **A new device whose checkpoint lies inside the span of a later closing** can't check that one, and is final only through its checkpoint until the next.
 
 ### Members who validate while present

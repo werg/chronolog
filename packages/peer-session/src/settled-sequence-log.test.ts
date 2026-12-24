@@ -2,10 +2,9 @@ import { give } from './entries.fixture.js'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { MemoryBytesStore } from '@chronolog/records'
 import { authorityRoot, programsRoot } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry } from './datalog-authority.js'
-import { certifyDomain, verifyFinalityCertificate } from './finality-certificate.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession } from './log-session.js'
@@ -16,7 +15,7 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { SEQUENCE_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy, signSequencerCertificate, type BatchState, type SequenceBatch, type SequencePolicy } from './settled-sequence.js'
-import { giveVotes, votesFor } from './votes.fixture.js'
+import { giveVotes } from './votes.fixture.js'
 
 /**
  * A domain on the `settled-sequence` lane in a log session (docs/SOVEREIGN_DOMAINS.md §2, §3, §7):
@@ -325,38 +324,10 @@ describe('a domain its sequencer orders', () => {
     for (const s of [a, w, q, fresh]) expect(live(s)).toEqual(['late', 'x', 'after'])
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
   }, 180_000)
-
-  it('is certified offline: a stranger replays the certificates and gets the settled order', async () => {
-    const { clock, genesis, a, w, q } = await sequencedLog()
-    const second = await write(w, 'late', clock.t + 1)
-    const first = await write(a, 'x', clock.t + 5)
-    await gossip(a, q)
-    clock.t += SLACK + 10
-    await a.publishVotes()
-    await reconcilePeerSessions(a, q)
-    await q.publishBatches()
-    await gossip(a, w, q)
-    await settle(clock, SLACK + 10, a, w, q)
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const made = await certifyDomain(cas, {
-      genesis, domain: 'notes', authorityFacts: a.heldEntries(AUTHORITY_DOMAIN)!, facts: a.heldEntries('notes')!,
-      ...await votesFor(a, AUTHORITY_DOMAIN), certificates: a.sequenceCertificates('notes'),
-    })
-    const { height, head } = a.finality('notes').sequence!
-    const { atMs, authorityMs } = a.sequenceCertificates('notes').at(-1)!.batch
-    const cut = { lane: 'settled-sequence', height, head, atMs, authorityMs } as const
-    expect(await verifyFinalityCertificate(made.certificate, cas)).toMatchObject({ cut, order: [first, second] })
-    await expect(verifyFinalityCertificate({ ...made.certificate, evidence: made.certificate.evidence.slice(0, -1) }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
-    await expect(verifyFinalityCertificate({ ...made.certificate, cut: { ...cut, head: '0'.repeat(64) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
-    // Its times are the last batch's, not what whoever made the certificate says
-    for (const other of [{ atMs: atMs + 1 }, { authorityMs: authorityMs - 1 }]) await expect(verifyFinalityCertificate({ ...made.certificate, cut: { ...cut, ...other } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-times')
-    const { atMs: _, ...bare } = cut
-    await expect(verifyFinalityCertificate({ ...made.certificate, cut: bare as typeof cut }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
-  }, 120_000)
 })
 
-describe('a certificate over changes of the certifying key', () => {
-  it('carries each change, and stands offline; no key certifies past its time', async () => {
+describe('certificates over changes of the certifying key', () => {
+  it('show each change to somebody who has the genesis alone; no key certifies past its time', async () => {
     const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
     const second = createLogIdentity(), third = createLogIdentity()
     const n = open(genesis, second, clock), o = open(genesis, third, clock), all = [a, w, q, n, o]
@@ -378,27 +349,22 @@ describe('a certificate over changes of the certifying key', () => {
     for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, ...rest)
     expect(finalTexts(a)).toEqual(['x', 'y', 'z'])
 
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const input = {
-      genesis, domain: 'notes', authorityFacts: a.heldEntries(AUTHORITY_DOMAIN)!, facts: a.heldEntries('notes')!,
-      ...await votesFor(a, AUTHORITY_DOMAIN), certificates: a.sequenceCertificates('notes'),
+    const certificates = a.sequenceCertificates('notes'), last = certificates.at(-1)!
+    const newcomer = async (shown: typeof certificates) => {
+      const to = open(genesis, createLogIdentity(), clock)
+      for (const domain of [AUTHORITY_DOMAIN, 'notes']) await give(to, domain, a.heldEntries(domain)!)
+      await giveVotes(a, to)
+      return { to, ...await to.ingestCertificates(shown) }
     }
-    const { certificate } = await certifyDomain(cas, input)
-    const last = input.certificates.at(-1)!.batch
-    expect(certificate.segments.map(s => (s.binding as { policy: SequencePolicy }).policy.members[0])).toEqual([sequencer, second, third].map(i => orderingKeyOf(i).publicKeyHex))
-    expect(certificate.segments[0]!.from).toBeNull()
-    expect(await verifyFinalityCertificate(certificate, cas)).toMatchObject({ cut: { height: last.height, atMs: last.atMs, authorityMs: last.authorityMs }, order: [x, y, z] })
+    const { to, accepted } = await newcomer(certificates)
+    expect([accepted.length, finalTexts(to), to.finality('notes').sequence!.head]).toEqual([certificates.length, ['x', 'y', 'z'], a.finality('notes').sequence!.head])
+    expect([x, y, z].map(id => to.factStatus('notes', id))).toEqual(['final', 'final', 'final'])
 
-    // What it says of the bindings is checked against the authority facts: no change can be left out, moved or altered
-    const [one, two, three] = certificate.segments
-    for (const segments of [[one!], [one!, three!], [one!, { ...two!, from: two!.from! + 1 }, three!], [one!, two!, { ...three!, binding: two!.binding }], [{ ...one!, binding: two!.binding }, two!, three!]]) {
-      await expect(verifyFinalityCertificate({ ...certificate, segments }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+    // The first and the second key sign on after their time, over the same history: nobody goes by that
+    for (const key of [sequencer, second]) {
+      const forged = signSequencerCertificate(orderingKeyOf(key), genesis.logId, 'notes', { ...last.batch, ids: [] }), misled = await newcomer([...certificates.slice(0, -1), forged])
+      expect([misled.accepted.length, misled.to.factStatus('notes', z)]).toEqual([certificates.length - 1, 'provisional'])
     }
-    await expect(verifyFinalityCertificate({ ...certificate, segments: [{ ...one!, authority: one!.authority.slice(1) }, two!, three!] }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
-
-    // The first key signs on after its time, over the same history: nobody can certify with that
-    const forged = signSequencerCertificate(orderingKeyOf(sequencer), genesis.logId, 'notes', { ...last, ids: [] })
-    await expect(certifyDomain(cas, { ...input, certificates: [...input.certificates.slice(0, -1), forged] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
   }, 180_000)
 })
 
