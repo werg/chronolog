@@ -3,7 +3,7 @@ import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, type Chec
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
-import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
+import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage } from '@chronolog/kernel'

@@ -37,7 +37,7 @@
  * frames reach its sibling sessions alone. Resuming announces its presence again.
  */
 import type { KeyOf } from './log-keys.js'
-import { bytesToHex, hexToBytes, principalOf, sha256Sync, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'

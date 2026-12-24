@@ -25,7 +25,7 @@
  * log. A link frame is not transferable: a receiver never forwards or re-shares one.
  */
 import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8, type CborValue, type PrincipalId } from '@chronolog/canonical'
-import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
+import { MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 import type { KeyOf } from './log-keys.js'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'

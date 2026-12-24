@@ -1,5 +1,5 @@
 /** The device that made a page is one of its person's devices: they remove it like the others. */
-import { hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, createAuthorityEntry, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
