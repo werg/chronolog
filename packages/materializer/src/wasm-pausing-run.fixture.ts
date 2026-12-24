@@ -178,7 +178,7 @@ export class PausingRunner {
       for (const n of missing) loaded.add(n)
       const below = depthOf(aside)
       global(WASM_DEPTH_GLOBAL_EXPORT).value = below
-      global(PAUSE_LIMIT).value = Math.min(below + this.stack, this.program.maxDepth)
+      global(PAUSE_LIMIT).value = Math.min(below + Math.max(this.stack, depthOf(on) + this.stack / 2), this.program.maxDepth)
       return (e[aside.length === 0 ? pauseResume(on[0]!.results) : pauseReturn(on[0]!.results)] as () => PausingValue)()
     }
     global(PAUSE_LIMIT).value = this.stack

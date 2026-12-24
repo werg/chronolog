@@ -396,7 +396,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **Files by reference.** A drive file that is stored as a blob and not in pages (`file_by_reference`).
 - **Broken files.** A drive file whose pages contradict themselves: a page, or a node's child, that
   is not among the links of the node naming it. The runtime answers the read with `EIO`.
-- **Quanta.** `wasi-proc-v3` quanta (Asyncify continuations: one quantum from a pre-snapshot
+- **Quanta.** `wasi-proc-v3` quanta (continuations: one quantum from a pre-snapshot
   commitment to a post-snapshot commitment) are refused. The quantum runtime is a separate
   1,655-line path whose snapshot format would need its own port.
 - **Children in a jet.** A jet runs one module; proving a pipeline with jets needs one

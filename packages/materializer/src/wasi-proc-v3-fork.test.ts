@@ -3,13 +3,12 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { perfCounters, wasmCompileCounters } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import {
-  clearCompiledWasiProcV3Modules, executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
+  clearCompiledWasiProcV3Modules, executeWasiProcV3, putWasiProcV3Descriptor, readWasiProcV3Descriptor, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL,
   WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import type { WasiProgramBuilds } from './program-builds.js'
-import { compileWasmFork } from './wasm-fork-compiler.js'
+import { wasiProcV3BuildKey, type WasiProgramBuilds } from './program-builds.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 
@@ -44,10 +43,9 @@ const PRELUDE = `
     (i32.store8 (i32.const 513) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
     (i32.store8 (i32.const 514) (i32.const 32))
     (call $put (i32.const 1) (i32.const 512) (i32.const 3)))
-  ;; Asyncify's stack is at 4096; the PID (0 in the child) goes to 32
+  ;; The PID (0 in the child) goes to 32
   (func $dofork (result i32)
-    (i32.store (i32.const 1024) (i32.const 4096)) (i32.store (i32.const 1028) (i32.const 65536))
-    (if (call $fork (i32.const 1024) (i32.const 32)) (then (return (i32.const -1))))
+    (if (call $fork (i32.const 0) (i32.const 32)) (then (return (i32.const -1))))
     (i32.load (i32.const 32)))`
 
 /** The same for a program that never forks. */
@@ -106,40 +104,78 @@ const run = async (cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor)
 describe('fork', () => {
   it('copies the frames, globals, memory and descriptors; the child ends first, and neither sees the other\'s later changes', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const descriptor = await descriptorOf(cas, await compileWasmFork(wasm(FORKS)))
+    const descriptor = await descriptorOf(cas, wasm(FORKS))
     const first = await run(cas, descriptor)
     expect(first.stdout).toBe('31 21 12 31 21 12 child 02 07 parent ')
     expect(first.exitCode).toBe(0)
     // Another device runs it to the same output and the same fuel
     const other = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    expect(await run(other, await descriptorOf(other, await compileWasmFork(wasm(FORKS))))).toEqual(first)
+    expect(await run(other, await descriptorOf(other, wasm(FORKS)))).toEqual(first)
   })
 
-  it('answers ENOSYS without the profile, and for a program built without the fork build', async () => {
+  it('answers ENOSYS without the profile, and to a program whose table or segments change, which a copy would lack', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { processes: _, ...plain } = await descriptorOf(cas, await compileWasmFork(wasm(repeat(1))))
+    const { processes: _, ...plain } = await descriptorOf(cas, wasm(repeat(1)))
     expect((await run(cas, plain)).stdout).toBe('00 ')
     // A fork that returned -1 leaves the loop at once: no process was counted
-    expect((await run(cas, await descriptorOf(cas, wasm(repeat(1))))).stdout).toBe('00 ')
-    await expect(compileWasmFork(wasm('(module (memory (export "memory") 1) (func (export "_start")))'))).rejects.toThrow('no_fork_import')
+    for (const [state, change] of [['(table 1 1 funcref)', '(table.set (i32.const 0) (table.get (i32.const 0)))'], ['(data $later "abc")', '(memory.init $later (i32.const 0) (i32.const 0) (i32.const 1))']] as const) {
+      const changes = repeat(1).replace('(func (export "_start")', `${state} (func (export "change") ${change}) (func (export "_start")`)
+      expect((await run(cas, await descriptorOf(cas, wasm(changes)))).stdout).toBe('00 ')
+    }
   })
 
-  it('builds a program that fills 16 bytes to one a run admits, and refuses one that uses vectors itself', async () => {
+  it('copies integers and floats of every width, NaN bits too, below a call through the table, and goes on in a loop inside blocks', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    // Binaryen writes a fill of 16 bytes as one vector store where it may
-    const fills = `(module ${PRELUDE} (func (export "_start")
-      (drop (call $dofork)) (memory.fill (i32.const 600) (i32.const 65) (i32.const 16)) (call $put (i32.const 1) (i32.const 600) (i32.const 16))))`
-    expect((await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(fills))))).stdout).toBe('A'.repeat(32))
-    const vectors = wasm(fills.replace('(memory.fill (i32.const 600) (i32.const 65) (i32.const 16))', '(v128.store (i32.const 600) (i8x16.splat (i32.const 65)))'))
-    await expect(compileWasmFork(vectors)).rejects.toThrow('WASM_FORK_UNSUPPORTED')
+    const nan = 'nan:0x200001'
+    const program = wasm(`(module ${PRELUDE}
+      (table 1 1 funcref) (elem (i32.const 0) $fork)
+      (type $f (func (param i32 i32) (result i32)))
+      (global $i64 (mut i64) (i64.const 5)) (global $f32 (mut f32) (f32.const 1)) (global $f64 (mut f64) (f64.const 2))
+      (func $same (param $a i64) (param $b i64) (result i32) (i64.eq (local.get $a) (local.get $b)))
+      (func (export "_start") (local $i i32) (local $l i64) (local $s f32) (local $d f64)
+        (local.set $l (i64.const 0x123456789abcdef0)) (local.set $s (f32.const ${nan})) (local.set $d (f64.const 0.1))
+        (global.set $i64 (i64.const -7)) (global.set $f32 (f32.const ${nan})) (global.set $f64 (f64.const -0.3))
+        (loop $again
+          (block $skip
+            (if (i32.eq (local.get $i) (i32.const 1)) (then
+              ;; An operand lies below the call
+              (call $num (i32.add (i32.const 40) (call_indirect (type $f) (i32.const 0) (i32.const 32) (i32.const 0))))
+              (if (i32.load (i32.const 32)) (then (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))))
+              (br $skip)))
+            (call $num (local.get $i)))
+          (br_if $again (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 3))))
+        (call $num (i32.add (i32.add
+          (call $same (local.get $l) (i64.const 0x123456789abcdef0))
+          (i32.eq (i32.reinterpret_f32 (local.get $s)) (i32.reinterpret_f32 (f32.const ${nan}))))
+          (i32.add (i32.add (f64.eq (local.get $d) (f64.const 0.1)) (call $same (global.get $i64) (i64.const -7)))
+            (i32.add (i32.eq (i32.reinterpret_f32 (global.get $f32)) (i32.reinterpret_f32 (f32.const ${nan}))) (f64.eq (global.get $f64) (f64.const -0.3))))))))`)
+    expect((await run(cas, await descriptorOf(cas, program))).stdout).toBe('00 40 02 06 40 02 06 ')
+  })
+
+  it('takes the kept build of a program that forks, and does not read the program for it', async () => {
+    const program = wasm(FORKS), kept = new Map<string, string>(), builds: WasiProgramBuilds = {
+      find: key => kept.get(key)?.slice('cas:sha256-'.length), built: (key, ref) => { kept.set(key, ref) },
+    }
+    const store = new MemoryBytesStore(), runWith = async (of: MemoryBytesStore, programBuilds?: WasiProgramBuilds) => {
+      clearCompiledWasiProcV3Modules()
+      const cas = new ContentAddressedStore({ store: of }), descriptor = await descriptorOf(cas, program)
+      return (await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: null }, partition: 'public', ...(programBuilds === undefined ? {} : { programBuilds }) })).output
+    }
+    const plain = await runWith(new MemoryBytesStore())
+    expect(await runWith(store, builds)).toEqual(plain)
+    const key = wasiProcV3BuildKey(computeBlobDagHash(program), { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'fork' })
+    expect(await readBlobDag(new ContentAddressedStore({ store }), kept.get(key)!.slice('cas:sha256-'.length))).toEqual(wasiProcV3Build(program, { maxMemoryBytes: 4 * 1024 * 1024, lowering: 'fork' }))
+    const taken = perfCounters()['wasi-proc-v3.build-taken'] ?? 0
+    expect(await runWith(store, builds)).toEqual(plain)
+    expect(perfCounters()['wasi-proc-v3.build-taken']! - taken).toBe(1)
   })
 
   it('bounds processes by fuel: hundreds run, and a program that never stops forking runs out', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const many = await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(repeat(300)))))
+    const many = await run(cas, await descriptorOf(cas, wasm(repeat(300))))
     expect(many.stdout).toBe('30 ')
     expect(many.usage!.wasmOps).toBeGreaterThan(300 * WASI_PROC_V3_PROCESS_START_FUEL)
-    const endless = await descriptorOf(cas, await compileWasmFork(wasm(repeat(null))), { maxFuel: 50 * WASI_PROC_V3_PROCESS_START_FUEL })
+    const endless = await descriptorOf(cas, wasm(repeat(null)), { maxFuel: 50 * WASI_PROC_V3_PROCESS_START_FUEL })
     expect((await run(cas, endless)).rejected).toBe('wasi:fuel_exhausted')
   })
 })
@@ -167,25 +203,25 @@ const waits = (after: string): string => `(module ${PRELUDE}
 describe('a child that reads what its parent has yet to write', () => {
   it('leaves nothing of its first attempt, and runs whole when the parent waits for it', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const result = await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(waits(`
+    const result = await run(cas, await descriptorOf(cas, wasm(waits(`
       (call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 1)))
       (call $put (i32.load (i32.const 20)) (i32.const 96) (i32.const 5))
       (drop (call $close (i32.load (i32.const 20))))
       (call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
-      (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8)))`)))))
+      (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8)))`))))
     // Still running (EAGAIN) for WNOHANG; then its output once, both writes read, its own status
     expect(result.stdout).toBe('parent 06 child data data 00 07 ')
   })
 
   it('goes on when the parent ends without waiting', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    expect((await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(waits('')))))).stdout).toBe('parent child data ')
+    expect((await run(cas, await descriptorOf(cas, wasm(waits(''))))).stdout).toBe('parent child data ')
   })
 
   it('is a deadlock (EDEADLK) when the parent waits for it and keeps the pipe open', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const result = await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(waits(
-      '(call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0))) (call $exit (i32.const 3))')))))
+    const result = await run(cas, await descriptorOf(cas, wasm(waits(
+      '(call $num (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0))) (call $exit (i32.const 3))'))))
     expect(result.stdout!.startsWith('parent 16 ')).toBe(true)
     expect(result.exitCode).toBe(3)
   })
@@ -356,7 +392,7 @@ describe('a program that cannot be loaded', () => {
           (drop (call $waitpid (i32.load (i32.const 32)) (i32.const 36) (i32.const 0)))
           (call $num (i32.load (i32.const 36)))))`)
     const lib = over.libraries === undefined ? {} : { lib: (await putTreeDag(cas, over.libraries, 'public')).ref }
-    const descriptor = await descriptorOf(cas, await compileWasmFork(wasm(parent)), { packages: { bad: child.ref, ...lib }, queriesLog: true })
+    const descriptor = await descriptorOf(cas, wasm(parent), { packages: { bad: child.ref, ...lib }, queriesLog: true })
     return ((await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'], ...over.inputs }, context: { drive: null }, partition: 'public' })).output as { stdout?: string }).stdout
   }
   const WENT_ON = 'parent child data 00 07 '
@@ -432,19 +468,19 @@ describe('a program that cannot be loaded', () => {
 
   it('is not one that uses up the budget it shares: the program whose budget it is stops, or it alone when that has ended', async () => {
     // Its child says so and runs on, at once or when the pipe it reads is closed, which is when the program ends
-    const spends = (child: string, parent: string): Promise<Uint8Array> => compileWasmFork(wasm(`(module ${PRELUDE}
+    const spends = (child: string, parent: string): Uint8Array => wasm(`(module ${PRELUDE}
       (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
       (func (export "_start") (local $pid i32)
         (drop (call $pipe (i32.const 16)))
         (local.set $pid (call $dofork))
         (if (i32.eqz (local.get $pid)) (then ${child} (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (loop $on (br $on))))
-        ${parent}))`))
+        ${parent}))`)
     const waited = '(drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0))) (call $put (i32.const 1) (i32.const 80) (i32.const 7))'
     const forPipe = `(drop (call $close (i32.load (i32.const 20)))) (i32.store (i32.const 0) (i32.const 600)) (i32.store (i32.const 4) (i32.const 32))
       (drop (call $read (i32.load (i32.const 16)) (i32.const 0) (i32.const 1) (i32.const 8)))`
     // SIGXCPU is 24
-    expect(await goesOn(await spends('', waited), { maxFuel: 20_000_000 })).toBe(`child 00 24 ${WENT_ON}`)
-    expect(await goesOn(await spends(forPipe, '(call $put (i32.const 1) (i32.const 80) (i32.const 7))'), { maxFuel: 20_000_000 })).toBe(`parent child 00 00 ${WENT_ON}`)
+    expect(await goesOn(spends('', waited), { maxFuel: 20_000_000 })).toBe(`child 00 24 ${WENT_ON}`)
+    expect(await goesOn(spends(forPipe, '(call $put (i32.const 1) (i32.const 80) (i32.const 7))'), { maxFuel: 20_000_000 })).toBe(`parent child 00 00 ${WENT_ON}`)
   })
 
   it('that the run built is compiled in place: the run does not start again', async () => {

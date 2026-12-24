@@ -257,7 +257,7 @@ export const STANDALONE_SPECS = {
       runNode(dir, `
         import assert from 'node:assert/strict'
         import { readFile } from 'node:fs/promises'
-        import { compileWasmFork, QuickJsSandbox } from '@chronolog/materializer'
+        import { compileDeepCalls, QuickJsSandbox } from '@chronolog/materializer'
         import { STANDARD_MODULE_IMPORTS, standardProgramSource } from '@chronolog/materializer/std-modules'
         import { typedReducer } from '@chronolog/materializer/reducer-types'
         import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -269,7 +269,7 @@ export const STANDALONE_SPECS = {
         assert.throws(() => meter.charge(1), FuelExhaustedError)
         assert.equal(HOST_BYTES_PER_FUEL, 32 * 1024)
         // Its binaryen is a dependency loaded only here, on first use.
-        await assert.rejects(compileWasmFork(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])), /no_fork_import/)
+        assert.deepEqual([...(await compileDeepCalls(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))).bytes.subarray(0, 4)], [0, 97, 115, 109])
         assert.ok(Object.hasOwn(STANDARD_MODULE_IMPORTS, 'chronolog/reducer'))
         assert.match(await standardProgramSource('chronolog/reducer'), /^\\/\\/ chronolog\\/reducer release /)
         assert.ok(!(await readFile(new URL(import.meta.resolve('@chronolog/materializer/std-modules')), 'utf8')).includes('release 1 '), 'the texts load on demand')

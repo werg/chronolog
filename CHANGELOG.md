@@ -155,6 +155,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 
 ### Outer shell
 
+- **A program that forks needs no build of its own.** `compileWasmFork` is gone. In a run with `processes: 'posix-processes-v1'` any program that imports `wasi_ext.fork` stops at the call and goes on from its frames, once in its own instance and once in the copy. The first argument of `fork` is no longer used, and the frames may be as many as calls may nest. The form such a program runs in is kept like other builds: `lowering: 'fork'` of `wasiProcV3Build` and `wasiProcV3BuildKey`.
+- **Functions with up to 16,000 locals nest as deep as any other** in a program that can be stopped. Those of more than 8,000 went only as deep as in a one-shot run.
 - **A page's worker starts without the code for links between devices.** It is a file of its own, asked for as the session opens, and nothing waits for it. Until it is there `app.peers.list()` is empty, and `connect`, `attach` and `settled` wait for it.
 - **A batch program can say that a refusal is for good** (`lasts` of a `BatchOutcome`): no later state and no later time makes the entry good, so nobody has to wait for it.
 - **One signature for the votes on several domains.** A device that votes on several domains at once signs the vote on the authority, which names the others in a new part `signs`; they go out without a signature of 3.3 kB each, and everybody checks one. Everybody who reads the authority sees how many other domains the device voted on, not which.

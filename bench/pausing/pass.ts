@@ -1,5 +1,5 @@
 /**
- * What the pausing pass (docs/OWN_PAUSING.md) costs, on the programs of `checks.mjs` and `resume.mjs`: plain, metered,
+ * What the pausing pass (docs/OWN_PAUSING.md) costs, on the programs of `programs.ts`: plain, metered,
  * and by the pass, also stopped after a third and resumed.
  *   npx tsx bench/pausing/pass.ts [part of a name]        npx tsx bench/pausing/pass.ts file.wasm ...   sizes and the time to compile
  */

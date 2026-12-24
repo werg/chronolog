@@ -254,7 +254,8 @@ describe('a resident process\'s /tmp', () => {
     let state = await cold()({ deliveries: GO, quantumFuel: 40 })
     let slices = 1
     for (; state.status === 'suspended' && slices < 200; slices++) state = await cold()({ checkpointRoot: state.checkpointRoot!, quantumFuel: 40 })
-    expect(slices).toBeGreaterThan(3)
+    // It can stop at its loops and where it waits
+    expect(slices).toBeGreaterThan(2)
     expect(state).toMatchObject({ status: 'exited', exitCode: 0 })
     expect([state.stdout, state.cumulativeFuelUsed]).toEqual([whole.stdout, whole.cumulativeFuelUsed])
   })

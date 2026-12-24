@@ -4,9 +4,9 @@
  * A program built with `-fwasm-exceptions` carries both forms of the proposal: the standard one
  * (`try_table`, `throw`, `throw_ref`, `exnref`) and the legacy one (`try`, `catch`, `catch_all`,
  * `rethrow`, `delegate`); wasi-sdk 34 links legacy code from its C++ runtime with standard code from
- * its compiler. Binaryen's Asyncify cannot suspend either, and a host exception crossing a guest
- * `catch_all` would hand the guest an error that is not its own. This pass removes both forms, so
- * the program that is metered, suspended and checkpointed is ordinary Wasm:
+ * its compiler. A program that can be stopped keeps no frame of a handler, and a host exception crossing a guest `catch_all` would
+ * hand the guest an error that is not its own. This pass removes both forms, so the program that is
+ * metered, suspended and checkpointed is ordinary Wasm:
  *
  * - The exception in flight is one mutable i64 global, `tag << 32 | payload`, 0 when none (a tag's
  *   number is its index plus one, or, shared between modules, `sharedTagCode` of its name).

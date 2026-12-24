@@ -49,6 +49,22 @@ describe('calls nested deeply in a program that can be stopped', () => {
     }
   })
 
+  it('may be of functions with thousands of locals', { timeout: 60_000 }, async () => {
+    // 563 units of depth each: two of them are more than a stack holds
+    const program = await compileWasmContinuation(assemble(`(module (memory 1 1)
+      (func $small (param i32) (result i64) (if (result i64) (local.get 0) (then (i64.add (i64.const 1) (call $small (i32.sub (local.get 0) (i32.const 1))))) (else (i64.const 0))))
+      (func $heavy (export "heavy") (param i32) (result i64) (local ${'i64 '.repeat(9000)})
+        (local.set 9000 (i64.extend_i32_u (local.get 0)))
+        (local.set 1 (call $small (i32.const 700)))
+        (if (local.get 0) (then (local.set 1 (i64.add (local.get 1) (call $heavy (i32.sub (local.get 0) (i32.const 1)))))))
+        (i64.add (local.get 1) (local.get 9000))))`), { maxMemoryBytes: PAGE })
+    const whole = await finish(program, 'heavy', [12])
+    expect(whole).toMatchObject({ value: 13n * 700n + 78n, stops: 0 })
+    const parts = await finish(program, 'heavy', [12], 9_973)
+    expect(parts).toMatchObject({ value: whole.value, fuel: whole.fuel })
+    expect(parts.stops).toBeGreaterThan(5)
+  })
+
   it('agree with the plain program on random programs, stopped anywhere', { timeout: 120_000 }, async () => {
     let deepest = 0
     for (let seed = 1; seed <= 30; seed++) {
@@ -94,8 +110,8 @@ describe('calls nested deeply in a program that can be stopped', () => {
     }
   })
 
-  it('run functions with large frames, and those of more than 8,000 locals only as deep as a one-shot program goes', async () => {
-    for (const locals of [300, 3_000, 5_400, 8_000, 16_000]) {
+  it('run functions with large frames, up to the most a one-shot program has for all its calls', async () => {
+    for (const locals of [300, 3_000, 5_400, 8_000, 16_000, 16_400]) {
       const large = `(local ${'i32 '.repeat(locals)})`
       const source = assemble(`(module (memory (export "memory") 1 1)
         (func $leaf (param i32) (result i32) ${large} (i32.add (local.get 0) (i32.const 1)))
@@ -105,7 +121,7 @@ describe('calls nested deeply in a program that can be stopped', () => {
       const program = await compileWasmContinuation(source, { maxMemoryBytes: PAGE })
       for (const quantumFuel of [1e9, 20_000]) {
         const run = finish(program, 'run', [40], quantumFuel)
-        if (locals > 8_064) await expect(run).rejects.toThrow('WASM_CONTINUATION_DEPTH_EXHAUSTED')
+        if (locals > 16_380) await expect(run).rejects.toThrow('WASM_CONTINUATION_DEPTH_EXHAUSTED')
         else expect((await run).value).toBe(81)
       }
     }
@@ -155,7 +171,7 @@ describe('calls nested deeply in a program that can be stopped', () => {
     }
   })
 
-  it('nest between a program and a library it loads, which has a third of the engine\'s stack while the host calls it', { timeout: 60_000 }, async () => {
+  it('nest between a program and a library it loads, which has half of the engine\'s stack while the host calls it', { timeout: 60_000 }, async () => {
     const main = assemble(`(module
       (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
       (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))

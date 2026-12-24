@@ -7,7 +7,6 @@ import {
   executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESS_START_FUEL, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import { compileWasmFork } from './wasm-fork-compiler.js'
 
 // What a program that starts processes without end, or holds many at once, may take from its host:
 // each limit is an error the program sees, or its fuel, at the same point on every replica.
@@ -80,8 +79,7 @@ const program = (body: string, pages = 2): string => `(module
       (br_if $digit (local.get $n)))
     (call $put (i32.const 1) (local.get $at) (i32.sub (i32.const 520) (local.get $at))))
   (func $dofork (result i32) (local $errno i32)
-    (i32.store (i32.const 1024) (i32.const 4096)) (i32.store (i32.const 1028) (i32.const 65536))
-    (if (local.tee $errno (call $fork (i32.const 1024) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
+    (if (local.tee $errno (call $fork (i32.const 0) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
     (i32.load (i32.const 32)))
   ;; Read one byte from the pipe at 16; answers how many came (0 at its end)
   (func $byte (result i32)
@@ -94,7 +92,7 @@ const program = (body: string, pages = 2): string => `(module
 async function run(wat: string, over: Partial<WasiProcV3Descriptor> = {}, topicWrites: string[] = []) {
   const once = async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const ref = casRef((await putBlobDag(cas, await compileWasmFork(wasm(wat)), 'public')).hash)
+    const ref = casRef((await putBlobDag(cas, wasm(wat), 'public')).hash)
     const descriptor: WasiProcV3Descriptor = {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1,
       program: ref, packages: { t: ref }, maxMemoryBytes: 64 * MiB, maxFuel: 20_000_000_000, ...over,
@@ -150,8 +148,7 @@ describe('what the processes of a run may hold', () => {
   // The same through fork: each child goes on from its parent's frames, at the bottom of the recursion.
   const forks = (depth: number, locals: number): string => program(`
     (func $deepfork (result i32) (local $errno i32)
-      (i32.store (i32.const 1024) (i32.const 4096)) (i32.store (i32.const 1028) (i32.const 524288))
-      (if (local.tee $errno (call $fork (i32.const 1024) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
+      (if (local.tee $errno (call $fork (i32.const 0) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
       (i32.load (i32.const 32)))
     (func $deep (param $n i32) (result i32) (local $errno i32) ${'(local i64)'.repeat(locals)}
       ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 2} (i64.load (i32.const ${2000 + 8 * i})))`).join('')}
@@ -204,7 +201,8 @@ describe('what the processes of a run may hold', () => {
     (call $num (local.get $i)))`, pages)
 
   it('counts the copies that waiting children start from', async () => {
-    expect((await run(crowd(1024))).stdout).toBe('48 16 16 ')
+    // With their frames 16 no longer fit
+    expect((await run(crowd(1024))).stdout).toBe('48 15 15 ')
   })
 
   it('refuses a child when 1024 processes run or wait', async () => {

@@ -17,7 +17,7 @@ import { device } from './wasi-proc-v3-test-fixture.js'
 const RECORDED = {
   metered: 'd7543aaacaec37a7', io: 'f4ed13404ead5692', slices: 'f4ed13404ead5692', resident: 'f8164e1ef7605dce',
   library: 'abe262419d8b591e',
-  deep: { value: 450241.5000336001, fuel: 37_526n, saved: ['3e60766f7dab64e2', 'a6503a882a9dc187', '540c742ad316654e'] },
+  deep: { value: 450241.5000336001, fuel: 37_526n, saved: ['57a2be4c361f222a', 'f02225c4964456df', 'f5983a972e6e516f'] },
   command: '44eb14073bf75f0a',
 }
 

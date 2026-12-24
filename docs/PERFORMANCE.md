@@ -820,8 +820,8 @@ makes it safe.
   reads alone (a package root, an image node) is fetched alone even past a failed request for the
   nodes named with it, never with what it links. *Trusted:* nothing; every node is hash
   checked as it arrives (`fetchBoundedContent`).
-- **A continuation program hashed once.** `runWasmContinuationQuantum` checks a program's bytes
-  against its `moduleHash` the first time it sees them. It keeps them (64 MiB at most), and a later
+- **A continuation program hashed once.** `runWasmContinuationQuantum` checks a program's module
+  and prepared source against their hashes the first time it sees them. It keeps them (128 MiB at most), and a later
   quantum compares the bytes it is given with them instead of hashing them again. A resident
   CPython hashed 10-15 MB at every quantum and restart: 2 s of JavaScript SHA-256 in a browser's
   first Python run. Other bytes under the same hash are still refused (`PROGRAM_IDENTITY`).

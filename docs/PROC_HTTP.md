@@ -1,6 +1,6 @@
 # HTTP waits in the process tree
 
-A resident Asyncify guest asks for an external observation without performing network I/O during replay. The account that owns the process releases the request: its own device asks the person, performs the request and submits an ordinary signed delivery that records both the decision and the response. Replay consumes that recorded observation. No other device, including an administrator's, can complete the wait.
+A resident guest asks for an external observation without performing network I/O during replay. The account that owns the process releases the request: its own device asks the person, performs the request and submits an ordinary signed delivery that records both the decision and the response. Replay consumes that recorded observation. No other device, including an administrator's, can complete the wait.
 
 ## Guest ABI
 

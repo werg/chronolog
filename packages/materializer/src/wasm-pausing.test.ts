@@ -276,6 +276,39 @@ describe('the pausing pass', () => {
     expect(run(deep, 'crash', [5000]).status).toBe('trapped')
   }, 60_000)
 
+  it('nests functions with thousands of locals deeper than the engine\'s stack holds, with and without small ones between', () => {
+    // 9,000 and 16,000 locals: 563 and 1,001 units of depth of the 1,024 the canonical program has
+    const of = (locals: number): Uint8Array => assemble(`(module (memory (export "memory") 1 1)
+      (func $small (param i32) (result i64) (if (result i64) (local.get 0) (then (i64.add (i64.const 1) (call $small (i32.sub (local.get 0) (i32.const 1))))) (else (i64.const 0))))
+      (func $heavy (export "heavy") (param i32 i32) (result i64) (local i64 ${'i64 '.repeat(locals)})
+        (local.set 2 (i64.extend_i32_u (local.get 0))) (local.set ${locals} (i64.mul (local.get 2) (i64.const 3)))
+        (if (local.get 1) (then (local.set 2 (i64.add (local.get 2) (call $small (local.get 1))))))
+        (if (local.get 0) (then (local.set 2 (i64.add (local.get 2) (call $heavy (i32.sub (local.get 0) (i32.const 1)) (local.get 1))))))
+        (i64.add (local.get 2) (local.get ${locals}))))`)
+    for (const locals of [9000, 16_000]) {
+      const bytes = of(locals), deep = compilePausing(bytes, { ...OPTIONS, maxDepth: 100_000 }), shallow = compilePausing(bytes, OPTIONS), fuel = 100_000_000n
+      const run = (program: typeof deep, args: readonly number[], stopAt = -1) => {
+        let polls = 0
+        const runner = new PausingRunner(program, {}, () => polls++ === stopAt, [])
+        let outcome = runner.start('heavy', args, fuel, fuel)
+        while (outcome.status === 'stopped') outcome = runner.resume(outcome.state, fuel)
+        return { status: outcome.status, value: outcome.status === 'returned' ? outcome.value : null, fuel: (outcome.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global).value as bigint, polls }
+      }
+      // Each level gives four times its number, and what the small ones count
+      const sum = (n: number, small: number): bigint => BigInt(4 * n * (n + 1) / 2 + small * (n + 1))
+      for (const [n, small] of [[40, 0], [20, 2000]] as const) {
+        const { polls, ...whole } = run(deep, [n, small])
+        expect(whole, `${locals}, ${n}, ${small}`).toMatchObject({ status: 'returned', value: sum(n, small) })
+        expect(run(deep, [n, small], Math.floor(polls / 2))).toMatchObject(whole)
+      }
+      // The canonical program ends at the second
+      expect(run(shallow, [0, 0]).value).toBe(0n)
+      expect(run(shallow, [1, 0]).status).toBe('stack_exhausted')
+    }
+    // More than the canonical program has for all: it runs nowhere
+    expect(new PausingRunner(compilePausing(of(17_000), { ...OPTIONS, maxDepth: 100_000 }), {}, () => false, []).start('heavy', [0, 0], 1_000_000n, 1_000_000n).status).toBe('stack_exhausted')
+  }, 60_000)
+
   it('runs programs that nest calls at random as the canonical module does', () => {
     for (let seed = 1; seed <= 25; seed++) {
       const { text, call } = randomProgram(seed), bytes = assemble(text)

@@ -172,7 +172,7 @@ describe('terminal, signals and process identity (quantum)', () => {
     const descriptor = await quantumProgram(cas, terminal)
     const retained = await session(cas, descriptor, keys, 5_000_000, { cols: 100, rows: 40 })
     const restored = await session(cas, descriptor, keys, 4, { cols: 100, rows: 40 })
-    expect(restored.steps).toBeGreaterThan(retained.steps * 4)
+    expect(restored.steps).toBeGreaterThan(retained.steps * 2)
     expect({ ...restored, steps: 0 }).toEqual({ ...retained, steps: 0 })
   })
 

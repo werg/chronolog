@@ -1,16 +1,15 @@
 # Pausing, metering and page checks in one pass
 
-Status: steps 1 to 4 of the order of work are built (`packages/materializer/src/wasm-pausing.ts`, the walk in
-`wasm-body-walk.ts`) and compared with the canonical module. Nothing uses the pass yet. It is to replace Binaryen's
-Asyncify and the three separate instrumentation steps around it ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)) in the
-version after 0.4.0.
+Status: programs that can be stopped, the libraries they load and programs that fork are compiled with this pass
+(`packages/materializer/src/wasm-pausing.ts`, the walk in `wasm-body-walk.ts`,
+[WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)). Only `compileDeepCalls`, a build tool, still uses Binaryen's Asyncify.
 
 ## Why
 
-A job's program goes through metering, Binaryen, the page checks, Asyncify and a cleanup. Each step sees
-only what the one before left, so the program pays for all of them everywhere:
+With Asyncify a program went through metering, Binaryen, the page checks, Asyncify and a cleanup. Each step saw
+only what the one before left, so the program paid for all of them everywhere:
 
-| ms, Node 24 (V8 13.6) | plain | metered only | today: page checks and Asyncify | the pass | the pass without page checks |
+| ms, Node 24 (V8 13.6) | plain | metered only | page checks and Asyncify | the pass | the pass without page checks |
 |---|---|---|---|---|---|
 | nested calls (`fib(32)`) | 9 | 42–48 | 43 | 17–21 | 18–20 |
 | loop of loads and stores | 31 | 31 | 103–110 | 49 | 32 |
@@ -160,6 +159,7 @@ At a join what holds on all ways in goes on holding; at a loop's head, what hold
 the loop does not set.
 
 Of the checks of CPython 57 in 100 are left out, of SQLite's 60. What remains costs CPython half as much time again.
+A program whose pages are all there needs none: `openPausing` without `pages` emits it, with the same frames.
 
 ### 6. Waits and signals are functions
 
@@ -175,8 +175,8 @@ all others, but nothing is charged for them and they take no depth.
   it comes.
 
 The program then stops at waits also when a slice's fuel is not what the host is after. There is one form for `io` and
-`io+fuel`: under `io` the slice's mark stays at -1. Different from today: a program that asks the host at a stop and is told to go on
-does not look for signals there.
+`io+fuel`: under `io` the slice's mark stays at -1. A program that asks the host at a stop and is told to go on does not
+look for signals there.
 
 ### 7. Calls nested deeper than the engine's stack
 
@@ -190,16 +190,26 @@ charged for moving them: between two moves lie as many calls or returns as a fix
 stack an engine gives is its own affair and can differ from device to device. What is the same everywhere is `maxDepth`, the
 depth at which a program ends, counted in it as before. At 1,024, the default, it is the canonical program's.
 
-That differs from today, where moving is charged and the chunks on the stack are part of a checkpoint. A function of more than
-504 units (about 8,000 locals) is called only as deep as the canonical program goes, so that nothing large is moved
-for a small call. The memory for frames is as large as those of a full stack can be, which is known from the module.
+A function may take more than half a stack by itself, up to the 1,024 units the canonical program has for all calls (about
+16,000 locals). When its frame comes back, calls still have half a stack of room above it, so the engine's stack then holds up
+to 1,528 units. A heavier function ends the program where it is called, as in the canonical one. The memory for frames is
+as large as those of a full stack can be, which is known from the module.
+
+### 8. A fork is a stop that goes on twice
+
+In a run that may fork (docs/WASI_PROCESSES.md, "Fork") a program that imports `wasi_ext.fork` is compiled with `forks`. It
+stops at that call alone, when the host answers `FORK_STOPS`, and never waits. The host keeps memory, globals and frames, runs
+the copy from them in an instance of its own, and then goes on with the first one where it stopped. Each asks `fork` once
+more when it goes on and gets its answer then. All of it happens within the run, without a wait (`StoppableCalls.runNow`).
+What is run, stored and hashed as the program is its source: the build (`wasm-fork-build.ts`) is one more thing made of it.
 
 ## A frame
 
 `live values…, site, function` for each call under way, innermost first. Live means: read later on some way
 from the site, found by a backward pass over the body. Values lie in the order of their locals, then the operands from the
 bottom of the stack; `i64` and `f64` on 8 bytes, the others on 4, floats as bits. The site is last, so that a reader starts
-at the end, with the outermost call.
+at the end, with the outermost call. In a process with libraries the functions of all modules are numbered one after
+the other, in load order.
 
 The numbers of functions and sites and the liveness are those of the canonical program, not of the emitted
 one. So a frame names a point in the canonical program and all it needs to go on, does not depend on where the
@@ -217,20 +227,7 @@ one walk over the bytes with a stack of blocks, and a second walk back over the 
 expressions is built and nothing is optimized: the engine does that. Cost is linear in the size of the body, but for the
 live sets, which are bit sets per block.
 
-It is plain TypeScript without Binaryen, whose 10 MB no longer have to load where a program is built.
-
-## Order of work
-
-1. Built. The walk: operand types, sites, liveness.
-2. Built. The ordinary form with changes 1 and 2. Compared with the canonical module on random programs: results,
-   memory, host calls, fuel and outcome, with fuel limits from nothing to enough.
-3. Built. Stops and the resumed forms. Programs are stopped at places they pass, once or everywhere, resumed in a fresh
-   instance, and have to end as the canonical one. Frames have to be the same whatever was stopped before.
-4. Built. Page checks with what is known. In the tests every page is absent and garbage until the program asks for it, and
-   a build that proves its checks tells the host of each access that it does not check.
-5. Built. Waits, signals and deep calls. Not yet: side modules and `fork`, which use the same frames: see "The switch".
-6. CPython, the C compiler and the libraries of the OS image under both, then Asyncify goes. CPython ran once by hand so
-   far: all pages absent, stopped 44 times, with the memory, output and fuel of the canonical module.
+It is plain TypeScript without Binaryen, whose 10 MB need not load where a program that can be stopped is built.
 
 ## Tests
 
@@ -238,32 +235,14 @@ It is plain TypeScript without Binaryen, whose 10 MB no longer have to load wher
 many as wanted (in every second one the host's function may have to wait): at 20 fuel limits, stopped at the places they pass, with all pages absent, with room for hardly a call on the engine's stack, and frame by
 frame.
 
-## The switch
+## What still uses Binaryen
 
-What has to be there before Asyncify can go:
-
-- **Side modules.** Their functions need numbers of their own in a frame, and calls between modules take the depth
-  parameter along. A constructor that the host calls in `dlopen` runs above the program's frames, which cannot move then: the
-  host has to leave it room by a lower limit.
-- **Fork and programs built for deep calls.** A fork is a stop whose frames are resumed twice. But what
-  `compileWasmFork` and `compileDeepCalls` write today is the program itself, which is then metered, hashed and proven. To
-  replace them changes the hashes of these programs, and the metered form and the proof guest need a way to save and
-  resume frames too. Not designed yet. `compileDeepCalls` is only called by a build script of the OS (QuickJS), so there
-  Binaryen could stay a build tool.
-- **Page misses, warm instances, checkpoints.** The host's half (`wasm-continuation-prototype.ts`) has to write and
-  read these frames in place of Asyncify's memory. A warm instance can go on where it stopped, so a wait costs no
-  snapshot. The format of a checkpoint and the transform's name change.
-- **The programs of the OS image** are built again, which then takes seconds, or not built ahead at all.
-
-What goes then: Binaryen in `wasm-continuation-compiler.ts`, the stripped copies
-(`wasm-strip-residency.ts`) and the patches in `tools/binaryen`. Binaryen is out of what the runtime loads once
-`wasm-fork-compiler.ts` is replaced too. The tests use its text parser and can go on doing so. The pass does not use its
-optimizer.
+`compileDeepCalls` ([WASM_DEEP_CALLS.md](WASM_DEEP_CALLS.md)) writes a program that is then metered, hashed and proven like any
+other, so it can't be replaced by a pass that runs after that. Only a build script of the OS calls it (for QuickJS). No run
+loads Binaryen. The tests use its text parser.
 
 ## Open
 
 - CPython in Firefox and Safari: only the small programs are measured there.
 - The table call loop, where the pass is a fifth slower than metering alone (105 ms against 84 for 30 million rounds).
 - The cost of the fuel store before a load or store. It is there only for the exact fuel of a program that traps.
-- A program whose pages are all there needs no page checks. Asyncify's programs have a stripped copy for that; here it
-  is the same pass without `pages`, with the same frames.

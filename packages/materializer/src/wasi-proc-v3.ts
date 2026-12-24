@@ -58,6 +58,9 @@ import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { outOfFrames } from './wasm-instrumentation.js'
+import { compileForkBuild, openForkBuild } from './wasm-fork-build.js'
+import { FORK_STOPS, PAUSE_MODULE, type PausingCode, type PausingFrames } from './wasm-pausing.js'
+import { readGlobals, StoppableCalls, StoppableInstances, type StoppableProgram, writeGlobals } from './wasm-stoppable-calls.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -588,8 +591,11 @@ interface CompiledV3Module {
   readonly bytes: Uint8Array
   /** A dynamic main: it imports the host's `dlopen` (docs/WASI_DYNAMIC_LINKING.md). */
   readonly dynamic: boolean
-  /** It imports `wasi_ext.fork`. Where it may fork it runs here like a dynamic main (`ownEngine`): a fork copies the instance's own memory and globals. */
+  /** It imports `wasi_ext.fork`, and has the form for runs where it may (`forkForm`), or none if it cannot be copied. */
   readonly forks: boolean
+  forkForm?: CompiledV3Module | null
+  /** This is that form: it stops at `fork`, and runs on this host's own engine, whose instance a fork copies. */
+  readonly stoppable?: StoppableProgram
   /** The pages its data segments fill, once a fork of it asked (`copyForked`). */
   imagePages?: readonly number[]
   module?: WebAssembly.Module
@@ -730,10 +736,10 @@ class RunBuilds {
   /**
    * The build to take for the main program at `source` (its blob root), if any, and how it was
    * lowered: a kept build says whether its source is a dynamic main, so nothing reads that source.
-   * Asks for both first, in one wait.
+   * Asks for all of them first, in one wait. `mayFork`: also for the form of a program that forks, which goes first.
    */
-  takeMain(source: string, maxMemoryBytes: number): { readonly dynamic: boolean; readonly root: string; readonly bytes?: Uint8Array } | null {
-    const asked = mainBuildKeys(source, maxMemoryBytes)
+  takeMain(source: string, maxMemoryBytes: number, mayFork: boolean): { readonly lowering: MainLowering; readonly root: string; readonly bytes?: Uint8Array } | null {
+    const asked = mainBuildKeys(source, maxMemoryBytes, mayFork)
     if (this.builds === undefined && !asked.some(({ key }) => this.pinned.has(key))) return null
     const open = asked.filter(({ key }) => !this.#answers.has(key))
     if (open.length > 0) {
@@ -744,7 +750,7 @@ class RunBuilds {
     }
     for (const { lowering, key } of asked) {
       const answer = this.#answers.get(key)
-      if (answer) return { dynamic: lowering === 'main', ...this.#held(key, lowering, answer) }
+      if (answer) return { lowering, ...this.#held(key, lowering, answer) }
     }
     return null
   }
@@ -753,8 +759,8 @@ class RunBuilds {
    * Ask for the builds of main programs not asked for yet, together, and load the small ones. Their
    * bytes are read when one is taken. Answers the sources that have none: those are what a run reads.
    */
-  async askMains(programs: Iterable<{ readonly source: string; readonly maxMemoryBytes: number }>): Promise<string[]> {
-    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: mainBuildKeys(source, maxMemoryBytes).map(({ key }) => key) }))
+  async askMains(programs: Iterable<{ readonly source: string; readonly maxMemoryBytes: number }>, mayFork: boolean): Promise<string[]> {
+    const asked = [...programs].map(({ source, maxMemoryBytes }) => ({ source, keys: mainBuildKeys(source, maxMemoryBytes, mayFork).map(({ key }) => key) }))
     const open = [...new Set(asked.flatMap(({ keys }) => keys))].filter(key => !this.#answers.has(key))
     const found = await Promise.all(open.map(async key => {
       const root = await this.#find(key)
@@ -863,18 +869,20 @@ const packagePins = new Map<string, Readonly<Record<string, string>>>()
 export function wasiProcV3Build(source: Uint8Array, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): Uint8Array {
   return options.lowering === 'side' ? sideBuild(parseSideModule(source).prepared, options.maxMemoryBytes) : mainBuild(source, options.maxMemoryBytes, options.lowering)
 }
+type MainLowering = Exclude<WasiProcV3Lowering, 'side'>
 
 function sideBuild(prepared: Uint8Array, maxMemoryBytes: number): Uint8Array {
   return instrumentWasmModule(lowerWasmExceptions(prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes }).bytes
 }
 
-function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<WasiProcV3Lowering, 'side'>): Uint8Array {
+function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: MainLowering): Uint8Array {
+  if (lowering === 'fork') return compileForkBuild(lowerWasmExceptions(bytes, 'static'), maxMemoryBytes)
   return instrumentWasmModule(lowerWasmExceptions(bytes, lowering), {
     allowWasiImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
-    // Compiled for deep calls (`compileDeepCalls`): a second memory holds frames. A fork copies the first alone.
-    fixedMemories: lowering !== 'main' && !importsFork(bytes),
+    // Compiled for deep calls (`compileDeepCalls`): a second memory holds frames
+    fixedMemories: lowering !== 'main',
     ...(lowering === 'main' ? { linking: 'main' as const } : {}),
   }).bytes
 }
@@ -888,8 +896,8 @@ async function loadSmallBlobs(cas: ContentAddressedStore, roots: readonly string
 }
 
 /** The builds a main program may have been kept as, by how it was lowered. */
-function mainBuildKeys(source: string, maxMemoryBytes: number): { readonly lowering: 'main' | 'static'; readonly key: string }[] {
-  return (['main', 'static'] as const).map(lowering => ({ lowering, key: wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }) }))
+function mainBuildKeys(source: string, maxMemoryBytes: number, mayFork: boolean): { readonly lowering: MainLowering; readonly key: string }[] {
+  return (mayFork ? ['fork', 'main', 'static'] as const : ['main', 'static'] as const).map(lowering => ({ lowering, key: wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }) }))
 }
 
 /** A program where a run finds it: whether the run's partition holds it, and its bytes. */
@@ -905,7 +913,31 @@ const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: 
  * for and none is kept.
  */
 function compileV3Module(
-  source: string, program: ProgramSource, maxMemoryBytes: number, builds?: RunBuilds, own = false,
+  source: string, program: ProgramSource, maxMemoryBytes: number, mayFork: boolean, builds?: RunBuilds, own = false,
+): CompiledV3Module {
+  const mod = compileMain(source, program, maxMemoryBytes, mayFork, builds, own)
+  if (!mayFork || !mod.forks || mod.stoppable !== undefined) return mod
+  if (mod.forkForm === undefined) {
+    let build: Uint8Array | null
+    // Refused by its bytes, so alike on every device: it runs, and its `fork` answers ENOSYS
+    try { build = mainBuild(program.read(), maxMemoryBytes, 'fork') } catch (error) {
+      if (!(error instanceof WasmModuleRejectedError)) throw error
+      build = null
+    }
+    if (build !== null && !own) builds?.made(wasiProcV3BuildKey(source, { maxMemoryBytes, lowering: 'fork' }), build)
+    mod.forkForm = build === null ? null : openForkForm(`${mod.key}:fork`, build)
+  }
+  return mod.forkForm ?? mod
+}
+
+function openForkForm(key: string, build: Uint8Array): CompiledV3Module {
+  assertWasmCompilable(build)
+  const { source, program } = openForkBuild(build)
+  return { key, bytes: build, dynamic: false, forks: true, stoppable: program, segmentsFit: segmentsFit(source), starts: assertCallable(source, false) }
+}
+
+function compileMain(
+  source: string, program: ProgramSource, maxMemoryBytes: number, mayFork: boolean, builds: RunBuilds | undefined, own: boolean,
 ): CompiledV3Module {
   const key = `${source}:${maxMemoryBytes}`
   const hit = own ? ownV3Cache.get(key) : compiledV3Cache.get(key)
@@ -916,7 +948,7 @@ function compileV3Module(
     return hit
   }
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  const stored = own ? null : builds?.takeMain(source, maxMemoryBytes) ?? null
+  const stored = own ? null : builds?.takeMain(source, maxMemoryBytes, mayFork) ?? null
   if (stored !== null) {
     const taken = takenV3Cache.get(stored.root)
     if (taken !== undefined) return taken
@@ -924,8 +956,13 @@ function compileV3Module(
   let built: Uint8Array, dynamic: boolean, made: string | undefined
   if (stored?.bytes !== undefined) {
     perfCount('wasi-proc-v3.build-taken')
+    if (stored.lowering === 'fork') {
+      const form = openForkForm(`${key}:fork`, stored.bytes)
+      cacheSet(takenV3Cache, stored.root, form)
+      return form
+    }
     built = stored.bytes
-    dynamic = stored.dynamic
+    dynamic = stored.lowering === 'main'
   } else {
     // A program with exceptions runs lowered, as it does in a resident process: the same fuel,
     // and no guest handler can catch a host failure. One without them is only metered, but for a
@@ -941,7 +978,7 @@ function compileV3Module(
   assertWasmCompilable(built)
   const starts = assertCallable(built, dynamic)
   if (made !== undefined && !own) builds?.made(made, built)
-  const mod: CompiledV3Module = { key, bytes: built, dynamic, forks: importsFork(built), segmentsFit: segmentsFit(built), starts }
+  const mod: CompiledV3Module = { key, bytes: built, dynamic, forks: !dynamic && importsFork(built), segmentsFit: segmentsFit(built), starts }
   if (made === undefined) cacheSet(takenV3Cache, stored!.root, mod)
   else if (own) ownV3Cache.set(key, mod)
   else cacheSet(compiledV3Cache, key, mod)
@@ -949,9 +986,9 @@ function compileV3Module(
 }
 
 /** The module a run runs the program at `source` as. One with a name that is no UTF-8 is refused as any malformed one. */
-function compiledFor(source: string, program: ProgramSource, maxMemoryBytes: number, builds?: RunBuilds, own = false): CompiledV3Module {
+function compiledFor(source: string, program: ProgramSource, maxMemoryBytes: number, mayFork: boolean, builds?: RunBuilds, own = false): CompiledV3Module {
   try {
-    return compileV3Module(source, program, maxMemoryBytes, builds, own)
+    return compileV3Module(source, program, maxMemoryBytes, mayFork, builds, own)
   } catch (error) {
     if (error instanceof CanonicalError) throw new WasmModuleRejectedError('name_not_utf8')
     throw error
@@ -2251,8 +2288,7 @@ interface SharedProcState {
 }
 
 /**
- * What a forked process starts from: its parent's memory and globals at the call, with the frames
- * between `_start` and the call saved in that memory by the program's Asyncify build
+ * What a forked process starts from: its parent's memory, globals and frames at the call
  * (docs/WASI_PROCESSES.md, "Fork").
  */
 interface ForkImage {
@@ -2262,8 +2298,8 @@ interface ForkImage {
   /** The parent's memory, or for a copy that may run after the parent went on those pages alone, in a row. */
   readonly memory: Uint8Array
   readonly packed: boolean
-  readonly globals: ReadonlyMap<string, number | bigint>
-  readonly control: number
+  readonly globals: readonly (number | bigint)[]
+  readonly frames: Uint8Array
   readonly pidOut: number
   readonly nextFd: number
   readonly lastOut: Uint8Array
@@ -2272,20 +2308,9 @@ interface ForkImage {
 
 /**
  * Whether a module runs on this host's own engine whichever is given: the loader needs a dynamic
- * main's own table and memory, and a fork its instance. Without `posix-processes-v1` no program forks.
+ * main's own table and memory, and a fork its instance.
  */
-const ownEngine = (descriptor: WasiProcV3Descriptor, mod: CompiledV3Module): boolean =>
-  mod.dynamic || mod.forks && descriptor.processes === WASI_PROC_V3_PROCESSES_V1
-
-/** The Asyncify functions a program that forks exports. */
-interface ForkExports {
-  readonly asyncify_start_unwind: (control: number) => void
-  readonly asyncify_stop_unwind: () => void
-  readonly asyncify_start_rewind: (control: number) => void
-  readonly asyncify_stop_rewind: () => void
-}
-const FORK_EXPORTS = ['asyncify_start_unwind', 'asyncify_stop_unwind', 'asyncify_start_rewind', 'asyncify_stop_rewind'] as const
-const isForkBuild = (exports: Readonly<Record<string, unknown>>): boolean => FORK_EXPORTS.every(name => typeof exports[name] === 'function')
+const ownEngine = (mod: CompiledV3Module): boolean => mod.dynamic || mod.stoppable !== undefined
 
 /**
  * `next(at, end)`: the first 64-byte block at or after `at` of an imported memory with a byte that is
@@ -2328,17 +2353,6 @@ function copyForked(mod: CompiledV3Module, from: ForkImage, to: WebAssembly.Memo
   for (const at of mod.imagePages) if (!written.has(at)) target.fill(0, at, at + COPY_PAGE)
   from.pages.forEach((at, i) => { target.set(from.memory.subarray(from.packed ? i * COPY_PAGE : at, (from.packed ? i * COPY_PAGE : at) + COPY_PAGE), at) })
 }
-
-/** The mutable globals a program exports, the metering's own aside: with its memory, a static program's whole state. */
-function* programGlobals(exports: Readonly<Record<string, unknown>>): Generator<[string, WebAssembly.Global]> {
-  for (const [name, value] of Object.entries(exports)) {
-    if (!(value instanceof WebAssembly.Global) || METERING_GLOBALS.has(name)) continue
-    const now = value.value as number | bigint
-    try { value.value = now } catch { continue } // immutable: the same in every instance
-    yield [name, value]
-  }
-}
-const METERING_GLOBALS: ReadonlySet<string> = new Set([WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT])
 
 function deterministicRandomBytes(intentId: string, counter: number, len: number): Uint8Array {
   const out = new Uint8Array(len)
@@ -2573,7 +2587,7 @@ function runSingleWasmInstance(
     if (!isWasmMagic(bytes)) return ERRNO_NOEXEC
     // A file has no manifest: it runs with the descriptor's cap and its parent's budget.
     return startable(() => ({
-      mod: compiledFor(computeBlobDagHash(bytes), inHand(bytes), shared.descriptor.maxMemoryBytes, shared.builds, posixProcesses && shared.vfs.wrote(path)),
+      mod: compiledFor(computeBlobDagHash(bytes), inHand(bytes), shared.descriptor.maxMemoryBytes, posixProcesses, shared.builds, posixProcesses && shared.vfs.wrote(path)),
       defaults: {},
       memory: shared.descriptor.maxMemoryBytes,
     })) ?? ERRNO_NOEXEC
@@ -3315,42 +3329,50 @@ function runSingleWasmInstance(
     },
   }
 
-  // `fork`: the call unwinds the program's frames into its memory and `_start` returns. The copy
-  // then runs to its end from that memory, as a spawned child does, and the call returns in the
-  // parent with its PID (`runForks`).
-  let fork: { readonly control: number; readonly pidOut: number; readonly rewinding: boolean; readonly errno: number } | undefined
-  const forkCall = (control: number, pidOut: number): number => {
-    // Its descriptor and its build decide whether it forks; the answer is the same on every host.
-    const asyncify = exports as unknown as ForkExports
-    if (fork?.rewinding === true) {
+  // `fork`: the program stops at the call and leaves its frames. The copy then runs to its end from
+  // them, as a spawned child does, and the call returns in the parent with its PID (`runForks`).
+  let fork: { readonly pidOut: number; readonly errno?: number } | undefined
+  let calls: StoppableCalls | undefined
+  const forkCall = (_unused: number, pidOut: number): number => {
+    if (fork?.errno !== undefined) {
       const { errno } = fork
       fork = undefined
-      asyncify.asyncify_stop_rewind()
       return errno
     }
     chargeHost()
-    if (!posixProcesses || !isForkBuild(exports)) return ERRNO_NOSYS
-    const size = u8().byteLength
-    if ((control >>> 0) + 8 > size || (pidOut >>> 0) + 4 > size) return ERRNO_INVAL
+    // Its descriptor and its bytes decide whether it forks; the answer is the same on every host.
+    if (calls === undefined) return ERRNO_NOSYS
+    if ((pidOut >>> 0) + 4 > u8().byteLength) return ERRNO_INVAL
     if (!mayStart()) return 6
-    fork = { control, pidOut, rewinding: false, errno: 0 }
-    asyncify.asyncify_start_unwind(control)
-    return 0
+    fork = { pidOut }
+    return FORK_STOPS
   }
-  const resumeFork = (control: number, pidOut: number, pid: number, errno: number): void => {
+  /** What the program asks where it may stop: -1 to do so. */
+  const poll = (): number => {
+    if (fork === undefined || fork.errno !== undefined) return 0
+    calls!.stopping = true
+    return -1
+  }
+  const answerFork = (pidOut: number, pid: number, errno: number): void => {
     if (errno === 0) dv().setUint32(pidOut >>> 0, pid, true)
-    fork = { control, pidOut, rewinding: true, errno }
-    ;(exports as unknown as ForkExports).asyncify_start_rewind(control)
+    fork = { pidOut, errno }
   }
-  /** Run `_start`, and again after each `fork` it unwound for. */
-  const runForks = (start: () => void): void => {
+  /** Run a program that may fork from its `_start`, or from the frames it was copied with, and on after each `fork` it stopped for. */
+  const runForks = (code: PausingCode, frames: PausingFrames, running: StoppableCalls, start: () => undefined): void => {
+    const goOn = (stopped: Uint8Array): Uint8Array => {
+      const from = frames.unpackFrames(stopped, '_start')
+      if (from === null) throw new Error('WASI_PROC_V3_FORK_FRAMES')
+      return from.bytes
+    }
+    let from: Parameters<StoppableCalls['runNow']>[0] = forked === undefined ? { entry: start, args: [] } : goOn(forked.frames)
     for (;;) {
-      start()
-      if (fork === undefined || fork.rewinding) return
-      const { control, pidOut } = fork
-      ;(exports as unknown as ForkExports).asyncify_stop_unwind()
+      const ended = running.runNow(from)
+      if (!('frames' in ended)) return
+      const { pidOut } = fork!
+      // Its calls are off the host's stack
+      runtime.depthGlobal!.value = 0
       // The copy starts from the memory at the call also when it runs only after this process went on
-      const live = u8(), nowGlobals = new Map([...programGlobals(exports)].map(([name, global]) => [name, global.value as number | bigint]))
+      const live = u8(), nowGlobals = readGlobals(code, exports as WebAssembly.Exports)
       const at = { nextFd, lastOut, mappings: ext.copyMappings() }
       const size = live.byteLength, pages = writtenPages(runtime.memory!, size)
       let memory = live, packed = false, first = true
@@ -3364,21 +3386,22 @@ function runSingleWasmInstance(
         const held = heldOutput(shared, output)
         started()
         syncFuelFromWasm()
-        // A copy writes the pages that hold something: an instruction's time a byte, 64 to look at one
-        chargeOps(pages.length * COPY_PAGE + size / 64)
+        // A copy writes the frames and the pages that hold something: an instruction's time a byte, 64 to look at one
+        chargeOps(ended.frames.length + pages.length * COPY_PAGE + size / 64)
         try {
-          const ended = runSingleWasmInstance(shared, program, { ...invocation, inherited, output: held.output }, depth + 1, { floor: budget.floor, own: false, shared: budget.shared }, {
-            size, pages, memory, packed, globals: nowGlobals, control, pidOut, nextFd: at.nextFd, lastOut: at.lastOut, mappings: at.mappings,
+          const result = runSingleWasmInstance(shared, program, { ...invocation, inherited, output: held.output }, depth + 1, { floor: budget.floor, own: false, shared: budget.shared }, {
+            size, pages, memory, packed, globals: nowGlobals, frames: ended.frames, pidOut, nextFd: at.nextFd, lastOut: at.lastOut, mappings: at.mappings,
           })
           held.pass()
-          return ended
+          return result
         } catch (error) {
           if (error instanceof ProgramFuelLimitError) held.pass()
           throw error
         } finally { syncFuelToWasm() }
-      }, size)
-      if (typeof result === 'number') resumeFork(control, pidOut, 0, result)
-      else resumeFork(control, pidOut, result.pid, 0)
+      }, size + ended.frames.length)
+      if (typeof result === 'number') answerFork(pidOut, 0, result)
+      else answerFork(pidOut, result.pid, 0)
+      from = goOn(ended.frames)
     }
   }
 
@@ -3390,6 +3413,7 @@ function runSingleWasmInstance(
     chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
     wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat, fork: forkCall }), refused),
     ...(mod.dynamic ? { env: dl.env } : {}),
+    ...(mod.stoppable === undefined ? {} : { [PAUSE_MODULE]: { poll } }),
   }
   if (!mod.segmentsFit) throw new WasiGuestTrap()
   // Hash the actual metered module, including the memory cap. Only give the
@@ -3398,7 +3422,7 @@ function runSingleWasmInstance(
   // and memory, which an engine's instance does not expose, and the run is the same either way.
   const child = posixProcesses && depth > 0
   const linked = mod.dynamic ? completeWasiImports(v3Module(mod, shared.compiling), imports) : imports
-  const inst = shared.instantiate === undefined || ownEngine(shared.descriptor, mod)
+  const inst = shared.instantiate === undefined || ownEngine(mod)
     ? instantiateChecked(v3Module(mod, shared.compiling), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
@@ -3413,7 +3437,7 @@ function runSingleWasmInstance(
       try { runtime.memory.grow(grow) } catch (cause) { throw new HostFaultError('wasi: the host refused a forked process\'s memory', { cause }) }
     }
     copyForked(mod, forked, runtime.memory)
-    for (const [name, value] of forked.globals) (exports[name] as WebAssembly.Global).value = value
+    writeGlobals(mod.stoppable!.code, exports as WebAssembly.Exports, forked.globals)
     ext.adopt(forked.mappings)
   }
   syncFuelToWasm()
@@ -3454,8 +3478,13 @@ function runSingleWasmInstance(
     try {
       const start = exports._start
       if (typeof start !== 'function') throw new WasmModuleRejectedError('missing_start_export')
-      if (forked !== undefined) resumeFork(forked.control, forked.pidOut, 0, 0)
-      runForks(start as () => void)
+      if (mod.stoppable === undefined) (start as () => void)()
+      else {
+        const instances = new StoppableInstances(mod.stoppable, exports as WebAssembly.Exports, imports, false)
+        calls = new StoppableCalls(instances)
+        if (forked !== undefined) answerFork(forked.pidOut, 0, 0)
+        runForks(mod.stoppable.code, instances.frames, calls, start as () => undefined)
+      }
       syncFuelFromWasm()
     } catch (err) {
       if (err instanceof WasiExitSignal) {
@@ -3611,7 +3640,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // Its package's limits apply as in a one-shot run.
     const child = (source: string, program: ProgramSource, defaults: Readonly<Record<string, string>>, limits?: ChronologProgramLimits) => {
       const memory = wasiProgramMemory(descriptor, limits)
-      const mod = compileV3Module(source, program, memory, builds)
+      const mod = compileV3Module(source, program, memory, false, builds)
       return {
         module: v3Module(mod, compiling), defaults,
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
@@ -3705,7 +3734,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         })
         const memory = wasiProgramMemory(descriptor, exec.limits)
         resolved = {
-          mod: compiledFor(exec.wasmHash, exec.program, memory, builds),
+          mod: compiledFor(exec.wasmHash, exec.program, memory, posix, builds),
           defaults: exec.toolEnv ?? {},
           memory,
           ...(exec.limits?.maxFuel === undefined ? {} : { maxFuel: exec.limits.maxFuel }),
@@ -3733,7 +3762,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         } catch { /* not held here, or no program: found again if it is started */ }
       }
       // A kept build is the program whole, so only the others are read
-      const unbuilt = await builds?.askMains(programs) ?? programs.map(({ source }) => source)
+      const unbuilt = await builds?.askMains(programs, posix) ?? programs.map(({ source }) => source)
       await loadSmallBlobs(cas, [...new Set(unbuilt)], readPart)
     }
     const prepare = async (stop: PendingWasmCompileError | MissingDependencyError, ref: string, bin?: string): Promise<void> => {
@@ -3861,7 +3890,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         try {
           const exec = resolveProgram(descriptor.program, args[0])
           // The root program compiles before the run starts, not by stopping it
-          if (instantiate === undefined || ownEngine(descriptor, exec.mod)) await compileV3Async(exec.mod)
+          if (instantiate === undefined || ownEngine(exec.mod)) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))

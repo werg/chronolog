@@ -34,67 +34,60 @@ sequence. A local Node pass with a browser skip does not establish browser equiv
 
 The [compiler](../packages/materializer/src/wasm-continuation-compiler.ts),
 `compileWasmContinuation(bytes, options)` (exported from `@chronolog/peer-session/kernel`),
-accepts ordinary Wasm without guest yield calls. It lowers exceptions, applies the existing
-deterministic metering, NaN and weighted call-depth instrumentation, adds the stop points, then
-runs the pinned Binaryen 123 Asyncify transformation. Asyncify's `asyncify-in-secondary-memory`
-mode puts its serialized control stack in a separate memory, so it cannot collide with the guest's
-heap, C stack, `memory.size` or `memory.grow`. Binaryen loads on first use.
+accepts ordinary Wasm without guest yield calls. It lowers exceptions, then one pass of our own
+([OWN_PAUSING.md](OWN_PAUSING.md)) adds the deterministic metering, NaN and weighted call-depth rules, the
+stops and, if asked, the page checks. A stopped program writes the frames of its calls to a memory
+apart from the guest's, so they cannot collide with its heap, C stack, `memory.size` or `memory.grow`.
+A function that goes on from a frame has a second form, made when it is first needed.
 
 Options:
 
-- `maxMemoryBytes`; `stackMemoryBytes`, the most memory for the frames of calls nested deeper than
-  the engine's stack holds (default 16 MiB, [below](#calls-nested-deeply)). A program that needs
-  more ends with `WASM_CONTINUATION_DEPTH_EXHAUSTED`. What is not used costs nothing; `allowWasi`.
-- `polls`: `fuel` (default) stops after any fuel check, so a process runs in bounded quanta. `io`
+- `maxMemoryBytes`; `maxCounterBytes`; `allowWasi`; `stackMemoryBytes`, the most memory for the
+  frames of nested calls (default 16 MiB, [below](#calls-nested-deeply)). A program that needs
+  more ends with `WASM_CONTINUATION_DEPTH_EXHAUSTED`. What is not used costs nothing.
+- `residency`: check that a page is there before an access ([lazy memory](LAZY_MEMORY.md)). Off by default.
+- `polls`: `io+fuel` (default) or `io`. `io`
   stops only where the program waits: a `fd_read` or `poll_oneoff` that would block (`EAGAIN`) or an
   `await_input` that finds nothing stops, then calls again once resumed. After a `sched_yield` it
-  stops only if the quantum's fuel is used or the host asks for it. A quantum then runs until the program waits or exits, and Asyncify instruments
-  only the functions that can reach such a call. `io+fuel` stops where the program waits, as
+  stops only if the quantum's fuel is used or the host asks for it. A quantum then runs until the program waits or exits.
+  `io+fuel` stops where the program waits, as
   `io` does, and also at the first slice stop once its quantum's fuel is used, so a program that
-  never waits still runs in bounded quanta. A slice stop sits at the top of every loop iteration
-  and on entry to every function that calls into the program (directly, through the table, or
-  into another module), the only other way to run long. A function with neither (a leaf, or
-  one that calls only the host) gets none, and Asyncify leaves it as it was unless it calls one
-  that may stop. The fuel checks themselves are unchanged, so a run is charged the same fuel
-  under `io` and `io+fuel`; only where it may pause differs. The program tests its fuel against
-  a slice mark the host sets each quantum (`__chronolog_continuation_slice`, never in a
+  never waits still runs in bounded quanta. A slice stop sits at the head of every loop and at
+  the entry of every function that can run long, in functions that may stop
+  ([which](OWN_PAUSING.md#3-a-stop-is-an-exception)). Both profiles build the same code and
+  charge the same fuel; only where a run may pause differs. The program tests its fuel against
+  a slice mark the host sets each quantum (`__chronolog_pause_slice`, never in a
   checkpoint), so only a quantum's last stop calls the host. Past the mark, a quantum runs at
   most until the next stop: the rest of each frame on the stack run forward without a loop or a
-  call into the program, so at most the static fuel of each such function and of the host-only
-  or leaf functions it calls, for the frames on the engine's stack (at most `WASM_MAX_CALL_DEPTH`,
+  call that may stop, so at most the static fuel of each such function and of the functions that
+  run to their end that it calls, for the frames on the engine's stack (at most `WASM_MAX_CALL_DEPTH`,
   1024) and those that come back to it meanwhile, plus the length
   charge of a bulk memory operation and the work of a host call. Use it for jobs
   ([stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program)).
 - Under `io` and `io+fuel`, a program that exports its libc `raise(signo)` (and does not take
   signals itself through `wasi_ext.sig_next`) gets its signals where it waits: a wait that would
   block first raises each queued signal (CPython's handler raises KeyboardInterrupt on SIGINT) and
-  answers `EINTR`. Under `io+fuel` it also raises them where it resumes after a slice stop (one
-  call per stop, to a routine that stops and then raises). The export is removed.
+  answers `EINTR`. It also raises them where it goes on from a stop between two instructions (at a
+  loop's head or a function's entry). The export is removed from the entries.
 - A program that takes no signals (neither `raise` nor `sig_next`) gets each signal's default
   action from the host at a quantum boundary, under every `polls`: see
   [stopping a runaway program](WASI_PROCESSES.md#stopping-a-runaway-program).
-- `optimize`: `fast` (and `auto`) runs Asyncify at optimization level 1, which merges each
-  function's temporaries before Asyncify adds the code that saves every local, and then cleans each
-  function on its own, so memory stays bounded by the largest function. Without it a function
-  with thousands of call sites keeps a local per site, and the engine's frame for it can exceed its
-  stack. `size` also folds code and merges duplicate functions. `none` skips both.
 - `side`: compile a side module (docs/WASI_DYNAMIC_LINKING.md).
 
-The program records its `profile` (the compiler, `polls` and `optimize`), from which a process
+The program records its `profile` (the compiler and `polls`), from which a process
 builds the side modules it loads, and which its checkpoints commit to.
 
-The [runtime](../packages/materializer/src/wasm-continuation-prototype.ts) creates a fresh
-`WebAssembly.Instance` for every quantum. It transfers the memory, the call frames and every mutable
-numeric global, including the original metering globals. Asyncify's own globals are left out: a resume
-sets them, and what a stop leaves in them would tell where quanta ended. Floating-point globals
-use Wasm integer-bit accessors so signed zero and NaN payloads do not depend on JS number
-conversion. The original guest memory can be unexported or initially zero pages.
+The [runtime](../packages/materializer/src/wasm-continuation-prototype.ts) goes on from a checkpoint
+in a fresh `WebAssembly.Instance`, or in the instance that stopped while that is kept. It transfers
+the memory, the call frames and every mutable numeric global, including the metering globals.
+Floating-point globals use Wasm integer-bit accessors so signed zero and NaN payloads do not depend
+on JS number conversion. The original guest memory can be unexported or initially zero pages.
 
 The supported subset is deliberately explicit:
 
 | State or feature | Current automatic prototype |
 |---|---|
-| Numeric Wasm32 locals, operands and nested direct calls | Serialized by Asyncify and tested across fresh instances |
+| Numeric Wasm32 locals, operands and nested direct calls | Kept in frames and tested across fresh instances |
 | Indirect calls through static function tables | Supported; identical pinned code reconstructs immutable tables |
 | Mutable numeric globals, including unexported globals | Captured as exact bits |
 | Guest memory, growth and active data segments | Captured; active initialization is overwritten by the restored image |
@@ -105,14 +98,13 @@ The supported subset is deliberately explicit:
 | Exceptions, standard and legacy | Lowered to ordinary Wasm before instrumentation; the in-flight exception is a mutable global ([exceptions](WASI_PROCESSES.md#exceptions)) |
 | Wasm start functions, SIMD, threads, tail calls and memory64 | Rejected by the admitted subset or existing instrumenter |
 
-Both memories require an engine with Wasm MultiMemory support. A guest
+The frames lie in their own memory, so the engine needs Wasm MultiMemory support. A guest
 trap, depth exhaustion or hard-fuel failure returns no continuation. The caller's supplied
 checkpoint remains unchanged. This failure boundary currently covers pure guest state; a future
 host adapter must stage its own changes before this guarantee can cover host resources.
 
 The [unit tests](../packages/materializer/src/wasm-continuation-prototype.test.ts) exercise
-automatic tight-loop suspension, memory separation, deterministic compiler settings and the end of
-the memory for frames. The [independent Layer 3 tests](../packages/verify/src/wasm-continuation-prototype.test.ts)
+automatic tight-loop suspension, memory separation and the end of the memory for frames. The [independent Layer 3 tests](../packages/verify/src/wasm-continuation-prototype.test.ts)
 compare against the original instrumented execution and cover live operands, nested indirect
 calls, active data, memory growth, hidden i64 values above JS's exact-number range, f32/f64 signed
 zero and NaN bits, different quantum schedules, malformed checkpoints and explicit unsupported
@@ -122,37 +114,29 @@ features. Repeated suspension cannot get a program past the memory for its frame
 
 An engine's stack holds a number of calls that differs between engines, so the metering ends a
 one-shot program at a counted depth. A program that can be stopped goes on: its frames can be written
-to memory anyway ([`ContinuationFrames`](../packages/materializer/src/wasm-continuation-frames.ts)).
+to memory anyway ([how](OWN_PAUSING.md#7-calls-nested-deeper-than-the-engines-stack)).
 
-1. The program's calls run in chunks of at most 336 units of depth (`WASM_CONTINUATION_CHUNK_DEPTH`).
-   Every function that calls into the program, or has more than 256 locals, already compares its depth
-   with a limit on entry. The limit is now the chunk's. A call past it leaves its arguments in the frame
-   memory and calls the host, which runs it as the first of a new chunk.
-2. Two chunks fit on the engine's stack. When both are full, Asyncify writes their frames out as for a
-   stop, the host keeps them, and the call starts on an empty stack.
-3. When it returns, the innermost chunk kept comes back and takes the result. A program that goes up
-   and down by less than a chunk moves nothing.
+1. A function that can recurse compares its depth on entry with a limit that the host sets. A call
+   past it stops there, as at the end of a slice.
+2. The host sets the frames aside and goes on with that call and the frames around it that fill half
+   a stack.
+3. When the outermost of these returns, the next half stack comes back and takes the result.
 
-A stop writes out the chunks on the stack as they are, and a resume rebuilds exactly those. All depths
-are counted in the program. So where frames move, what that costs and which call is one too many do not
-depend on the engine or on where quanta end. A checkpoint holds the frames in use and nothing else,
-outermost first, each chunk with its module, function and depth; the pages of the outer calls stay
-the same from stop to stop, and forks share them.
+All depths are counted in the program. So which call is one too many does not depend on the engine or
+on where quanta end. Moving frames costs no fuel.
 
-- Moving costs 256 fuel for each unit of depth, charged when a chunk leaves the stack. A stop or a
-  resume charges nothing for frames.
-- `stackMemoryBytes` counts what is kept off the engine's stack. One call more than it holds ends the
-  program (`wasi:wasm_continuation_depth_exhausted`), and the last checkpoint stays as it was.
-- What the host calls while the program waits for it (a library's constructor in `dlopen`) has what
-  the program's chunks leave of the stack, at least 336 units. Its frames cannot move, because the
-  host's own lie between them. Past that it ends the program in the same way.
+- `stackMemoryBytes` sets the depth at which the program ends: where its frames might need more, but
+  not before 1,024 units (`wasi:wasm_continuation_depth_exhausted`). The last checkpoint stays as it was.
+- What the host calls while the program waits for it (a library's constructor in `dlopen`) has half a
+  stack, 504 units. Its frames cannot move, because the host's own lie between them. Past that it ends
+  the program in the same way.
 - One frame of more than 1,024 units (about 16,000 locals) ends the program, as in a one-shot run.
-- A chunk's frames have to fit into 4 MiB while they are written, or the quantum fails with
-  `WASM_CONTINUATION_STACK_EXHAUSTED`. The largest chunk seen in CPython took 14 KB, 43 bytes a unit.
+  A function of more than 504 units is called only as deep as a one-shot run goes.
+- A module whose full stack of frames might need more than 64 MiB is refused.
 
 [Tests](../packages/materializer/src/wasm-continuation-deep-calls.test.ts) compare with the plain
-program at the edges of chunks, in random programs stopped anywhere, across a loaded library, and on
-a replica that has only the checkpoint. This is a second way to nest deeply besides
+program at many depths, in random programs stopped anywhere, across a loaded library, and on a
+replica that has only the checkpoint. This is a second way to nest deeply besides
 [`compileDeepCalls`](WASM_DEEP_CALLS.md), which makes one-shot programs that need no host for it.
 
 ## Source-pinned native metering experiment
@@ -322,18 +306,15 @@ transition's cap, hard failure within one transition, and both directions of att
 substitution.
 
 Fuel here uses the existing instrumenter's raw debit units. Segments are charged before their
-instructions execute. Polling occurs after the hard check, and Asyncify skips those already
-charged instructions while rebuilding control flow. Thus unwind/rewind does not bill the guest
+instructions execute. A resume goes on after the charges already made, so a stop does not bill a
 segment twice. A resumed transition can begin by executing work prepaid at its preceding
 checkpoint. The production `standardFuel` cost schedule has not been changed by this experiment.
 
-Soft suspension occurs at a metering site, with a deterministic bound on debit overshoot:
-`quantumFuelUsed <= quantumFuel + maxFuelDebit - 1`. The compiler records the largest static
-debit. For bulk-memory operations, the conservative maximum also includes the existing unsigned
-32-bit length divided by 64: 67,108,863 units. This bound describes debit accounting, not an
-instruction-perfect interruption or a wall-clock deadline. Reconstructing frames, copying memory
-and compiling code have separate costs. The current snapshot copies full memory images; it is
-not yet an incremental Merkle-page checkpoint implementation.
+A soft stop is taken at a loop's head, a function's entry or a wait, so `quantumFuelUsed` can
+exceed `quantumFuel` by what runs up to the next such place (see `polls` above). This bounds debit
+accounting, not an instruction-perfect interruption or a wall-clock deadline. Reconstructing frames,
+copying memory and compiling code have separate costs. The current snapshot copies full memory
+images; it is not yet an incremental Merkle-page checkpoint implementation.
 
 A per-transition scheduler must leave room for debit overshoot. An allowance too close to the hard
 cap can fail before the next soft checkpoint. That transition produces no continuation; its prior
@@ -362,13 +343,13 @@ A compiled program is a build with a key (`continuationBuildKey`): devices keep,
 
 The canonical checkpoint array commits to its format, prepared program, entry and exact argument
 bits, fuel policy and cap, previous quantum allowance, transition index and cumulative work. It
-contains the guest memory image, private Asyncify memory and complete mutable-global bit image.
-The prepared program commits to raw source and transformed byte hashes, transform version,
-memory/counter bounds, entry signatures and the compiler's state inventory.
+contains the guest memory image, the frames of its calls and the complete mutable-global bit image,
+and for a dynamic main the loaded libraries. The commitment covers the program's format, the hashes
+of its source, module and prepared source, memory, stack and counter limits, globals, entry
+signatures and profile.
 
-The offline compiler is trusted in this experiment. The runtime checks the transformed byte hash
-and metadata commitment; it does not independently reconstruct that inventory from an untrusted
-program descriptor. Neither hashing nor a valid checkpoint codec proves that the asserted state
+The compiler is trusted. The runtime checks the module and prepared-source hashes and the metadata
+commitment; it does not check that the module was built from the source. Neither hashing nor a valid checkpoint codec proves that the asserted state
 was reached. Resuming supplied bytes is a **conditional transition**, not verified ancestry,
 initial task authorization, permission to adopt state or permission to release an external effect.
 
@@ -459,5 +440,5 @@ QuickJS descriptor. A native adapter must separately bind its exact canonical st
 actual accumulated work, logical clock, input cut, complete state and failure classifications;
 its soft polling allowance cannot be assumed to equal exact guest instruction consumption.
 
-The transformation mechanics are documented in the pinned upstream
+The native and Linux experiments use the pinned upstream
 [Binaryen 123 Asyncify implementation](https://github.com/WebAssembly/binaryen/blob/version_123/src/passes/Asyncify.cpp).

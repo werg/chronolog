@@ -70,8 +70,11 @@ export const PAUSE_MOST_FRAME_BYTES = MOST_FRAME_PAGES * 65_536
 const LEAF_DEPTH = 16
 /** The units of depth that are sure to fit on the engine's stack, but for those. */
 export const PAUSE_STACK_DEPTH = WASM_MAX_CALL_DEPTH - LEAF_DEPTH
-/** A function that weighs more than this is called only as deep as the canonical program goes: its frame is not worth moving. */
-const HEAVY = PAUSE_STACK_DEPTH / 2
+/**
+ * What calls have room for above the frames that come back, at least: half a stack. A function that is heavier than that
+ * takes so much more of the engine's stack, up to `WASM_MAX_CALL_DEPTH` units; one above those runs nowhere.
+ */
+export const PAUSE_ROOM = PAUSE_STACK_DEPTH / 2
 /** Of the map: 2^20 bytes. */
 const MAP_PAGES = 16
 /** A function without a loop that calls only such functions runs on to its end when all of it is no more than this many instructions. */
@@ -93,7 +96,11 @@ export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowW
    * other's functions as their own, so any of them may stop below the others.
    */
   readonly linking?: 'main' | 'side'
+  /** The program stops at `wasi_ext.fork` alone, where the host answers `FORK_STOPS`, and never waits (docs/WASI_PROCESSES.md, "Fork"). */
+  readonly forks?: boolean
 }
+/** What the host answers `wasi_ext.fork` to have the program stop there: when it goes on it asks again. No errno is negative. */
+export const FORK_STOPS = -1
 
 /** What `compilePausing` makes. */
 export interface PausingProgram extends PausingCode, PausingFrames {
@@ -216,6 +223,7 @@ interface Import { readonly module: string; readonly name: string; readonly type
 /** The parts of the source that both modules are made of. */
 interface Source {
   readonly linking: PausingOptions['linking'] | undefined
+  readonly forks: boolean
   readonly types: readonly FunctionType[]
   readonly imports: readonly Import[]
   /** Type index of every function, imports first. */
@@ -232,10 +240,12 @@ interface Source {
 }
 
 /** Imports where a program may wait, and the answer that says it would have to. */
-const WAITS: ReadonlyMap<string, 'again' | 'zero' | 'always'> = new Map([
+type Wait = 'again' | 'zero' | 'always' | 'fork'
+const WAITS: ReadonlyMap<string, Wait> = new Map([
   ['wasi_snapshot_preview1.fd_read', 'again'], ['wasi_snapshot_preview1.fd_write', 'again'], ['wasi_snapshot_preview1.poll_oneoff', 'again'],
   ['wasi_snapshot_preview1.sched_yield', 'always'], ['wasi_ext.waitpid', 'again'], ['chronolog_proc.await_input', 'zero'],
 ])
+const FORKS: ReadonlyMap<string, Wait> = new Map([['wasi_ext.fork', 'fork']])
 const EAGAIN = 6, EINTR = 27
 const RAISE = 'raise'
 
@@ -262,9 +272,9 @@ function extend(source: Source): Extended {
   const types = [...source.types], functions = [...source.functions], bodies = [...source.bodies], waits = new Map<number, number>()
   const ofType = (params: readonly NumericType[], results: readonly NumericType[]): number => types.push({ params, results }) - 1
   const exported = source.exports.find(e => e.kind === 0 && e.name === RAISE), type = exported === undefined ? undefined : types[functions[exported.index]!]!
-  const raise = source.linking !== 'side' && exported !== undefined && exported.index >= imported && type!.params.join() === String(I32) && type!.results.join() === String(I32) ? exported.index : -1
+  const raise = source.linking !== 'side' && !source.forks && exported !== undefined && exported.index >= imported && type!.params.join() === String(I32) && type!.results.join() === String(I32) ? exported.index : -1
   const waiting = source.imports.flatMap((i, index) => {
-    const kind = WAITS.get(`${i.module}.${i.name}`)
+    const kind = (source.forks ? FORKS : WAITS).get(`${i.module}.${i.name}`)
     return kind === undefined || types[i.type]!.results.join() !== String(I32) ? [] : [{ index, type: i.type, kind }]
   })
   // Ours return an `i32`
@@ -283,7 +293,7 @@ function extend(source: Source): Extended {
   for (const { index, type, kind } of waiting) {
     const n = types[type]!.params.length, w = new ByteWriter().u32(1).u32(1).op(I32)
     const call = (): void => { for (let i = 0; i < n; i++) w.get(i); w.call(index).set(n) }
-    const ifBlocked = (then: () => void): void => { w.get(n); if (kind === 'zero') w.op(0x45); else w.i32(EAGAIN).op(0x46); w.op(0x04, 0x40); then(); w.end() }
+    const ifBlocked = (then: () => void): void => { w.get(n); if (kind === 'zero') w.op(0x45); else w.i32(kind === 'fork' ? FORK_STOPS : EAGAIN).op(0x46); w.op(0x04, 0x40); then(); w.end() }
     /** A signal that is there ends the wait. */
     const unlessInterrupted = (then?: () => void): void => {
       if (kind !== 'again' || !interrupted) { then?.(); return }
@@ -309,7 +319,7 @@ function extend(source: Source): Extended {
 const numeric = (type: number): NumericType => type === I32 || type === I64 || type === F32 || type === F64 ? type : reject('reference_or_vector_value')
 
 /** Reads a module `instrumentWasmModule` has admitted. */
-function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions['linking'] | undefined): Source {
+function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions['linking'] | undefined, forks: boolean): Source {
   const top = new WasmReader(bytes)
   top.pos = 8
   const types: FunctionType[] = [], imports: Import[] = [], functions: number[] = []
@@ -398,7 +408,7 @@ function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions
     }
   }
   // One without a memory gets one that nothing of it can reach, so that every program has what a host saves and fills
-  return { linking, types, imports, functions, importedGlobals, memory: memory ?? { min: 1, max: 1 }, table, globals, exports, elements, bodies, data }
+  return { linking, forks, types, imports, functions, importedGlobals, memory: memory ?? { min: 1, max: 1 }, table, globals, exports, elements, bodies, data }
 }
 
 /** The types of one module: the source's keep their numbers. */
@@ -746,10 +756,10 @@ function emitFunction(source: Extended, plan: FunctionPlan, names: Names, resume
   }
 
   /** Ends a program that nests too deep, which the host tells by the depth it leaves. */
-  const tooDeep = (): void => { w.get(depth); if (plan.weight > HEAVY) w.i32(WASM_MAX_CALL_DEPTH); else w.global(names.deepest); w.op(0x4b, 0x04, 0x40).global(names.deepest).i32(1).op(0x6a).setGlobal(names.depth).op(0x00, 0x0b) }
+  const tooDeep = (): void => { w.get(depth); if (plan.weight > WASM_MAX_CALL_DEPTH) w.i32(WASM_MAX_CALL_DEPTH); else w.global(names.deepest); w.op(0x4b, 0x04, 0x40).global(names.deepest).i32(1).op(0x6a).setGlobal(names.depth).op(0x00, 0x0b) }
   w.get(depth).i32(plan.weight).op(0x6a).set(depth)
   // One comparison covers both where the function looks at the limit. Frames are never deeper (`unpackFrames`)
-  if (!resumed && (!slices.entry || plan.weight > HEAVY)) tooDeep()
+  if (!resumed && (!slices.entry || plan.weight > WASM_MAX_CALL_DEPTH)) tooDeep()
   w.op(0x02).bytes(names.types.block(type.results))
   open = 1
   labels.push(open)
@@ -976,6 +986,7 @@ const SECTION = 'chronolog.pausing/v1', LINKING = [undefined, 'main', 'side'] as
 /** What only a look at the whole program tells. */
 interface Whole {
   readonly linking: PausingOptions['linking'] | undefined
+  readonly forks: boolean
   readonly heights: readonly number[]
   /** The most pages of the program's memory. */
   readonly pages: number
@@ -984,8 +995,8 @@ interface Whole {
   readonly framePages: number
 }
 
-function writeWhole(bytes: Uint8Array, { linking, heights, pages, maxDepth, framePages }: Whole): Uint8Array<ArrayBuffer> {
-  const content = new ByteWriter().name(SECTION).u32(LINKING.indexOf(linking)).u32(pages).u32(maxDepth).u32(framePages).u32(heights.length)
+function writeWhole(bytes: Uint8Array, { linking, forks, heights, pages, maxDepth, framePages }: Whole): Uint8Array<ArrayBuffer> {
+  const content = new ByteWriter().name(SECTION).u32(LINKING.indexOf(linking)).u32(forks ? 1 : 0).u32(pages).u32(maxDepth).u32(framePages).u32(heights.length)
   for (const h of heights) content.u32(h)
   const out = new ByteWriter(bytes.length + content.length + 16).bytes(bytes)
   section(out, 0, content)
@@ -1005,17 +1016,17 @@ function readWhole(bytes: Uint8Array): Whole {
   }
   // The source may have brought one of its own. Ours is the last
   if (last === null) return reject('not_prepared')
-  const s = last, [linking, pages, maxDepth, framePages] = [s.u32(), s.u32(), s.u32(), s.u32()] as const
-  if (linking >= LINKING.length) reject('not_prepared')
-  return { linking: LINKING[linking], pages, maxDepth, framePages, heights: Array.from({ length: s.u32() }, () => s.u32()) }
+  const s = last, [linking, forks, pages, maxDepth, framePages] = [s.u32(), s.u32(), s.u32(), s.u32(), s.u32()] as const
+  if (linking >= LINKING.length || forks > 1) reject('not_prepared')
+  return { linking: LINKING[linking], forks: forks === 1, pages, maxDepth, framePages, heights: Array.from({ length: s.u32() }, () => s.u32()) }
 }
 
 export function compilePausing(bytes: Uint8Array, options: PausingOptions): PausingProgram {
   const canonical = instrumentWasmModule(bytes, options), pages = Math.floor(options.memoryMaxBytes / 65_536)
-  const source = extend(readSource(bytes, pages, options.linking)), heights = findHeights(source), deepest = options.maxDepth ?? WASM_MAX_CALL_DEPTH
+  const forks = options.forks === true, source = extend(readSource(bytes, pages, options.linking, forks)), heights = findHeights(source), deepest = options.maxDepth ?? WASM_MAX_CALL_DEPTH
   if (!Number.isSafeInteger(deepest) || deepest < WASM_MAX_CALL_DEPTH || deepest >= 2 ** 30) reject('max_depth')
   /** Known once every function is made. */
-  let whole: Whole = { linking: options.linking, heights, pages, maxDepth: deepest, framePages: 0 }
+  let whole: Whole = { linking: options.linking, forks, heights, pages, maxDepth: deepest, framePages: 0 }
   const measured = (framePages: number, widest: number): Whole => {
     const maxDepth = options.stackBytes === undefined ? deepest : Math.min(2 ** 20, Math.max(WASM_MAX_CALL_DEPTH, Math.floor(options.stackBytes / Math.max(8, widest))))
     return whole = { ...whole, maxDepth, framePages }
@@ -1027,7 +1038,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
 
 /** The host's half of a program from the `source` that `compilePausing` gave, without compiling it again. */
 export function openPausing(source: Uint8Array, pages?: PausingOptions['pages']): PausingCode & PausingFrames {
-  const whole = readWhole(source), read = extend(readSource(source, whole.pages, whole.linking))
+  const whole = readWhole(source), read = extend(readSource(source, whole.pages, whole.linking, whole.forks))
   if (whole.heights.length !== read.defined) reject('not_prepared')
   const code = pausingCode(read, whole, pages, source.length)
   return { ...code, ...framesIn([{ base: 0, code }]) }
@@ -1102,7 +1113,7 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
     const functionTypes: number[] = [], code: ByteWriter[] = []
     const add = (type: number, body: ByteWriter): number => { functionTypes.push(type); code.push(body); return shift + functionTypes.length - 1 }
     const callees = new Set<number>()
-    let widest = 0, widestOwn = 0
+    let widest = 0, widestOwn = 0, heaviest = 0
     for (let i = 0; i < source.bodies.length; i++) {
       const plan = planOf(i)
       if (plan.walk.sites.length > 0) for (const c of callsOf(plan)) if (c >= imported) callees.add(c)
@@ -1110,10 +1121,12 @@ function pausingCode(source: Extended, whole: Whole | { readonly heights: readon
       if (plan.walk.sites.length > 0 && !resumesWithin(plan, emitted)) resumeModule([i])
       add(emitted.type, emitted.code)
       if (plan.weight === 0) widestOwn = Math.max(widestOwn, plan.layout.size); else widest = Math.max(widest, plan.layout.size / plan.weight)
+      if (plan.weight <= WASM_MAX_CALL_DEPTH) heaviest = Math.max(heaviest, plan.weight)
       yield
     }
     // Between the calls of a handler and what it interrupts lie two of our own
-    const needed = Math.max(FRAME_PAGES, Math.ceil((widest + 2 * widestOwn) * (WASM_MAX_CALL_DEPTH + 2) / 65_536) + 1)
+    const units = Math.max(WASM_MAX_CALL_DEPTH, heaviest + PAUSE_ROOM + LEAF_DEPTH) + 2
+    const needed = Math.max(FRAME_PAGES, Math.ceil((widest + 2 * widestOwn) * units / 65_536) + 1)
     if (needed > MOST_FRAME_PAGES) reject('frame_size')
     if ('measured' in whole) ({ maxDepth, framePages } = whole.measured(needed, widest))
     else if (needed !== framePages) reject('not_prepared')

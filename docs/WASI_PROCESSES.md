@@ -351,7 +351,7 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
 
 - **Bounds.** Nothing counts the processes a run starts. Each start (`posix_spawn`, `spawn`, `fork`)
   charges 1,000,000 fuel (`WASI_PROC_V3_PROCESS_START_FUEL`) as `wasmOps`, and a `fork` also one per
-  byte of the memory pages it copies, so `maxFuel` ends a program that never stops starting them. A
+  byte of the memory pages and frames it copies, so `maxFuel` ends a program that never stops starting them. A
   child that is undone and run again is charged each time. A process may have 4096 children it has
   not reaped. A start takes up to 2 MiB of arguments (65,536) and 2 MiB of environment.
 - **What a run holds at one time.** The host's memory and stack are bounded by the run's own state, so
@@ -368,10 +368,12 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
     free again, and a hole in a file takes nothing. A process that runs may still grow its own memory
     to its maximum.
   - A waiting child that no longer fits when it is to run again ends with `SIGKILL`.
-- **Fork.** `wasi_ext.fork(control, pidOut)` copies the process: its memory, its globals and the
-  frames between `_start` and the call. A program cannot see its own frames, so it needs a build that
-  saves them: `compileWasmFork` (Binaryen's Asyncify) after the link. `control` names
-  `{ u32 next, u32 end }`, the memory the frames go to. Another build gets `ENOSYS`.
+- **Fork.** `wasi_ext.fork(0, pidOut)` copies the process: its memory, its globals and the frames between
+  `_start` and the call. A program needs no build of its own for it: in such a run, one that imports `fork`
+  stops at the call and goes on from its frames, once here and once in the copy
+  ([OWN_PAUSING.md](OWN_PAUSING.md)). The form it runs in is kept like other builds (`lowering: 'fork'`).
+  A program with state that a copy would lack gets `ENOSYS`: one that loads libraries, changes its table
+  or has passive segments.
 - **Children that wait.** A child runs to its end inside the call that starts it. When it would wait
   for bytes that only a process above it can write to a pipe, everything it did is undone (files,
   pipes, output, staged writes), and it runs again from its start when its parent waits for it, waits
@@ -861,8 +863,7 @@ need no other build. The step starts again from its checkpoint, as before:
 
 - in an engine without these;
 - for a miss in any other call (a write into a stored file, `mmap`, the program of a child);
-- where a function of the host lies below the call on the stack: a constructor that `dlopen` runs, or
-  calls nested deeper than one chunk ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md#calls-nested-deeply));
+- where a function of the host lies below the call on the stack: in a constructor that `dlopen` runs;
 - for content that nobody gives. What is not in this device's store the session asks the log for while
   the step waits (`fetchMissing`, on a reducer worker a host read; `wasi-proc-v3.fault-fetch` counts
   these). If it doesn't come, the step ends for it, the session asks once more, and the process stays
@@ -1140,4 +1141,4 @@ on typing. Test: `proc-tree-history.test.ts`.
 
 An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.
 
-The host supplies the WASI and Chronolog imports, VFS, log queries, child spawns and accounting. Engines receive a copy of the instrumented program. Throw an error with `code: 'WASI_JET_UNSUPPORTED'` to retry the invocation from scratch using JavaScript WebAssembly. Audits use that independent executor and quarantine divergent jets. A fresh run with `auditMode: true` bypasses the jet and the result cache. The runtime loads no native dependencies by default. Resumable Asyncify quanta use the portable executor and support [fenced HTTP waits and timers](PROC_HTTP.md).
+The host supplies the WASI and Chronolog imports, VFS, log queries, child spawns and accounting. Engines receive a copy of the instrumented program. Throw an error with `code: 'WASI_JET_UNSUPPORTED'` to retry the invocation from scratch using JavaScript WebAssembly. Audits use that independent executor and quarantine divergent jets. A fresh run with `auditMode: true` bypasses the jet and the result cache. The runtime loads no native dependencies by default. Quanta of resident programs use the portable executor and support [fenced HTTP waits and timers](PROC_HTTP.md).

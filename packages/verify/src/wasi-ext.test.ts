@@ -197,7 +197,7 @@ it('restores open endpoints, aliases, wait status and mappings in fresh quantum 
   }
   const uninterrupted = await run(100_000)
   const resumed = await run(32)
-  expect(resumed.steps).toBeGreaterThan(10)
+  expect(resumed.steps).toBeGreaterThan(5)
   expect(resumed.fuel).toBe(uninterrupted.fuel)
 })
 

@@ -31,13 +31,13 @@ interface ProcessRow {
 
 type Program = 'none' | 'ignore' | 'deep' | 'bottomless'
 
-/** `deep` counts in the 3,000th nested call and exits with 7 if every call returned to its caller; `bottomless` nests for ever. */
+/** `deep` counts in the 3,000th nested call and exits with 7 if every call returned to its caller; `bottomless` counts first, then nests for ever. */
 const nesting = (program: 'deep' | 'bottomless'): string => `(module
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)
   (func $down (param $n i32) (result i32) (local $i i32)
     (if (i32.eqz (local.get $n)) (then (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 400000)))) (return (i32.const 0))))
     (i32.add (i32.const 1) (call $down ${program === 'deep' ? '(i32.sub (local.get $n) (i32.const 1))' : '(local.get $n)'})))
-  (func (export "_start") (if (i32.eq (call $down (i32.const 3000)) (i32.const 3000)) (then (call $exit (i32.const 7))))))`
+  (func (export "_start") ${program === 'deep' ? '' : '(drop (call $down (i32.const 0)))'} (if (i32.eq (call $down (i32.const 3000)) (i32.const 3000)) (then (call $exit (i32.const 7))))))`
 
 function spin(raise: Program): Uint8Array {
   const module = binaryen.parseText(raise === 'deep' || raise === 'bottomless' ? nesting(raise) : `(module

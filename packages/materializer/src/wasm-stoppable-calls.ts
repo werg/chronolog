@@ -2,11 +2,12 @@
  * The calls of a program made by `compilePausing` in one instance: run from an entry or from the
  * frames of a stop until it returns or stops again (docs/OWN_PAUSING.md).
  */
-import { compileWasm, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { F32, F64 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT } from './wasm-instrumentation.js'
 import {
-  framesIn, PAUSE_BASE, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MODULE, PAUSE_RESUMED, PAUSE_SHARED,
-  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseResume, pauseReturn, type PausingCode, type PausingFrame, type PausingFrames,
+  framesIn, PAUSE_BASE, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_LIMIT, PAUSE_MODULE, PAUSE_RESUMED, PAUSE_ROOM, PAUSE_SHARED,
+  PAUSE_STACK_DEPTH, PAUSE_TAG, pauseGlobal, pauseGlobalBits, pauseResume, pauseReturn, type PausingCode, type PausingFrame, type PausingFrames,
 } from './wasm-pausing.js'
 
 export type CallResults = number | bigint | (number | bigint)[] | undefined
@@ -20,16 +21,30 @@ interface ResumeForm { readonly module: WebAssembly.Module; readonly callees: re
 
 /** A program with the forms of its functions that begin at a frame, made when one is first needed and kept for all its instances. */
 export class StoppableProgram {
-  readonly #forms = new Map<number, Promise<ResumeForm>>()
+  readonly #forms = new Map<number, ResumeForm>()
+  readonly #compiling = new Map<number, Promise<ResumeForm>>()
   constructor(readonly code: PausingCode) {}
-  form(number: number): Promise<ResumeForm> {
+  form(number: number): ResumeForm | Promise<ResumeForm> {
+    const ready = this.#forms.get(number)
+    if (ready !== undefined) return ready
+    let form = this.#compiling.get(number)
+    if (form === undefined) {
+      const { bytes, callees, exported } = this.code.resumeModule([number])
+      form = compileWasm(bytes, 'wasm-continuation-resumed').then(module => {
+        const made = { module, callees, exported }
+        this.#forms.set(number, made)
+        return made
+      }).finally(() => { this.#compiling.delete(number) })
+      this.#compiling.set(number, form)
+    }
+    return form
+  }
+  /** The same without a wait. */
+  formNow(number: number): ResumeForm {
     let form = this.#forms.get(number)
     if (form === undefined) {
       const { bytes, callees, exported } = this.code.resumeModule([number])
-      form = compileWasm(bytes, 'wasm-continuation-resumed').then(module => ({ module, callees, exported }))
-      this.#forms.set(number, form)
-      // One that this device could not compile now may be compiled later
-      form.catch(() => { this.#forms.delete(number) })
+      this.#forms.set(number, form = { module: compileWasmSync(bytes, 'wasm-continuation-resumed'), callees, exported })
     }
     return form
   }
@@ -48,6 +63,18 @@ interface StoppableModule {
   readonly exports: Exports
   /** What it was instantiated with: its resumed functions call the same. */
   readonly imports: WebAssembly.Imports
+}
+
+/** The program's globals and counters, floats as their bits, in the order of `PausingCode.globals`. */
+export function readGlobals({ globals }: PausingCode, exports: Exports): (number | bigint)[] {
+  return globals.map(({ index, type }) => type === F32 || type === F64 ? (exports[pauseGlobalBits(index).get] as Entry)() as number | bigint
+    : (exports[pauseGlobal(index)] as WebAssembly.Global).value as number | bigint)
+}
+export function writeGlobals({ globals }: PausingCode, exports: Exports, values: readonly (number | bigint)[]): void {
+  globals.forEach(({ index, type }, i) => {
+    if (type === F32 || type === F64) (exports[pauseGlobalBits(index).set] as Entry)(values[i]!)
+    else (exports[pauseGlobal(index)] as WebAssembly.Global).value = values[i]!
+  })
 }
 
 /** The instances of a process: its program and the libraries it has loaded so far. */
@@ -87,10 +114,21 @@ export class StoppableInstances {
 
   moduleOf(number: number): StoppableModule { return this.#modules.findLast(m => m.base <= number)! }
 
+  #wanted(numbers: ReadonlySet<number>): { readonly n: number; readonly of: StoppableModule }[] {
+    return [...numbers].filter(n => !this.#loaded.has(n)).map(n => ({ n, of: this.moduleOf(n) }))
+  }
+
   /** Puts the resumed form of these functions there. */
   async load(numbers: ReadonlySet<number>): Promise<void> {
-    const wanted = [...numbers].filter(n => !this.#loaded.has(n)).map(n => ({ n, of: this.moduleOf(n) }))
-    const forms = await Promise.all(wanted.map(({ n, of }) => of.program.form(n - of.base)))
+    const wanted = this.#wanted(numbers)
+    this.#place(wanted, await Promise.all(wanted.map(async ({ n, of }) => of.program.form(n - of.base))))
+  }
+  loadNow(numbers: ReadonlySet<number>): void {
+    const wanted = this.#wanted(numbers)
+    this.#place(wanted, wanted.map(({ n, of }) => of.program.formNow(n - of.base)))
+  }
+
+  #place(wanted: readonly { readonly n: number; readonly of: StoppableModule }[], forms: readonly ResumeForm[]): void {
     wanted.forEach(({ n, of: { base, exports, imports } }, i) => {
       const { module, callees, exported } = forms[i]!, functions: Record<string, WebAssembly.ExportValue> = {}
       for (const c of callees) functions[c] = (exports[PAUSE_CALLEES] as WebAssembly.Table).get(c) as WebAssembly.ExportValue
@@ -100,6 +138,13 @@ export class StoppableInstances {
     })
   }
 }
+
+/** What a run does next: the program is entered, or needs these functions in their resumed form. */
+type Step = { readonly enter: Entry; readonly args: readonly (number | bigint)[] } | { readonly load: ReadonlySet<number> }
+/** Where a run begins: an entry of the program, or the frames it goes on from (`PausingFrames.unpackFrames`). */
+type From = { readonly entry: Entry; readonly args: readonly (number | bigint)[] } | Uint8Array
+/** How it ends: the program returned, or was told to stop and left these frames, packed. */
+export type Ended = { readonly value: CallResults } | { readonly frames: Uint8Array }
 
 export class StoppableCalls {
   readonly #at: StoppableInstances
@@ -129,7 +174,7 @@ export class StoppableCalls {
   }
 
   /** Goes on with the innermost frames: half a stack of them, so that a program that goes up and down moves few. */
-  async #goOn(wrap: Enter): Promise<CallResults> {
+  *#goOn(): Generator<Step, CallResults, CallResults> {
     const { main: { exports, code }, frames } = this.#at, on: PausingFrame[] = [], end = this.#global(PAUSE_FRAMES_END)
     let height = 0
     do { const frame = this.#aside.pop()!; on.push(frame); height += frame.weight } while (this.#aside.length > 0 && height + this.#aside.at(-1)!.weight <= this.#stack / 2)
@@ -140,28 +185,61 @@ export class StoppableCalls {
     const top = frames.frames(memory.slice(PAUSE_FRAMES_BASE, at))
     for (const { bytes } of on) { memory.set(bytes, at); at += bytes.length }
     end.value = at
-    await this.#at.load(new Set([...top, ...on].map(f => f.number)))
+    yield { load: new Set([...top, ...on].map(f => f.number)) }
     const { results } = on.at(-1)!
     this.#global(WASM_DEPTH_GLOBAL_EXPORT).value = this.#below
-    this.#global(PAUSE_LIMIT).value = Math.min(this.#below + this.#stack, code.maxDepth)
+    this.#global(PAUSE_LIMIT).value = Math.min(this.#below + Math.max(this.#stack, height + (this.#at.dynamic ? PAUSE_ROOM / 2 : PAUSE_ROOM)), code.maxDepth)
     // What returns is of the module whose function does
-    return wrap((this.#aside.length === 0 ? exports[pauseResume(results)] : this.#at.moduleOf(on.at(-1)!.number).exports[pauseReturn(results)]) as Entry)()
+    return yield { enter: (this.#aside.length === 0 ? exports[pauseResume(results)] : this.#at.moduleOf(on.at(-1)!.number).exports[pauseReturn(results)]) as Entry, args: [] }
   }
 
   /**
-   * Runs `from`, an entry of the program or the frames it goes on from (`PausingFrames.unpackFrames`), until the program returns
-   * (`value`) or was told to stop (`frames`, packed). When the stack is full its frames are set aside and the innermost come
-   * back, and the same when those have returned. `wrap`: how the host enters it.
+   * Runs `from` until the program returns or is told to stop. When the stack is full its frames are set aside and the
+   * innermost come back, and the same when those have returned. `wrap`: how the host enters it.
    */
-  async run(from: { readonly entry: Entry; readonly args: readonly (number | bigint)[] } | Uint8Array, wrap: Enter): Promise<{ readonly value: CallResults } | { readonly frames: Uint8Array }> {
+  async run(from: From, wrap: Enter): Promise<Ended> {
+    const steps = this.#steps(from)
+    let step = steps.next()
+    while (step.done !== true) {
+      const next = step.value
+      let results: CallResults
+      try {
+        if ('load' in next) await this.#at.load(next.load)
+        else results = await wrap(next.enter)(...next.args)
+      } catch (error) { step = steps.throw(error); continue }
+      step = steps.next(results)
+    }
+    return step.value
+  }
+
+  /** The same without a wait, for a run that the host makes within a call. */
+  runNow(from: From): Ended {
+    const steps = this.#steps(from)
+    let step = steps.next()
+    while (step.done !== true) {
+      const next = step.value
+      let results: CallResults
+      try {
+        if ('load' in next) this.#at.loadNow(next.load)
+        else results = next.enter(...next.args)
+      } catch (error) { step = steps.throw(error); continue }
+      step = steps.next(results)
+    }
+    return step.value
+  }
+
+  *#steps(from: From): Generator<Step, Ended, CallResults> {
     const { main: { code }, frames } = this.#at
+    // Those of an earlier stop are what the host was given
+    this.#aside.length = this.#below = 0
+    this.stopping = false
     this.#global(PAUSE_FRAMES_END).value = PAUSE_FRAMES_BASE
     this.#global(PAUSE_LIMIT).value = Math.min(this.#stack, code.maxDepth)
     let start = from instanceof Uint8Array ? null : from
     if (from instanceof Uint8Array) this.#setAside(frames.frames(from))
     for (;;) {
       try {
-        const value = await (start === null ? this.#goOn(wrap) : wrap(start.entry)(...start.args))
+        const value = start === null ? yield* this.#goOn() : yield { enter: start.entry, args: start.args }
         if (this.#aside.length === 0) return { value }
       } catch (error) {
         if (!this.isStop(error)) throw error

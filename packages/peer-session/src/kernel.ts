@@ -38,7 +38,6 @@ export {
   WASM_COMPILE_BUDGET,
   wasmCompileCost,
   type WasmCompileCost,
-  compileWasmFork,
   importsFork,
   WASM_CONTINUATION_COMPILER,
   type WasmContinuationCompileOptions,
