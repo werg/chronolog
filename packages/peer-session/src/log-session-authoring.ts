@@ -12,6 +12,7 @@ import {
 } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
+import { privateBelow } from './log-content-probe.js'
 import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
@@ -476,7 +477,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   let { open, entry } = openOwn(session, domain, draft, undefined, author)
   // A write that names nothing waits for nothing here: its date and this device's votes go by when it was asked for
   const named = label === 'public' ? declaredContent(entry, label) : []
-  if (named.length > 0) await refusePrivate(session, named)
+  if (named.length > 0) await refusePrivate(session.claimed, named)
   const signers = (session.engines.get(domain)?.signersOf(entry) ?? []).filter(id => bytesToHex(id) !== session.identity.id)
   if (signers.length > 0) {
     await haveKeys(session, signers)
@@ -717,12 +718,10 @@ export async function publishDeclaredContent(session: LogSessionAuthoringAccess,
   }
 }
 
-/** Throws where something of `hashes` would have to go out openly that this device keeps as private content alone: no service would ever get it. */
-export async function refusePrivate(session: Pick<LogSessionAuthoringAccess, 'modulePrograms' | 'hostHolds'>, hashes: readonly string[]): Promise<void> {
-  const cas = session.modulePrograms?.options.cas
-  if (cas !== undefined) for (const hash of hashes) if (!session.hostHolds.has(hash) && await cas.getRaw(hash, 'public') === null && await cas.getRaw(hash, 'private') !== null) {
-    throw new Error(`CONTENT_UNAVAILABLE:${hash}: this device keeps ${hash} as private content, which never goes out openly`)
-  }
+/** Throws where something of `hashes`, or below it, would have to go out openly that this device keeps as private content alone: no service would ever get it. */
+export async function refusePrivate(claimed: LogSessionDerivationsAccess['claimed'], hashes: readonly string[]): Promise<void> {
+  const hash = await privateBelow(claimed, hashes)
+  if (hash !== undefined) throw new Error(`CONTENT_UNAVAILABLE:${hash}: this device keeps ${hash} as private content, which never goes out openly${hashes.includes(hash) ? '' : ', and public content names it'}`)
 }
 
 /**

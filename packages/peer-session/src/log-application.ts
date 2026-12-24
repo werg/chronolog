@@ -25,9 +25,9 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
@@ -44,37 +44,38 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
-import { answers, answerWith, askedFor, asksFor, cameOf, changeSigners, letGo, letIn, stepAtOnce, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
+import type { DeviceActsDesk } from './device-acts.js'
+import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
+import { askedFor, letIn, signersWaiting, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
 import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, approverKey, MAX_PROPOSAL_TTL_MS, trusting, voterName, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
-import { ANYONE, PAGE, type RoleDefinition, type SignerChange, accountSubject, fromOf, subjectKind } from '@chronolog/authority'
+import { ANYONE, closesMs, PAGE, voiceShard, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import type { LogSqlBranch } from './log-sql-branch.js'
 import {
   commandOfUpdate,
-  forkStateDigest,
   mapBranchOutcomes,
   type LogBranch,
-  type LogBranchEntry,
   type LogBranchOptions,
   type LogBranchOutcome,
-  type LogBranchSubmitResult,
   type PersistedBranchSummary,
 } from './log-branch.js'
 import type { RecoveryNumber, RecoveryNumbers } from './log-recovery.js'
 import type { RecoveryGuardianSpec } from './recovery-shares.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
-import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
+import type { SharedBranchParent } from './shared-branch.js'
 import type { createEffectDeliverySupervisor, EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
 import {
+  ENTRY_OFFER_SIGNAL,
+  type EntryOffer,
   LOG_CHANGED_SIGNAL,
   NOTICE_MAX_ENTRIES,
   lockboxTag,
@@ -86,7 +87,6 @@ import {
   generateEpochKey,
   groupEpoch,
   sealGroupLockbox,
-  openGroupLockbox,
   type DomainLogGenesis,
   type RelayedSignal,
   type LogChangeSource,
@@ -108,9 +108,9 @@ import {
   withApproval,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
-import type { ShowRowsOptions, SignedState } from './show-rows.js'
+import type { ShowRow, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { RemovalStands } from './early-word.js'
-import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
+import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import type { LogHost } from './log-hosts.js'
 import type { HostState } from './log-host-list.js'
@@ -145,6 +145,8 @@ export interface LogSourceRule extends Partial<Pick<SourceRule, 'age' | 'old' | 
   readonly domain?: string
   /** The topics of that domain that count. Left out: all of them. */
   readonly topics?: readonly string[]
+  /** What came of its entries counts, too. */
+  readonly outcomes?: boolean
 }
 /** A log this one goes by for people's rights. */
 export interface LogSource {
@@ -207,17 +209,20 @@ export interface KeyringEnrollment {
   readonly accountId: string | null
 }
 
-/** A pending governance proposal, with how many approver accounts endorse it now. */
+/** A pending governance proposal, with how many approver accounts say yes to it here. */
 export interface LogProposal extends ProposalRegister {
   readonly proposalId: string
-  /** Distinct accounts among its endorsers that are approvers now; it applies at the quorum's threshold. */
+  /** Accounts that say yes and count now. Where the voices stand in a domain of their own (`vote`) it is 0: `votes` has them. */
   readonly endorsements: number
 }
 
-/** A proposal made or endorsed: `applied` once its endorsements reached the threshold (it is no longer pending). */
+/** What came of a proposal, or of a word on one. */
 export interface LogProposalResult {
   readonly proposalId: string
+  /** Whether it is no longer pending: carried out, or refused by a vote that is over. */
   readonly applied: boolean
+  /** It has passed and waits: anybody's device can carry it out from then on. */
+  readonly dueMs?: number
 }
 
 /**
@@ -286,14 +291,11 @@ export interface LogInvitation {
   readonly maxUses: number
   readonly expiresAtMs: number
   /**
-   * Where the log is kept besides the host in use, at most `INVITE_HOSTS - 1` addresses. Whoever gets the invitation opens the log with them
+   * Where the log is kept besides the host in use, one address at most. Whoever gets the invitation opens the log with them
    * (`hosts: { also }`), and so gets in where the first host fails. None for a log with one host.
    */
   readonly also?: readonly string[]
 }
-
-/** How many hosts an invitation names. */
-export const INVITE_HOSTS = 2
 
 /** One write of a submission: a topic and its reducer input (the reducer's `tx.payload`). */
 export interface LogTopicUpdate {
@@ -877,6 +879,12 @@ export interface LogApplicationStatus {
    * nobody the log knows. Null while it reads, and before the service was asked.
    */
   readonly standing: LogStanding | null
+  /**
+   * What this device still needs to do all that its person may (docs/AUTHORITY_MODEL.md §2.15): so far only a sign-in says whose it is, so it reads and
+   * writes, and lets nobody in, removes nobody and sets nothing. Null: nothing, or it isn't known yet, for a
+   * moment after the device came in. `confirmDevice` does it.
+   */
+  readonly confirm: ConfirmNeeds | null
   /** Last failed content upload while local roots are still waiting for publication. */
   readonly contentPublishError?: string
   /** Last failed idle job. A demand read can retry the same content. */
@@ -924,8 +932,8 @@ export interface LogApplicationStatus {
 
   /**
    * The service answered that it does not hold the log (`LOG_NOT_FOUND`: its store was lost, or the
-   * log deleted). A device that holds the whole history (`canRestoreHost`) gives it back with
-   * `restoreHost`.
+   * log deleted). A device that has enough of it (`canRestoreHost`) gives it back with
+   * `addHost()`.
    */
   readonly hostMissing: boolean
   /**
@@ -947,12 +955,12 @@ export interface LogApplicationStatus {
    * device holds stays readable.
    */
   readonly hostGone: boolean
-  /** This device holds the log's whole verified history and can restore the service (`LogSession.canRestoreHost`). */
+  /** This device can give the log back to the service (`LogSession.canRestoreHost`). */
   readonly canRestoreHost: boolean
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
@@ -976,6 +984,8 @@ function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): vo
 
 export interface OpenLogApplicationOptions {
   readonly genesis: DomainLogGenesis
+  /** The log's first entries, where this device just made it and no host has it yet (`LogSessionOptions.begins`). */
+  readonly begins?: LogSessionOptions['begins']
   readonly identity: LogPrincipalIdentity
   /** The key this session orders with (`LogSessionOptions.orderingKey`). */
   readonly orderingKey?: LogSessionOptions['orderingKey']
@@ -1177,6 +1187,8 @@ export const DEFAULT_CHECKPOINT_EVERY = 256
  * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
  */
 export const CHECKPOINT_TAIL_BOUND = 8
+/** How long a closing page waits for its host to answer what is under way. */
+const CLOSE_WAIT_MS = 2_000
 /** So long after it opened a device begins to check the states it took on others' signatures. */
 export const CHECK_AFTER_MS = 10_000
 /** A log with more entries under those is not read again from the start for it, unless the page says so. */
@@ -1294,9 +1306,6 @@ function logContentMirror(request: (hashes: readonly string[]) => ReturnType<Log
   }
 }
 
-/** An error carrying `code`, its message starting with it (as the log's refusals do). */
-const keyringError = (code: string, reason: string): Error => Object.assign(new Error(`${code}: ${reason}`), { code })
-
 const rootOf = (ref: BlobReference | string): string => (typeof ref === 'string' ? ref : contentRootOf(ref))
 
 export interface LogContentGetOptions extends ContentGetOptions {
@@ -1366,6 +1375,11 @@ const notOnSigners = (error: unknown): void => { if (!String((error as { code?: 
 class ChangeRefused extends Error {
   constructor(readonly code: string, readonly reason: string) { super(`${code}: ${reason}`) }
 }
+
+/** What a page does now and then about who somebody is. */
+const devices = () => import(/*! @chronolog-lazy */ './device-acts.js')
+const sharedBranches = () => import(/*! @chronolog-lazy */ './shared-branch.js')
+const deviceNumbersFile = () => import(/*! @chronolog-lazy */ './device-number.js')
 
 export class LogApplicationSession {
   readonly session: LogSession
@@ -1647,6 +1661,7 @@ export class LogApplicationSession {
       observed.set(domain, engine.rows())
     }
     for (const { domain } of options.genesis.domains) observe(domain)
+    session.keepsBundles((domain, bytes) => this.#keepBundle(domain, bytes))
     if (this.#firstQueries.length > 0) session.makesPictures(async (domain, throughMs) => {
       const picture = domain === AUTHORITY_DOMAIN ? null : (await session.exportCheckpoint(domain, { throughMs, firstQueries: this.#firstQueries }))?.picture ?? null
       return picture === null ? undefined : this.#putCheckpointPart(domain, encodePicture(picture), PICTURE_MEDIA_TYPE)
@@ -1747,6 +1762,7 @@ export class LogApplicationSession {
       // Checked against the log id: the authority starts from it before any boot, so a device that
       // cannot reach the service knows the log's owners and links its readers (`peers`)
       genesis: options.genesis,
+      ...(options.begins !== undefined ? { begins: options.begins } : {}),
       identity: options.identity,
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
@@ -1805,6 +1821,7 @@ export class LogApplicationSession {
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
       if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
+      if (!app.#closed && app.session.offersDue()) app.#moved()
     })
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
     if (app.session.canWatchSignals && app.#intervalMs > 0) {
@@ -3225,7 +3242,7 @@ export class LogApplicationSession {
   /** The role approving a waiting device grants unless the approver names one: its invite's, else the page's default (null: none). */
   #requestedRole(request: JoinRequest): string | null {
     // A key with a limit comes in with that
-    return request.limit !== undefined ? null : request.role ?? this.defaultRole
+    return request.limit !== undefined || request.signIn !== undefined ? null : request.role ?? this.defaultRole
   }
 
   get #authorityGenesis(): ReturnType<typeof authorityGenesisOf> {
@@ -3916,9 +3933,9 @@ export class LogApplicationSession {
   async setSource(name: string, source: LogSourceRule | null, { for: reader = AUTHORITY_DOMAIN, approved }: { readonly for?: string; readonly approved?: Approver } = {}): Promise<void> {
     let said: Readonly<Record<string, unknown>> | null = null
     if (source !== null) {
-      const { logId, domain = AUTHORITY_DOMAIN, topics, ...rule } = source, people = domain === AUTHORITY_DOMAIN
+      const { logId, domain = AUTHORITY_DOMAIN, topics, outcomes = false, ...rule } = source, people = domain === AUTHORITY_DOMAIN
       said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
-        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
+        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : [...topics?.map(topic => ['topic', topic]) ?? [['topic']], ...outcomes ? [['history']] : []],
         need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
       })
     }
@@ -3972,16 +3989,16 @@ export class LogApplicationSession {
 
   /**
    * Rows of this log for another one (docs/SHOWN.md), under the newest state that enough of its signers signed: this device's own where it signs states, or
-   * the last one published. They go into a write there as `shown`. Null while nothing signed can be shown, or a row that is to be taken doesn't stand there yet:
-   * a write counts for others once it is final.
+   * the last one published. They go into a write there as `shown`. A row with an `entry` is about what came of that one: its `path` begins there, with `id` or
+   * `parts`. Null while nothing signed can be shown, or a row that is to be taken, or an entry, doesn't stand there yet: a write counts for others once it is final.
    */
-  async show(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+  async show(domain: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     try { return await this.#showNewest(domain, rows, options) } catch (error) {
       if ((error as { code?: unknown }).code === 'SHOW_ROW_MISSING') return null
       throw error
     }
   }
-  async #showNewest(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+  async #showNewest(domain: string, rows: readonly ShowRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     const { session } = this, { host } = session
     const shown = async (checkpoint: BootCheckpoint, hints: SignedState) => {
       try { await session.signedRoot(checkpoint, checkpoint.steps) } catch (error) { throwHostFault(error); return null }
@@ -4032,15 +4049,92 @@ export class LogApplicationSession {
    * page, else the role its request names (its invite's, else the page's `defaultRole`). `'inherit'`
    * grants none: the device holds whatever its account and the page's grants give it, now and later,
    * and nothing once they stop. A request with no role to grant is approved as `'inherit'`. Who is
-   * let in reads the whole history (`admitMember`).
+   * let in reads the whole history (`admitMember`). Of a person who lost their devices and has nothing but a sign-in elsewhere (`signIn`), a new device takes the place of the
+   * lost ones, which are out by the same act. Ask them before you say yes. `members()` names it with the one it `replaces`.
    */
   async approveJoin(principalHex: string, role?: string): Promise<void> {
-    const request = this.session.authority?.latest().registers.joinRequests.get(principalOf(principalHex))
-    if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
-    const fixed = role === 'inherit' ? null : (role ?? this.#requestedRole(request))
-    await this.#authority([{ relation: 'approve_join', principalHex, ...(fixed !== null ? { role: fixed } : {}) }])
-    await this.#handOnKeys()
-    await this.#letSignToo(principalOf(principalHex))
+    await (await devices()).approveJoin(this.#devicesDesk, principalOf(principalHex), role)
+  }
+
+  // Devices that only signed in (docs/AUTHORITY_MODEL.md §2.15)
+
+  /** Whether only a sign-in says whose this device is. */
+  #onlySignedIn(): boolean { return this.session.authority?.latest().registers.settledJoins.get(this.id) === false }
+
+  /** What it needs, once the code that says so is here (`#cycle`). */
+  #confirmNeeds(): ConfirmNeeds | null { return this.#deviceActs !== null && this.#onlySignedIn() ? this.#deviceActs.confirmNeeds(this.#devicesDesk, this.session.authority!.latest()) : null }
+  #deviceActs: Awaited<ReturnType<typeof devices>> | null = null
+
+  readonly #comparing: DeviceActsDesk['comparing'] = { now: null }
+  get #devicesDesk(): DeviceActsDesk {
+    return {
+      app: this, genesis: this.#authorityGenesis, store: this.#store, comparing: this.#comparing, notOnSigners,
+      regs: () => this.#signersDesk.regs(),
+      keyTime: at => this.#keyTime(at),
+      clock: () => this.#clock(),
+      emitStatus: () => { this.#emitStatus() },
+      authority: (assertions, options) => this.#authority(assertions, options),
+      submitAs: (author, assertions) => this.#submitAs(author, assertions),
+      refused: (code, reason) => new ChangeRefused(code, reason),
+      letSignToo: id => this.#letSignToo(id),
+      takesBack: (keyring, keep) => this.#takesBack(keyring, keep),
+      goneBy: removal => this.#goneBy(removal),
+      keyedWithout: keys => this.#keyedWithout(keys),
+      startEpochs: (groups, change) => this.#startEpochs(groups, change),
+      remove: (removal, added) => this.#remove(removal, added),
+      requestedRole: request => this.#requestedRole(request),
+      handOnKeys: () => this.#handOnKeys(),
+      deliverKeys: to => this.#deliverKeys(to),
+      expectReader: () => { this.#expectReader() },
+      shouldSign: id => this.#shouldSign(id),
+      signRights: () => this.#signRights(),
+      syncSoon: () => { this.#kick(0) },
+    }
+  }
+
+  /**
+   * Say that a device is its person's: another one of this person's, or one of somebody this device may let in. For this device itself, `with` one of
+   * their keys (a passkey, a recovery code), or without any: then it asks, and after the days it is confirmed, unless a device from before says no. Only
+   * whoever set up neither passkey nor code can ask so, and only that way can `lost` name devices that go with the same step.
+   * `status.confirm` says what this device can do here. Confirming a device that took the page over by the days ends that (`takenOver`).
+   */
+  async confirmDevice(principalHex: string = this.id, options: { readonly with?: OwnersKey; readonly lost?: readonly string[] } = {}): Promise<{ readonly confirmed: boolean; readonly waitsUntilMs: number | null }> {
+    return (await devices()).confirmDevice(this.#devicesDesk, principalHex, options)
+  }
+
+  /**
+   * The number to compare with the one that a device shows (`deviceNumbers`), before `confirmDevice` says that it is its person's: with the same on both it is the one
+   * in front of them, and no key that somebody's service made up. Where they differ, say `deviceDiffers`. It takes both devices at once (`NUMBER_AWAY`).
+   */
+  async compareDevice(principalHex: string): Promise<string> {
+    return (await devices()).compareDevice(this.#devicesDesk, principalHex)
+  }
+
+  /** The two numbers weren't the same: somebody may be in between, and no more numbers are shown here until a device was confirmed in another way. */
+  async deviceDiffers(principalHex: string): Promise<void> { await (await devices()).compared(this.#devicesDesk, principalOf(principalHex), false) }
+
+  /** On a device that waits to be confirmed (`status.confirm`), while its page says so: each number to show, with the device that asks for it. */
+  async *deviceNumbers(options: { readonly signal?: AbortSignal } = {}): AsyncGenerator<{ readonly by: PrincipalId; readonly number: string }> {
+    yield* (await deviceNumbersFile()).deviceNumbers(this, options)
+  }
+
+  /**
+   * The devices that took this page over by their person's sign-in alone, while nobody from before has said yes to them: show it to everybody it is about.
+   * A lost device that is out reads here what it can still do.
+   */
+  takenOver(): readonly TakenOver[] {
+    const at = this.session.authority?.latest()
+    return this.session.outside?.takenOver ?? (at === undefined ? [] : takenOver(at.registers, this.id))
+  }
+
+  /**
+   * Take the page back from a device that took it over by a sign-in alone: with this one act that device and all that came by it are out, and those it put
+   * out are in again. A key from before does it, however late, until one of them has confirmed that device.
+   */
+  async takeBack(): Promise<void> {
+    const { back, out } = (await devices()).takeBackOf(this.takenOver())
+    if (out.includes(this.id)) await this.#hear(await this.#atSomeHost(async () => (await this.session.entrance()).takeBack(back)))
+    else await this.changeSigners(back.changes, { insteadOf: back.step })
   }
 
   // Who signs for the log (docs/AUTHORITY_MODEL.md §2.11)
@@ -4071,18 +4165,7 @@ export class LogApplicationSession {
    * comes after it (`goOnWithout`).
    */
   async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    const by = options.with ?? [this.identity]
-    return changeSigners(this.#signersDesk, options.insteadOf === undefined ? await this.#withEnds(changes, by) : changes, by, options.insteadOf)
-  }
-
-  async #withEnds(changes: readonly SignerChange[], by: readonly OwnersKey[]): Promise<readonly SignerChange[]> {
-    const regs = this.#signersDesk.regs(), gone = by[0] === undefined ? null : letGo(regs, changes, 'id' in by[0] ? by[0].id : '')
-    return gone === null ? changes : [...changes, ...await this.#ends(gone, !stepAtOnce(regs, by))]
-  }
-
-  async #ends(gone: ReadonlySet<string>, silent = false): Promise<readonly SignerChange[]> {
-    const goesOn = await this.session.endsWithout(gone, silent)
-    return Object.keys(goesOn).length === 0 ? [] : [{ goesOn }]
+    return (await devices()).changeSigners(this.#devicesDesk, changes, options)
   }
 
   /**
@@ -4090,27 +4173,20 @@ export class LogApplicationSession {
    * By the same keys as `changeSigners`. Null: the log doesn't wait for any of them.
    */
   async goOnWithout(options: { readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer | null> {
-    const changes = await this.#ends(new Set())
-    return changes.length === 0 ? null : this.changeSigners(changes, options)
+    return (await devices()).goOnWithout(this.#devicesDesk, options)
   }
 
   /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
-  answerSigners(ask: string, options: { readonly no?: boolean; readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
-    return answerWith(this.#signersDesk, ask, options.with ?? [this.identity], options.no)
+  async answerSigners(ask: string, options: { readonly no?: boolean; readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
+    return (await devices()).answerSigners(this.#devicesDesk, ask, options)
   }
 
   /**
    * Ask that `device` (this one, if nothing is said) signs what the owner's devices sign. `proofs`: the passkey, the recovery code, or both, for
    * a new device in the dialog that lets it in. With both it signs at once, with one after the days.
    */
-  letSign(device: string = this.id, options: { readonly proofs?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
-    const change = letIn(this.#signersDesk.regs(), principalOf(device)), asked = askedFor(this.#signersDesk.regs(), [change]), by = this.#withProofs(options.proofs)
-    return asked === null ? this.changeSigners([change], { with: by }) : this.answerSigners(asked, { with: by })
-  }
-
-  /** This device where it is one of the owner's, and what proofs there are. Without either it asks for itself. */
-  #withProofs(proofs: readonly OwnersKey[] = []): readonly OwnersKey[] {
-    return this.id in this.#signersDesk.regs().signers.devices || proofs.length === 0 ? [this.identity, ...proofs] : proofs
+  async letSign(device: string = this.id, options: { readonly proofs?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
+    return (await devices()).letSign(this.#devicesDesk, principalOf(device), options.proofs)
   }
 
   /** Whoever lets an owner's device in asks along that it signs too. What doesn't come of it, that device asks for itself. */
@@ -4130,19 +4206,6 @@ export class LogApplicationSession {
     const { hash } = regs.signers.step
     await this.letSign().catch(notOnSigners)
     this.#askedAfter = hash
-  }
-
-  /**
-   * A service that lost its votes asks for another key in place of its own. The first of the owner's devices that has given it
-   * back what it holds says yes unasked: only the old key can ask for that, and it hands on no more than it had.
-   */
-  async #renewVoter(): Promise<void> {
-    const regs = this.session.authority?.latest().registers
-    if (regs === undefined || this.session.owesRestored || !(this.id in regs.signers.devices)) return
-    for (const [id, { author, after, changes: [change, ...others], yes }] of regs.signersAsks) {
-      if (after !== regs.signers.step.number || others.length > 0 || change === undefined || !('service' in change) || change.service !== author || change.with === null || this.id in yes) continue
-      await this.answerSigners(id).catch(notOnSigners)
-    }
   }
 
   /** Whether a device governs the log and is not one of those that sign. A group says itself who its devices are. */
@@ -4222,7 +4285,7 @@ export class LogApplicationSession {
       ?? defaultDomainOf(this.genesis).domain
     if (!domains.some(d => d.domain === domain)) throw Object.assign(new Error(`BIND_DOMAIN_UNKNOWN:${domain}`), { code: 'BIND_DOMAIN_UNKNOWN' })
     const res = await this.session.bindTopic({ ...params, domain })
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
     this.#emitStatus()
   }
 
@@ -4231,11 +4294,11 @@ export class LogApplicationSession {
    * topic keeps its state and runs the new program from the fact's position on. Resolves
    * `{ submitted: false }` when the topic already runs it, so calling it on every open is safe;
    * throws with the refusal's `code` (`AUTHORITY_REBIND_STALE`, `AUTHORITY_REBIND_UNBOUND`,
-   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`).
+   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`; `QuorumRequiredError`, whose `assertions` go into `propose`).
    */
   async rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> {
     const res = await this.session.rebindTopic(params)
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
     if (res.submitted) this.#emitStatus()
     return { submitted: res.submitted, programHash: res.programHash }
   }
@@ -4247,10 +4310,10 @@ export class LogApplicationSession {
     return this.session.authority?.latest().registers.quorum ?? null
   }
 
-  /** How many approvers a proposal takes now (null without a quorum). */
+  /** How many approvers have to say yes to a proposal now, at least (null without a quorum, and where the voices stand in a domain of their own). */
   get quorumThreshold(): number | null {
     const regs = this.session.authority?.latest().registers
-    return regs?.quorum ? quorumThreshold(regs, regs.quorum) : null
+    return regs?.quorum ? quorumThreshold(this.#authorityGenesis, regs, regs.quorum) : null
   }
 
   /** The accounts that approve under the log's quorum now (`acct:<id>`, or `pid:<key id>` of a key without one). */
@@ -4262,10 +4325,27 @@ export class LogApplicationSession {
   /**
    * Put governance under a quorum, change it, or lift it (`null`). Without a quorum an owner's
    * device sets it directly (resolves `null`); with one, the change is proposed (resolves the
-   * proposal). Refused when the log's approvers could not reach the threshold.
+   * proposal). Refused when the log's approvers could not come to any decision.
+   *
+   *     await app.setQuorum({ gated: ['govern'], approvers: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2 })
    */
   async setQuorum(quorum: QuorumConfig | null, options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
     const assertion: AuthorityAssertion = { relation: 'quorum', quorum }
+    if (this.quorum !== null) return this.propose([assertion], options)
+    await this.#authority([assertion])
+    return null
+  }
+
+  /** Who confirms which person a device belongs to: whole keys. At first those its genesis names. */
+  get issuers(): readonly string[] { return trusting(this.#authorityGenesis, this.session.authority!.latest().registers).trustedIssuers }
+
+  /**
+   * Say who confirms accounts from now on, in place of all there are. Without a quorum an owner's device sets it directly (resolves `null`); with one, it
+   * is proposed. Whom one confirmed that is taken off stays, unless `outFromMs`: then those are out who came since that time on its word alone.
+   * Where an issuer's key was stolen, the log's signers take it off at once: `changeSigners([{ distrust: [principalOf(key)] }])`.
+   */
+  async setIssuers(issuers: readonly string[], { outFromMs, ...options }: { readonly outFromMs?: number; readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
+    const assertion: AuthorityAssertion = { relation: 'issuers', issuers: [...new Set(issuers)].sort(), ...(outFromMs === undefined ? {} : { outFromMs }) }
     if (this.quorum !== null) return this.propose([assertion], options)
     await this.#authority([assertion])
     return null
@@ -4280,22 +4360,68 @@ export class LogApplicationSession {
 
   /**
    * Propose governance assertions (an approver; as `QuorumRequiredError.assertions` carries them).
-   * This device endorses it; it applies as soon as the threshold is reached, here if this device's
-   * account is enough. Lapses after `expiresAtMs` (a week by this device's clock by default).
+   * This device says yes to it, where voices stand in the authority; it applies once enough do, or its time is over,
+   * and waits first where the log says so (`QuorumConfig`). Lapses after `expiresAtMs` (by default some days after the
+   * vote on it). `fallback`: those who stand by put themselves in the place of approvers who can't decide any more; `assertions` is then empty.
    */
-  async propose(assertions: readonly AuthorityAssertion[], options: { readonly expiresAtMs?: number; readonly approved?: Approver } = {}): Promise<LogProposalResult> {
-    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
-    const expiresAtMs = options.expiresAtMs ?? this.session.nowMs() + PROPOSAL_TTL_MS
-    await this.#authority([{ relation: 'propose', nonce, expiresAtMs, assertions }], withApproval(options))
-    const proposalId = proposalIdOf(this.logId, nonce, assertions)
+  async propose(assertions: readonly AuthorityAssertion[], { expiresAtMs, fallback, ...options }: { readonly expiresAtMs?: number; readonly fallback?: true; readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16))), { quorum } = this
+    const says = fallback === true && quorum?.fallback !== undefined ? [{ relation: 'quorum' as const, quorum: (await import('./authority-decides.js')).fallbackQuorum(quorum) }] : assertions
+    const until = expiresAtMs ?? this.session.nowMs() + (fallback === true || quorum?.votes !== undefined ? MAX_PROPOSAL_TTL_MS - 3_600_000 : PROPOSAL_TTL_MS + (quorum === null ? 0 : closesMs({ need: 1, ...quorum }, says.map(a => a.relation), 0) ?? 0))
+    await this.#authority([{ relation: 'propose', nonce, expiresAtMs: until, assertions: says, ...(fallback === true ? { fallback } : {}) }], withApproval(options))
+    return this.#proposalOutcome(proposalIdOf(this.logId, nonce, says))
+  }
+
+  /** Say yes to a pending proposal (an approver); resolves whether it applied. */
+  endorse(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> { return this.voice(proposalId, 'yes', options) }
+
+  /**
+   * One's word on a pending proposal: yes, no, abstain, or `{ for }` another voter's name (`voterOf`), whose word then counts for one's own too. A
+   * person has one voice, and what they said last counts. It goes where the log's voices stand: into its authority, or the domain `quorum.votes`.
+   */
+  async voice(proposalId: string, says: Says, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+    const p = this.#proposal(proposalId)
+    if (p?.vote === undefined) await this.#authority([{ relation: 'voice', proposalId, says }], withApproval(options))
+    else {
+      const name = voterName(this.logId, approverKey(this.session.authority!.latest().registers, this.id))
+      await this.#lands(this.submit({ updates: [{ topic: `voices/${p.vote}/${voiceShard(name, p.people!)}`, command: 'voice', input: { says: says as JsonValue } }], ...options }))
+    }
     return this.#proposalOutcome(proposalId)
   }
 
-  /** Endorse a pending proposal (an approver); resolves whether it applied. */
-  async endorse(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
-    await this.#authority([{ relation: 'endorse', proposalId }], withApproval(options))
+  /** What an approver is called where voices are counted: whom `voice(id, { for })` names. By default this device's person. */
+  voterOf(account: string = approverKey(this.session.authority!.latest().registers, this.id)): string { return voterName(this.logId, account) }
+
+  /**
+   * Go on with a proposal (any member): count the voices once the vote is over, say in the authority what came of them, and carry the change out once
+   * its notice is over. It does what can be done now; call it again for the rest. Voices of a domain of their own are said once that domain's
+   * state is final and signed: until then it resolves with nothing changed.
+   */
+  async carryOut(proposalId: string): Promise<LogProposalResult> {
+    const p = this.#proposal(proposalId)
+    if (p?.vote === undefined || (p.passed !== undefined && p.passed.dueMs <= this.session.nowMs())) await this.#authority([{ relation: 'carry_out', proposalId }])
+    else if (p.passed === undefined) {
+      const { decisionTopic, outcomePath } = await import('./authority-decides.js'), topic = decisionTopic(p.vote), votes = this.quorum!.votes!
+      const counted = await this.query(topic, null).catch(() => null) as { readonly outcome?: string } | null
+      if (counted?.outcome === undefined) await this.#lands(this.submit({ updates: [{ topic, command: 'count', input: null }] }))
+      const shown = await this.show(votes, [{ path: outcomePath(p.vote), taker: null }])
+      // The state that is signed may be from before the count
+      if (shown !== null) await this.sayOutcome(proposalId, shown).catch((error: unknown) => { if ((error as { code?: unknown }).code !== 'AUTHORITY_PROPOSAL_WAITS') throw error })
+    }
     return this.#proposalOutcome(proposalId)
   }
+
+  /**
+   * Say in the authority what a signed state of the votes' domain has as the outcome of a proposal (any member). With another state than the one by
+   * which it passed, that has a different outcome or none, it stops the change: neither counts then.
+   */
+  async sayOutcome(proposalId: string, shown: ShownWithKeys): Promise<void> { await this.#authority([{ relation: 'outcome', proposalId }], { shown }) }
+
+  async #lands(write: ReturnType<LogApplicationSession['submit']>): Promise<void> {
+    const { outcome, rejectionCode } = await (await write).materialized()
+    if (outcome !== 'accepted') throw Object.assign(new Error(rejectionCode ?? outcome), { code: rejectionCode ?? outcome })
+  }
+  #proposal(id: string): ProposalRegister | undefined { return this.session.authority?.latest().registers.proposals.get(id) }
 
   /** Withdraw a proposal this device's account made. */
   async withdrawProposal(proposalId: string): Promise<void> {
@@ -4303,13 +4429,13 @@ export class LogApplicationSession {
   }
 
   async #proposalOutcome(proposalId: string): Promise<LogProposalResult> {
-    const applied = this.session.authority?.latest().registers.proposals.has(proposalId) !== true
+    const p = this.#proposal(proposalId), applied = p === undefined
     if (applied) {
       // What the proposal changed may leave key groups to rotate (a member removed, a policy narrowed)
       await this.#rotateStale()
       await this.#handOnKeys()
     }
-    return { proposalId, applied }
+    return { proposalId, applied, ...(p?.passed === undefined ? {} : { dueMs: p.passed.dueMs }) }
   }
 
   // --- guardian recovery ("trusted contacts"; see LogGuardiansConfig) ---
@@ -4730,9 +4856,7 @@ export class LogApplicationSession {
    * Asked again for a device that is gone already, it does what is left.
    */
   async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<Removed> {
-    const id = principalOf(principalHex)
-    if (this.session.authority?.latest().registers.revoked.has(id) !== true) await this.#removeDevice(id)
-    return this.#removed([id], options)
+    return (await devices()).removeDevice(this.#devicesDesk, principalOf(principalHex), options)
   }
 
   /**
@@ -4743,63 +4867,7 @@ export class LogApplicationSession {
    * holds everything they hold, or they do it themselves from a device the page approved. `proofs` and the answer as there.
    */
   async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<Removed> {
-    const regs = this.session.authority?.latest().registers
-    if (regs === undefined) throw new Error('SESSION_NOT_SYNCED')
-    const by = typeof person === 'string' ? [accountSubject(person)] : this.#whoHas(person)
-    const accounts = new Set(by.flatMap(who => (subjectKind(who) === 'account' ? [who.slice('acct:'.length)] : [])))
-    const all = new Set([...regs.accounts].flatMap(([hex, account]) => (accounts.has(account) ? [hex] : [])))
-    for (const who of by) if (subjectKind(who) === 'device') all.add(who.slice('pid:'.length) as PrincipalId)
-    for (const [hex, owner] of regs.keyringOwners) if (owner.accountId !== undefined && accounts.has(owner.accountId)) all.add(hex)
-    // What works for them goes too
-    const theirs = new Set([...regs.worksFor].flatMap(([subject, w]) => (w.person !== undefined && accounts.has(w.person) ? [subject] : [])))
-    for (const hex of regs.devices) if (theirs.has(deviceSubjectOf(hex)) || theirs.has(accountSubject(regs.accounts.get(hex) ?? ''))) all.add(hex)
-    const keys = new Set([...all].filter(hex => !regs.revoked.has(hex)))
-    const removal: AuthorityAssertion = { relation: 'remove_person', ...(typeof person === 'string' ? { accountId: person } : { seat: person }) }
-    // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
-    if (keys.has(this.id)) await this.#authority([removal])
-    else if (keys.size > 0 || typeof person !== 'string' || !regs.removedPeople.has(person)) await this.#remove(removal)
-    return this.#removed([...all], options)
-  }
-
-  /** Who is here by this seat: accounts, and keys without one. */
-  #whoHas([source, seat]: SeatOfPerson): readonly string[] {
-    return [...new Set([...this.session.authority!.latest().registers.groupMembers.values()].flatMap(m => (m.seen?.seat === seat && fromOf(m.group)!.source === source ? [m.member] : [])))]
-  }
-
-  async #removed(ids: readonly PrincipalId[], { proofs = [], approved, passkey }: RemovalOptions): Promise<Removed> {
-    // First: the step may have to wait for days, and whoever goes by this log hears of it now
-    const held = proofs.filter((p): p is LogPrincipalIdentity => 'id' in p), theirs = this.#signersDesk.regs().signers.proofs, proof = held.find(p => p.id in theirs)
-    const [asked, ...others] = [...approved === undefined ? [] : [approved], ...proofs.filter((p): p is Approver => 'ask' in p)]
-    if (proof !== undefined) await this.session.signEarly(proof, ids)
-    if (asked !== undefined) return this.#removedBy(asked, ids, held, others, proof === undefined ? this.#passkeyOf(passkey) : null)
-    if (proof === undefined) await this.#signRights()
-    return { stands: await this.session.removalStands(ids), ...await this.#signsNoMore(ids, held) }
-  }
-
-  /** The passkey whose word is asked for: the only one there is, or the one that somebody named. */
-  #passkeyOf(named?: string): PrincipalId | null {
-    const all = Object.entries(this.#signersDesk.regs().signers.proofs).flatMap(([id, kind]) => (kind === 'passkey' && (named === undefined || id === principalOf(named)) ? [id as PrincipalId] : []))
-    if (all.length > 1) throw Object.assign(new Error('REMOVAL_WHICH_PASSKEY: several passkeys sign for this log, so say which one'), { code: 'REMOVAL_WHICH_PASSKEY' })
-    return all[0] ?? null
-  }
-
-  /** The same with a passkey in the approval window. This device and `held` say theirs first, so that it is asked once, for all that is left. */
-  async #removedBy(approver: Approver, ids: readonly PrincipalId[], held: readonly LogPrincipalIdentity[], others: readonly Approver[], voter: PrincipalId | null): Promise<Removed> {
-    const desk = this.#signersDesk, here = this.id in desk.regs().signers.devices ? [this.identity, ...held] : held, left = [approver, ...others], all = [...here, ...left]
-    const off = this.#withoutThem(ids, held.length + 1), ends = off === null && stepAtOnce(desk.regs(), all) ? await this.#ends(new Set()) : [], changes = off ?? (ends.length > 0 ? ends : null)
-    let ask = changes === null ? null : askedFor(desk.regs(), changes), answer: SignersAnswer | null = null
-    if (changes !== null && here.length > 0) {
-      answer = await (ask === null ? this.changeSigners(changes, { with: here }) : this.answerSigners(ask, { with: here })).catch((error: unknown) => { notOnSigners(error); return null })
-      ask = answer?.ask ?? null
-    }
-    const regs = desk.regs(), says = changes === null || (here.length > 0 && ask === null) ? [] : ask === null ? [asksFor(await this.#withEnds(changes, all), regs.signers.step)] : regs.signersAsks.has(ask) ? [answers(regs, ask)] : []
-    const { vote, fact } = await this.session.askForRemoval(approver, ids, says, voter)
-    await vote()
-    // A word counts under the step it was given under
-    const stands = await this.session.removalStands(ids), res = await fact()
-    if (res?.ok === true) { ask ??= res.entry.id; answer = others.length > 0 ? await this.answerSigners(ask, { with: others }) : cameOf(desk, ask); if (!res.sent) this.#kick(0) }
-    else if (res !== null) throw Object.assign(new Error(res.code), { code: res.code })
-    return { stands, refusedFromMs: off === null ? this.session.nowMs() : answer?.dueMs ?? null }
+    return (await devices()).removePerson(this.#devicesDesk, person, options)
   }
 
   /**
@@ -4817,39 +4885,11 @@ export class LogApplicationSession {
   /** How far the removal of a device that was removed goes by now (`Removed.stands`): it changes once somebody signs who does that for this log. */
   removalStands(principalHex: string): Promise<RemovalStands> { return this.session.removalStands([principalOf(principalHex)]) }
 
-  /** What takes keys off the lists, with this device in their place where it signs nothing yet; null: nothing is left to do. `keys`: how many proofs are at hand. */
-  #withoutThem(ids: readonly PrincipalId[], keys: number): readonly SignerChange[] | null {
-    const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id)), own = !ids.includes(this.id) && this.#shouldSign(this.id) ? [letIn(regs, this.id)] : []
-    if (listed.length > 0) return [...own, { remove: listed }]
-    // With two of the owner's keys at hand this device signs from now on, in place of those that were removed and still stand there
-    const gone = Object.keys(regs.signers.devices).filter(id => regs.revoked.has(id as PrincipalId)).sort()
-    return keys > 1 && own.length > 0 ? [...own, ...(gone.length > 0 ? [{ remove: gone }] : [])] : null
-  }
-
-  /** The step that takes keys off the lists, and from when on every reader has it. */
-  async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<{ readonly refusedFromMs: number | null }> {
-    const regs = this.#signersDesk.regs(), changes = this.#withoutThem(ids, proofs.length), by = this.#withProofs(proofs), listed = ids.some(id => signsHere(regs, id))
-    if (changes === null) {
-      // Who votes by a role is off with it. Only where the log can't go on without them it takes a step, and these keys may be enough for one
-      if (stepAtOnce(regs, by)) await this.goOnWithout({ with: by })
-      return { refusedFromMs: this.session.nowMs() }
-    }
-    if (listed && !(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
-    const asked = askedFor(regs, changes)
-    const answer = await (asked === null ? this.changeSigners(changes, { with: by }) : this.answerSigners(asked, { with: by })).catch((error: unknown) => { notOnSigners(error); return null })
-    return { refusedFromMs: listed ? answer?.dueMs ?? null : this.session.nowMs() }
-  }
-
   /**
    * Give a person (`acct:<id>`, or a key without an account) a new seat, because they lost the secret behind what they did once and for
    * good (`seatSecrets`): to whoever counts seats they are somebody new. How often is for the page to say. Nobody does it for themselves.
    */
   async newSeat(person: string): Promise<void> { await this.#authority([{ relation: 'new_seat', person }]) }
-
-  async #removeDevice(principalHex: string): Promise<void> {
-    if (this.session.authority?.latest().registers.keyringScopes.has(principalOf(principalHex)) === true) return this.revokeKeyring(principalHex)
-    await this.#remove({ relation: 'revoke_device', principalHex })
-  }
 
   /**
    * Take a keyring back (`keyrings` lists them, with their person, device and time): its person does, from a
@@ -4866,10 +4906,10 @@ export class LogApplicationSession {
     return { relation: 'revoke_keyring', principalHex: principalOf(principalHex), keeps: [...known].sort() }
   }
 
-  async #remove(removal: AuthorityAssertion): Promise<void> {
+  async #remove(removal: AuthorityAssertion, added = NO_ONE): Promise<void> {
     if (this.session.authority === null) throw new Error('SESSION_NOT_SYNCED')
     const keys = this.#goneBy(removal)
-    await this.#startEpochs(this.#keyedWithout(keys), { removed: keys, before: [removal] })
+    await this.#startEpochs(this.#keyedWithout(keys), { removed: keys, before: [removal], added })
     // A device of this person's own took their secret with it
     await this.#tendSeat()
   }
@@ -4898,6 +4938,7 @@ export class LogApplicationSession {
       // Also whoever came in through it since, unknown to the one who takes it back
       case 'revoke_keyring': return [principalOf(a.principalHex), ...[...cameInThrough(regs.returned, principalOf(a.principalHex))].filter(hex => !a.keeps.includes(hex))]
       case 'remove_person': return [...[...regs.accounts].flatMap(([hex, account]) => account === a.accountId ? [hex] : []), ...[...regs.keyringOwners].flatMap(([hex, owner]) => owner.accountId === a.accountId ? [hex] : [])]
+      case 'approve_join': return regs.joinRequests.get(principalOf(a.principalHex))?.signIn?.lost ?? []
       case 'circle': return a.gone
       // Another person answers for the job, or takes it on with another key: the key it had ends
       case 'responsible': return regs.worksFor.get(accountSubject(a.job))?.person !== a.person || regs.acceptedKeys.has(`${a.job}\u0000${a.person}`) ? this.#keysOfJob(a.job) : []
@@ -4965,78 +5006,7 @@ export class LogApplicationSession {
    * everybody it let in, also those this device knows of: the page gets new keys, and no moment has both or neither.
    */
   async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string; readonly hostHeld?: false }): Promise<KeyringEnrollment> {
-    // A keyring is labelled by its scope, never by an account (`keyring:<scope>` names none)
-    if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role?, insteadOf? }, not an account label')
-    if (!isKeyringScope(options?.scope)) throw keyringError('KEYRING_SCOPE_INVALID', 'name what the keyring is kept for: lowercase letters, digits and . _ : -')
-    const principalHex = keyring.id
-    const mine = bytesToHex(keyring.wrapPublicKey)
-    const existing = this.members().find(m => m.principalHex === principalHex)
-    const created = existing === undefined
-    let repaired = false
-    if (existing === undefined) {
-      const admitted: AuthorityAssertion[] = [...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope, options.hostHeld), { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine }]
-      const removal = options.insteadOf === undefined ? null : this.#takesBack(options.insteadOf, false), gone = removal === null ? NO_ONE : this.#goneBy(removal)
-      const { sent } = removal === null ? await this.#authority(admitted, { along: [keyring] })
-        : await this.#startEpochs(this.#keyedWithout(gone), { removed: gone, before: [...admitted, removal], along: [keyring] })
-      // Its keys follow with the first sync that reaches a service
-      if (!sent) return { created, repaired, sent, accountId: this.#keyringOwner(principalHex) }
-    } else if (existing.accountId !== undefined) {
-      throw keyringError('KEYRING_ACCOUNT_CONFLICT', `the keyring's key is a member as ${existing.accountId}, not a keyring`)
-    } else if (existing.keyringScope !== options.scope) {
-      throw keyringError('KEYRING_SCOPE_CONFLICT', existing.keyringScope === undefined
-        ? "the keyring's key is a member, not a keyring"
-        : `the keyring is kept for ${existing.keyringScope}, not ${options.scope}`)
-    } else if (options.insteadOf !== undefined && this.members().some(m => m.principalHex === principalOf(options.insteadOf!))) {
-      await this.#remove(this.#takesBack(options.insteadOf, false))
-    }
-    const onLog = this.session.authority?.latest().registers.wrapKeys.get(principalHex)
-    if (onLog === undefined) {
-      const res = await this.#submitAs(keyring, [{ relation: 'wrap_key', wrapKeyHex: mine }])
-      if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
-      repaired = !created
-    } else if (onLog !== mine) {
-      throw keyringError('KEYRING_WRAP_KEY_CONFLICT', 'the log holds another wrap key for this keyring')
-    }
-    // Lockboxes this device delivered before may since have been lost by the host: ask it again
-    if ((await this.#keyringLockboxes(keyring)).missing > 0) {
-      // A delivery the host did not take is the same answer as keys still missing: enroll again
-      await this.#deliverKeys(principalHex).catch((error: unknown) => {
-        const cause = error instanceof Error ? error.message : String(error)
-        throw Object.assign(keyringError('MEMBER_KEYS_NOT_STORED', `the host did not take the keyring's lockboxes (${cause})`), { cause: error })
-      })
-      if ((await this.#keyringLockboxes(keyring)).missing > 0) {
-        throw keyringError('MEMBER_KEYS_NOT_STORED', 'the host does not hold every lockbox of the keyring yet')
-      }
-      repaired ||= !created
-    }
-    return { created, repaired, sent: true, accountId: this.#keyringOwner(principalHex) }
-  }
-
-  #keyringOwner(principalHex: PrincipalId): string | null { return this.session.authority?.latest().registers.keyringOwners.get(principalHex)?.accountId ?? null }
-
-  /**
-   * The keyring's lockboxes the host lacks, of every epoch this device holds of the groups the
-   * keyring is entitled to. A box that is there must open, with the keyring's own keys, to the
-   * epoch key this device holds: a slot is write-once, so one that does not is a conflict.
-   */
-  async #keyringLockboxes(keyring: LogPrincipalIdentity): Promise<{ readonly missing: number }> {
-    const at = this.session.authority?.latest()
-    if (at === undefined) throw keyringError('SESSION_NOT_SYNCED', 'the log authority is not loaded')
-    const held = new Map((await this.session.listLockboxes(keyring.id, keyring)).map(lb => [`${lb.group}@${lb.epoch}`, lb]))
-    let missing = 0
-    for (const [group, g] of at.registers.groups) {
-      if (!this.holdsGroup(group, keyring.id)) continue
-      for (const epoch of g.epochs.keys()) {
-        if (this.session.getGroupKey(group, epoch) === null) continue
-        const lb = held.get(`${group}@${epoch}`)
-        if (lb === undefined) { missing += 1; continue }
-        // What opens is the epoch's key: the box names the epoch by it
-        if (!await openGroupLockbox({ logId: this.logId, lockbox: lb, identity: keyring }).then(() => true, () => false)) {
-          throw keyringError('KEYRING_LOCKBOX_CONFLICT', `the host holds a lockbox of ${group} epoch ${epoch} for this keyring that does not open to the epoch's key`)
-        }
-      }
-    }
-    return { missing }
+    return (await devices()).enrollKeyring(this.#devicesDesk, keyring, options)
   }
 
   /**
@@ -5060,25 +5030,7 @@ export class LogApplicationSession {
    * use to anyone else. The log keeps a digest of the account, never the account itself.
    */
   async createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number; readonly accountId?: string; readonly signal?: AbortSignal }): Promise<LogInvitation> {
-    if (this.session.host === null) throw new Error('SESSION_NO_HOST')
-    const seed = crypto.getRandomValues(new Uint8Array(32))
-    const key = await importSigningPrivateKey(seed)
-    const publicKeyHex = bytesToHex(key.publicKey())
-    key.destroy()
-    const maxUses = params.maxUses ?? 1
-    // The service judges expiry by its clock: a week by that clock, whatever this device's says
-    const expiresAtMs = params.expiresAtMs ?? this.session.nowMs() + 7 * 24 * 60 * 60 * 1000
-    const { factId, sent } = await this.#authority([{
-      relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs,
-      ...(params.accountId !== undefined ? { accountDigest: inviteAccountDigest(this.logId, params.accountId) } : {}),
-    }])
-    if (!sent) {
-      const taken = await this.session.changeSent(factId, params.signal).catch(async (err: unknown) => { await this.session.takeBackChange(factId); throw err })
-      if (!taken) throw new ChangeRefused('INVITE_REFUSED', 'the invitation has no effect: this device may not invite any more')
-    }
-    this.#expectReader()
-    const also = this.session.hosts.filter(address => address !== this.session.host?.url).slice(0, INVITE_HOSTS - 1)
-    return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs, ...(also.length > 0 ? { also } : {}) }
+    return (await devices()).createInvite(this.#devicesDesk, params)
   }
 
   async revokeInvite(inviteId: string): Promise<void> {
@@ -5134,6 +5086,7 @@ export class LogApplicationSession {
    * replaced, a program's source, somebody's request. A published file and a Git object are the page's to find. Null: not here.
    */
   async approvalObject(what: ApprovalObject): Promise<Uint8Array | null> {
+    if ('number' in what) return (await deviceNumbersFile()).numberObject(this, this.#comparing, what)
     return (await import(/*! @chronolog-lazy */ './session-approvals.js')).approvalObjectOf(this.session, what)
   }
 
@@ -5512,6 +5465,7 @@ export class LogApplicationSession {
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       standing: this.session.outside,
+      confirm: this.#confirmNeeds(),
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
       ...(this.#lastPrefetchError !== null && { lastPrefetchError: this.#lastPrefetchError }),
       canAuthor: this.session.outside === null && (this.session.authority === null || this.session.authority.writes(this.id) || (!this.session.authority.latest().registers.banned.has(this.id) && opensWrites(this.session.authority.latest().registers, ANYONE))),
@@ -5529,18 +5483,6 @@ export class LogApplicationSession {
       hostGone: this.#hostGone,
       canRestoreHost: this.session.canRestoreHost,
     }
-  }
-
-  /**
-   * Give the service that lost this log its history back (`LogSession.restoreHost`; this device
-   * must hold the whole history and be an admin), then sync: keys are sealed again for members
-   * whose lockboxes went with the service, and reading and writing go on from the restored log.
-   */
-  async restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
-    const res = await this.session.restoreHost()
-    this.#serviceLostKeys()
-    await this.sync()
-    return res
   }
 
   /** The keys this device sealed for others went with the service's store: it seals them again. */
@@ -5779,6 +5721,7 @@ export class LogApplicationSession {
       if (this.#hostGone) { this.#syncAgain = false; return }
       this.#scheduleVoteDue()
       this.#scheduleCheckpointDue()
+      if (this.#pushed) void this.session.takeOffers().catch(() => undefined)
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
@@ -6008,13 +5951,22 @@ export class LogApplicationSession {
   /**
    * Keep another copy of all of the log at the host with this address (needs `govern`; under a quorum it is proposed, and this is called again once
    * that applied). The host fetches it from the others by itself. Called again, it tells a host that wasn't there the last time.
+   * Without an address it is the host in use: one that lost the log (`status.hostMissing`) gets it back from this device, which seals the keys again
+   * for members whose lockboxes went with it. That takes a device with the log's history that may give it (`status.canRestoreHost`).
    * With `keeps: 'content'` it is a place that has public content by its hash, for all logs: devices ask it for images without saying which log
    * they read, and for whatever the other hosts lack. It gets nothing of the log.
    */
-  async addHost(address: string, { keeps = 'all' }: { readonly keeps?: LogHost['keeps'] } = {}): Promise<LogProposalResult | null> {
+  async addHost(address?: string, { keeps = 'all' }: { readonly keeps?: LogHost['keeps'] } = {}): Promise<LogProposalResult | null> {
+    if (address === undefined || (address === this.session.host?.url && keeps === 'all')) {
+      if (!(await this.session.restoreHost()).restored) return null
+      this.#serviceLostKeys()
+      await this.sync()
+      return null
+    }
     const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.session, first, address, keeps)
     const proposed = change === null ? null : await this.#sayOrPropose(change)
     if (proposed === null && keeps === 'all') await list.begin(this.session, this.genesis, first.at!(address))
+    await this.#chooseHosts()
     return proposed
   }
 
@@ -6028,7 +5980,7 @@ export class LogApplicationSession {
 
   /** How each host's copy stands to the others': whether it is whole, or what it lacks. */
   async hostStates(): Promise<readonly HostState[]> {
-    return (await import('./log-host-list.js')).hostStates(this.session, this.genesis, this.#firstHost())
+    return (await import('./log-host-list.js')).hostStates(this.session, this.genesis, this.#firstHost(), this.#openOptions.hosts?.patienceMs)
   }
 
   /**
@@ -6285,7 +6237,10 @@ export class LogApplicationSession {
       this.#keysAsked = this.#missingKeys().map(k => `${k.group}@${k.epoch}`).join()
       if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.#syncAgain = true }
       await this.#askToSign()
-      await this.#renewVoter()
+      const { signersAsks, signers, takeovers } = this.#signersDesk.regs()
+      // Without these there is nothing to answer, to count or to say yes to
+      if (signersAsks.size > 0 || signers.former.some(({ number }) => standsAlone(signers, number) && !takeovers.has(String(number)))) await (await devices()).tendSigners(this.#devicesDesk)
+      if (this.#deviceActs === null && this.#onlySignedIn()) { this.#deviceActs = await devices(); this.#emitStatus() }
       this.#lastSyncAtMs = Date.now()
       this.#checkSoon()
       this.#silentSinceMs = null
@@ -6551,20 +6506,10 @@ export class LogApplicationSession {
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
       const bundle = await this.session.exportCheckpoint(d, isAuthority ? { throughMs: this.#authorityCut().throughMs } : { firstQueries: this.#firstQueries })
       if (bundle === null) continue
-      const put = (part: Uint8Array, mediaType: string) => this.#putCheckpointPart(d, part, mediaType)
       if (bundle.gaps.length > 0) this.pictureGaps.set(d, bundle.gaps)
       else this.pictureGaps.delete(d)
-      const picture = bundle.picture === null ? undefined : await put(encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
-      const bytes = encodeCheckpointBundle(bundle)
-      const roots: string[] = []
-      const refs: BlobReference[] = []
-      for (let at = 0; at < bytes.byteLength || at === 0; at += CHECKPOINT_PART_BYTES) {
-        const ref = await put(bytes.subarray(at, Math.min(bytes.byteLength, at + CHECKPOINT_PART_BYTES)), 'application/vnd.chronolog.checkpoint+cbor')
-        roots.push(rootOf(ref))
-        refs.push(ref)
-        if (bytes.byteLength === 0) break
-      }
-      const published = await this.session.publishCheckpoint(bundle, { roots, refs, ...(isAuthority ? {} : checkpointPartsOf(bundle)) }, picture)
+      const picture = bundle.picture === null ? undefined : await this.#putCheckpointPart(d, encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
+      const published = await this.session.publishCheckpoint(bundle, { ...await this.#keepBundle(d, encodeCheckpointBundle(bundle)), ...(isAuthority ? {} : checkpointPartsOf(bundle)) }, picture)
       this.#checkpointedAt.set(d, bundle.count)
       this.#checkpointCovers.set(d, bundle.count)
       this.#checkpointedWithdrawn.set(d, bundle.base.withdrawn)
@@ -6575,6 +6520,13 @@ export class LogApplicationSession {
       if (published !== null) out.push(published)
     }
     return out
+  }
+
+  /** Keep the hints of `domain`'s checkpoint here: where they are. */
+  async #keepBundle(domain: string, bytes: Uint8Array): Promise<NonNullable<LogCheckpoint['bundle']>> {
+    const refs: BlobReference[] = []
+    for (let at = 0; at < bytes.byteLength || at === 0; at += CHECKPOINT_PART_BYTES) refs.push(await this.#putCheckpointPart(domain, bytes.subarray(at, at + CHECKPOINT_PART_BYTES), 'application/vnd.chronolog.checkpoint+cbor'))
+    return { roots: refs.map(rootOf), refs }
   }
 
   /** Keep a part of `domain`'s checkpoint here. Convergent under the group's key: devices that make the same checkpoint make the same content. */
@@ -6602,6 +6554,7 @@ export class LogApplicationSession {
   #checkpointOwed(domain: string): CheckpointOwed | null {
     const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null || tip.sequence?.height === 0) return null
+    if (this.session.owesStart(domain)) return { by: 'facts', atOnce: false }
     // After a withdrawal at once: readers that started from a checkpoint wait for one without it
     if (this.#withdrawn(domain) > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
       return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
@@ -7013,6 +6966,11 @@ export class LogApplicationSession {
    * The log's change notice: sync, unless links already carried the change (`CHANGE_*`).
    */
   #heardChange(notice: unknown): void {
+    if (isRecordLike(notice) && notice.voters === true) {
+      if (this.session.votersCame()) this.#moved()
+      // It may say nothing else
+      if (noticeTags(notice)?.length === 0 && notice.votes !== true && notice.lockboxes === undefined) return
+    }
     const named = noticeTags(notice)
     if (isRecordLike(notice) && Array.isArray(notice.asked)) for (const one of notice.asked as unknown[]) {
       if (Array.isArray(one) && typeof one[0] === 'string' && Number.isSafeInteger(one[1])) this.session.heardAsk(one[0], one[1] as number, null)
@@ -7156,6 +7114,10 @@ export class LogApplicationSession {
             this.#heardChange(relayed.payload)
             continue
           }
+          if (relayed.topic === ENTRY_OFFER_SIGNAL) {
+            if (!this.#closed && !this.#paused) await this.session.ingestOffer(relayed.payload as EntryOffer).catch(() => undefined)
+            continue
+          }
           if (relayed.topic === LOG_VOTES_TOPIC) {
             // Nobody waits for it, and what isn't right in it is dropped
             void this.#tagRelay.take(relayed.payload).catch(() => undefined)
@@ -7180,7 +7142,11 @@ export class LogApplicationSession {
       let openedAt = 0
       try {
         await this.session.watchSignals({ ring, after }, batch => {
-          if (openedAt === 0) openedAt = Date.now()
+          if (openedAt === 0) {
+            openedAt = Date.now()
+            void this.session.takeOffers(true).catch(() => undefined)
+            if (this.session.votersCame()) this.#moved()
+          }
           ring = batch.ring
           after = batch.cursor
           // The first batch answers the stream's signed request: it is open. Back after a drop,
@@ -7328,48 +7294,7 @@ export class LogApplicationSession {
     if (options.shared === true) {
       if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_LOCAL_ONLY')
       if (options.persist !== undefined) throw new SessionError('BRANCH_PERSIST_LOCAL_ONLY')
-      // The branch starts from what this device shows now, its base named in the child's genesis;
-      // send this device's writes first, so every participant can fetch the facts it names
-      await this.sync()
-      const forked = await this.session.fork({
-        domain,
-        lifetime: 'ephemeral',
-        ...(at !== undefined ? { at } : {}),
-      })
-      if (forked.childGenesis === undefined) throw new SessionError('BRANCH_SHARED_REQUIRES_HOST')
-      const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
-      const child = await LogApplicationSession.open({
-        ...childOpts,
-        genesis: forked.childGenesis,
-        store: new MemoryBytesStore(),
-        cas: this.cas,
-        builtins: this.builtins,
-        syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
-      })
-      await child.sync()
-      const bindings = this.session.authority?.latest().registers.bindings
-      if (bindings !== undefined) {
-        // One bind for each name, also of those bound together: each topic starts from its own state
-        for (const [topic, b] of [...bindings.values()].flatMap(b => b.domain === domain ? b.topics.map(t => [t, b] as const) : [])) {
-          const state = isTemplate(topic) ? undefined : forked.engine.getTopicState(topic)
-          const res = await child.session.bindTopic({
-            domain,
-            topic,
-            module: b.module,
-            exportName: b.exportName,
-            imports: b.imports,
-            builtins: b.builtins,
-            initialState: state === undefined ? b.initialState : structuredClone(state),
-            ...(b.config !== undefined ? { config: b.config } : {}),
-          })
-          if (!res.ok) {
-            await child.close()
-            throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${topic}:${res.code}`)
-          }
-        }
-        await child.sync()
-      }
-      return this.#wrapSharedBranch(domain, child, forked.childGenesis)
+      return (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at)
     }
 
     const persistId = options.persist
@@ -7408,188 +7333,15 @@ export class LogApplicationSession {
   async joinBranch(genesis: DomainLogGenesis, options: { readonly domain?: string } = {}): Promise<LogBranch> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     const domain = options.domain ?? defaultDomainOf(genesis).domain
-    const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
-    const child = await LogApplicationSession.open({
-      ...childOpts,
-      genesis,
-      store: new MemoryBytesStore(),
-      cas: this.cas,
-      builtins: this.builtins,
-      syncIntervalMs: this.#openOptions.syncIntervalMs ?? 0,
-    })
-    try {
-      await child.sync()
-      await this.#checkBranchBase(domain, genesis, child)
-    } catch (err) {
-      await child.close()
-      throw err
-    }
-    return this.#wrapSharedBranch(domain, child, genesis)
+    return (await sharedBranches()).joinSharedBranch(this.#sharedBranchParent(), domain, genesis)
   }
 
-  /**
-   * A participant forks from the base the child's genesis names (`ForkBase`), never another: fold
-   * it from this log (syncing once if a fact of it is missing here), and require the child to bind
-   * every topic the base binds, at the state the base folds to. Refuses with
-   * `BRANCH_BASE_MISSING` (no base named, or not a child of this log), `BRANCH_BASE_UNAVAILABLE`
-   * (its facts are not all here after a sync), `BRANCH_BASE_INCOMPLETE` (a topic unbound in the
-   * child) or `BRANCH_BASE_MISMATCH:<topic>`.
-   */
-  async #checkBranchBase(domain: string, genesis: DomainLogGenesis, child: LogApplicationSession): Promise<void> {
-    const base = genesis.origin?.base
-    if (base === undefined || genesis.origin?.parentLogId !== this.logId || base.domain !== domain) throw new SessionError('BRANCH_BASE_MISSING')
-    const foldBase = async () => {
-      try { return await this.session.foldForkBase(base) } catch (err) {
-        if (err instanceof Error && err.message.startsWith('FORK_BASE_')) return { kind: 'missing' as const }
-        throw err
-      }
+  #sharedBranchParent(): SharedBranchParent {
+    const { sandbox: _parentSandbox, ...options } = this.#openOptions
+    return {
+      app: this, closed: () => this.#closed,
+      open: genesis => LogApplicationSession.open({ ...options, genesis, store: new MemoryBytesStore(), cas: this.cas, builtins: this.builtins, syncIntervalMs: options.syncIntervalMs ?? 0 }),
     }
-    let folded = await foldBase()
-    if (folded.kind === 'missing') {
-      await this.sync()
-      folded = await foldBase()
-    }
-    if (folded.kind === 'missing') throw new SessionError('BRANCH_BASE_UNAVAILABLE')
-    const expected = new Map<string, string>()
-    for (const b of this.session.authority?.latest().registers.bindings.values() ?? []) {
-      if (b.domain === domain) for (const topic of b.topics) {
-        const state = isTemplate(topic) ? undefined : folded.engine.getTopicState(topic)
-        expected.set(topic, forkStateDigest(state === undefined ? b.initialState : state))
-      }
-    }
-    const bound = new Map<string, string>()
-    for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) for (const topic of b.topics) bound.set(topic, forkStateDigest(b.initialState))
-    for (const [topic, digest] of expected) {
-      const got = bound.get(topic)
-      if (got === undefined) throw new SessionError('BRANCH_BASE_INCOMPLETE', `BRANCH_BASE_INCOMPLETE:${topic}`)
-      if (got !== digest) throw new SessionError('BRANCH_BASE_MISMATCH', `BRANCH_BASE_MISMATCH:${topic}`)
-    }
-  }
-
-  #wrapSharedBranch(domain: string, child: LogApplicationSession, genesis: DomainLogGenesis): LogBranch {
-    const history = new BranchHistory()
-    const { pending } = history
-    const promotedFactIds = new Set<string>()
-    let closed = false
-    const unsubChild = child.onChange(() => { if (!closed) history.notify() })
-    const collectSharedEntries = async (): Promise<readonly LogBranchEntry[]> => {
-      const out: LogBranchEntry[] = []
-      const seen = new Set<string>()
-      let cursor: string | undefined
-      for (;;) {
-        const page = await child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
-        for (const cmd of page.commands) {
-          if (cmd.domain !== domain || cmd.hidden === true || promotedFactIds.has(cmd.factId) || seen.has(cmd.factId)) continue
-          const acceptedParts = cmd.parts.filter(p => p.outcome === 'accepted')
-          if (acceptedParts.length === 0 || acceptedParts.length !== cmd.parts.length) continue
-          seen.add(cmd.factId)
-          out.push({
-            factId: cmd.factId,
-            submission: {
-              updates: acceptedParts.map(p => ({ topic: p.topic, command: p.command, input: p.input })),
-              ...(cmd.authorTimeMs !== null ? { authorTimeMs: cmd.authorTimeMs } : {}),
-            },
-            outcomes: acceptedParts.map(p => ({
-              topic: p.topic,
-              command: p.command,
-              outcome: 'accepted' as const,
-              reason: null,
-              fuel: 0,
-            })),
-          })
-        }
-        if (!page.more) break
-        cursor = page.next
-      }
-      return out
-    }
-    const branch: LogBranch = {
-      domain,
-      shared: true,
-      persisted: false,
-      genesis,
-      logId: genesis.logId,
-      get pending() { return [...pending] },
-      submit: async (submission): Promise<LogBranchSubmitResult> => {
-        if (closed || this.#closed) throw new SessionError('BRANCH_CLOSED')
-        // The branch's fold answers, as for any write (submit pushes it on its own); finality on
-        // the child log stays the caller's opt-in
-        const op = await child.submit(submission)
-        const done = await op.materialized()
-        const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u) }))
-        const final = child.session.factStatus(domain, op.id) === 'final'
-        const engine = child.session.getEngine(domain)
-        const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
-          const o = final ? child.session.settledOutcome(domain, op.id, i) : engine.getOutcome(op.id, i)
-          return {
-            topic: p.topic,
-            command: p.command,
-            outcome: o?.status === 'accepted' || (o === undefined && done.outcome === 'accepted') ? 'accepted' : 'rejected',
-            reason: o?.reason ?? done.rejectionCode,
-            fuel: o?.totalFuel ?? 0,
-            ...(o?.result !== undefined ? { result: o.result } : {}),
-          }
-        })
-        const accepted = done.outcome === 'accepted'
-        if (accepted) {
-          pending.push(branchEntry(submission, { factId: op.id, outcomes }))
-          history.notify()
-        }
-        return { factId: op.id, accepted, outcomes, states: Object.fromEntries(parts.map(p => [p.topic, child.topic(p.topic)])) }
-      },
-      write: branchWrite(submission => branch.submit(submission)),
-      query: (topic, input) => child.query(topic, input),
-      topicState: topic => child.topic(topic),
-      simulate: submission => child.simulate(submission),
-      subscribe: history.subscribe,
-      rebase: async () => {
-        if (closed || this.#closed) throw new SessionError('BRANCH_CLOSED')
-        await child.sync()
-        history.notify()
-        return { rebased: 0, conflicts: [] }
-      },
-      rollback: async () => {
-        throw new SessionError('BRANCH_SHARED_ROLLBACK_UNSUPPORTED')
-      },
-      reset: async () => {
-        throw new SessionError('BRANCH_SHARED_RESET_UNSUPPORTED')
-      },
-      publish: async (pubOpts = {}) => {
-        if (closed || this.#closed) throw new SessionError('BRANCH_CLOSED')
-        await child.sync()
-        const allEntries = pubOpts.indices !== undefined
-          ? pending
-          : await (async () => {
-              const fromHistory = await collectSharedEntries()
-              const seen = new Set(fromHistory.map(e => e.factId))
-              const merged = [...fromHistory]
-              for (const local of pending) {
-                if (!seen.has(local.factId) && !promotedFactIds.has(local.factId)) merged.push(local)
-              }
-              return merged
-            })()
-        return history.publish(pubOpts, {
-          prefix: `sbranch.${genesis.logId.slice(0, 16)}`,
-          entries: allEntries,
-          submit: submission => this.submit(submission),
-          committed: ids => {
-            for (const id of ids) promotedFactIds.add(id)
-            history.notify()
-          },
-        })
-      },
-      close: async () => {
-        if (closed) return
-        closed = true
-        unsubChild()
-        history.close()
-        await child.close()
-      },
-      destroy: async () => {
-        await branch.close()
-      },
-    }
-    return branch
   }
 
   async close(): Promise<void> {
@@ -7614,7 +7366,10 @@ export class LogApplicationSession {
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
     if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
     for (const { stop } of [...this.#beside.values()]) stop()
+    // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
+    const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
+    clearTimeout(patience)
     await this.#checkpointRun
     this.#unsubscribe()
     await this.#own.settled()

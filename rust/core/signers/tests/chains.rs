@@ -250,6 +250,7 @@ fn makes_the_same_of_random_chains_and_refuses_the_same() {
             let place = format!("chain {c}, fact {i}: {}", f["say"]);
             match out {
                 Ok(Outcome::Waits) => assert_eq!(f["out"], "waits", "{place}"),
+                Ok(Outcome::Confirmed) => assert_eq!(f["out"], "confirmed", "{place}"),
                 Ok(Outcome::Stopped) => assert_eq!(f["out"], "stopped", "{place}"),
                 Ok(Outcome::Step(step)) => {
                     assert_eq!(f["out"].get("step").map(of), Some(step.hash), "{place}")

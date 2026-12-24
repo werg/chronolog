@@ -3,7 +3,7 @@
  * statements (`authority-relations.ts`) and the rules (`datalog-authority.ts`) both go by these.
  */
 import { REGISTRY_NAME } from './program-registry.js'
-import { capabilityProblem, isUnboundedSubject, PAGE, subjectKind, targetKind } from '@chronolog/authority'
+import { areSignerChanges, capabilityProblem, isUnboundedSubject, PAGE, readRules, subjectKind, targetKind } from '@chronolog/authority'
 import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { AuthorityAssertion, BranchPolicy, HistoryRetention, QuorumConfig } from './datalog-authority.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
@@ -86,13 +86,10 @@ export function validDisplayName(name: string): boolean {
   return name.length > 0 && name.length <= MAX_DISPLAY_NAME && name.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(name)
 }
 
-/** The largest quorum threshold, and the most assertions one proposal carries. */
-const MAX_QUORUM_THRESHOLD = 64
-
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
-  'propose', 'endorse', 'withdraw_proposal',
+  'propose', 'voice', 'carry_out', 'outcome',
   'recovery_request', 'recovery_number', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'seated', 'present', 'opens', 'signers_ask', 'signers_say',
 ])
 /** Whether `a` may be part of a proposal. */
@@ -105,20 +102,43 @@ export const INVITED = '@invite', EVERY_ORG = 'org:*'
 /** Whether a word of `gated` names people, and no capability. */
 export const isGatedSubject = (word: string): boolean => word === INVITED || word === EVERY_ORG || isUnboundedSubject(word)
 export const gatedCaps = (quorum: QuorumConfig): readonly string[] => quorum.gated.filter(word => !isGatedSubject(word))
+/** The capabilities a proposal has when it passes: the gated ones, and with a notice those that the log's rules take, which then nothing else changes. */
+export const decidedCaps = (quorum: QuorumConfig): readonly string[] => (quorum.noticeMs === undefined ? gatedCaps(quorum) : [...new Set([...gatedCaps(quorum), 'bind', 'govern'])])
 
-/** A quorum in canonical form (what is gated sorted and distinct), or null when malformed. */
+/** Somebody by name: an account, or a key without one. */
+const isPerson = (subject: string): boolean => ['account', 'device'].includes(subjectKind(subject) ?? '')
+
+/** A quorum in canonical form (lists sorted and distinct), or null when malformed. */
 export function parseQuorum(raw: unknown): QuorumConfig | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
-  const v = raw as Record<string, unknown>
-  if (Object.keys(v).some(k => k !== 'threshold' && k !== 'approvers' && k !== 'gated')) return null
-  const { approvers, threshold } = v
-  if (typeof approvers !== 'string') return null
-  // The signers have a number of their own
-  if (approvers === 'signers' ? threshold !== undefined : !isInt(threshold) || threshold < 1 || threshold > MAX_QUORUM_THRESHOLD) return null
-  if (approvers !== 'signers' && (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null)) return null
-  const gated = sortedStrings(v.gated ?? ['govern'], x => isGatedSubject(x) || (x.length <= 64 && capabilityProblem(x) === null))
+  const { gated: words = ['govern'], approvers: by, noticeMs, votes, fallback: names, signers, ...rule } = raw as Record<string, unknown>
+  const approvers = typeof by === 'string' ? by : sortedStrings(by, x => subjectKind(x) !== null && !isUnboundedSubject(x))
+  if (approvers === null || approvers.length === 0) return null
+  if (typeof approvers === 'string' && approvers !== 'signers' && (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null)) return null
+  // The signers have a number of their own, and where voices stand elsewhere the program there has its rules
+  const rules = approvers === 'signers' || votes !== undefined ? {} : readRules(rule)
+  if (rules === null || (Object.keys(rules).length === 0 && Object.keys(rule).length > 0)) return null
+  const gated = sortedStrings(words, x => isGatedSubject(x) || (x.length <= 64 && capabilityProblem(x) === null))
   if (gated === null || gated.length === 0) return null
-  return { gated, ...(threshold !== undefined ? { threshold: threshold as number } : {}), approvers }
+  if (noticeMs !== undefined && (!isInt(noticeMs) || noticeMs < 60_000 || noticeMs > MAX_NOTICE_MS)) return null
+  const fallback = names === undefined ? undefined : sortedStrings(names, isPerson)
+  if (fallback === null || fallback?.length === 0) return null
+  // Whoever signs for the domain of the voices could say any outcome: so there is time to count again, and somebody else who can decide
+  if (votes !== undefined && (typeof votes !== 'string' || votes.length === 0 || votes.length > 128 || approvers === 'signers' || noticeMs === undefined || fallback === undefined)) return null
+  const steps = signers === undefined ? undefined : readSignerRule(signers)
+  if (steps === null || (steps !== undefined && approvers === 'signers')) return null
+  return {
+    gated, approvers, ...rules, ...(noticeMs !== undefined ? { noticeMs: noticeMs } : {}), ...(votes !== undefined ? { votes: votes } : {}),
+    ...(fallback !== undefined ? { fallback } : {}), ...(steps !== undefined ? { signers: steps } : {}),
+  }
+}
+/** The longest notice of a change. */
+const MAX_NOTICE_MS = 90 * 86_400_000
+
+function readSignerRule(v: unknown): QuorumConfig['signers'] | null {
+  if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'by,need,waitMs') return null
+  const { by, need, waitMs } = v as NonNullable<QuorumConfig['signers']>
+  return areSignerChanges([{ by, waitMs }, { need }]) ? { by: [...by], need, waitMs } : null
 }
 
 /** Guest limits in canonical form (known fields, in range, sorted), or null when malformed. */

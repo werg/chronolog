@@ -935,7 +935,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). Each vote is checked as any vote is. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
+| Recovery (`addHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). Each vote is checked as any vote is. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). Nothing that is closed refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by what is closed |
@@ -1025,6 +1025,9 @@ online or not, and says that nothing new there is final:
   order, so wherever that stopped (full, switched off), what is left of a domain can be folded.
 - A write from before the authority's checkpoint that only comes later (another device was offline)
   waits until the history is there. The domain shows the rest meanwhile.
+- The history comes from the service or over a link. Two linked devices compare all of the authority,
+  so one that has it gives it to the other, with the votes, while no service answers. It is taken only
+  if the votes decide it up to the cut, as from a service.
 
 The history leaves out what the log refused as late, as a replica's fold does. The registers alone
 show neither such a fact folded by mistake nor one that is missing: a later fact can overwrite what
@@ -1095,8 +1098,9 @@ device: the state after the last final entry dated through `throughMs`, with eve
   to save data. What it has read lies in the device's store beside the rest (`own-reading.ts`), so it goes on from there after the
   app was closed. If the state comes out as it was signed, it is from then on the device's own word, and the device has the log's
   whole history (`holdsHistory`): one more place that a service which lost the log can get it back from. In a log with more than
-  `checkpoints.checkEntries` entries (5,000) still to be read the signatures stand. This session only reads: it signs no vote,
-  since a key's votes are one chain.
+  `checkpoints.checkEntries` entries (5,000) still to be read the signatures stand. The authority is the exception on a device that
+  governs the log: it reads and keeps all of that, however much it is, so that it can give the log to a new host. This session only
+  reads: it signs no vote, since a key's votes are one chain.
 - **With little room left** (under 256 MB) a device keeps no history for others. It checks the state all the same, a piece at a time,
   and lets each piece go again. What it kept before goes too. The state, and what it wrote itself, stay.
 - **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the

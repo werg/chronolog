@@ -233,8 +233,8 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 37 KB of Chronolog and its worker with 662 KB (gzip). The interpreter of programs and
-the content store come beside each other as a session opens, 727 KB with the start. `page-size.check.ts` holds
+A page's tab starts with 37 KB of Chronolog and its worker with 657 KB (gzip). The interpreter of programs and
+the content store come beside each other as a session opens, 723 KB with the start. `page-size.check.ts` holds
 all three to a limit and fails when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
@@ -243,6 +243,9 @@ all three to a limit and fails when something meant for later is in the first tw
   no program that nothing reaches.
 - **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
+- **How a log decides beyond a number of voices**: notices, votes in a domain of their own and those who stand by load with the first
+  quorum that has any of it (`authority-decides.ts`). A page with none, or with `need: 2`, never asks for it.
+- **Compiling a pinned program**: a page's hooks and verifiers compile through `pinned-wasm-compile.ts`, which comes with the first of them.
 - **Ordering a domain.** What makes the next batch and votes on another's loads with the session's ordering key
   (`log-session-ordering.ts`). A page without such a key never asks for it.
 - **The server's side of a log** is no part of a page.

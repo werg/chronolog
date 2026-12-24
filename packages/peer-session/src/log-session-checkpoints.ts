@@ -26,6 +26,8 @@ import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
+  /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
+  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
@@ -272,9 +274,15 @@ export async function installCheckpoints(...args: Parameters<typeof installCheck
   return perfTimeAsync('checkpoint.install', () => installCheckpointsNow(...args))
 }
 
+/**
+ * Whether this device knows nothing of the authority yet. Then it takes a step that nothing but a sign-in stands behind (`walkSteps`): the log's own rule let that in, and from
+ * this answer it learns that it was so (`takeovers`). One that follows the authority saw for itself whose days were counted, and is told of no such step.
+ */
+const isNew = (session: LogSessionCheckpointsAccess): boolean => !session.checkpointBases.has(AUTHORITY_DOMAIN) && (session.authorityView?.entries().size ?? 0) === 0
+
 /** The steps of the log that came along lead from its genesis to those who sign now, unless this device knows later ones. */
 const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, steps: readonly ShownStep[] = []): void => {
-  if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps, session.keyOf))
+  if (steps.length > 0) session.takeSigners(walkSteps(signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis))), steps, session.keyOf, undefined, isNew(session)))
 }
 
 /**
@@ -283,14 +291,16 @@ const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenes
  */
 export async function signedRoot(session: LogSessionCheckpointsAccess, { domain, votes }: BootCheckpoint, steps: readonly ShownStep[] = []): Promise<RootAnswer> {
   const genesis = await session.logGenesis(), first = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
-  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps, session.keyOf)), domain, votes, session.keyOf, session.checkpointBases.get(domain)?.cut.throughMs)
+  return checkRoot(laterSigners(session.signers(), walkSteps(first, steps, session.keyOf, undefined, isNew(session))), domain, votes, session.keyOf, session.checkpointBases.get(domain)?.cut.throughMs)
 }
 
 /** Start the authority from the root that enough of the log's signers signed. The registers are whole beside it, and come to that root or are not taken. */
-function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, { checkpoint: { steps, votes, throughMs, before }, bundle }: CheckpointCandidate): void {
+async function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, { checkpoint: { steps, votes, throughMs, before }, bundle }: CheckpointCandidate): Promise<void> {
   const named = rootNamed(votes), { authority, state } = decodeCheckpointBundle(bundle)
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   if (authority === undefined || state !== undefined || !Number.isSafeInteger(authority.entryCount) || authority.entryCount < 0) throw new Error('CHECKPOINT_STATE_INVALID')
+  // What judges the entries after it, before anything of it is looked at: from here on nothing comes in between
+  await session.readyFor([], authority.registers)
   if (throughMs > named.cut.throughMs || named.cut.authorityMs !== named.cut.throughMs) throw new Error('CHECKPOINT_CUT_INVALID')
   takeSteps(session, genesis, steps)
   const signedBy = keepSigners(session, checkRoot(session.signers(), AUTHORITY_DOMAIN, votes, session.keyOf))
@@ -332,7 +342,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
     const domain = candidate.checkpoint?.domain ?? '?'
     try {
       if (domain === AUTHORITY_DOMAIN) {
-        installAuthority(session, genesis, candidate)
+        await installAuthority(session, genesis, candidate)
         installed.push(domain)
         continue
       }

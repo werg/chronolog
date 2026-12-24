@@ -76,6 +76,15 @@ export interface EarlyWord {
   readonly opens: readonly SeatOpened[]
   /** Whom it names, and who takes the place of the one that signs: one of the owner's proofs puts out nobody else. */
   readonly out?: { readonly devices: readonly string[]; readonly place: string | null }
+  /** Nothing but their person's sign-in, and the days, made `by` a signer. Whoever sees that may ask somebody, and goes by none of it. */
+  readonly signIn?: SignInClaim
+}
+/** A device whose person has no other key left (docs/AUTHORITY_MODEL.md §2.15), as the log's own chain of steps shows it. */
+export interface SignInClaim {
+  /** The devices that its person says are lost. */
+  readonly lost: readonly string[]
+  /** The step after which it signs. */
+  readonly step: StepName
 }
 /** A root whose word was checked. */
 export interface HeldRoot {

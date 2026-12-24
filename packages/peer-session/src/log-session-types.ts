@@ -320,7 +320,7 @@ export interface BootResponse {
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
    * follow `cursors` and `voteCursors`.
    */
-  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean }>>
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean; readonly since?: number }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
@@ -349,6 +349,8 @@ export interface BootResponse {
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
+  /** Domains that this copy has from a signed state on (`CopiesCompared.since`), with no such state here that a new device could start from: who signs states makes the next at once. */
+  readonly startless?: readonly string[]
   /** The service has public content that belongs to no log, and gives it to whoever asks without naming one (`getContent`). */
   readonly givesContent?: true
   /** As in `PullAfterResponse`. */
@@ -356,7 +358,10 @@ export interface BootResponse {
 }
 
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
-export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
+export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'> & {
+  /** Of a vote that counts: the entries it lists that the service took from nobody so far, at most `MAX_WANTED`. Its voter gives them. */
+  readonly wants?: readonly string[]
+}
 
 /** The entry declares content of which these nodes are nowhere on the service: whoever has them sends them (`putContent`), and the entry again. */
 export interface ContentUnavailable {
@@ -428,6 +433,11 @@ export type SubmitEntryResult =
     }
   | ContentUnavailable
   /**
+   * Its author's key has no right in a domain whose programs decide themselves what a key may do. The service runs none and keeps no such entry
+   * by itself: it handed it on to so many voters, and takes it once one of them names it. The author's session keeps it queued.
+   */
+  | { readonly ok: false; readonly code: 'VOTERS_JUDGE'; readonly voters: number; readonly reason: string }
+  /**
    * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
    * entry: replicas hold it until due, and the author's session keeps it queued and sends it again.
    */
@@ -457,12 +467,19 @@ export interface CopiesCompared {
   readonly next: string
   /** Content that the log names and that isn't there, some of it where that is much (`MAX_LACKS_NAMED`). */
   readonly lacks: readonly string[]
+  /**
+   * The domains that aren't there from their beginning, since whoever gave the log there started from a signed state: what is
+   * dated later than this is there, and the state stands for the rest. All of the authority is there always.
+   */
+  readonly since?: Readonly<Record<string, number>>
 }
 
 /** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
 export interface CopyStep {
   readonly domain: string
   readonly end: 'page' | 'domain' | 'log'
+  /** With the end of a domain: now all is there that is dated later than this (`CopiesCompared.since`), or simply all (-1). */
+  readonly since?: number
 }
 
 /** Some of what one copy of a log has of a domain, for another (`LogService.giveCopy`). */
@@ -511,6 +528,8 @@ export interface PendingEntry {
   readonly said: LogEntry | null
   /** The whole keys of those who signed it. */
   readonly keys: readonly WholeKey[]
+  /** What it names, as a vote, that isn't here. */
+  readonly wants: readonly string[]
 }
 
 /** A relayed signal as a reader receives it. */
@@ -607,7 +626,7 @@ export interface LateChange {
  * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
  * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
  */
-export type BindTopicResult = AuthorityFactResult | RebindTopicResult
+export type BindTopicResult = Exclude<AuthorityFactResult, { readonly ok: false }> | RebindTopicResult
 
 /** What a command of a batch program may do, by its bytes alone (`LogSession.boundOf`). */
 export interface BatchPayloadBound {
@@ -636,7 +655,8 @@ export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
   | BatchBindRefused
-  | Extract<AuthorityFactResult, { readonly ok: false }>
+  /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
+  | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
 export interface LogSessionSnapshot {
   readonly pinId: number
@@ -884,6 +904,12 @@ export interface LogSessionOptions {
    * one it is otherwise read from the service's boot answer.
    */
   readonly genesis?: DomainLogGenesis
+  /**
+   * The first entries of a log that this device made itself (`buildLogGenesis`), with nobody asked. It works on it at once. The first
+   * time its host answers and doesn't have the log, the session opens it there with these and hands over what was written since. A
+   * session over a store that has the log already pays no attention to them.
+   */
+  readonly begins?: readonly GivenEntry[]
   readonly domains: readonly DomainRecord[]
   readonly programs?: readonly DomainProgram[]
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
@@ -1166,11 +1192,15 @@ export interface PullAfterResponse {
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
   readonly nextVotes: string
+  /** Entries that votes on the domain name and the service doesn't hold, at most `MAX_WANTED`: whoever has one gives it. */
+  readonly wants?: readonly string[]
   /** For another host of the log (`boxesAfter`): the lockboxes past its cursor, and how to go on. */
   readonly lockboxes?: readonly GroupLockbox[]
   readonly nextBoxes?: string
   /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
   readonly restored?: string
+  /** For whoever comes with no cursor of this store: `CopiesCompared.since` of this domain. */
+  readonly since?: number
 }
 
 /** A domain's finality as this replica sees it (`LogSession.finality`). */

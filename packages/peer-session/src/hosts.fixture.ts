@@ -36,8 +36,8 @@ export interface TestHost {
 /** `patienceMs` of the devices that open the page here. */
 export const PATIENCE_MS = 150
 
-/** `copies`: the hosts that go to the others by themselves and keep their copies equal. */
-export async function pageWithHosts(names: readonly string[] = ['one', 'two'], copies: readonly string[] = []) {
+/** `copies`: the hosts that go to the others by themselves and keep their copies equal. `rules`: who votes and signs on the page its owner makes. */
+export async function pageWithHosts(names: readonly string[] = ['one', 'two'], copies: readonly string[] = [], rules: (owner: LogPrincipalIdentity) => Pick<Parameters<typeof createLog>[1], 'finality' | 'signers'> = () => ({})) {
   const clock = { t: Date.now() }, now = () => clock.t, stores = new Map<string, MemoryBytesStore>()
   const at = (name: string): TestHost => {
     const store = new MemoryBytesStore(), identity = createLogIdentity(), origin = `https://${name}.test`
@@ -75,7 +75,7 @@ export async function pageWithHosts(names: readonly string[] = ['one', 'two'], c
     return (await serve(new Request(input, init)))!
   } })
   const owner = createLogIdentity(), genesis = await createLog(hosts[0]!.service, {
-    creator: owner, createdAtMs: clock.t, initialGroups: [groupEpoch(GROUP, KEY)],
+    creator: owner, createdAtMs: clock.t, ...rules(owner), initialGroups: [groupEpoch(GROUP, KEY)],
     domains: [{ domain: 'open', isDefaultDomain: true, topics: ['a'] }, { domain: 'team', topics: ['b'], privacy: { content: { group: GROUP } } }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: hosts[0]!.service, genesis, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })

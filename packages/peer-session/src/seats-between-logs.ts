@@ -10,10 +10,11 @@ import { personOf } from './authority-members.js'
 import { heardOf, logOf } from './authority-sources.js'
 import { heardLongAgo, removedPath } from './source-rules.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters } from './datalog-authority.js'
+import { type EarlyAccess, earlyAuthority } from './early-word.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews } from './seat-news.js'
 import { showRows, type ShowRowsAccess } from './show-rows.js'
-import type { ShownEntry } from './signed-root.js'
+import type { LogSigners, ShownEntry } from './signed-root.js'
 
 /** A state of the authority with the word of enough of the log's signers. */
 export interface SignedAuthority { readonly throughMs: number; readonly votes: readonly ShownEntry[]; readonly registers: AuthorityRegisters }
@@ -40,6 +41,15 @@ export async function showPlace(there: ShowRowsAccess, { vote, registers, throug
   const named = out?.devices.map(bytesToHex) ?? [], barred = Object.keys(registers.signers.devices).filter(id => named.includes(id) && registers.revoked.has(id as PrincipalId)).sort()
   if (seat === null || barred.length === 0 || out!.place === null || bytesToHex(out!.place) !== device) return null
   return { says: seat.says, shown: await show(there, { votes: { vote, opens: [] }, registers }, source, from, [...seat.rows, ...barred.map(id => ({ path: removedPath(id), taker: null }))]) }
+}
+
+/**
+ * The same for a device that took this log over by its person's sign-in alone. No log goes by that step, so with this it asks there to be let in, in the place of its
+ * person's lost devices (`JoinRequest.signIn`). It is shown the whole way: `signed` is this device's own word.
+ */
+export async function showSignIn(there: ShowRowsAccess, signed: SignedAuthority, source: string, audiences: readonly string[], device: PrincipalId): Promise<SaidWithRows | null> {
+  const seat = ownSeat(source, audiences, there.treeOf(signed.registers), device, signed.throughMs), vote = signed.votes.find(v => bytesToHex(v.head.by) === device)
+  return seat === null || vote === undefined ? null : { says: seat.says, shown: await show(there, { votes: { vote, opens: [] }, registers: signed.registers }, source, NO_STEP, seat.rows) }
 }
 
 /** The names under which a log goes by the authority of `log`. */
@@ -100,4 +110,22 @@ export async function newsBetween(here: AuthorityRegisters, there: ShowRowsAcces
     for (const { says, rows } of news) out.push({ says, shown: await show(there, signed, name, seen, rows) })
   }
   return out
+}
+
+/** `LogSession.seatFor`. `signers`: who signs for the log by its last step known. */
+export async function seatFor(own: EarlyAccess, there: ShowRowsAccess, { signers: { step, proofs } }: LogSigners, signed: SignedAuthority | null, source: string, audiences: readonly string[], whole: boolean): Promise<SaidWithRows | null> {
+  const device = own.identity.id, from = whole ? NO_STEP : step
+  // What they signed may be of a time before that step
+  if (signed !== null && [...own.view!.latest().registers.takeovers.values()].some(t => t.device === device)) return showSignIn(there, signed, source, audiences, device)
+  const seat = signed === null ? null : await showSeat(there, signed, source, audiences, device, from)
+  if (seat !== null) return seat
+  const word = (await earlyAuthority(own, signed?.throughMs ?? 0)).find(({ by }) => by in proofs)
+  return word === undefined ? null : showPlace(there, word, source, audiences, device, from)
+}
+
+/** `LogSession.newsFor`: what enough signers signed, else what one key said since. */
+export async function newsFor(here: AuthorityRegisters, own: EarlyAccess, there: ShowRowsAccess, signed: SignedAuthority | null, device?: PrincipalId): Promise<readonly SaidWithRows[]> {
+  if (namesOf(here, own.logId).length === 0) return []
+  const news = signed === null ? [] : await newsBetween(here, there, signed, device)
+  return news.length > 0 ? news : earlyBetween(here, there, signed, await earlyAuthority(own, signed?.throughMs ?? 0), device)
 }

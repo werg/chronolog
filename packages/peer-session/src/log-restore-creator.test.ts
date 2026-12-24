@@ -46,7 +46,7 @@ async function page() {
     for (const domain of [AUTHORITY_DOMAIN, 'app']) out.push(...(await service.pullAfter(genesis.logId, domain, '', { reader: signHostRequest({ logId: genesis.logId, to: HERE, action: 'read', body: null, signer: app.identity, issuedAtMs: Date.now() }), votesAfter: '' })).votes.map(v => v.id))
     return out
   }
-  return { agent, genesis, host, open, signIn, write, votes, lose: () => { service = fresh() }, cut: (method: string) => { down = method }, get service() { return service } }
+  return { agent, agentKey, genesis, host, open, signIn, write, votes, lose: () => { service = fresh() }, cut: (method: string) => { down = method }, get service() { return service } }
 }
 
 /** The owner wrote after the agent was last here; the service then lost the log, and the agent gave its copy back. */
@@ -54,13 +54,18 @@ async function givenBack(bo = false) {
   const p = await page()
   await p.write(p.agent, 'agent, before')
   const store = new MemoryBytesStore(), ada = await p.signIn(ADA, store), other = bo ? await p.signIn(BO) : null
+  // The agent made the page for Ada and governs it, so it says that the device is theirs. The session that gives its copy back doesn't know of that
+  const away = await p.open(p.agentKey)
+  await away.confirmDevice(ada.id)
+  await away.close()
   await p.write(ada, 'ada, before')
   if (other !== null) { await p.write(other, 'bo, before'); await ada.sync() }
   const before = await p.votes(ada)
   p.lose()
   await p.agent.sync()
   expect(p.agent.status).toMatchObject({ hostMissing: true, canRestoreHost: true, hostRestored: false })
-  expect(await p.agent.restoreHost()).toMatchObject({ restored: true })
+  await p.agent.addHost()
+  expect(p.agent.status.hostMissing).toBe(false)
   return { ...p, before, ada, store, bo: other, get service() { return p.service } }
 }
 

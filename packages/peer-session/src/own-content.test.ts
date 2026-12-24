@@ -206,6 +206,107 @@ it('a program and a descriptor made for a private page run for its members, also
   expect(p.heard(all, 'chronolog:derive')).toEqual([])
 })
 
+it('a binding that says the plain name of private content is refused at once, and one of public content binds as before', async () => {
+  const p = await boxPage({ bound: false }), { app } = p, bind = ({ topic, ...params }: Awaited<ReturnType<typeof bindings>>) => ({ relation: 'bind' as const, topics: [topic], exportName: 'default', imports: {}, builtins: {}, initialState: null, ...params })
+  const params = await bindings(app.cas, 'private'), all = [...await app.cas.reachable([params.module, ...params.config.derive.descriptors].map(ref => ref.slice('cas:sha256-'.length)))]
+  const refused = { code: 'CONTENT_PRIVATE', message: expect.stringMatching(/^CONTENT_PRIVATE:[0-9a-f]{64}: .*`bindTopic`/u) as string }, before = app.session.ownChanges()
+  await expect(app.session.submitAuthority([bind(params)])).rejects.toMatchObject(refused)
+  await expect(app.session.submitAuthorityAs(p.owner, [bind(params)])).rejects.toMatchObject(refused)
+  expect(app.session.pendingCount).toBe(0)
+  expect(app.session.ownChanges()).toEqual(before)
+  expect(await app.session.bindTopic(params)).toMatchObject({ ok: true })
+  await p.settle(app)
+  // Another device knows them by what it opened, and once that is gone by the copies
+  const later = await p.join()
+  await caught(later)
+  await expect(later.session.submitAuthority([bind({ ...params, topic: 'box2' })])).rejects.toMatchObject(refused)
+  await later.cas.deleteNodes(all, 'private')
+  await expect(later.session.submitAuthority([bind({ ...params, topic: 'box2' })])).rejects.toMatchObject(refused)
+  expect(p.heard(all, 'chronolog:derive')).toEqual([])
+  const open = await boxPage({ bound: false }), shown = await bindings(open.app.cas, 'public')
+  await open.app.session.publishContent([shown.module, ...shown.config.derive.descriptors].map(ref => ref.slice('cas:sha256-'.length)))
+  expect(await open.app.session.submitAuthority([bind(shown)])).toMatchObject({ ok: true })
+  await open.app.sync()
+  expect(await say(open, open.app, { args: ['tool', 'echo', 'one'] })).toMatchObject({ outcome: 'accepted' })
+})
+
+it.each(['public', 'private'])('public content that names private content is refused where a %s domain names it, and goes out once all below it is public', async label => {
+  const p = await boxPage({ open: label === 'public' }), { app } = p, leaf = await app.cas.put(utf8(SECRET), [], 'private')
+  const middle = await app.cas.put(utf8('some of it'), [leaf, await app.cas.put(utf8('for anyone'), [], 'public')], 'public'), top = await app.cas.put(utf8('all of it'), [middle], 'public')
+  const input = { args: ['tool', 'echo', 'one'] }, reason = new RegExp(`^CONTENT_UNAVAILABLE:${leaf}: .* and public content names it$`, 'u'), before = app.session.ownChanges()
+  for (const root of [top, middle]) await expect(app.submit({ updates: [{ topic: 'box', input }], content: [root] })).rejects.toThrow(reason)
+  if (label === 'public') await expect(app.simulate({ updates: [{ topic: 'box', input }], content: [top] })).rejects.toThrow(reason)
+  await expect(app.session.bindTopic({ domain: 'os', topic: 'box', module: casRef(top) })).rejects.toThrow(reason)
+  expect(app.session.pendingCount).toBe(0)
+  expect(app.session.ownChanges()).toEqual(before)
+  expect(p.heard([top, middle, leaf], SECRET)).toEqual([])
+  if (label === 'private') return
+  await app.cas.put(utf8(SECRET), [], 'public')
+  expect(await say(p, app, input, [top])).toMatchObject({ outcome: 'accepted' })
+  await p.settle(app)
+  expect(app.session.pendingCount).toBe(0)
+  expect(p.heard([top])).not.toEqual([])
+})
+
+it('a large public tree is looked through once, and never where the log names it already', async () => {
+  const p = await boxPage({ open: true }), { app } = p, store = new MemoryBytesStore(), input = { args: ['tool', 'echo', 'one'] }
+  const open = async () => {
+    const device = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: p.host, store, syncIntervalMs: 0, now: () => p.clock.t, derive: EXECUTE })
+    onTestFinished(() => device.close())
+    await device.sync()
+    await caught(device)
+    return device
+  }
+  const first = await open(), files = await Promise.all(Array.from({ length: 1_000 }, (_, i) => first.cas.put(utf8(`file ${i}`), [], 'public')))
+  const lists = await Promise.all(Array.from({ length: 10 }, (_, i) => first.cas.put(utf8(`list ${i}`), files.slice(i * 100, i * 100 + 100), 'public'))), top = await first.cas.put(utf8('all lists'), lists, 'public')
+  /** How many of the files a write that names all of them reads before it is made. */
+  const reads = async (device: LogApplicationSession) => {
+    const get = vi.spyOn(device.cas, 'get')
+    p.clock.t += 1_000
+    const op = await device.submit({ updates: [{ topic: 'box', command: 'do', input }], content: [top] }), read = new Set(get.mock.calls.map(([hash]) => hash))
+    get.mockRestore()
+    expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+    return files.filter(hash => read.has(hash)).length
+  }
+  expect(await reads(first)).toBe(1_000)
+  expect(await reads(first)).toBe(0)
+  await p.settle(first, app)
+  await first.close()
+  expect(await reads(await open())).toBeLessThan(600)
+})
+
+it('a private program that is gone from the device is asked for by its copy alone, and opened again', async () => {
+  const p = await boxPage({ bound: false }), { app, service } = p, params = await bindings(app.cas, 'private'), plain = params.module.slice('cas:sha256-'.length)
+  const all = [...await app.cas.reachable([params.module, ...params.config.derive.descriptors].map(ref => ref.slice('cas:sha256-'.length)))]
+  expect(await app.session.bindTopic(params)).toMatchObject({ ok: true })
+  await app.sync()
+  await say(p, app, { args: ['tool', 'echo', 'one'] })
+  await p.settle(p.a, app)
+  const later = await p.join()
+  await caught(later)
+  expect(await box(later)).toMatchObject({ out: 'one\n' })
+  const copy = [...later.session.authority!.bindings(Number.MAX_SAFE_INTEGER).values()].find(b => b.topics.includes('box'))!.module.slice('cas:sha256-'.length)
+  await later.cas.deleteNodes([plain], 'private')
+  await later.cas.deleteNodes([copy], 'public')
+  expect([await later.cas.ensureLoaded(plain), await later.cas.ensureLoaded(copy)]).toEqual([false, false])
+  // Another topic with this program needs it once more. First the service hasn't the copy either: a trial says so, and a write waits
+  const content = vi.spyOn(service, 'getContent').mockImplementation((_, hashes) => Promise.resolve({ nodes: [], absent: hashes }))
+  const asked = () => new Set(content.mock.calls.flatMap(([, hashes]) => hashes)), updates = [{ topic: 'box2', command: 'do', input: { args: ['tool', 'echo', 'two'] } }]
+  expect(await app.session.bindTopic({ ...params, topic: 'box2' })).toMatchObject({ ok: true })
+  await later.sync()
+  await expect(later.simulate({ updates })).rejects.toThrow(`CAS_MISSING_NODE: ${copy}`)
+  p.clock.t += 1_000
+  const waiting = await later.submit({ updates })
+  expect(asked()).toEqual(new Set([copy]))
+  content.mockRestore()
+  await later.sync()
+  await caught(later)
+  expect(await waiting.materialized()).toMatchObject({ outcome: 'accepted' })
+  expect(await later.query('box2', null)).toMatchObject({ out: 'two\n' })
+  expect(await later.cas.getRaw(plain, 'private')).not.toBeNull()
+  expect(p.heard(all, 'chronolog:derive')).toEqual([])
+})
+
 it('a checkpoint names the copies of a private program, and a new device gets them with the first answer', async () => {
   const p = await boxPage({ bound: false }), { app, service } = p, params = await bindings(app.cas, 'private')
   const roots = [params.module, ...params.config.derive.descriptors].map(ref => ref.slice('cas:sha256-'.length)), all = [...await app.cas.reachable(roots)]

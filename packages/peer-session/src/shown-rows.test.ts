@@ -1,6 +1,6 @@
 /** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
-import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { encodeKernelCbor, shownPart, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
+import { hexToBytes, KEY_SCHEME, perfCounters, utf8 } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, shownPart, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,11 +12,12 @@ import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
+import type { ShowRow } from './show-rows.js'
 
 const TEAM = 'ab'.repeat(32)
 /** Keeps what it is told, and what its write showed. */
 const PROGRAM = `export default {
-  reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.key]: tx.shown === undefined || tx.shown.length === 0 ? tx.payload.value : tx.shown } } },
+  reduce(state, tx) { return tx.payload.value === 'no' ? { ok: false, code: 'no_payment' } : { ok: true, result: { amount: tx.payload.value ?? null }, state: { ...state, [tx.payload.key]: tx.shown === undefined || tx.shown.length === 0 ? tx.payload.value : tx.shown } } },
   query(state) { return state },
 }`
 const open: LogApplicationSession[] = []
@@ -143,6 +144,63 @@ it('a page shows its poll to another one by one call, whoever is there: who sign
   const board = await here.app.query<Record<string, unknown[]>>('board', null)
   for (const key of ['mine', 'theirs']) expect(board[key]![0]).toMatchObject({ of: [poll.log, 'app'], rows: [{ found: 'value', value: 1 }, { found: 'value', value: 3 }] })
   expect(board['roles']![0]).toMatchObject({ of: [poll.log, 'authority'], rows: [{ path: ['audience'], found: 'map' }] })
+}, 60_000)
+
+it.each([false, true])('what came of an entry is shown like any row (its page sealed: %s), and can be taken once', async sealed => {
+  const bank = await page('payments', sealed), here = await page('board', false), store = new MemoryBytesStore(), reader = createLogIdentity()
+  await bank.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  const pay = async (key: string, value: unknown) => (await bank.app.write('payments', 'pay', { key, value })).id
+  const paid = await pay('tea', 5), refused = await pay('milk', 'no')
+  await bank.final(2)
+  const rows: ShowRow[] = [{ entry: paid, path: [], taker: ['topic', 'board'] }, { entry: paid, path: ['id'], taker: null }, { entry: paid, path: ['parts', 0, 'answer', 'amount'], taker: null },
+    { entry: refused, path: ['parts', 0, 'refused'], taker: null }, { entry: refused, path: ['parts', 0, 'answer'], taker: null }]
+  const answers = (amount: number) => [{ found: 'value' }, { found: 'value', value: hexToBytes(paid) }, { found: 'value', value: amount }, { found: 'value', value: 'no_payment' }, { found: false }]
+  // Whoever has the bytes and nothing of the log comes to it
+  const said = ({ rows: [part], keys }: ShownWithKeys) => checkShown(encodeKernelCbor([shownPart(0, part!), keys]), null).given.rows, first = (await bank.app.show('app', rows))!
+  expect(said(first)).toMatchObject(answers(5))
+  const takes = async (shown: ShownWithKeys) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'board', command: 'pin', input: { key: 'paid' } }], shown })).materialized(); return rejectionCode ?? outcome }
+  expect(await takes(first)).toBe('accepted')
+  // A published state after entry 2: a device that starts from it sees `from !== null` for later entries, and null for earlier ones until checkBases
+  await bank.app.publishCheckpoint('app')
+  const mid = await bank.device(reader)
+  expect(await mid.show('app', rows)).toBeNull()
+  // No other state changes what came of it, and its place stays: the same payment isn't taken a second time
+  const later = await pay('honey', 7)
+  expect(await bank.app.show('app', [{ entry: later, path: ['id'], taker: null }])).toBeNull()
+  await bank.final(3)
+  const again = (await bank.app.show('app', [...rows, { entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
+  expect(said(again)).toMatchObject([...answers(5), { value: 7 }])
+  expect(again.rows[0]!.root).not.toEqual(first.rows[0]!.root)
+  expect(await takes(again)).toBe('shown:taken')
+  // A second `show` with a new final entry goes on from the kept outcomes fold rather than refolding from the start
+  const fourth = await pay('mint', 9)
+  await bank.final(4)
+  const beforeReused = perfCounters()['session.time-travel.reused'] ?? 0, beforeFolded = perfCounters()['session.time-travel.folded'] ?? 0
+  const next = (await bank.app.show('app', [{ entry: fourth, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
+  expect(perfCounters()['session.time-travel.reused']! - beforeReused).toBe(3)
+  expect(perfCounters()['session.time-travel.folded']! - beforeFolded).toBe(1)
+  expect(said(next)).toMatchObject([{ value: 9 }])
+  // Publish entry 4's checkpoint: `mid` (which started from entry 2's base) proves entry 3 from its non-null `from` base, and still returns null for entry 1
+  await bank.app.publishCheckpoint('app')
+  await mid.sync()
+  expect(said((await mid.show('app', [{ entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!)).toMatchObject([{ value: 7 }])
+  expect(await mid.show('app', rows)).toBeNull()
+  // A device that starts from a published state in the middle, checks its own reading, and reopens from its own base
+  let device = await bank.device(reader, store)
+  expect(await device.show('app', rows)).toBeNull()
+  await device.session.checkBases()
+  await device.close()
+  device = await bank.device(reader, store)
+  expect(said((await device.show('app', rows))!)).toMatchObject(answers(5))
+  // Another's outcome under this root is no proof of it
+  const [part] = again.rows, proofs = decodeKernelCbor(part!.proof) as Uint8Array[]
+  const bent = { ...part!, proof: encodeKernelCbor([...proofs.slice(0, 2), proofs[3]!, proofs[2]!, ...proofs.slice(4)]) }
+  expect(() => said({ ...again, rows: [bent] })).toThrow('shown:proof')
+  // An entry withdrawn after a state was signed: what is folded here now no longer matches that state's history root
+  const snap = (await bank.app.session.exportCheckpoint('app'))!, signed = (await bank.app.session.signCheckpoint(snap.base))!
+  await bank.app.withdraw([later], { domain: 'app' })
+  await bank.app.sync()
+  await expect(bank.app.session.showRows(signed, snap.base, [{ entry: paid, path: ['id'], taker: null }])).rejects.toThrow('SHOW_ROW_MISSING')
 }, 60_000)
 
 it('a source that a domain keeps for its programs counts until it is taken back, and again once it is said anew', async () => {

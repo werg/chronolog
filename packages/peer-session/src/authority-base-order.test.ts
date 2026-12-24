@@ -285,6 +285,32 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     await l.close()
   }, 60_000)
 
+  it('no host gives the history, a linked device does: what waited is final as anywhere else, and the link gives it once', async () => {
+    const l = await removedBetween('a')
+    const app = await l.open(l.reader, { host: through(l.host, async (args, answer) => {
+      if (args[1] === AUTHORITY_DOMAIN && args[2] === '') throw new Error('UNAVAILABLE')
+      return answer()
+    }) }), past = l.written.filter(w => w.domain === 'a').slice(1)
+    const statuses = () => past.map(w => statusOf(app, 'a', w.factId))
+    expect(statuses().some(s => s === 'final')).toBe(false)
+    /** How many entries and votes the one that has all of them sends. */
+    const linked = async (): Promise<number> => {
+      const stop = new AbortController(), [left, right] = memoryFrameLanePair()
+      onTestFinished(() => { stop.abort() })
+      const [theirs, ours] = [[l.own.session, left] as const, [app.session, right] as const].map(([session, lane], i) =>
+        new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: i === 0, signal: stop.signal })) as [PeerFactLink, PeerFactLink]
+      theirs.start(); ours.start()
+      await vi.waitFor(() => { expect(statuses()).toEqual(['final', 'final', 'final']) }, { timeout: 10_000 })
+      await Promise.all([theirs.settled(), ours.settled()])
+      stop.abort()
+      return theirs.stats.factsSent
+    }
+    expect(await linked()).toBeGreaterThan(5)
+    expect(shown(app, 'a')).toHaveLength(4)
+    expect(await linked()).toBe(0)
+    await l.close()
+  }, 60_000)
+
   it('a service that leaves a fact out of the history: nothing that depends on it turns final', async () => {
     const l = await removedBetween('a')
     const hidden = (await l.host.pullAfter(l.genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1_000 })).entries
@@ -489,7 +515,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     await l.close()
   }, 120_000)
 
-  it('a sealed write from before the authority\'s checkpoint that only another device has comes over the link they have, once the history is here', async () => {
+  it('a sealed write from before the authority\'s checkpoint that only another device has comes over the link they have, with the history that no service gives', async () => {
     const l = await removedBetween('p')
     const old = await l.own.write('tp', 'add', 'old', { authorTimeMs: l.clock.ms }), at = l.own.session.knownFact('p', old.id)!.head.at
     await l.own.caughtUp()
@@ -516,12 +542,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     ours.start()
     await vi.waitFor(() => { expect(theirs.stats.factsSent).toBeGreaterThan(0) }, { timeout: 10_000 })
     await Promise.all([theirs.settled(), ours.settled()])
-    expect(app.session.knownFact('p', old.id)).toBeUndefined()
-    partial.state.lost = false
-    const real = Date.now
-    vi.spyOn(Date, 'now').mockImplementation(() => real() + 60_000)
-    onTestFinished(() => { vi.restoreAllMocks() })
-    await app.caughtUp()
+    expect(partial.state.lost).toBe(true)
     await vi.waitFor(() => { expect(app.session.knownFact('p', old.id)).toBeDefined() }, { timeout: 10_000 })
     await l.close()
   }, 60_000)

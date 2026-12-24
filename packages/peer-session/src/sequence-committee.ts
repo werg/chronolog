@@ -48,8 +48,9 @@ export interface SequenceCommitteeHost {
   /**
    * Judge a peer's batch over `chain`. Its height, `prev`, times, form and the application's state are checked already.
    * `stands`: enough members are for it already, or its proposer alone answers for what it left out: what came to be known since counts no more.
+   * `by`: the key of the member that proposed it, where it is known.
    */
-  validate(batch: SequenceBatch, chain: SequenceChain, stands: boolean): BatchVerdict | Promise<BatchVerdict>
+  validate(batch: SequenceBatch, chain: SequenceChain, stands: boolean, by?: string): BatchVerdict | Promise<BatchVerdict>
   /** The new state keys this member holds, for a driver whose members tell each other. */
   stateKeys?(): readonly number[]
   /** This member puts `batch` to the vote (what `propose` gave). */
@@ -200,6 +201,8 @@ export interface VerdictNotes {
   mismatch(m: AppStateMismatch): void
   /** The batch waits for this member's clock alone, for `ms` more. */
   early?(ms: number): void
+  /** The key of the member that proposed it. */
+  readonly by?: string | undefined
 }
 
 /** What a member makes of a batch over `chain`: its place, form, time and application state here, the rest by the host. */
@@ -217,7 +220,7 @@ export async function batchVerdict(options: SequenceCommitteeOptions, now: numbe
     const other = otherAppState(options, chain, batch)
     if (other !== null) { seen.mismatch(other); return 'invalid' }
   }
-  return await options.host.validate(batch, chain, stands)
+  return await options.host.validate(batch, chain, stands, seen.by)
 }
 
 export function appStateStatus(options: SequenceCommitteeOptions, mismatch: AppStateMismatch | null): SequenceCommitteeStatus['appState'] {

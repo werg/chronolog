@@ -52,6 +52,7 @@ export { defaultReducerHost, setDefaultReducerHost } from './reducer-host-defaul
 export type { FramedPeerConnection, PeerLiveLane } from '@chronolog/records'
 export * from './live-view.js'
 export * from './view-store.js'
+export { VOTES_TOPICS, votesBinding } from './votes-binding.js'
 export * from './event-forwarder.js'
 export * from './checkpoint.js'
 export * from './tools.js'

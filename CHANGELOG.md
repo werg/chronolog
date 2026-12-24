@@ -27,6 +27,10 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `beginRestore`, `restoreRecords`, `completeRestore`, `abortRestore` and `restore_log` requests | `giveCopy(logId, page, request)` with a `give_copy` request, or `restoreLog` for all of it. The codes `RESTORE_…` are `COPY_…` |
 | `LogEntrance`, `RecoveryNumbers`, `deriveRecoveryKeyring`, `recoveryCode`, `recoveryTopic` and what else recovery needs, from `@chronolog/peer-session` or `/log-service` | The same from `@chronolog/peer-session/entrance`. No page starts with it |
 | `LogSession.entrance` | `await session.entrance()` |
+| A second device that signs in as an administrator has all their rights | It reads and writes until another key of that person says that it is theirs: `status.confirm` says which can, `confirmDevice()` does it (docs/AUTHORITY_MODEL.md §2.15). `letSign`, `removeDevice` and `removePerson` with `proofs` do it along. A program asks `ctx.can('confirmed')` |
+| `enrollKeyring` for a passkey or a recovery code without `hostHeld: false` | Say `hostHeld: false`. Without it the service has its secret, so it lets devices in and does nothing else: it governs nothing and confirms nobody |
+| A keyring that a service has removes a device, also the one that made the page | A confirmed device of that person does |
+| `restoreHost()` | `addHost()` |
 | `LogService({ sharedContent })`, `SharedContentSource`, `composeSharedContentSources`, `parentLogSharedContentSource` | `content: [contentInStore({ store, whole }), contentOfLog({ logId, store }), contentAt(connectLogService(url))]`, asked in this order. `whole(hashes)` takes the place of `holdsWhole` and `holdsManyWhole`. `contentWhile(host, may)` for one that may be read only as long as `may()` says yes. From `/log-service` |
 | `LogSession` with `contentSources`, `ContentFallback` | The log lists the host: `addHost(address, { keeps: 'content' })`, or a whole second copy with `addHost(address)` |
 | `getContent(logId, …)`, `holdsContent(logId, …)`, `fetchBlob(logId, …)` where the log is always named | It may be null, and the URL then has no `l`: a proxy or a check of the page's rights must let that through. It gives shared content alone |
@@ -123,6 +127,10 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `chronolog/accounts` and `chronolog/workflow`: a hold, an allowance or a step still counted in the very millisecond of its end | Not any more. A step's time limit is the one that held when the item came into its state; a later definition leaves it |
 | A program gave its runs the time by `timeMs: tx.authorTimestampMs` | `timeMs: tx.clockMs`, and `config: { clockBehindMs: 86_400_000 }` in the binding of each topic that runs programs (`chronolog/proc-tree`, your own ones) and of the drives they write to ([a run that takes long](docs/WASI_PROCESSES.md#a-run-that-takes-long)). A topic without it is given the date as its clock. Rules go by the date, as before: a limit that passes during the run refuses the write with the program's own reason |
 | `submit` right after a matching `simulate` took over its id and time. `authorTimeStillNext` | `submit({ ...asked, from: trial })` with what `simulate` gave you. `authorTimeStillNext` is gone |
+| `threshold` of a `quorum`; the assertion `endorse`; `endorsers` of a proposal | `need`, a number or a part (`[2, 3]`); `{ relation: 'voice', proposalId, says: 'yes' }`; `voices`. `app.propose` and `app.endorse` stay, and `app.voice` also says no, abstain or whose voice counts for one's own |
+| `endorse` and `propose` of an app that applied a change as soon as enough agreed | The same without `noticeMs`. With it the result has `dueMs`, and `app.carryOut(id)` brings the change about from then on |
+| `trustedIssuers` in the genesis for good | `app.issuers`, `app.setIssuers(keys)`, and `changeSigners([{ distrust: [id] }])` where an issuer's key was stolen |
+| `compilePinnedWasm` from `@chronolog/materializer/pinned-wasm` | The same from `@chronolog/materializer/pinned-wasm-compile` |
 
 #### Programs from a release line, step by step
 
@@ -242,6 +250,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   names of the copies only. What a device has as public stays open, as before.
   - *In a public domain* a write or a binding that names something the device keeps as private is refused at once with `CONTENT_UNAVAILABLE:<hash>`, and nothing is recorded. In a private one so is
     a root that this device doesn't have, with `CONTENT_MISSING:<hash>`, and a first state (`initialState`) that names private content, since anybody may read it.
+  - *Public content with something private below it* is refused in the same way where it is named, in any domain, with the hash of the private one. Until now the service refused it later. A `bind`
+    handed to `submitAuthority` itself that has the plain name of private content ends with `CONTENT_PRIVATE`, since anybody may read it: use `bindTopic`.
   - *A large package comes in with a few requests*, however many files it has. A device that started from a checkpoint asked for 64 files at a time.
 - **A new key seals and sends nothing again.** Every new key of a group had all content of a private state sealed and uploaded once more.
 - **The service doesn't learn which files a private domain holds.** Until now a device asked it for some of them by the hash of their plain content, so the service could recognise a known file by it.
@@ -266,11 +276,16 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A sealed copy says under which epoch by its name,** no longer by its number, which can change while the order of two new keys is open.
 - **What a withdrawn entry named goes from the service also where the state names it further down,** in a list or in a table's content, and not only once the next state comes.
 - **A batch program alone says who may write.** An entry whose commands are all for batch programs was refused when its author had no `write` in the log, and counted against the guest limits. Neither judges it any more, at the service or in a fold, so nobody can freeze through the page what somebody has in a ledger. A program that doesn't look at the author now lets everybody do everything.
+- **What a key without a right sends to a batch program is judged before anybody keeps it, and the service isn't the one who judges.** Such an entry was stored by the service and by every device, though its author can be made up by the million. Now a device tries it first and keeps it if something comes of it or a batch names it. The service hands it on to the voters that are connected and answers `VOTERS_JUDGE` with their number, and stores it once a batch or a vote names it. The author's device keeps it until then ([docs/BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#keys-without-a-right)).
+  - For a host: `createLogServiceHandler(host, { caller })` and `host.call(method, args, caller)` say who calls, so that one caller can't use up what is handed on for all. `signalListener` may answer `false` if nobody listens whom a signal is for. Then the service knows that this voter is gone. `takeOffers` is a new method.
+  - In a private domain only keys with `write` get an entry in.
+- **A link that asks about something it may not see gets an answer.** On a private page, a device from outside waited for good for the comparison of the rights if it was the one to ask first, so its link never came to rest (`settled()`).
 - **A device that comes back after a while opens like a new one.** With more than 32 entries under the newest signed state that it lacks, it takes that state and what came after it, in one step and with its own unsent writes on top, and reads the entries in between when nothing else goes on. Before, it read and folded all of them first.
 - **A device that started from a signed state ends up with the log's whole history.** It read all of it before too, to check the state, and threw it away. Now it stays (`LogSession.holdsHistory`), goes on where it stopped when the app was closed, and can give a service back what it lost. It comes 256 entries at a time, not where the browser says to save data (`idlePrefetch.saveData`), and with under 256 MB of room left none of it is kept.
 - **The signed state says what came of every entry.** Breaking: every state root differs. `history` under it stands for a list with one item for each entry that folded, in the log's order: its id, and
   for each command the answer or why it was refused. The state holds the list's root and its right edge, at most 700 bytes however long the log is, and nobody has to keep the items. In a private domain
   the entry's own seed hides its item. See docs/STATE_TREE.md §1.
+- **A log shows what came of an entry, like any row.** `app.show('app', [{ entry, path: ['parts', 0, 'answer'], taker: null }])` gives a receipt that another log, a program in Rust or a page with nothing of the log checks with `checkShown`, as it checks a row of the state. It can be taken once. A source's rule allows it with `outcomes: true` (docs/SHOWN.md §2).
 - **One signature for each voter, not for each vote.** A vote names the one before it, so its signature stands for all of them. An answer of the service leaves the others out: a device that opens a page or comes back gets 3.3 KB less for nearly every vote, and checks one signature for each voter. A vote's own signature is still there for whoever asks for it by name (`entriesNamed`). Kernel: `decodeAnyEntry` gives `seal: null` for such an entry, `withoutSeal` makes one; `encodeRun`, `decodeRun` and `RunEntry` are gone, nothing used them.
 - **An entry names everybody whose key it takes.** Breaking. If a program checks signatures of others inside a command, their ids stand in the new part `signers`, and their keys travel beside the entry like its author's (docs/ENTRY_FORMAT.md §4). Until now the program carried whole keys in each command, 1,952 bytes for each signature.
   - *In a private domain* the keys of all who signed inside always stand under the seal, and a copy without exactly those is none. Before, one with an invented signer could be put in order by a voter who can't open it, and whoever could waited for a key that didn't exist. An entry of a hidden author is 1,952 bytes larger in return.
@@ -282,6 +297,12 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   - *An invitation names the second host:* put `also` of `createInvite` into the link, and open the page with `hosts: { also }`. Then a new device gets in while the first host is out.
   - *It says so when it is whole.* `hostStates()` compares the copies and names what one lacks. The images that programs only name count too.
   - *`copySize()` says what it would take,* before somebody keeps one on their own computer: the page's bytes, and apart from them its programs' images, which a host keeps once for all pages.
+- **A device's check of the state it started from no longer signs anything.** It reads the page a second time beside the open one. Until now it also voted there with the device's key. If both voted in the same moment, that counted as a lie, and the device could never vote on the page again.
+- **What rights somebody had earlier also comes from a linked device.** Some writes wait for that history, for example those of a device that was offline while others went on from a signed state. Until now only a service could give it.
+- **A page can begin without a connection.** `buildLogGenesis` makes the log on the device, and `LogApplicationSession.open({ genesis, begins: entries })` opens it: bind programs, write and let people in at once. As soon as its service answers, the device opens the log there and sends the rest.
+- **A page whose only host is gone for good opens at a new one, also if nobody has its history any more.** Until now a device could give a page back only with everything since the page began, and most devices start from a signed state. Now they give that state and what came after it, and the new host starts there as they did. Whoever has more adds it later.
+  - *A device that governs the page keeps the whole history of its rights.* It fetches it once, about ten seconds after the page opened, and never before anything a person waits for. `checkpoints: { checkEntries: 0 }` turns that off, and then the device can't give the page back.
+  - *`hostStates()` names it:* `since` says for each domain from when on a host has it, if not from the beginning.
 - **An image is asked for without saying which page wants it,** where the host gives content that way, and a page can list hosts that have content alone (`addHost(address, { keeps: 'content' })`).
 - **A program that can't be fetched holds up nothing else.** A change that was kept is kept, also when the program of a topic isn't here and the service doesn't answer; until now even a removal was answered with an error then.
 - **A device's check of the state it started from no longer signs anything.** It reads the page a second time beside the open one. Until now it also voted there with the device's key. If both voted in the same moment, that counted as a lie, and the device could never vote on the page again.
@@ -564,6 +585,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A removal takes effect everywhere within seconds, whichever device makes it.** Pages that go by a log used to wait until one of the devices that sign for it was open. Now the device that removes somebody says it with its own signature, and one of the owner's proofs says it also of
   a device that signs. Such a word only takes and never gives (docs/SHOWN.md §1). `removalStands(device)` says how far a removal went.
   - A proof's word names whom it puts out and which device takes the place (`out` in the vote), so a page can't get more signed than the approval window shows.
+  - *Somebody whose only device is gone, with neither passkey nor code,* asks each page to be let in from a new one. `joinRequests()` says which devices they call lost (`signIn.lost`), and one `approveJoin` lets the new one in with
+    the same rights and puts those out.
 - **A source goes by a root only up to the time of the log's next step,** by none from the future (`shown:early`), and one that two roots for one time had ended begins again with that step.
 - **A key on the signers' lists can put another in its own place.** Its owner opens a new browser, or a service gets a new key: the new one takes over exactly what the old one had, at once, with one yes of another of the owner's devices or one of their proofs. A device outside those lists has no say in it, whoever it belongs to.
   Whoever removes the old key, because it was stolen say, removes the one it handed its place to as well, also when both happen at the same time. In a group of owners' devices a service does it this way, and a device takes a step of the group. `signers` in a genesis and in a checkpoint has a new field `handed`.
@@ -666,6 +689,30 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A program kept in memory may touch many pages in one step.** Its next checkpoint compared them with the last one by loading each from the store, one at a time, and the step failed with `WASI_PROC_V3_MERKLE_MEMORY_WRITE_LIMIT` after 256. They are compared by their hash now.
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
+### On-log modules
+
+## [0.3.13] - 2026-12-24
+
+### Outer shell
+
+- **Content written a second time stays in an object store.** A page's service that keeps its log in an object store (`transactObjectLogStore`) holds small content in the log's manifest first and packs it once there is no room. If the write that filled the manifest named content it held already, that content left the manifest and was not packed: up to a minute later the service no longer had it, and said `PROLLY_NODE_MISSING` or `CONTENT_UNAVAILABLE` until somebody sent it again. Since 0.3.3.
+
+### On-log modules
+
+## [0.3.12] - 2026-12-24
+
+### Outer shell
+
+- **A new member gets the keys of every epoch at once.** Since 0.3.10 a device that knew of nobody else online drew a time to deliver for each key by itself, so the newest one could go out up to 1.5 seconds before the earlier ones. A device that was closed in between left the new member unable to read anything written before the newest epoch, and unable to pass that on to devices that came later. All that one member is owed now goes out together.
+- **A key whose turn comes while the device's sync still runs is delivered right after it,** not at the next change of the log.
+
+### On-log modules
+
+## [0.3.11] - 2026-12-24
+
+### Outer shell
+
+- **A device that opens a page for the first time can write one round trip sooner:** joining no longer waits for a second look at the log.
 
 ### On-log modules
 

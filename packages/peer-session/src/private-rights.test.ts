@@ -110,6 +110,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     keys: host => host.keys(logId, [about], reader()),
     certificatesAfter: host => host.certificatesAfter(logId, domain, 0, reader()),
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
+    takeOffers: host => host.takeOffers(logId, req('take_offers', { domain, listener: who.id })),
     submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
     submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, ...note }] }),
     compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
@@ -245,6 +246,20 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
       await reconcilePeerSessions(member.session, fresh, { signal: AbortSignal.timeout(10_000) })
       expect([...fresh.authority!.latest().registers.devices], String(lower)).toEqual(expect.arrayContaining(known))
       await fresh.close()
+    }
+  }, 60_000)
+
+  it('a stranger that has only the genesis is told that there is nothing to compare, whichever of the two asks first', async () => {
+    const p = await page()
+    for (const lower of [true, false]) {
+      let device = createLogIdentity()
+      while (device.id < p.owner.id !== lower) device = createLogIdentity()
+      const stranger = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device, domains: p.genesis.domains })
+      // It ends by itself, not by the limit
+      const limit = AbortSignal.timeout(10_000)
+      await reconcilePeerSessions(p.a.session, stranger, { signal: limit })
+      expect([limit.aborted, stranger.authority?.entries().size ?? 0], String(lower)).toEqual([false, 0])
+      await stranger.close()
     }
   }, 60_000)
 

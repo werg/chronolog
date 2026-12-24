@@ -10,13 +10,15 @@ import { votesDomain } from './entry-log.js'
 import type { ApprovalAsk, Approver } from './log-approver.js'
 import { LogEntrance } from './log-entrance.js'
 import { signedVote } from './votes.fixture.js'
+import { approvalPurpose } from './approval-entry.js'
+import { testApprovalWindow, testPasskey } from './approved-by.js'
 
 afterEach(closeAll)
 
 const [passkey, code] = [createLogIdentity(), createLogIdentity()]
 /** Olga's Home, for which her phone signs, with a second and a third device of hers that don't, on somebody else's page. */
-async function olgas(there = service(), here = there) {
-  const phone = createLogIdentity(), all = await both(there, here, { owner: phone, pageOwner: createLogIdentity(), begins: { creatorAccountId: 'olga', signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } } } })
+async function olgas(there = service(), here = there, passkeyFor: (creator: string) => LogPrincipalIdentity | Promise<LogPrincipalIdentity> = () => passkey) {
+  const phone = createLogIdentity(), proof = await passkeyFor(phone.id), all = await both(there, here, { owner: phone, pageOwner: createLogIdentity(), begins: { creatorAccountId: 'olga', signers: { proofs: { [proof.id]: 'passkey', [code.id]: 'code' } } } })
   const [laptop, tablet, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], { home, page, ann, ben, joins, writes } = all
   for (const who of [laptop, tablet]) await says(home.owner, { relation: 'admit', principalHex: who.id, accountId: 'olga' })
   await says(home.owner, { relation: 'admit', principalHex: cem.id }, grant(`pid:${cem.id}`, 'writer'))
@@ -130,6 +132,17 @@ it('the passkey in the approval window is asked once for the word and the step, 
   await hears([phone, tablet, ben], [false, true, true])
 }, 90_000)
 
+it('the window says itself whom it locks out and who comes in, and nothing else counts by its yes', async () => {
+  const { ben, phone, tablet, alone, hears } = await olgas(undefined, undefined, async creator => createLogIdentity({ signingSeed: await testPasskey(1).derive(approvalPurpose(creator)) })), t = await alone(tablet)
+  await t.setDisplayName('Olga')
+  const window = testApprovalWindow({ origin: 'https://namlu.example', object: what => t.approvalObject(what) })
+  expect((await t.removeDevice(phone.id, { approved: window.approver })).stands).toEqual({ in: 'everywhere', waitsFor: [] })
+  const facts = window.shown.map(({ yes, writes }) => [yes, writes.map(w => { const is = Object.fromEntries(w.facts); return [w.title, is['Device'], is['Takes its place'], is['No longer signs'], is['New device that signs']] })])
+  expect(facts).toEqual([['Lock it out', [['Lock out this device, everywhere, now?', phone.id, tablet.id, phone.id, tablet.id]]]])
+  expect(window.shown[0]!.writes[0]!.words).toEqual([phone, tablet].map(({ id }) => ({ who: `The page calls ${id}`, text: 'Olga' })))
+  await hears([phone, tablet, ben], [false, true, true])
+}, 90_000)
+
 it('a passkey is asked once, also with no service within reach: its word goes out with the removal', async () => {
   const { home, ben, phone, tablet, alone, hears } = await olgas()
   await (await alone(tablet)).close()
@@ -205,9 +218,9 @@ it('a thief with the passkey puts a device in the place of the owner\'s phone, a
   const fresh = createLogIdentity()
   expect((await n.changeSigners([{ proofs: { [fresh.id]: 'passkey', [code.id]: 'code' }, helpers: null }], { with: [anew, code] })).step).not.toBe(null)
   const third = createLogIdentity(), x = await signIn(home, third)
-  // With nobody there who signs. The passkey that was replaced says nothing
+  // With nobody there who signs. The passkey that was replaced says nothing, not even whose this device is
   await n.close()
-  expect((await x.removeDevice(anew.id, { proofs: [passkey] })).stands.in).toBe('here')
+  await expect(x.removeDevice(anew.id, { proofs: [passkey] })).rejects.toMatchObject({ code: 'AUTHORITY_UNCONFIRMED' })
   await new Promise(r => setTimeout(r, 1_500))
   await b.sync()
   expect(stands(anew)).toEqual([true])

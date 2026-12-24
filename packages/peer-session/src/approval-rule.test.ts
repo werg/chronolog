@@ -167,7 +167,7 @@ describe('what a log lets change only with an approval', () => {
     expect(await log.say(ann, { relation: 'bind', topics: ['source'], domain: 'app', ...program('one') })).toBe('ok')
     let nonce = 0
     const propose = (...assertions: AuthorityAssertion[]): AuthorityAssertion => ({ relation: 'propose', nonce: (++nonce).toString(16).padStart(32, '0'), expiresAtMs: log.time + 100_000, assertions })
-    const agree = (): AuthorityAssertion => ({ relation: 'endorse', proposalId: [...log.regs.proposals.keys()].at(-1)! })
+    const agree = (): AuthorityAssertion => ({ relation: 'voice', proposalId: [...log.regs.proposals.keys()].at(-1)!, says: 'yes' })
     /** All three agree. */
     const together = async (...assertions: AuthorityAssertion[]): Promise<string[]> => [await log.say(ann, propose(...assertions)), await log.say(ben, agree()), await log.say(cem, agree())]
     const rule = (by: LogPrincipalIdentity): AuthorityAssertion => ({ relation: 'approval', approval: { origin: HOME, on: ['topic:source'], by: [by.id] } })
@@ -175,7 +175,7 @@ describe('what a log lets change only with an approval', () => {
     return { log, ann, ben, cem, passkey, other, propose, agree, together, rule, rebind }
   }
   const bySigners: AuthorityAssertion = { relation: 'quorum', quorum: { gated: ['govern'], approvers: 'signers' } }
-  const byOne: AuthorityAssertion = { relation: 'quorum', quorum: { gated: ['govern'], threshold: 1, approvers: 'holders:govern' } }
+  const byOne: AuthorityAssertion = { relation: 'quorum', quorum: { gated: ['govern'], need: 1, approvers: 'holders:govern' } }
   const ALL = ['ok', 'ok', 'ok']
 
   it('a group says whose approval counts, and whoever agrees last adds nothing of their own', async () => {
@@ -233,7 +233,7 @@ describe('what a log lets change only with an approval', () => {
     p.ok(owner, [bySigners])
     const setRule = (...by: LogPrincipalIdentity[]) => {
       p.ok(owner, [{ relation: 'propose', nonce: by.length.toString(16).padStart(32, '0'), expiresAtMs: p.now() + 10_000_000, assertions: [{ relation: 'approval', approval: { origin: HOME, on: ['topic:source'], by: by.map(k => k.id).sort() } }] }])
-      const res = p.submit(ben, [{ relation: 'endorse', proposalId: [...p.regs().proposals.keys()].at(-1)! }])
+      const res = p.submit(ben, [{ relation: 'voice', proposalId: [...p.regs().proposals.keys()].at(-1)!, says: 'yes' }])
       return res.ok ? 'ok' : res.code
     }
     expect(setRule(phone)).toBe('APPROVAL_NOBODY')
@@ -268,12 +268,12 @@ describe('what a log lets change only with an approval', () => {
     expect(await log.say(owner, byOne)).toBe('ok')
     // The proposal carries it out by itself
     for (const change of changes) expect(await log.say(owner, propose(change))).toBe('APPROVAL_REQUIRED')
-    expect(await log.say(owner, propose({ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }))).toBe('ok')
+    expect(await log.say(owner, propose({ relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:govern' } }))).toBe('ok')
     // The second one does
     const before = log.regs.sources.get('desk')
     for (const change of changes) {
       expect(await log.say(owner, propose(change))).toBe('ok')
-      expect(await log.say(admin, { relation: 'endorse', proposalId: [...log.regs.proposals.keys()].at(-1)! })).toBe('APPROVAL_REQUIRED')
+      expect(await log.say(admin, { relation: 'voice', proposalId: [...log.regs.proposals.keys()].at(-1)!, says: 'yes' })).toBe('APPROVAL_REQUIRED')
     }
     expect([log.regs.sources.get('desk'), log.regs.bindingOf('source')?.follows?.source, log.regs.approval === null]).toEqual([before, 'desk', false])
   })

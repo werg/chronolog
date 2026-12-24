@@ -1,0 +1,48 @@
+[package]
+name = "shown"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Prototype: hidden proofs over the records of docs/PROOFS_BY_DESIGN.md. Not reviewed; nothing may rely on it."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[workspace]
+
+# One thread: no `parallel` features. The commit is the one of the feasibility study.
+[dependencies]
+p3-air = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-baby-bear = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-blake3 = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-challenger = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-commit = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-dft = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-field = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-fri = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-matrix = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-merkle-tree = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-symmetric = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+p3-uni-stark = { git = "https://github.com/Plonky3/Plonky3", rev = "0d803737b681774186cd283b1fd2d8e493655c82" }
+blake3 = { version = "=1.8.9", default-features = false }
+chronolog-tree = { path = "../../rust/core/tree" }
+rand = { version = "0.10.1", default-features = false, features = ["std", "std_rng"] }
+getrandom = "0.4"
+postcard = { version = "1.1.3", default-features = false, features = ["alloc"] }
+
+[features]
+wasm-simd = ["p3-blake3/wasm32-simd"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# The forgery tests at full speed: a test has to unwind
+[profile.forge]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+panic = "unwind"

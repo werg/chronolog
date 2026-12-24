@@ -15,6 +15,8 @@ export type ReducerCapability =
   | 'publisher'
   | 'member'
   | 'guardian'
+  /** More than a sign-in says that the device is its person's. */
+  | 'confirmed'
   | 'agent'
   | `scope:${string}`
   /** A capability the log declares (`capability`), such as `escrow.arbiter`. */
@@ -78,6 +80,24 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * counts. The program says what of its topic that is, and refuses it where this is false.
    */
   readonly approved?: boolean
+  /**
+   * Present in the domain where voices on the log's own proposals stand (`QuorumConfig.votes`), in topics that name an open vote in their second part
+   * (`decision/<vote>`, `voices/<vote>/…`).
+   */
+  readonly ballot?: ReducerBallot
+}
+
+export interface ReducerBallot {
+  readonly vote: string
+  /** What is proposed, by the names of its relations. */
+  readonly kinds: readonly string[]
+  readonly openedMs: number
+  /** After this nobody can go on with it. */
+  readonly expiresMs: number
+  /** How many could vote when it was proposed. */
+  readonly people: number
+  /** The author's name as a voter, the same on all of a person's devices, or null: they have no voice here. It says nothing about who they are, and programs go by nothing else. */
+  readonly voter: string | null
 }
 
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {

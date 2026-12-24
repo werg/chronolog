@@ -65,6 +65,8 @@ export interface LogServiceHandlerOptions {
   readonly prefix?: string
   /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
   readonly methods?: readonly LogServiceMethod[]
+  /** A name for whom a request comes from, such as its network address (`LogServiceHost.call`). Without it all callers share one limit. */
+  readonly caller?: (request: Request) => string | undefined
   readonly maxBodyBytes?: number
   /** Maximum uncompressed bytes emitted in one `GET /getBlob?...&t=pack` stream before `PACK_PARTIAL` (default 64 MiB). */
   readonly maxStreamPackBytes?: number
@@ -75,7 +77,7 @@ export interface LogServiceHandlerOptions {
 /** Calls that may carry content, and so more than the others. */
 const CARRIES_CONTENT: ReadonlySet<string> = new Set(['putContent', 'submitEntries', 'submitTogether'])
 
-const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
+const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'caller', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method, its arguments and its answer as `LOG_WIRE_TYPE`. `getContent` is compact `GET`-only
@@ -84,7 +86,7 @@ const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['pre
  * Unmatched paths return `null`.
  */
 export function createLogServiceHandler(
-  host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> },
+  host: { call(method: LogServiceMethod, args: readonly unknown[], caller?: string): Promise<unknown> },
   options?: LogServiceHandlerOptions,
 ): (request: Request) => Promise<Response | null> {
   assertKnownOptions(options, LOG_SERVICE_HANDLER_OPTIONS, 'createLogServiceHandler')
@@ -128,7 +130,7 @@ export function createLogServiceHandler(
     }
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
-      const result = await host.call(method as LogServiceMethod, args)
+      const result = await host.call(method as LogServiceMethod, args, options?.caller?.(request))
       return reply(200, { result })
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })

@@ -159,9 +159,10 @@ export interface LogServiceHost extends LogServiceApi {
   readonly service: LogService
   /**
    * Run one of `LOG_SERVICE_METHODS`, or `relaySignalFrame` (a host serving signal streams relays
-   * the frames its streams carry).
+   * the frames its streams carry). `caller`: a name for whom the call comes from, such as its network address, to limit what
+   * the service hands on for each of them (`HANDED_ON`); nobody else learns it.
    */
-  call(method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown>
+  call(method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[], caller?: string): Promise<unknown>
   readonly relaySignalFrame: NonNullable<LogServiceApi['relaySignalFrame']>
   /** In process: the service's own signal stream (`LogService.watchSignals`). */
   readonly watchSignals: NonNullable<LogServiceApi['watchSignals']>
@@ -172,6 +173,9 @@ export interface LogServiceHost extends LogServiceApi {
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
   'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'content', 'authorityCache', 'copies',
 ])
+
+/** The calls that hand in entries, each with a log and what goes there. */
+const HANDS_IN: ReadonlySet<string> = new Set(['submitEntries', 'submitTogether'])
 
 /**
  * Host a log service over `store`. A host
@@ -215,10 +219,11 @@ export function openLogServiceHost(options: {
     ...(options.content !== undefined ? { content: options.content } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
-  const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
+  const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[], caller?: string): Promise<unknown> => {
     if (method !== 'relaySignalFrame' && !LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)
     const fn = service[method] as (...a: unknown[]) => unknown
-    return await fn.apply(service, [...args])
+    // Who calls is the host's to say, never the caller's
+    return await fn.apply(service, HANDS_IN.has(method) ? [args[0], args[1], caller] : [...args])
   }
   const api = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)])) as unknown as LogServiceApi
   // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)

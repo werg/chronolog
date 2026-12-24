@@ -1,6 +1,7 @@
 import binaryen from 'binaryen'
-import { beforeEach, describe, expect, it } from 'vitest'
-import { callPinnedWasm, compilePinnedWasm, pinnedWasmCounters, PinnedWasmRejectedError, resetPinnedWasmCounters } from './pinned-wasm.js'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { compilePinnedWasm } from './pinned-wasm-compile.js'
+import { callPinnedWasm, pinnedWasmCounters, PinnedWasmRejectedError, resetPinnedWasmCounters } from './pinned-wasm.js'
 
 function wat(text: string): Uint8Array {
   const module = binaryen.parseText(text)
@@ -105,5 +106,17 @@ describe('pinned WASM programs (authority hooks and finality verifiers)', () => 
     expect(() => compilePinnedWasm(ref(7), body(0, 0x42, 0, 0x0b), { ...OPTIONS, exports: ['sum'] })).toThrow(`PINNED_WASM_REJECTED: ${ref(7)}: WASM_MODULE_REJECTED:invalid_module`)
     expect(() => compilePinnedWasm(ref(8), body(1, 0xd0, 0x86, 0x03, 0x7f, 0x41, 0, 0x0b), { ...OPTIONS, exports: ['sum'] })).toThrow(/PINNED_WASM_REJECTED.*WASM_MODULE_REJECTED/u)
     expect(pinnedWasmCounters.loads).toBe(0)
+  })
+  it('without the compiler fails as the host, never as the program', async () => {
+    vi.resetModules()
+    const device = await import('./pinned-wasm.js')
+    const asks = () => device.compiledPinnedWasm(ref(9), PROGRAM, { ...OPTIONS, exports: ['sum'] })
+    expect(asks).toThrow('HOST_FAULT')
+    const [a, b] = await Promise.all([
+      device.compilePinnedWasmAsync(ref(10), PROGRAM, { ...OPTIONS, exports: ['sum'] }),
+      device.compilePinnedWasmAsync(ref(11), PROGRAM, { ...OPTIONS, exports: ['sum'] }),
+    ])
+    expect([a.ref, b.ref]).toEqual([ref(10), ref(11)])
+    expect(asks()).toMatchObject({ ref: ref(9) })
   })
 })

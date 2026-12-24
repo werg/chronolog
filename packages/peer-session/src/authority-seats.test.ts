@@ -55,8 +55,11 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
         const all = caps.every(cap => can(state, who, cap, target, t))
         expect(caps.every(cap => can(fresh, who, cap, target, t))).toBe(all)
         // One cohort has to give all of what is asked for; for a single capability that is `can` itself
+        const kept = caps.some(cap => state.withheld(who)?.has(cap) === true)
         const one = (job ? (state.isRevoked(who) || state.isBanned(who) ? [] : [[jobCohort(account), NEVER] as const]) : cohortsOf(state, who)).some(([c, end]) => t <= Math.min(end, cohortUntil(state, c, caps, target)))
-        if (caps.length === 1) expect(one).toBe(all)
+        // What waits for more than a host's word its person has, and the slot of the key says that it isn't confirmed
+        if (kept) expect(all).toBe(false)
+        else if (caps.length === 1) expect(one).toBe(all)
         else if (one) expect(all).toBe(true)
         const rows = byRows(regs, name, person, t)
         // A removed or banned key acts as nobody, also where any key at all may do something

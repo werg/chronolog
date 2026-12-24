@@ -19,7 +19,7 @@ const [name = '', count = '400', seed = String(Date.now() % 1_000_000_000)] = pr
 if (name !== 'signers' && name !== 'shown') throw new Error('which rule: signers or shown')
 const { env, make } = RULES[name], file = join(ownedTempDir('chronolog-compare-rust-'), 'cases.json')
 console.log(`${count} cases of ${name} from seed ${seed}`)
-writeFileSync(file, JSON.stringify(make(Number(seed), Number(count))))
+writeFileSync(file, JSON.stringify(await make(Number(seed), Number(count))))
 const cargo = spawnSync(process.execPath, ['tools/protocol-cargo.mjs', 'test', '--locked', '--release', '--manifest-path', 'rust/core/Cargo.toml', '-p', `chronolog-${name}`, '--', '--nocapture'],
   { cwd: resolve(import.meta.dirname, '..'), stdio: 'inherit', env: { ...process.env, [env]: file } })
 process.exitCode = cargo.status ?? 1

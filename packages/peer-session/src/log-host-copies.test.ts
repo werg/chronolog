@@ -193,7 +193,7 @@ it('what a program only names, its image, is kept by a second host too: until it
   // Nobody has put the image anywhere: writing doesn't ask for it, and both hosts say what is missing
   await p.ada.addHost(p.two.listed.address)
   await p.equal()
-  await expect.poll(() => p.ada.hostStates(), SOON).toEqual(p.hosts.map((h, i) => ({ address: h.listed.address, inUse: i === 0, whole: false, lacks: { entries: 0, content: [image] }, error: null })))
+  await expect.poll(() => p.ada.hostStates(), SOON).toEqual(p.hosts.map((h, i) => ({ address: h.listed.address, inUse: i === 0, whole: false, lacks: { entries: 0, content: [image] }, since: {}, error: null })))
   await session.publishContent([image])
   p.two.service.copies!.look()
   await expect.poll(async () => { p.two.service.copies!.look(); return (await p.ada.hostStates()).map(h => h.whole) }, SOON).toEqual([true, true])

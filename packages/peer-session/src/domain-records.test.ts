@@ -5,6 +5,7 @@ import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { STANDARD_AUTHORITY_RULES_REF, USUAL_WAIT_MS } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
+import { loadPinnedCompiler } from '@chronolog/materializer/pinned-wasm'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
   applyAuthorityEntry,
@@ -389,7 +390,8 @@ describe('domain relations', () => {
     }
   })
 
-  it('authority_rules: a rule set that is not standard carries its source, hooks their wasm, each hashing to its ref', () => {
+  it('authority_rules: a rule set that is not standard carries its source, hooks their wasm, each hashing to its ref', async () => {
+    await loadPinnedCompiler()
     const { apply, applyChanged } = authority()
     const t = T0 + 1_300
     const ref = programRef(utf8(RULES_SOURCE))

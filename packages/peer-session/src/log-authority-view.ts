@@ -7,15 +7,18 @@ import { presentSegment } from './member-presence.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { SOURCE_TOPICS, type GuestStanding, type LogEntry } from '@chronolog/kernel'
-import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { type Ballot, SOURCE_TOPICS, type GuestStanding, type LogEntry } from '@chronolog/kernel'
+import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, holdsWithin, NOT_HELD, PAGE, targetKind, topicTarget, withinUntil, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey, factsNamedIn, signedInAs,
+import { domainFactKey, factsNamedIn, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
   approvedHere,
+  approverKey,
+  mayVoice,
+  voterName,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
@@ -72,11 +75,12 @@ const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write:
  * A member's program words (`LOG_CAPABILITIES`): its capabilities on the page as actions, the words
  * they grant (`logCapabilitiesOf`), and `agent` for a device signed in as an agent account (`agent:…`,
  * issued by a trusted issuer): programs keep people's decisions from agents (`ctx.can('agent')`).
- * The capabilities the log declares follow under their own names.
+ * `confirmed` stands for a key of which more than a sign-in says whose it is. The capabilities the log declares follow under their own names.
  */
-function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities']): string[] {
+function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities'], confirmed: boolean): string[] {
   const words = logCapabilitiesOf(caps.flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : [])))
   if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
+  if (words.length > 0 && confirmed) words.push('confirmed')
   return [...words, ...caps.filter(c => declared.has(c))]
 }
 
@@ -555,7 +559,7 @@ export class LogAuthorityView {
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
-      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities, at.state.withheld(subject) === null)
       if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
@@ -575,7 +579,7 @@ export class LogAuthorityView {
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
+    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities, false) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */
@@ -599,8 +603,21 @@ export class LogAuthorityView {
     return guarded ? approvedHere(registers, entry) : undefined
   }
 
+  /** Which open vote on a proposal of this log `topic` is of (its second part names it), where the voices stand in `domain`, and who `author` is there (`ReducerTx.ballot`). */
+  ballot(author: string, topic: string, cutTimeMs: number, domain: string, placeMs?: number): Ballot | undefined {
+    const { registers } = this.atTime(cutTimeMs, placeMs)
+    if (registers.quorum?.votes !== domain) return undefined
+    const vote = topic.split('/')[1], p = [...registers.proposals.values()].find(p => p.vote !== undefined && p.vote === vote)
+    if (p === undefined || p.passed !== undefined || cutTimeMs > p.expiresAtMs) return undefined
+    const by = principalOf(author), speaks = mayVoice(authorityGenesisOf(this.#genesis), registers, p, by)
+    return {
+      vote: p.vote!, kinds: [...new Set(p.assertions.map(a => a.relation))].sort(), openedMs: p.proposedAtMs, expiresMs: p.expiresAtMs, people: p.people!,
+      voter: speaks ? voterName(this.#genesis.logId, approverKey(registers, by)) : null,
+    }
+  }
+
   /** The account that the author of `entry` signed in as with the entry itself, or null. */
-  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(authorityGenesisOf(this.#genesis), entry, timeMs) }
+  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(trusting(authorityGenesisOf(this.#genesis), this.atTime(timeMs).registers), entry, timeMs) }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number, placeMs?: number): string | undefined {

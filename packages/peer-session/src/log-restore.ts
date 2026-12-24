@@ -14,16 +14,18 @@ export interface CopyRows {
   readonly genesis?: DomainLogGenesis
   readonly entries?: readonly StoredLogEntry[]
   readonly votes?: readonly Uint8Array[]
+  /** `CopyStep.since`: these entries are the last that the host lacked. */
+  readonly since?: number
 }
 export type CopyRequest = (step: CopyStep) => SignedHostRequest<CopyStep>
 
 /** Give entries of a domain and votes on it (`LogService.giveCopy`), each page with the whole keys of who signed it. Those of the authority count with the last page of them, so there is one even where no entry is left to give. */
 export async function sendCopy(service: Pick<LogServiceApi, 'giveCopy'>, logId: string, domain: string, rows: CopyRows, keyOf: KeyOf, sign: CopyRequest): Promise<void> {
-  const { genesis, entries = [], votes = [] } = rows
-  const pages = Math.max(Math.ceil(entries.length / COPY_PAGE_ENTRIES), domain === AUTHORITY_DOMAIN && rows.entries !== undefined ? 1 : 0)
+  const { genesis, entries = [], votes = [], since } = rows
+  const pages = Math.max(Math.ceil(entries.length / COPY_PAGE_ENTRIES), since !== undefined || (domain === AUTHORITY_DOMAIN && rows.entries !== undefined) ? 1 : 0)
   for (let i = 0; i < pages; i++) {
     const page = entries.slice(i * COPY_PAGE_ENTRIES, (i + 1) * COPY_PAGE_ENTRIES)
-    await service.giveCopy(logId, { ...(genesis === undefined ? {} : { genesis }), domain, entries: page, keys: signerKeys(page.flatMap(e => e.entry ?? []), keyOf) }, sign({ domain, end: i === pages - 1 ? 'domain' : 'page' }))
+    await service.giveCopy(logId, { ...(genesis === undefined ? {} : { genesis }), domain, entries: page, keys: signerKeys(page.flatMap(e => e.entry ?? []), keyOf) }, sign(i < pages - 1 ? { domain, end: 'page' } : { domain, end: 'domain', ...(since === undefined ? {} : { since }) }))
   }
   // The newest first: one without its signature needs the one after it there
   const newest = votes.map(vote => ({ vote, at: outerEntry(vote).entry.head.at! })).sort((a, b) => b.at - a.at).map(({ vote }) => vote)
@@ -63,7 +65,12 @@ export interface CopiesDiffer {
   readonly next: string
   /** Content that isn't there though the log names it (`CopiesCompared.lacks`). */
   readonly lacks: readonly string[]
+  /** `CopiesCompared.since`, of the copy there. */
+  readonly since: Readonly<Record<string, number>>
 }
+
+/** What a host lacks of what is here, by domain, and from when on it has each (`CopiesDiffer`). */
+export type HostLacks = Pick<CopiesDiffer, 'lacked' | 'since'>
 
 /**
  * Compare two copies of a log by date and name, all domains at once (`LogService.compareCopies`): `first` is what the one here says of itself.
@@ -81,14 +88,15 @@ export async function compareCopies(here: (messages: CopyMessages) => Promise<Co
     }
     return asks
   }
-  let messages = first, next: string | null = null, lacks: readonly string[] = []
+  let messages = first, next: string | null = null, lacks: readonly string[] = [], since: CopiesDiffer['since'] = {}
   for (let round = 0; Object.keys(messages).length > 0; round++) {
     if (round === MAX_ROUNDS) throw new Error(`COMPARE_UNFINISHED: ${Object.keys(messages).join(', ')} in more places than ${MAX_ROUNDS} rounds find`)
     const answer = await there(messages)
     next ??= answer.next
     lacks = answer.lacks
+    since = answer.since ?? {}
     messages = heard(answer, missing, lacked)
     if (Object.keys(messages).length > 0) messages = heard(await here(messages), lacked, missing)
   }
-  return { lacked, missing, next: next ?? '', lacks }
+  return { lacked, missing, next: next ?? '', lacks, since }
 }

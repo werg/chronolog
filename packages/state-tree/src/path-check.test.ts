@@ -2,11 +2,11 @@ import { readFileSync } from 'node:fs'
 import { bytesToHex, hexToBytes, KEY_SCHEME, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import type { EntryPart } from '@chronolog/kernel'
-import { signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList } from '@chronolog/authority/signers'
+import { signerList, standsAlone, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Tree, WitnessError } from './index.js'
-import { A, AT, F, fill, hash, keyOf, KEYS, laptop, logSigners, madeStep, OTHER_LOG, passkey, phone, service, shown, tablet, thief, took, usual, vote as voteOf, type Person, type VoteSaid } from './path-check.fixture.js'
+import { A, AT, claimedSteps, F, fill, hash, idOf, keyOf, KEYS, laptop, logSigners, madeStep, OTHER_LOG, passkey, phone, service, shown, tablet, thief, took, usual, vote as voteOf, type Person, type VoteSaid } from './path-check.fixture.js'
 import { checkPath, type PathEvidence, type PathQuestion } from './path-check.js'
 import { checkRoot, walkSteps, type ShownEntry, type ShownStep } from './signers.js'
 
@@ -151,6 +151,26 @@ describe('steps', () => {
     expect([over.signers, over.lists]).toEqual([straight.signers, straight.lists])
     expect(walkSteps(walkSteps(from, [thiefs], keyOf), [owners], keyOf)).toEqual(over)
     expect(() => walkSteps(from, [owners, thiefs], keyOf)).toThrow('PATH_STEP')
+  })
+
+  it('a step that nothing but a sign-in stands behind leads nowhere until a key from before says yes, or takes it back', () => {
+    const { wait, bare, alone, late, back } = claimedSteps(from), claimed = walkSteps(from, [bare, alone], keyOf, undefined, true), { step } = claimed.signers
+    expect([step.number, Object.keys(claimed.signers.devices).sort(), standsAlone(claimed.signers, 2)]).toEqual([2, [phone.id, tablet.id].sort(), true])
+    refuses([bare, alone], by(step, tablet, phone), 'step 2: nothing but a sign-in stands behind it')
+    // The late yes leaves the step what it was
+    const got = checkPath(ask(), shows(by(step, tablet, phone), { steps: [bare, late] }))
+    expect([got.step, got.signers.signers.former]).toEqual([{ number: 2, hash: step.hash }, []])
+    // Nobody from outside gives it, nor whom the step itself let in
+    for (const other of [thief, tablet, laptop, service]) {
+      const { ask: asked } = alone, word = madeStep([], wait.signers.step, { asks: other, says: [other], about: idOf(asked, asked.parts.map(p => p.part)), at: late.words[1]!.head.at! }).words
+      expect(() => walkSteps(from, [bare, { ...alone, words: [...alone.words, ...word] }], keyOf), other.id).toThrow('PATH_STEP')
+    }
+    // Taken back, everything is as before, and both are shown
+    const returned = walkSteps(from, [bare, alone, back], keyOf)
+    expect([returned.lists, returned.signers.devices, returned.signers.step.number]).toEqual([wait.lists, wait.signers.devices, 2])
+    expect(walkSteps(claimed, [back], keyOf)).toEqual(returned)
+    expect(() => walkSteps(from, [bare, back], keyOf)).toThrow('PATH_STEP')
+    expect(() => walkSteps(from, [bare, late, back], keyOf)).toThrow('PATH_STEP')
   })
 
   it('whoever signed under an earlier one does not count', () => {

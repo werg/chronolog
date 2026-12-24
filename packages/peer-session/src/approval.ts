@@ -25,6 +25,10 @@ export type ApprovalObject =
   | { readonly program: string }
   /** An entry of the log's authority, by its id. */
   | { readonly entry: string }
+  /** From the device with this key, what its number goes by (`DeviceNumberLink`): what it commits to, then what it opens with for `answer`. */
+  | { readonly number: string; readonly answer?: string }
+  /** What the log calls this device (`LogMember.displayName`), as text. The window shows it as the page's word. */
+  | { readonly name: string }
 
 /** Why nothing was signed. */
 export type ApprovalRefusal =

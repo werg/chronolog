@@ -7,7 +7,7 @@ import { checkShown, ShownError, type SourceRecord } from './shown.js'
 
 // `vectors/shown-v1.json`: what entries show of another log and what comes of it, for other implementations to check as this one does. rust/core/shown reads it too.
 const FILE = new URL('../vectors/shown-v1.json', import.meta.url)
-if (process.env['SHOWN_VECTORS'] === 'write') writeFileSync(FILE, `${JSON.stringify(shownCases(7, 1_500, 6))}\n`)
+if (process.env['SHOWN_VECTORS'] === 'write') writeFileSync(FILE, `${JSON.stringify(await shownCases(7, 2_500, 6))}\n`)
 
 it('the vectors come out as they say, with every way a part can go', () => {
   const { pieces, cases } = JSON.parse(readFileSync(FILE, 'utf8')) as ShownCases, ways = new Set<string>()

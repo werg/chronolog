@@ -495,6 +495,8 @@ export interface DomainFoldContext {
   readonly account?: string
   /** Where some of what the topic holds changes only with an approval: whether this entry has one that counts (`AuthorityOracle.approved`). Absent elsewhere. */
   readonly approved?: boolean
+  /** Where voices on the log's own proposals stand: which vote the topic is of, and who speaks (`AuthorityOracle.ballot`). */
+  readonly ballot?: Ballot
   readTopic(topic: string): unknown
   /**
    * For a host to call before work that costs more than running the command again (a derivation):
@@ -562,6 +564,16 @@ export interface FoldRow {
   readonly shown?: (outcomes: readonly CommandOutcomeRecord[]) => void
 }
 
+/** An open vote on a proposal of the log, as its programs are told (`ReducerTx.ballot` of `@chronolog/materializer`). */
+export interface Ballot {
+  readonly vote: string
+  readonly kinds: readonly string[]
+  readonly openedMs: number
+  readonly expiresMs: number
+  readonly people: number
+  readonly voter: string | null
+}
+
 export interface AuthorityOracle {
   /** Whether a binding or the genesis names it exactly, in any domain: then no template makes it. */
   reservedTopic?(name: string, position: number): boolean
@@ -589,6 +601,8 @@ export interface AuthorityOracle {
    * Undefined where nothing of `topic` needs that.
    */
   approved?(entry: LogEntry, topic: string, position: number, domain: string): boolean | undefined
+  /** What vote on a proposal of the log `topic` belongs to as of `position`, and who `author` is there; undefined: none that is open. */
+  ballot?(author: string, topic: string, position: number, domain: string): Ballot | undefined
   /** The account the author signed in as with the entry itself, as guests do; null: none, or it doesn't hold. */
   signedIn?(entry: LogEntry, timeMs: number): string | null
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
@@ -1373,9 +1387,21 @@ export class DomainFoldEngine {
    * says so itself.
    */
   trial(): DomainFoldEngine {
-    const copy = this.ahead.clone()
+    const copy = this.ahead.#copy()
     copy.#missing = this.#open
     return copy
+  }
+
+  /** The work that batch programs say these entries may cost at most, in fuel: 0 for one that is refused before it runs, no end where the program finds none. */
+  announced(entries: readonly LogEntry[]): number[] {
+    const commands = entries.map(entry => this.#batchCommand(entry)), asked = new Map<BatchDomainProgram, Uint8Array[]>()
+    for (const c of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], c.input])
+    const answers = new Map([...asked].map(([program, inputs]) => [program, program.bound(inputs)[Symbol.iterator]()]))
+    return commands.map(c => {
+      if (!(c?.input instanceof Uint8Array)) return 0
+      const bound = answers.get(c.program)!.next().value as BatchCommandBound | null
+      return bound === null ? Number.POSITIVE_INFINITY : bound.fuel
+    })
   }
 
   /** Whether `entry` says of itself that it rests on a fact that is not folded yet (what its programs read besides shows when they run). */
@@ -2046,7 +2072,7 @@ export class DomainFoldEngine {
           const guest = joins !== undefined ? undefined : standing
           const writer = joins !== undefined || (guest === undefined && row.authority.can(authorHex, 'write', topic, row.authorityPosition))
           const account = standing !== undefined ? (standing.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
-          const approved = row.authority.approved?.(writing, topic, row.authorityPosition, this.domain)
+          const approved = row.authority.approved?.(writing, topic, row.authorityPosition, this.domain), ballot = row.authority.ballot?.(authorHex, topic, row.authorityPosition, this.domain)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -2142,6 +2168,7 @@ export class DomainFoldEngine {
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
             ...(approved !== undefined ? { approved } : {}),
+            ...(ballot !== undefined ? { ballot } : {}),
             readTopic: targetTopic => {
               note(targetTopic)
               if (this.hasTopic(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
@@ -2200,7 +2227,7 @@ export class DomainFoldEngine {
               const applyInput = { command: APPLY, arguments: { commands } }
               applyUpdates.push({ topic: target, command: APPLY, input: applyInput })
               const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
-              const targetApproved = row.authority.approved?.(writing, target, row.authorityPosition, this.domain)
+              const targetApproved = row.authority.approved?.(writing, target, row.authorityPosition, this.domain), targetBallot = row.authority.ballot?.(authorHex, target, row.authorityPosition, this.domain)
               const applyCtx: DomainFoldContext = {
                 authorHex: ctx.authorHex,
                 factId: ctx.factId,
@@ -2231,6 +2258,7 @@ export class DomainFoldEngine {
                 ...(targetGuest !== undefined ? { guest: targetGuest } : {}),
                 ...(targetAccount !== undefined ? { account: targetAccount } : {}),
                 ...(targetApproved !== undefined ? { approved: targetApproved } : {}),
+                ...(targetBallot !== undefined ? { ballot: targetBallot } : {}),
                 readTopic: topic => ctx.readTopic(topic),
                 beforeWork,
               }
