@@ -639,7 +639,8 @@ export function rangeProllyEntriesSync(
 
 /**
  * The values of a range that memory lacks, in its order and at most `MISSING_VALUES`, as far as memory
- * has the leaves that name them: what a range read that missed one of them is going to read.
+ * has the leaves that name them: what a range read that missed one of them is going to read. A hint,
+ * so it never throws: what is broken further on is for the read to meet, in its turn, as on a device that has every value.
  */
 export function missingRangeValuesSync(store: ContentAddressedStore, root: string, options: Omit<ProllySyncRangeOptions, 'onMissingCas'> = {}): readonly string[] {
   const missing: string[] = []
@@ -647,9 +648,7 @@ export function missingRangeValuesSync(store: ContentAddressedStore, root: strin
     mapRangeSync(store, root, options, (_, valueHash) => {
       if (missing.length < MISSING_VALUES && store.getSyncView(valueHash, options.partition ?? 'any') === null) missing.push(valueHash)
     })
-  } catch (error) {
-    if (!(error instanceof ProllyMissingNodeError)) throw error
-  }
+  } catch { /* This far */ }
   return missing
 }
 const MISSING_VALUES = 4096

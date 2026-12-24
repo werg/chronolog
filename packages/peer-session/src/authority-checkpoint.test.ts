@@ -11,6 +11,7 @@ import {
   notaryPolicy,
   encodeCheckpointBundle,
 } from './index.js'
+import { KEY_SCHEME } from '@chronolog/canonical'
 import { offerSaid, otherAuthority, saidBy } from './checkpoint-state-fixture.js'
 
 const COUNTER_SOURCE = `
@@ -142,6 +143,8 @@ describe('authority checkpointing', () => {
     await expect(offerSaid(host, bundle.base, byAdmin, admin, now())).rejects.toThrow('PATH_VOTE')
     const bare = () => new LogSession({ logId: genesis.logId, identity: reader, host, domains: genesis.domains, now })
     const probe = bare(), refusedProbe = bare(), fooled = bare()
+    // The keys come beside a checkpoint, as the genesis names them by their ids
+    for (const s of [probe, refusedProbe, fooled]) s.passKeys([owner, admin].map(k => [KEY_SCHEME, k.publicKey]))
     expect(await probe.installCheckpoints([{ checkpoint: await saidBy(owner, bundle.base), bundle: bytes }])).toEqual({ installed: [AUTHORITY_DOMAIN], refused: [] })
     expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)).toEqual({ throughMs: bundle.base.throughMs, entryCount: bundle.count, withdrawn: 0 })
     expect(await refusedProbe.installCheckpoints([{ checkpoint: byAdmin, bundle: bytes }]))

@@ -72,7 +72,7 @@ import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernel
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { AuthorityRegisters, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
+import { AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -5710,9 +5710,13 @@ export class LogSession {
     return this.#authorityView?.can(this.identity.publicKeyHex, action, this.logId, Number.MAX_SAFE_INTEGER) ?? false
   }
 
-  /** Whether it lets this device write anything in `domain`, or anywhere: somebody may hold `write` for one topic alone. */
+  /**
+   * Whether it lets this device write anything in `domain`, or anywhere: somebody may hold `write` for one topic alone. One that has
+   * not joined writes what a grant to `@anyone` opens as a guest (`guestStanding`).
+   */
   #mayWriteIn(domain?: string): boolean {
-    return this.#authorityView?.writes(this.identity.id, domain) ?? false
+    const view = this.#authorityView
+    return view !== null && isJoined(view.latest().registers, this.identity.id) && view.writes(this.identity.id, domain)
   }
 
   #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
@@ -6631,7 +6635,8 @@ export class LogSession {
       for (const i of again) for (const key of items[i]!.keys) this.#keysThere.delete(idOfKey(key)!)
       for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
     }
-    for (const [i, res] of results.entries()) if (res.ok) for (const key of items[i]!.keys) this.#keysThere.add(idOfKey(key)!)
+    // The service answers without a key that it got from here, also one of somebody else (a keyring's)
+    for (const [i, res] of results.entries()) if (res.ok) { this.passKeys(items[i]!.keys); for (const key of items[i]!.keys) this.#keysThere.add(idOfKey(key)!) }
     return results
   }
 

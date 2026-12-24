@@ -31,7 +31,7 @@ const RULES = [SLACK, 2 * SLACK] as const
 
 /** `byRoles`: the owner's and the administrators' devices sign, not a notary. */
 async function log(byRoles = false) {
-  const notary = createLogIdentity(), owner = createLogIdentity(), reader = createLogIdentity()
+  const notary = createLogIdentity(), owner = createLogIdentity(), second = createLogIdentity(), reader = createLogIdentity()
   const clock = { ms: 1_700_000_000_000 }
   const now = () => clock.ms
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
@@ -39,6 +39,7 @@ async function log(byRoles = false) {
   const rule = (slackMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, slackMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs: 0 })
   const genesis = await createLog(host, {
     creator: owner,
+    signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } },
     finality: rule(SLACK),
     domains: DOMAINS.map(domain => ({ domain, isDefaultDomain: domain === 'a', topics: [`t${domain}`], ...(domain === 'p' ? { privacy: { content: { group } } } : {}) })),
     initialGroups: [groupEpoch(group, key)],
@@ -58,13 +59,14 @@ async function log(byRoles = false) {
   const apps: LogApplicationSession[] = []
   const open = async (identity: Identity, options: Partial<Parameters<typeof LogApplicationSession.open>[0]> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, ...options })
-    // Nobody seals the owner's own key a box in this log: its second session gets what the first one holds
-    if (identity === owner) for (let epoch = 1; epoch === 1 || epoch <= (apps[0]?.session.getGroupKey(group)?.epoch ?? 0); epoch++) app.session.setGroupKey(group, epoch, apps[0]?.session.getGroupKey(group, epoch)?.key ?? key)
     await app.caughtUp()
     apps.push(app)
     return app
   }
-  const own = await open(owner)
+  const own = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+  apps.push(own)
+  own.session.setGroupKey(group, 1, key)
+  await own.caughtUp()
   /** Admit `who` and open its first device, which holds the private domain's key from then on. */
   const admit = async (who: Identity, name: string, options: Parameters<typeof open>[1] = {}) => {
     await own.admitMember({ principalHex: who.id, role: name })
@@ -74,6 +76,8 @@ async function log(byRoles = false) {
     return app
   }
   await admit(reader, 'reader')
+  // Another device that signs states: one key can't do it from two stores
+  await own.admitMember({ principalHex: second.id, role: 'writer', wrapKeyHex: bytesToHex(second.wrapPublicKey) })
   /** Say what a helper may do, dated `agoMs` back: refused as late where the authority is final past that. */
   const helpers = async (mayWrite: boolean, agoMs = 0) => {
     const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
@@ -95,7 +99,7 @@ async function log(byRoles = false) {
   const anchor = async () => {
     if (!byRoles) return void await host.vote()
     const { signers } = own.session.finality(AUTHORITY_DOMAIN)
-    for (const app of apps) if (signers.includes(app.publicKeyHex)) { await app.session.publishVotes(); await app.caughtUp() }
+    for (const app of apps) if (signers.includes(app.id)) { await app.session.publishVotes(); await app.caughtUp() }
   }
   const settle = async () => {
     await anchor()
@@ -115,7 +119,7 @@ async function log(byRoles = false) {
   }
   const close = async () => { await Promise.all([...apps, setup].map(a => a.close())) }
   const opened = (app: LogApplicationSession) => { apps.push(app) }
-  return { group, opened, helpers, publishAuthority, host, genesis, owner, reader, own, open, admit, step, settle, role, bind, finality, write, written, clock, now, close }
+  return { second, group, opened, helpers, publishAuthority, host, genesis, owner, reader, own, open, admit, step, settle, role, bind, finality, write, written, clock, now, close }
 }
 type Log = Awaited<ReturnType<typeof log>>
 
@@ -190,7 +194,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(shown(fresh, domain)).toHaveLength(4)
     expect(fresh.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
     expect(fresh.session.finality(domain).finalCount).toBe(4)
-    const second = await l.open(l.owner)
+    const second = await l.open(l.second)
     await l.own.caughtUp()
     await second.caughtUp()
     l.clock.ms++
@@ -577,7 +581,7 @@ describe('a change of rights refused as late', () => {
     await l.settle()
     await l.publishAuthority(l.own)
     expect(shown(await agree(l), 'a')).toHaveLength(4)
-    const second = await l.open(l.owner)
+    const second = await l.open(l.second)
     await second.publishCheckpoint('a')
     expect(shown(await agree(l), 'a')).toHaveLength(4)
     await l.close()
@@ -645,7 +649,7 @@ describe('random writes, authority changes and checkpoints', () => {
         await l.settle()
         const which = next() < 0.4 ? AUTHORITY_DOMAIN : pick(DOMAINS)
         // The owner's device, which held everything all along, or a new store of its
-        const fresh = next() < 0.4, by = fresh ? await l.open(l.owner) : l.own
+        const fresh = next() < 0.4, by = fresh ? await l.open(l.second) : l.own
         if (which === AUTHORITY_DOMAIN) await l.publishAuthority(by)
         else await by.publishCheckpoint(which)
         trace.push(`checkpoint of ${which}${fresh ? ' by a new device' : ''}`)
