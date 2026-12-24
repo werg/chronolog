@@ -1,7 +1,7 @@
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { LogApplicationSession } from './log-application.js'
+import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import type { LogRefusal } from './log-own-writes.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -22,7 +22,7 @@ async function notesLog(clock?: { t: number }) {
   const owner = createLogIdentity()
   const peer = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
     ...(clock !== undefined ? { createdAtMs: clock.t } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
@@ -142,6 +142,8 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     a.setOnline(false)
     clock.t += 10
     const early = await a.write('notes', 'add', 'early')
+    // Whoever only waits hears it too: from the operation itself, and by listening to it
+    const told: LogOperationInspection[] = [], listening = (async () => { for await (const value of a.operations.subscribe({ operationId: early.operationId })) told.push(value) })(), ended = early.finalized()
     clock.t += 10
     await b.write('notes', 'add', 'theirs')
     await b.sync()
@@ -160,6 +162,9 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     const named = [{ opId: early.id, domain: 'notes', code: 'late', final: true, updates: [{ topic: 'notes', command: 'add', input: 'early' }] }]
     expect(await back.refusals()).toMatchObject(named)
     expect(seen.map(r => [r.opId, r.code])).toEqual([[early.id, 'late']])
+    expect(await ended).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    await listening
+    expect([told[0]!.finalized, told.at(-1)]).toMatchObject([false, { finalized: true, materialized: { outcome: 'rejected', rejectionCode: 'late' } }])
     await back.close()
     const again = await open()
     await again.caughtUp()

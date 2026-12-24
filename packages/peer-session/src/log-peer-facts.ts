@@ -149,6 +149,10 @@ export type PeerFactMessage =
   /** A frame of `d`'s committee driver, opaque here. */
   | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
+  /** The sender waits for this entry to be final: who votes on `d` votes soon (`LogSession.heardAsk`). */
+  | { readonly t: 'ask'; readonly d: string; readonly copy: string }
+  /** When this entry of the receiver reached the sender, who votes on `d`, by the sender's clock: said where its date is another (`LogSession.noteVoterClock`). */
+  | { readonly t: 'clock'; readonly d: string; readonly copy: string; readonly at: number }
   /** Ask for the keys of these ids. */
   | { readonly t: 'key-want'; readonly ids: readonly PrincipalId[] }
   /** The keys asked for that the sender has. */
@@ -272,6 +276,14 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
           !(n.bytes instanceof Uint8Array) || (left -= n.bytes.length) < 0) fail('PEER_FACT_NODE_INVALID')
       }
       return { t: 'entries', d, entries, ...beside(), ...(results.length ? { results: results as ResultNode[] } : {}) }
+    }
+    case 'ask':
+    case 'clock': {
+      const d = domain(), { copy, at } = value
+      if (typeof copy !== 'string' || !FACT_ID.test(copy)) fail('PEER_FACT_ASK_INVALID')
+      if (value.t === 'ask') return { t: 'ask', d, copy }
+      if (!Number.isSafeInteger(at) || (at as number) < 0) fail('PEER_FACT_CLOCK_INVALID')
+      return { t: 'clock', d, copy, at: at as number }
     }
     case 'presence': {
       const frames = list('frames', MAX_PRESENCE_FRAMES)
@@ -712,8 +724,9 @@ export class PeerFactLink {
       if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
       this.#send({ t: 'hint', d: domain, request, commands, expects })
     })
+    const detachAsk = this.#o.session.onAsk((domain, copy, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, copy }) })
     const detachCommittee = this.#o.session.attachCommitteeLink(this)
-    const detach = () => { detachBody(); detachHint(); detachInterests(); detachCommittee() }
+    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee() }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -1032,6 +1045,7 @@ export class PeerFactLink {
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own.
       const entries = skipOwnAuthor && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
       for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
+      session.noteSent(entries.map(({ copy }) => copy))
       this.#factsSent += entries.length
       for (const batch of batches(entries)) {
         const bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, batch.map(({ copy }) => copy), this.#remainingBudget(), this.#peerHasNodes)
@@ -1104,6 +1118,13 @@ export class PeerFactLink {
         this.#peerInterests = message.topics === '*' ? '*' : new Set(message.topics)
         // Instant catch-up for any previously deferred facts touching the peer's newly focused topics.
         this.flushBackground(this.#peerInterests)
+        return
+      }
+      case 'ask':
+        if (this.#o.peer !== undefined && this.#accepts(message.d)) session.heardAsk(message.d, message.copy, this.#o.peer)
+        return
+      case 'clock': {
+        if (this.#o.peer !== undefined) session.noteVoterClock(this.#o.peer, message.copy, message.at)
         return
       }
       case 'presence':
@@ -1258,6 +1279,8 @@ export class PeerFactLink {
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected - result.broken)
+        const apart = this.#o.peer === undefined ? null : session.clockApart(message.d, result.accepted, this.#o.peer)
+        if (apart !== null) this.#send({ t: 'clock', d: message.d, ...apart })
         return
       }
       case 'lockboxes': {

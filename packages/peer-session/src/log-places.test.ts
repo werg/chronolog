@@ -5,10 +5,11 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { saidBy } from './checkpoint-state-fixture.js'
 import { give } from './entries.fixture.js'
-import { committeePolicy, settlementPolicyProblem } from './log-anchors.js'
+import { committeePolicy, notaryPolicy, settlementPolicyProblem } from './log-anchors.js'
 import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
-import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainOptions } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
 import { giveVotes } from './votes.fixture.js'
@@ -29,7 +30,7 @@ async function world(n = 4) {
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [{ ...DOMAIN, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
     initialAuthority: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)),
-    finality: committeePolicy(ids, 'majority', { slackMs: 1_000, intervalMs: 0 }),
+    finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
   })
   const open = (identity: Identity, store = new MemoryBytesStore(), engine = true) => LogSession.open({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store,
@@ -77,9 +78,9 @@ describe('domains that settle each topic by itself', () => {
     const { owner, k, open, entries } = await world(), s = await open(owner), ids = k.map(x => x.publicKeyHex)
     await give(s, AUTHORITY_DOMAIN, entries)
     const change = (options: Parameters<typeof committeePolicy>[2], voters = ids) => s.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'anchor-quorum', policy: committeePolicy(voters, 'majority', options) } }])
-    for (const other of [{}, { settles: 'topics', closingEveryMs: 30_000 }, { settles: 'topics', slackMs: 5_000 }] as const) expect(await change(other)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    for (const other of [{}, { settles: 'topics', closingEveryMs: 30_000 }, { settles: 'topics', quietMs: 5_000 }] as const) expect(await change(other)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     expect(await change({ settles: 'topics' }, ids.slice(1))).toMatchObject({ ok: true })
-    for (const wrong of [{ closingEveryMs: 1_000 }, { settles: 'topics', roundMs: 1_000 }, { settles: 'topics', closingEveryMs: 0 }] as const) expect(settlementPolicyProblem(committeePolicy(ids, 'majority', wrong))).toMatch('closingEveryMs')
+    for (const wrong of [{ closingEveryMs: 1_000 }, { settles: 'topics', intervalMs: 1_000 }, { settles: 'topics', closingEveryMs: 0 }] as const) expect(settlementPolicyProblem(committeePolicy(ids, 'majority', wrong))).toMatch('closingEveryMs')
   })
 
   it('settles with one of four away, who finds the same once it is back', async () => {
@@ -110,6 +111,32 @@ describe('domains that settle each topic by itself', () => {
       expect(final(here, ...ids)()).toBe(true)
     }
     await expect.poll(() => [reader, ...here].map(s => states(s)[0])).toEqual([0, 1, 2, 3].map(() => ['w0', 'w1', 'w2']))
+  }, 60_000)
+
+  it('lasts where the service votes for the authority: it closes it through the times that the topics close at', async () => {
+    const clock = { t: START }, now = () => clock.t, voter = createLogIdentity(), k = Array.from({ length: 4 }, () => createLogIdentity())
+    const host = new LogService({ identity: voter, store: new MemoryBytesStore(), now, autoVote: false }), genesis = await createLog(host, {
+      creator: createLogIdentity(), createdAtMs: clock.t, finality: notaryPolicy(voter.id),
+      domains: [{ ...DOMAIN, finality: committeePolicy(k.map(x => x.id), 'majority', { settles: 'topics' }) }],
+      initialAuthority: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)),
+    })
+    const voters = await Promise.all(k.map(identity => LogSession.open({
+      logId: genesis.logId, genesis, identity, host, domains: genesis.domains, programs: [LIST], store: new MemoryBytesStore(), now, engine: loadCommitteeEngine,
+      initialBindings: DOMAIN.topics.map(topic => ({ domain: 'notes', topic, programHash: LIST.hash, initialState: [] })),
+    })))
+    for (const s of voters) await s.syncWithHost()
+    clock.t += 5 * 3_600_000
+    const id = await write(voters[0]!, 'one', 'x')
+    let turns = 0
+    for (; turns < 90 && !voters.every(s => s.lasts('notes', id)); turns++) {
+      for (const s of voters) await s.syncWithHost()
+      await until(clock, voters, () => false, 100, 1).catch(() => undefined)
+      clock.t += 900
+      await host.vote(genesis.logId)
+    }
+    expect(voters.map(s => s.lasts('notes', id))).toEqual(voters.map(() => true))
+    // The minute is over, and nothing more is owed
+    expect(await host.nextVoteAt(genesis.logId)).toBeNull()
   }, 60_000)
 
   it('the first payment after quiet hours waits for nothing but its votes: the authority catches up beside it', async () => {

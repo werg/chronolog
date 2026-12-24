@@ -58,7 +58,7 @@ The missing piece is the same everywhere: **no root has a path to one value of a
 | My page shows a number from a friend's page | A minute | The number only | Early is fine if marked | Under a second | Many |
 | A shop checks a receipt | Any age, used once | The shop sees one receipt | Final | Seconds | One |
 | One group's log reacts to another's | Minutes | Between the groups | Final | Minutes | Many |
-| Home gives and takes page roles | **Seconds**, above all when taking away | Shows the grants | Early is needed: final takes ten minutes | Seconds | Many |
+| Home gives and takes page roles | **Seconds**, above all when taking away | Shows the grants | Final where the voters are there, early where they aren't | Seconds | Many |
 | A fork merges back | The fork's last state | As the parent | Parent decides anew | Seconds | One |
 | A newcomer opens a large log on a phone | Latest | Member | Final part, then the tail | Seconds, little data | One, then live |
 | An agent acts on a result | By the harm it can do | Varies | Final, and valid for large acts | Seconds | One |

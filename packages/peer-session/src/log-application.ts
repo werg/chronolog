@@ -725,13 +725,15 @@ const KEYS_STORED_MAX = 4_096
 /** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
- * A member with links (which votes on nothing) that hears the log's change notice waits this
+ * A member with links that hears the log's change notice waits this
  * long for its links to bring what the notice names (`LogChangeNotice`, by `noticeTag`), then syncs
  * unless it holds every tag named (`LogSession.holdsTag`; those of a private domain it cannot read
  * aside): a writer outside the mesh, or a fact no link passed on, is fetched at once. When its links carried the change it syncs at most every
  * `CHANGE_SYNC_LINKED_MS` (finality comes with the votes its links pass on).
  */
 const CHANGE_LINK_GRACE_MS = 400
+/** One that votes waits less: everybody waits for its votes. */
+const CHANGE_VOTER_GRACE_MS = 100
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
 
 const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -1000,8 +1002,8 @@ export interface OpenLogApplicationOptions {
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
    * facts settled past the last one (default 256; 0 never), once many votes did
-   * (`CHECKPOINT_VOTES`), or once any did and nothing more for `quietMs` (default 15 s), so a small
-   * page has one too. An invitation, and a key sealed to a new device, wait for no quiet. `minIntervalMs` also spaces
+   * (`CHECKPOINT_VOTES`), or once any did and nothing more for `quietMs` (default 15 s) and the last
+   * one is five minutes old (`CHECKPOINT_RENEW_MS`), so a small page has one too. An invitation, and a key sealed to a new device, wait for no quiet. `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
    * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
    * fold more than that after its last checkpoint, however long the interval. What the interval
@@ -1149,6 +1151,8 @@ interface CheckpointOwed { readonly by: 'facts' | 'votes'; readonly atOnce: bool
  * (`checkpoints.quietMs`): a new device reads one small checkpoint in place of the entries with their signatures.
  */
 export const DEFAULT_CHECKPOINT_QUIET_MS = 15_000
+/** So long after the last one it waits for that at least: a page that is written to now and then gives no checkpoint for each write, and until then a new device reads the few entries after it. */
+export const CHECKPOINT_RENEW_MS = 5 * 60_000
 /** Administrators' devices take turns at that, one more quiet time apart, up to this many. */
 const CHECKPOINT_TURNS = 4
 /** Where every device is approved, whoever is in by another log is out so long after the last word of it. */
@@ -1615,8 +1619,7 @@ export class LogApplicationSession {
     // Authority a link brought, and keys a link handed over, take effect here at once: no sync.
     // Whichever way either came, this device may owe somebody a key now
     const stopAuthority = session.onPeerFacts(event => {
-      // A sync looks when the next vote is due, and without the service none follows this
-      if ((this.#silentSinceMs !== null || !session.online) && (event.source === 'peer' || event.source === 'author') && this.#syncing === null) this.#scheduleVoteDue()
+      this.#entriesCame()
       if (event.domain !== AUTHORITY_DOMAIN || this.#closed) return
       // Also when something other than this session's own sync pulled it (`LogSession.syncWithHost`). A
       // join says it with its sync: said before, it opens the signal stream, whose catch-up the
@@ -1727,6 +1730,7 @@ export class LogApplicationSession {
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
+    app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
       if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
@@ -2964,7 +2968,11 @@ export class LogApplicationSession {
       const refused = this.#refused(record)
       if (refused !== null) return refused
       // Written again (`LogSession.requeuePending`): its next revision answers
-      return this.session.refusalOf(record.factId) === undefined ? outcome(record) : null
+      if (this.session.refusalOf(record.factId) !== undefined) return null
+      const out = outcome(record)
+      // Whoever waits for it to be final isn't held up by what others write meanwhile
+      if (out === null && waiters === this.#settleWaiters) this.session.askClosing(record.domain, record.factId)
+      return out
     }
     if (signal?.aborted) return Promise.reject(new Error('ABORTED'))
     const now = read()
@@ -3744,9 +3752,8 @@ export class LogApplicationSession {
    * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). In a
    * domain with an order nothing is taken back: the content of what settled there is hidden (`hide`).
    * Returns the ids withdrawn and hidden. Pair with `ban` to stop more: a ban judges a fact at its own date, so a key
-   * may still deliver facts dated before its ban over a peer link while they are within the slack;
-   * a sweep from `banTime - slackMs` with `provisional` catches them, and once the slack has passed
-   * no fact dated before the ban is taken any more (docs/FINALITY.md#bans-and-withdrawal).
+   * may still deliver facts dated before its ban until the signers have closed that time;
+   * a sweep with `provisional` once the domain is final past the ban catches them, and none is taken any more (docs/FINALITY.md#bans-and-withdrawal).
    */
   async withdrawBy(subject: string, options: { readonly sinceMs?: number; readonly provisional?: boolean } = {}): Promise<readonly string[]> {
     const who = subjectOf(subject), account = who.startsWith('acct:') ? who.slice('acct:'.length) : null
@@ -5559,11 +5566,11 @@ export class LogApplicationSession {
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#settleWaiters.size > 0 && this.#syncError === null && this.session.online && this.#settlementSlackMs() !== null) {
-        // Finality comes with signers' votes, some of which only the passage of time brings
-        // (a closing one once a window passes): no push notice says so. Share one timer
+      } else if (this.#settleWaiters.size > 0 && this.#syncError === null && this.session.online && this.#quietMs() !== null) {
+        // Finality comes with voters' closings, a moment after the last entry: a notice that is lost
+        // must not hold up who waits. Share one timer
         // across callers and stop when the last one settles.
-        const delay = Math.min(5_000, this.#settlementSlackMs()! + 50)
+        const delay = Math.min(5_000, this.#quietMs()! + 50)
         this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#kick(this.#fallbackDelay())
@@ -5614,11 +5621,35 @@ export class LogApplicationSession {
     this.#voteTimer = setTimeout(() => {
       this.#voteTimer = null
       this.#voteTimerAt = Number.POSITIVE_INFINITY
-      this.#kick(0)
+      void this.#giveVotes()
     }, Math.min(2_147_483_647, delay))
     ;(this.#voteTimer as { unref?: () => void }).unref?.()
   }
 
+  /** Give the votes that are due now. A device that the service tells of every change has nothing to ask it before: the votes go out by themselves. Any other syncs, which gives them too. */
+  async #giveVotes(): Promise<void> {
+    if (this.#closed) return
+    if (this.#silentSinceMs !== null && this.#aloneIn() <= 0) { await this.#voteOnLinks(); this.#scheduleVoteDue(); return }
+    if (!this.#pushed || !this.session.online || this.#syncing !== null || this.#syncError !== null || this.session.outside !== null) { this.#kick(0); return }
+    await this.#publishVotes()
+    if (this.#closed) return
+    this.#emitStatus()
+    this.#scheduleVoteDue()
+    this.#scheduleCheckpointDue()
+  }
+
+  #lookingAtVotes = false
+  /** Entries came, by whichever way: a voter lists and closes them soon. */
+  #entriesCame(): void {
+    if (this.#lookingAtVotes || this.#intervalMs === 0) return
+    this.#lookingAtVotes = true
+    queueMicrotask(() => {
+      this.#lookingAtVotes = false
+      if (!this.#closed && this.session.signsFinality) this.#scheduleVoteDue()
+    })
+  }
+
+  #detachAsk: (() => void) | null = null
   #detachSequence: (() => void) | null = null
   /** The batch of each domain this device last set out to give the service. */
   readonly #given = new Map<string, string>()
@@ -5672,13 +5703,13 @@ export class LogApplicationSession {
     ;(this.#checkpointTimer as { unref?: () => void }).unref?.()
   }
 
-  /** The shortest window of the log's settlement policies (null: nothing here is ever final). */
-  #settlementSlackMs(): number | null {
+  /** How soon the log's voters answer whoever waits for an entry (null: nothing here is ever final). */
+  #quietMs(): number | null {
     let out: number | null = null
     for (const d of [AUTHORITY_DOMAIN, ...this.genesis.domains.map(x => x.domain)]) {
       const { policy, sequence } = this.session.finality(d)
-      const slack = policy?.slackMs ?? sequence?.policy?.windowMs
-      if (slack !== undefined) out = Math.min(out ?? slack, slack)
+      const quiet = policy?.quietMs ?? sequence?.policy?.windowMs
+      if (quiet !== undefined) out = Math.min(out ?? quiet, quiet)
     }
     return out
   }
@@ -5990,7 +6021,10 @@ export class LogApplicationSession {
    * from nobody gives none: it would close a time in which others wrote what it doesn't know.
    */
   async #voteOnLinks(): Promise<void> {
-    if (this.#closed || !this.session.signsFinality || this.#aloneIn() > 0) return
+    if (!this.#closed && this.session.signsFinality && this.#aloneIn() <= 0) await this.#publishVotes()
+  }
+
+  async #publishVotes(): Promise<void> {
     try { await this.session.publishVotes(); await this.session.publishBatches() } catch (err) { if (!this.#closed) this.#failed(err) }
   }
 
@@ -6251,12 +6285,17 @@ export class LogApplicationSession {
   /** How long until what settled past `domain`'s last checkpoint is published, for nothing more settles in the log (`quietMs`); null when nothing did. */
   #quietIn(domain: string): number | null {
     if (this.#settledPast(domain) <= 0) return null
+    if (domain === AUTHORITY_DOMAIN) {
+      // Held back by a domain that has nothing to publish itself: another try gives the same one
+      const cut = this.#authorityCut()
+      if (cut.domain === null && cut.throughMs <= this.#checkpointCut(domain)) return null
+    }
     const now = this.#clock(), count = [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].reduce((sum, d) => sum + this.session.finality(d).finalCount, 0)
     if (this.#settledSince.count !== count) this.#settledSince = { count, atMs: now }
     if (this.#newReader) return 0
     // The others only when those before them did not
-    const turn = this.#stateSigners().indexOf(this.id)
-    return Math.max(0, this.#settledSince.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
+    const turn = Math.min(Math.max(this.#stateSigners().indexOf(this.id), 0), CHECKPOINT_TURNS - 1)
+    return Math.max(0, Math.max(this.#settledSince.atMs + this.#checkpointQuietMs, this.#checkpointCut(domain) + CHECKPOINT_RENEW_MS) + this.#checkpointQuietMs * turn - now)
   }
 
   /** Whether the key `id` is one of those who sign the states that others start from (the log's list `roots`). */
@@ -6601,16 +6640,18 @@ export class LogApplicationSession {
   #changeSyncAt = Date.now()
 
   /**
-   * The log's change notice: sync, unless links already carried the change (`CHANGE_*`). One
-   * that votes always syncs: the sync signs and hands in what it owes.
+   * The log's change notice: sync, unless links already carried the change (`CHANGE_*`).
    */
   #heardChange(notice: unknown): void {
     const named = noticeTags(notice)
+    if (isRecordLike(notice) && Array.isArray(notice.asked)) for (const one of notice.asked as unknown[]) {
+      if (Array.isArray(one) && typeof one[0] === 'string' && typeof one[1] === 'string') this.session.heardAsk(one[0], one[1], null)
+    }
     if (isRecordLike(notice) && noticeTagList(notice.lockboxes)) {
       if (this.#stored.size > KEYS_STORED_MAX) this.#stored.clear()
       for (const tag of notice.lockboxes) this.#stored.add(tag)
     }
-    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsFinality) { this.#heardUnlinked(notice, named); return }
+    if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
     if (this.#bringsKeys(notice)) { this.#moved(); return }
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
@@ -6632,7 +6673,7 @@ export class LogApplicationSession {
       // (a domain this member cannot read is not fetched by a sync either)
       if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
       this.#movedLater()
-    }, CHANGE_LINK_GRACE_MS)
+    }, this.session.signsFinality ? CHANGE_VOTER_GRACE_MS : CHANGE_LINK_GRACE_MS)
     ;(check as { unref?: () => void }).unref?.()
   }
 
@@ -6659,16 +6700,16 @@ export class LogApplicationSession {
   }
 
   /**
-   * A change notice to a member no link reaches (or one that votes): it syncs at once,
+   * A change notice to a member no link reaches: it syncs at once,
    * unless the notice names only entries this member holds. Its own writes come back that way: the
    * submit's acknowledgement and the authority pull after it bring them in, so a sync would pull
-   * nothing. A notice that names its entries in part (`null`), flags votes, or flags lockboxes
+   * nothing. A notice that names its entries in part (`null`), flags certificates (`votes`), or flags lockboxes
    * while this member lacks a key still syncs at once; one that names an entry this member does
    * not hold once its own submissions under way have ended syncs then.
    */
   #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || this.#bringsKeys(notice))
-    if (this.session.signsFinality || flagged || named === null) { this.#moved(); return }
+    if (flagged || named === null) { this.#moved(); return }
     const lacking = () => named.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
@@ -7188,6 +7229,7 @@ export class LogApplicationSession {
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
     await Promise.all([...this.#localBranches].map(branch => branch.close()))
     this.#signalWatchStop?.abort()
+    this.#detachAsk?.()
     this.#detachSequence?.()
     if (this.#timer !== null) clearTimeout(this.#timer)
     if (this.#keyLook !== null) clearTimeout(this.#keyLook)

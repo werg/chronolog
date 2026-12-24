@@ -34,7 +34,7 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   const now = () => clock.ms
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: owner, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    creator: owner, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'large', 'small'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

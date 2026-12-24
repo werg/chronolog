@@ -13,7 +13,7 @@ function anchoringService() {
   const identity = createLogIdentity()
   return {
     host: new LogService({ identity, store: new MemoryBytesStore() }),
-    finality: notaryPolicy(identity.publicKeyHex, { slackMs: 500, intervalMs: 0 }),
+    finality: notaryPolicy(identity.publicKeyHex, { quietMs: 500, intervalMs: 0 }),
   }
 }
 

@@ -119,8 +119,7 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   names it or not. A fact a batch leaves out is otherwise still pending.
 - **The authority cut.** `authorityMs` is the authority domain's final cut that the batch folds
   under, and a replica waits for it. So a domain on this lane settles no sooner than the authority
-  domain does: with the default slack that is ten minutes, and a log that wants fast batches gives
-  its authority domain a short slack, for example `notaryPolicy(key, { slackMs: 1_000, intervalMs: 250 })`.
+  domain does. Its voters close it at once for an entry of such a domain, without the half second (`quietMs`) that others wait.
   A sequencer never closes the window of a timely fact it holds while it waits.
 - **One authority for a whole batch.** Settled facts fold under the programs bound at their batch's
   `authorityMs`, not at their own author times. So a program changes between two batches and never

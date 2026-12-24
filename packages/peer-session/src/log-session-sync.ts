@@ -49,9 +49,9 @@ export interface LogSessionSyncAccess {
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
   handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
-  /** Whether an item's window had passed at `at`, on the service's clock (`hostNow`). */
+  /** Whether an item had waited so long at `at`, on this device's clock (`now`), that its signers may have closed its date. */
   agedAt(item: PendingOutboxItem, at: number): boolean
-  hostNow(): number
+  now(): number
   readonly entries: EntryLogs
   readonly store: LogSessionStore | null
   readonly getGroupKey: LogSession['getGroupKey']
@@ -126,7 +126,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
       try {
         for (let at = 0; at < items.length; ) {
           const batch: PendingOutboxItem[] = []
-          const heldBack = session.heldBackWrites(domain), now = session.hostNow()
+          const heldBack = session.heldBackWrites(domain), now = session.now()
           let bytes = 0
           for (; at < items.length && batch.length < SUBMIT_BATCH_ENTRIES; at++) {
             const item = items[at]!

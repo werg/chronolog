@@ -62,7 +62,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'observer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const app = await LogApplicationSession.open({

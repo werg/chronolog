@@ -50,8 +50,8 @@ export const settlesTopics = ({ policy }: VerifierBinding): boolean => policy !=
 /** The times that every place is named after where topics are settled singly, or null: they stay as the domain's first policy has them. */
 export function topicTimes(binding: VerifierBinding): string | null {
   if (!settlesTopics(binding)) return null
-  const { closingEveryMs, slackMs, maxFutureSkewMs } = resolveSettlement(binding.policy)!
-  return `${closingEveryMs}/${slackMs}/${maxFutureSkewMs}`
+  const { closingEveryMs, quietMs, maxFutureSkewMs } = resolveSettlement(binding.policy)!
+  return `${closingEveryMs}/${quietMs}/${maxFutureSkewMs}`
 }
 
 /** The lane a finality policy orders: a sequence policy certifies batches, any other finalizes authored order. */
@@ -89,7 +89,7 @@ export function verifierBindingProblem(binding: unknown): string | null {
   const policy = binding['policy']
   if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
-    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])) return 'malformed policy'
+    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'quietMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])) return 'malformed policy'
     if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys', 'present'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)
@@ -213,7 +213,7 @@ export function genesisRecordsProblem(genesis: {
   const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
   if (authorityBinding !== null) return authorityBinding
   if (isSequencePolicy((genesis.authorityFinality as VerifierBinding).policy)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} stays in authored order`
-  if (settlesTopics(genesis.authorityFinality as VerifierBinding)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} closes by windows`
+  if (settlesTopics(genesis.authorityFinality as VerifierBinding)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} has no topics to settle`
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
   const names = new Set<string>([authorityDomain])
   const topics = new Set<string>()

@@ -81,7 +81,7 @@ describe('the one machine that orders a log is gone', () => {
       // Only the writer sees what the stolen key orders now; from the owner both have the closings alone
       const stolen = await write(w, 'stolen')
       await write(a, 'after')
-      clock.t += TIMES.slackMs + 10
+      clock.t += TIMES.quietMs + 10
       await a.publishVotes()
       for (const s of [w, q]) await giveVotes(a, s)
       await gossip(w, q)

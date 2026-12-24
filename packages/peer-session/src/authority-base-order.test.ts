@@ -36,7 +36,7 @@ async function log(byRoles = false) {
   const now = () => clock.ms
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const group = 'ab'.repeat(32), key = generateEpochKey()
-  const rule = (slackMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, slackMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs: 0 })
+  const rule = (quietMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, quietMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { quietMs, intervalMs: 0 })
   const genesis = await createLog(host, {
     creator: owner,
     signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } },
@@ -89,8 +89,8 @@ async function log(byRoles = false) {
     await app.session.publishContent([ref.hash])
     return await app.session.publishCheckpoint(bundle, { roots: [ref.hash], refs: [ref] }) !== null
   }
-  const finality = async (domain: Domain, slackMs: number) =>
-    expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(slackMs) } }])).toMatchObject({ ok: true })
+  const finality = async (domain: Domain, quietMs: number) =>
+    expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(quietMs) } }])).toMatchObject({ ok: true })
   const step = (ms = 500) => { clock.ms += ms }
   const anchor = async () => {
     if (!byRoles) return void await host.vote()
@@ -625,9 +625,9 @@ describe('random writes, authority changes and checkpoints', () => {
         await l.role(who, 'admin', on)
         trace.push(`${name} ${on ? 'made' : 'no longer'} admin`)
       } else if (roll < 0.59) {
-        const slackMs = pick(RULES)
-        await l.finality(d, slackMs)
-        trace.push(`${d} is final after ${slackMs} ms`)
+        const quietMs = pick(RULES)
+        await l.finality(d, quietMs)
+        trace.push(`${d} is final after ${quietMs} ms`)
       } else if (roll < 0.74) {
         const may = !mayWrite(), ago = next() < 0.7 ? Math.floor(next() * 12_000) : 0
         await l.helpers(may, ago)

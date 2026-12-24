@@ -97,7 +97,7 @@ async function teamLog() {
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'acct:owner',
     // The service anchors alone with a short window: keys go out once admissions are final
-    finality: notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { quietMs: 300, intervalMs: 0 }),
     domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(GROUP, key)],
   })

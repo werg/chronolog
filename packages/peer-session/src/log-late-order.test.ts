@@ -4,6 +4,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { createAuthorityEntry } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
+import { LATE_HOLD_MS } from './log-late-writes.js'
 import { LogApplicationSession } from './log-application.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -23,7 +24,7 @@ const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [..
 type Submit = LogService['submitEntries']
 
 interface PageOptions {
-  readonly slackMs?: number
+  readonly quietMs?: number
   readonly intervalMs?: number
   readonly module?: string
   /** The topics are private to a group whose first key everyone holds. */
@@ -33,14 +34,14 @@ interface PageOptions {
 }
 
 /** An owner whose device (`a`) goes offline, on a store the test keeps, and an admin (`b`). The clock is everyone's, and the service signs when asked. */
-async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, sealed = false, writerAway = false }: PageOptions = {}) {
+async function page({ quietMs = SLACK, intervalMs = 0, module: source = LIST, sealed = false, writerAway = false }: PageOptions = {}) {
   const clock = { t: 1_000_000 }, now = () => clock.t
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const creator = createLogIdentity(), second = createLogIdentity()
   const [owner, writer] = writerAway ? [second, creator] : [creator, second]
   const group = '7'.repeat(64), key = generateEpochKey()
   const genesis = await createLog(host, {
-    creator, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { slackMs, intervalMs }),
+    creator, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list', 'other'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
@@ -67,10 +68,12 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
   }
   const a = await open(), b = await open(writer, new MemoryBytesStore())
   await a.caughtUp(); await b.caughtUp()
-  /** Two windows pass; the service signs what they close, and `apps` hear of it and settle what follows. */
+  /** The service closes past all it has, and `apps` hear of it and settle what follows. */
   const settle = async (...apps: LogApplicationSession[]) => {
+    // It notes what came
+    await host.vote(genesis.logId)
     for (let i = 0; i < 2; i++) {
-      clock.t += slackMs + 500
+      clock.t += quietMs + 500
       await host.vote(genesis.logId)
       for (const app of apps) { await app.sync(); await app.session.writeLateAgain(); await app.sync() }
     }
@@ -175,7 +178,7 @@ describe('writes made offline on one topic, hours apart', () => {
   }, 120_000)
 
   it('1,500 of them, half of them too late: all arrive in the order they were made', async () => {
-    const p = await page({ slackMs: 60_000 })
+    const p = await page({ quietMs: 60_000 })
     await away(p, ['late'])
     const texts = Array.from({ length: 1_500 }, (_, i) => `w${i}`)
     for (const [i, text] of texts.entries()) {
@@ -288,8 +291,8 @@ describe('while a later write may be with somebody', () => {
    * `one` and `two` were given away in time and never arrived (with `stored`, `two` did, unanswered;
    * with `link`, only a device beside it has `two`). Now `one` is refused as late, and `two` is still in time.
    */
-  const waiting = async ({ stored = false, link = false, slackMs = SLACK, intervalMs = SLACK / 2 }: { stored?: boolean; link?: boolean; slackMs?: number; intervalMs?: number } = {}) => {
-    const p = await page({ intervalMs, slackMs })
+  const waiting = async ({ stored = false, link = false, quietMs = SLACK, intervalMs = SLACK / 2 }: { stored?: boolean; link?: boolean; quietMs?: number; intervalMs?: number } = {}) => {
+    const p = await page({ intervalMs, quietMs })
     await p.write(p.a, 'first')
     await p.a.sync()
     await p.settle(p.a, p.b)
@@ -298,7 +301,8 @@ describe('while a later write may be with somebody', () => {
     // Something for the signers to close: in a quiet log no window closes, and `one` would still be taken
     await p.write(p.b, 'theirs', 'other')
     await p.b.sync()
-    p.clock.t += 0.6 * slackMs
+    await p.host.vote(p.logId)
+    p.clock.t += 0.6 * quietMs
     const two = await p.write(p.a, 'two')
     if (link) {
       p.b.setOnline(false)
@@ -314,7 +318,7 @@ describe('while a later write may be with somebody', () => {
       // The page hears nothing until the statement comes
       p.a.setOnline(false)
     }
-    p.clock.t += 0.6 * slackMs
+    p.clock.t += 0.6 * quietMs
     await p.host.vote(p.logId)
     p.a.setOnline(true)
     return { ...p, one, two }
@@ -345,10 +349,12 @@ describe('while a later write may be with somebody', () => {
     expect(p.a.status.pendingOperations).toBe(0)
   }, 120_000)
 
-  it('ends at once when it comes back from the service: what waited goes out, and the early one is named', async () => {
+  it('ends when the signers say that the later one counts: what waited goes out, and the early one is named', async () => {
     const p = await waiting({ stored: true })
     await p.write(p.a, 'three')
-    p.clock.t += 10
+    await p.a.sync(); await pushed(p.a)
+    p.clock.t += SLACK + 10
+    await p.host.vote(p.logId)
     await p.a.sync(); await pushed(p.a); await p.a.sync()
     expect(await sent(p)).toEqual(['first', 'two', 'three'])
     expect(p.a.status.pendingOperations).toBe(0)
@@ -419,23 +425,6 @@ describe('while a later write may be with somebody', () => {
     expect([await p.list(back), await p.list(p.b), await p.whole()]).toEqual([all, all, all])
   }, 120_000)
 
-  it.each([['with nobody', {}], ['with a peer that stays away', { link: true }]] as const)('ends in order in a log nobody else writes in: the early one gives the signers something to state (%s)', async (_, how) => {
-    const p = await waiting(how)
-    await p.a.sync()
-    await p.write(p.a, 'three')
-    await p.a.sync(); await pushed(p.a)
-    expect(await sent(p)).toEqual(['first'])
-    p.clock.t += 0.7 * SLACK
-    await p.a.sync(); await pushed(p.a); await p.a.sync()
-    await p.host.vote(p.logId)
-    await p.a.sync(); await pushed(p.a); await p.a.sync()
-    p.b.setOnline(true)
-    await p.settle(p.b, p.a)
-    const all = ['first', 'one', 'two', 'three']
-    expect([await p.list(p.a), await p.list(p.b), await p.whole()]).toEqual([all, all, all])
-    expect(p.a.status.pendingOperations).toBe(0)
-  }, 120_000)
-
   // Two kinds of waiting on one topic: for the signers of the domain, and for those of the authority
   it.each([['one', 'taken'], ['one', 'refused'], ['two', 'taken'], ['two', 'refused']] as const)('the withdrawal of `%s` is open meanwhile, and then %s: nothing falls between the two', async (which, outcome) => {
     const p = await waiting()
@@ -468,31 +457,23 @@ describe('while a later write may be with somebody', () => {
     expect(p.a.status.pendingOperations).toBe(0)
   }, 120_000)
 
-  it('does not wait for good: where no statement comes (the signers are away), all goes out once they are overdue', async () => {
+  it.each([['the signers are away', false], ['nobody writes, so they have nothing to say', true]] as const)('does not wait for good: after a minute all goes out as it is, and the early one is named once they answer (%s)', async (_, there) => {
     const p = await waiting()
     await p.write(p.a, 'three')
     await p.a.sync()
     expect(await sent(p)).toEqual(['first'])
-    // Its window and two statements' time pass, and no statement comes
-    p.clock.t += 1.5 * SLACK
+    p.clock.t += LATE_HOLD_MS + 10
+    if (there) await p.host.vote(p.logId)
     await p.a.sync(); await pushed(p.a); await p.a.sync()
     expect(await sent(p)).toEqual(['first', 'two', 'three'])
     await p.write(p.a, 'four')
     await p.a.sync()
     expect(await sent(p)).toEqual(['first', 'two', 'three', 'four'])
     await p.settle(p.a, p.b)
-    const last = await p.whole()
-    for (const text of ['two', 'three', 'four']) expect(once(last, text)).toBe(1)
-    expect(await p.list(p.a)).toEqual(last)
-  }, 120_000)
-
-  it('does not wait in a log whose windows are longer than that: all goes out, and the early one is named at once', async () => {
-    const p = await waiting({ slackMs: 40 * 60_000 })
-    await p.write(p.a, 'three')
-    await p.a.sync(); await pushed(p.a); await p.a.sync()
-    expect(await sent(p)).toEqual(['first', 'two', 'three'])
+    expect([await p.list(p.a), await p.list(p.b), await p.whole()]).toEqual(Array(3).fill(['first', 'two', 'three', 'four']))
     await p.a.recheckOwnWrites()
     expect((await p.a.refusals()).map(r => [r.code, r.updates[0]!.input])).toEqual([['late', 'one']])
+    expect(p.a.status.pendingOperations).toBe(0)
   }, 120_000)
 })
 
@@ -711,7 +692,7 @@ describe('a move is whole, whatever happens to the device', () => {
   }, 590_000)
 
   it('killed while it stores many of them: all are the old ones or all the new ones', async () => {
-    const me = createLogIdentity(), { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: 1, finality: { signers: { roles: ['owner'] }, slackMs: 1, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }] }), { logId } = genesis
+    const me = createLogIdentity(), { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: 1, finality: { signers: { roles: ['owner'] }, quietMs: 1, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }] }), { logId } = genesis
     const write = (n: number, authorTime: number) => {
       const own = written(me, { logId, domain: 'app', at: authorTime, request: { id: `op${n}` }, commands: [{ topic: 'list', command: 'add', input: `w${n}` }] }), { id, copy } = own.said
       return { domain: 'app', entry: own.said, row: { domain: 'app', label: 'public', id, copy, at: authorTime, entry: own.entry, unsent: true } as const }
@@ -764,12 +745,12 @@ describe('a move is whole, whatever happens to the device', () => {
 })
 
 describe('what entries that come too late cost a service that signs', () => {
-  it('1,000 of them in a log of 20 domains: no more statements than one a minute of their domain and one of the authority', async () => {
+  it('1,000 of them in a log of 20 domains: no more votes than one a minute, on their domain alone', async () => {
     const MINUTE = 60_000, clock = { t: 1_000_000 }
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity(), names = Array.from({ length: 20 }, (_, i) => `d${i}`)
     const genesis = await createLog(host, {
-      creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { slackMs: 10 * MINUTE, intervalMs: MINUTE }),
+      creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: 10 * MINUTE, intervalMs: MINUTE }),
       domains: names.map((domain, i) => ({ domain, topics: [domain], ...(i === 0 ? { isDefaultDomain: true } : {}) })),
     })
     /** The service's statements until it owes none, or up to `until`, by domain. */
@@ -800,12 +781,12 @@ describe('what entries that come too late cost a service that signs', () => {
     }
     for (const [domain, n] of Object.entries(await signed())) all.set(domain, (all.get(domain) ?? 0) + n)
     const minutes = (clock.t - first) / MINUTE + 1
-    expect([...all.keys()].sort()).toEqual(['authority', 'd0'])
+    expect([...all.keys()].sort()).toEqual(['d0'])
     for (const n of all.values()) expect(n).toBeLessThanOrEqual(Math.ceil(minutes))
-    // To all domains at once: each lists its own, and the authority is sealed for all of them together
+    // To all domains at once: each lists its own and closes past them later, but for the one that had closed past them long ago
     clock.t += 60 * MINUTE
     for (let i = 0; i < 1_000; i++) expect(await late(1_000 + i, names[i % 20]!)).toMatchObject({ ok: true })
     const spread = await signed()
-    expect(spread).toEqual(Object.fromEntries(['authority', ...names].map(d => [d, 1])))
+    expect(spread).toEqual(Object.fromEntries(names.filter(d => d !== 'd1').map(d => [d, 2])))
   }, 240_000)
 })

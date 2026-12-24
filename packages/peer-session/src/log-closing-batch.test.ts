@@ -27,7 +27,7 @@ it.for([
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), members = [ids[1]!, ids[0]!, ids[2]!]
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   const genesis = await createLog(host, {
-    creator: ids[0]!, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
+    creator: ids[0]!, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
     domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(members.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) }],
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })

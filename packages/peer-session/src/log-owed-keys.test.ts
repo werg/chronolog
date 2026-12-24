@@ -18,7 +18,7 @@ interface Three { readonly page: Page; readonly owner: LogApplicationSession; re
 
 async function three({ holds = true, ...options }: MeshPageOptions & { readonly holds?: boolean } = {}): Promise<Three> {
   // The service gives the log's votes: a member that votes itself syncs on every notice
-  const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }), ...options })
+  const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterId, { quietMs: 300, intervalMs: 0 }), ...options })
   await page.apps[2]!.close()
   const third = await page.open(2, false)
   const [owner, admin] = page.apps as [LogApplicationSession, LogApplicationSession]
@@ -126,7 +126,7 @@ describe('keys a device owes', () => {
 
   /** `n` administrators online who all hold the key, and one more member who is let in from outside the mesh. */
   async function several(n: number) {
-    const page = await meshPage(n + 2, { writers: n - 1, finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(n + 2, { writers: n - 1, finality: service => notaryPolicy(service.info().voterId, { quietMs: 300, intervalMs: 0 }) })
     await page.apps[n]!.close(); await page.apps[n + 1]!.close()
     const admins = page.apps.slice(0, n)
     for (const app of admins.slice(1)) await admins[0]!.admitMember({ principalHex: app.id, role: 'admin' })
@@ -191,7 +191,7 @@ describe('keys a device owes', () => {
   }, 60_000)
 
   it('an open page of a hundred members asks the service nothing when somebody writes', async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { quietMs: 300, intervalMs: 0 }) })
     const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     // Each may read the secret group and has a wrap key: a key the owner could owe it
     for (let i = 0; i < 98; i++) {

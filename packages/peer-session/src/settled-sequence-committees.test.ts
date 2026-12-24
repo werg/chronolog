@@ -36,7 +36,7 @@ const LIST: DomainProgram = {
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
 const SLACK = 200
-const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const TIMING = { windowMs: 60_000, intervalMs: 0, quietMs: 0 } as const
 type Identity = ReturnType<typeof createLogIdentity>
 

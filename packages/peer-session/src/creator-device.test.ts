@@ -10,12 +10,12 @@ const [ADA, BEN] = ['acct:ada', 'acct:ben']
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)
 
 /** Ada's page, made on `laptop`; her phone and Ben's device (an owner too) came in by signing in. */
-async function page(options: { readonly creatorAccount?: boolean; readonly every?: boolean; readonly slackMs?: number } = {}) {
+async function page(options: { readonly creatorAccount?: boolean; readonly every?: boolean; readonly quietMs?: number } = {}) {
   const service = createLogIdentity()
   const host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const laptop = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: options.slackMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
+    finality: notaryPolicy(host.info().voterId, { quietMs: options.quietMs ?? 60_000, intervalMs: 0 }), creator: laptop, ...(options.creatorAccount === false ? {} : { creatorAccountId: ADA }), grants: [],
     trustedIssuers: [service.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const open = async (identity: LogPrincipalIdentity, on: LogService = host) => {

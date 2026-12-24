@@ -22,7 +22,7 @@ afterEach(() => { for (const page of pages.splice(0)) for (const gate of page.ga
 let failsAfterMs = 0
 /** An owner and writers, all linked; then the service is out of reach for everybody. */
 async function linked(n = 4, closed = false): Promise<Page> {
-  const page = await meshPage(n, { passed, closed, writers: n - 1, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) })
+  const page = await meshPage(n, { passed, closed, writers: n - 1, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) })
   pages.push(page)
   await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(n * (n - 1) / 2)
   // Everybody has everybody's wrap key and is done with what the service brought
@@ -156,7 +156,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
   }, 60_000)
 
   it('a signer who hears from nobody closes no time in which others write', async () => {
-    const page = await meshPage(2, { passed, mesh: false, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', slackMs: 1_500, intervalMs: 0 }) }), [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const page = await meshPage(2, { passed, mesh: false, finality: () => ({ signers: { roles: ['owner', 'admin'] }, quorum: 'majority', quietMs: 1_500, intervalMs: 0 }) }), [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]
     Object.assign(page.gates[0]!, { off: true, failsAfterMs })
     await owner.write('feed', 'say', 'alone')
     const { id } = await writer.write('feed', 'say', 'meanwhile')

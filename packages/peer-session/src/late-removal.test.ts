@@ -14,7 +14,7 @@ import { give, handIn } from './entries.fixture.js'
 import { stateRootOf } from './domain-tree.js'
 
 const GROUP = 'd4'.repeat(32), LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
-const SLACK = 600_000, MINUTE = 60_000, HOUR = 60 * MINUTE
+const SLACK = 1_000, MINUTE = 60_000, HOUR = 60 * MINUTE
 
 /** Three owners' devices (two of them make a change final), a writer and the one to go, all on a page with a private list. */
 async function page() {
@@ -22,7 +22,7 @@ async function page() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const names = ['ann', 'ben', 'cat', 'writer', 'gone'] as const, who = Object.fromEntries(names.map(n => [n, createLogIdentity()])) as Record<typeof names[number], ReturnType<typeof createLogIdentity>>
   const key = generateEpochKey(), genesis = await createLog(host, {
-    creator: who.ann, createdAtMs: clock.t, finality: { signers: { roles: ['owner', 'admin'] }, quorum: 2, slackMs: SLACK, intervalMs: 0 },
+    creator: who.ann, createdAtMs: clock.t, finality: { signers: { roles: ['owner', 'admin'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
     domains: [{ domain: 'open', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', topics: ['team'], privacy: { content: { group: GROUP } } }],
     initialGroups: [groupEpoch(GROUP, key)],
   })
@@ -89,6 +89,7 @@ describe('a removal by a device that is out of reach', () => {
   it('after an hour it takes effect, is shown as waiting until then, and what was written meanwhile stays', async () => {
     const p = await page()
     p.off.add('ann')
+    const removed = p.clock.t
     await p.apps.ann.removeDevice(p.who.gone.id)
     // There, it is done, and yet the device says that it isn't for the others
     expect(p.registers('ann').revoked.has(p.who.gone.id)).toBe(true)
@@ -99,12 +100,13 @@ describe('a removal by a device that is out of reach', () => {
     await p.go(HOUR, 8)
     expect(p.registers('ben').revoked.size).toBe(0)
     p.off.delete('ann')
-    const back = p.clock.t
-    await p.go(MINUTE)
+    // Nobody changed a right meanwhile, so its time is open still, and it goes in as it was written
+    await p.apps.ann.caughtUp()
     expect(p.apps.ann.ownChanges()).toMatchObject([{ state: 'sent' }])
+    await p.go(MINUTE)
     for (const n of p.staying) expect(p.registers(n).revoked.has(p.who.gone.id), n).toBe(true)
     await p.go(2 * SLACK, 6)
-    p.out(back)
+    p.out(removed)
     p.keyed()
     await p.apps.writer.write('team', 'add', 'afterwards')
     await p.go(MINUTE)
@@ -115,6 +117,7 @@ describe('a removal by a device that is out of reach', () => {
   it('also where the device is closed in between', async () => {
     const p = await page()
     p.off.add('ann')
+    const removed = p.clock.t
     await p.apps.ann.removeDevice(p.who.gone.id)
     await p.apps.ann.close()
     await p.go(HOUR, 6)
@@ -122,9 +125,8 @@ describe('a removal by a device that is out of reach', () => {
     expect(p.registers('ann').revoked.has(p.who.gone.id)).toBe(true)
     expect(p.apps.ann.ownChanges()).toHaveLength(1)
     p.off.delete('ann')
-    const back = p.clock.t
     await p.go(MINUTE); await p.go(2 * SLACK, 6)
-    p.out(back)
+    p.out(removed)
     p.keyed()
   }, 60_000)
 

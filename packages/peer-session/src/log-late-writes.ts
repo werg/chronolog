@@ -1,5 +1,4 @@
 import type { LogEntry } from '@chronolog/kernel'
-import type { ResolvedSettlement } from './log-anchors.js'
 
 /**
  * Writes of this device refused as late, and its own later writes on the same topics: which of them
@@ -34,31 +33,14 @@ export function writesFollowing(topics: readonly string[], own: readonly OwnWrit
   })
 }
 
-// --- The wait. Once a log counts an author's command id only once, all of this can go: the late
-// write and the later ones are then written again at once, and a copy that turns up counts no more.
-
-/** Writes are kept back at most this long; a log whose windows would ask for more keeps none back. */
-export const LATE_HOLD_MAX_MS = 30 * 60_000
-
 /**
- * How long after an `out` write its signers are expected to have decided it, or null: this log's
- * windows are too long to wait for. Only an expectation: past it the later writes go out as they
- * are, and none is written again before the signers refused what is `out`.
+ * So long writes behind a late one are kept from the others. Its signers are asked at once to decide those that somebody may hold
+ * (`LogSession.askClosing`), which takes a moment where they are there. Where they are not, the others get to see the later ones as they are; the
+ * late one still waits for the signers' word, however long that takes.
  */
-export function lateHoldMs(settlement: Pick<ResolvedSettlement, 'slackMs' | 'intervalMs'> | null): number | null {
-  if (settlement === null) return null
-  const ms = settlement.slackMs + 2 * settlement.intervalMs
-  return ms <= LATE_HOLD_MAX_MS ? ms : null
-}
+export const LATE_HOLD_MS = 60_000
 
-/** When keeping `following` back ends though nobody decided: counted from its oldest `out` write; null with none. */
-export function lateHoldEnds(following: readonly OwnWrite[], holdMs: number): number | null {
-  const times = following.filter(w => w.standing === 'out').map(w => w.entry.head.at!)
-  return times.length === 0 ? null : Math.min(...times) + holdMs
-}
-
-/** When every window of the `out` writes is over, with room for a clock that is a little off: a vote from then on decides them. Null with none. */
-export function lateAsksAt(following: readonly OwnWrite[], { slackMs, intervalMs }: Pick<ResolvedSettlement, 'slackMs' | 'intervalMs'>): number | null {
-  const times = following.filter(w => w.standing === 'out').map(w => w.entry.head.at!)
-  return times.length === 0 ? null : Math.max(...times) + slackMs + intervalMs / 2
+/** The latest of the `out` writes: once the signers closed its date, each of them is decided. */
+export function latestOut(following: readonly OwnWrite[]): OwnWrite | undefined {
+  return following.filter(w => w.standing === 'out').sort((a, b) => b.entry.head.at! - a.entry.head.at!)[0]
 }

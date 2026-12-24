@@ -14,7 +14,7 @@ import { notaryPolicy } from './log-anchors.js'
 closePagesAfterEach()
 
 const pair = () => meshPage(3, {
-  finality: (_, [a, b]) => ({ signers: { keys: [a!.id, b!.id] }, quorum: 2, slackMs: 2_000, intervalMs: 0 }),
+  finality: (_, [a, b]) => ({ signers: { keys: [a!.id, b!.id] }, quorum: 2, quietMs: 2_000, intervalMs: 0 }),
   roots: { by: [0, 1], quorum: 2 }, firstQueries: [{ topic: 'feed', input: null }],
 })
 
@@ -61,7 +61,7 @@ it('the service takes a whole checkpoint only', async () => {
 it('a checkpoint that waits for the service keeps its state, however much is written meanwhile', async () => {
   const clock = { t: 1_000_000 }, now = () => clock.t, notary = createLogIdentity(), owner = createLogIdentity()
   const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+  const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
   let full = false
   // It takes entries, but nothing big
   const host = new Proxy(service, { get(target, name) {
@@ -78,8 +78,7 @@ it('a checkpoint that waits for the service keeps its state, however much is wri
   const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return (state ?? []).length } }'), [], 'public')}`
   expect((await app.session.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
   const settle = async () => {
-    clock.t += 1_100
-    for (let i = 0; i < 2; i++) { await app.sync(); await service.vote(); clock.t++ }
+    for (let i = 0; i < 2; i++) { await app.sync(); await service.vote(); clock.t += 1_100 }
     await app.sync()
   }
   for (let i = 0; i < 3; i++) await app.write('feed', 'add', `${i} ${'x'.repeat(4_000)}`)

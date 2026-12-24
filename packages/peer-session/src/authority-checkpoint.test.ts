@@ -31,7 +31,7 @@ function setupAnchoring() {
   const clock = { offsetMs: 0 }
   const now = () => 1_700_000_000_000 + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
-  const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
+  const settlement = notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
     await host.vote()

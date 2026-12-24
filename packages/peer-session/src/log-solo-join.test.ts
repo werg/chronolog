@@ -13,7 +13,7 @@ import { notaryPolicy } from './log-anchors.js'
  */
 
 const SLACK_MS = 2_500
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * Host requests a fresh device makes from opening the page until its first write is accepted: each
@@ -349,7 +349,7 @@ describe('a device joins and writes with no other device online', () => {
     const hostIdentity = createLogIdentity()
     const host = new LogService({ identity: hostIdentity, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(hostIdentity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner,
+    const genesis = await createLog(host, { finality: notaryPolicy(hostIdentity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner,
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }], grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
     context.onTestFinished(() => app.close())
