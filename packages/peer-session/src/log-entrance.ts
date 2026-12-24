@@ -48,8 +48,9 @@ export type LogJoin = (
 export interface LogEntered {
   readonly genesis: DomainLogGenesis | null
   readonly standing: LogStanding | null
-  /** What it signed for that, as the log took it. */
+  /** What it signed for that, as the log took it, and its id there. */
   readonly entry: GivenEntry
+  readonly id: string
   readonly lockboxes: readonly GroupLockbox[]
 }
 
@@ -91,11 +92,11 @@ export class LogEntrance {
   async join(how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }, seat: { make(): NewSeatSecret | Promise<NewSeatSecret> }): Promise<LogEntered> {
     if (how.displayName !== undefined && !validDisplayName(how.displayName)) throw refused('DISPLAY_NAME_INVALID')
     // It mostly knows the other log's last step. Where it doesn't, it is shown the way there from the first
-    let { res, entry } = await this.#joinOnce(how, seat, false)
-    if ('seatOf' in how && !res.ok && res.code === 'AUTHORITY_SOURCE') ({ res, entry } = await this.#joinOnce(how, seat, true))
+    let { res, signed } = await this.#joinOnce(how, seat, false)
+    if ('seatOf' in how && !res.ok && res.code === 'AUTHORITY_SOURCE') ({ res, signed } = await this.#joinOnce(how, seat, true))
     if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
     if (res.genesis !== null) this.#checked(res.genesis)
-    return { genesis: res.genesis, standing: res.standing, entry, lockboxes: res.lockboxes }
+    return { genesis: res.genesis, standing: res.standing, entry: signed.given, id: signed.id, lockboxes: res.lockboxes }
   }
 
   async #joinOnce(how: Parameters<LogEntrance['join']>[0], seat: Parameters<LogEntrance['join']>[1], whole: boolean) {
@@ -112,9 +113,9 @@ export class LogEntrance {
       ...('attestation' in how && how.attestation?.limit !== undefined ? [] : [{ relation: 'seat_secret' as const, ...await seat.make() }]),
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
-    let entry!: GivenEntry
-    const res = await this.#inTime(() => host.selfAdmit(logId, { join: entry = this.#entry(identity, assertions, issuedAt(how), said?.shown), ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
-    return { res, entry }
+    let signed!: { readonly given: GivenEntry; readonly id: string }
+    const res = await this.#inTime(() => host.selfAdmit(logId, { join: (signed = this.#entry(identity, assertions, issuedAt(how), said?.shown)).given, ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
+    return { res, signed }
   }
 
   async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
@@ -215,14 +216,14 @@ export class LogEntrance {
   }
 
   #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<AuthorityFactResult> {
-    return this.#inTime(() => this.#o.host.submitAuthorityEntry(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore)))
+    return this.#inTime(() => this.#o.host.submitAuthorityEntry(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore).given))
   }
 
-  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0, shown?: ShownWithKeys): GivenEntry {
+  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0, shown?: ShownWithKeys): { readonly given: GivenEntry; readonly id: string } {
     // One key's entries never share an author time
     const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1)
-    const { entry, keys } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions, ...(shown === undefined ? {} : { shown }) })
-    return { entry, keys }
+    const { entry, keys, said } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions, ...(shown === undefined ? {} : { shown }) })
+    return { given: { entry, keys }, id: said.id }
   }
 
   #request<B>(action: HostRequestAction, body: B): ReturnType<typeof signHostRequest<B>> {

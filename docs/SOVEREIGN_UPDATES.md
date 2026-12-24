@@ -95,8 +95,8 @@ deployment checks.
 
 One canonical `openRead` Chronolog log (pinned by genesis `logId`) places four coordinated topics
 inside **one shared domain** (`domain: 'release'`, public on public channels; one shared private
-key-group domain on private org channels). Sharing a domain is required so multi-topic `applyFrom`
-facts can read and write all four topics atomically in a single settled fact:
+key-group domain on private org channels). Sharing a domain is required so one
+write can read and change all four topics in a single settled fact:
 
 1. **`source` (`chronolog/source`):**
    * `refs/heads/main` (development tip),
@@ -144,10 +144,9 @@ the Release Channel Log’s `builders` topic:
 
 ## One entry for source, packages and releases
 
-Because `source`, `builders`, `packages`, and `releases` share `domain: 'release'` above,
-Chronolog’s multi-topic atomic fact execution (`applyFrom`, tested in `log-source.test.ts`)
-atomically advances `source` (`refs/heads/staging` or `refs/heads/production` +
-`refs/releases/<channel>`), records the release in `packages`, and advances `releases` in a single
+`source`, `builders`, `packages` and `releases` share the domain above. So one write can advance `source` (`refs/heads/staging` or `refs/heads/production`, and
+`refs/releases/<channel>`), record the release in `packages`, and advance `releases`: `releases` sends the other two what they are to do in its `applies`, and
+all three change in a single
 settled fact, so the three never disagree.
 
 ## Programs beside a release

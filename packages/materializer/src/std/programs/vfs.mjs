@@ -282,24 +282,15 @@ export const vfsComponent = {
 
     const cur = normalizeState(state, false);
     if (action === 'applyFrom') {
-      // The drive writes another topic of this domain produced for this same operation (a machine
-      // command's: `{ driveOutput: { opId, commands: [{ command, arguments }] } }`), applied in
-      // order as this operation's own writes, all or none.
-      const source = typeof input.topic === 'string' && typeof ctx.topic === 'function' ? ctx.topic(input.topic) : null;
-      const staged = source && typeof source === 'object' ? source.driveOutput : null;
-      if (!staged || staged.opId !== tx.opId || !Array.isArray(staged.commands)) return { ok: false, code: 'vfs:nothing_to_apply' };
-      if (staged.topics !== undefined) {
-        const target = tx.updates?.[tx.updateIndex]?.topic;
-        if (!Array.isArray(staged.topics) || typeof target !== 'string' || !staged.topics.includes(target)) {
-          return { ok: false, code: 'vfs:topic_denied' };
-        }
-      }
+      // What another topic of this domain sent with this write (a machine command's files), applied
+      // in order as its author's own writes, all or none.
+      if (!Array.isArray(input.commands)) return { ok: false, code: 'vfs:invalid_input' };
       // The entries are held back and written to the tree once: a tree change per file costs more
       // than the file, and a command that writes hundreds would run out of fuel and lose them all.
       cur[STAGED] = new Map();
       let next = cur;
       const events = [];
-      for (const c of staged.commands) {
+      for (const c of input.commands) {
         if (!c || typeof c.command !== 'string' || c.command === 'applyFrom') return { ok: false, code: 'vfs:invalid_input' };
         const out = vfsComponent.reduce(next, { ...tx, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
         if (!out || out.ok !== true) return out || { ok: false, code: 'vfs:rejected' };
@@ -825,7 +816,7 @@ export const vfsComponent = {
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
         { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },
-        { name: 'applyFrom', description: 'Apply the drive writes another topic of this domain staged for this operation (a machine command)', input: anyObj },
+        { name: 'applyFrom', description: 'What another topic of this domain sends (`applies`): only the fold hands it over', input: anyObj },
       ],
       queries: [
         { name: 'describe', description: 'Report supported VFS features', input: anyObj },

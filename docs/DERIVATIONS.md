@@ -74,7 +74,7 @@ The ordinary command path also exposes `chronolog_proc.topic_write(topicPtr, top
 It stages a JSON `{ command, arguments }` in `output.writes[topic]`, returning `0`, `-2` for a malformed
 request, `-3` for a topic not named by `inputs.writes`, or `-4` when a run with
 `processes: 'posix-processes-v1'` holds no more (`docs/WASI_PROCESSES.md`). Staging neither folds the command nor grants
-standing to write: the reducer and the target's `applyFrom` still authorize the resulting update.
+standing to write: the reducer sends it on in `applies`, and the target authorizes it as the author's own ([derived applies](PARALLEL_FOLDS.md#derived-applies)).
 
 On page logs, a guest's write (`write` on topics granted to `@anyone` or `@signed-in`) admits
 commands, not capabilities. Standard data commands accept the kernel-supplied `tx.guest`;
@@ -85,7 +85,7 @@ still-eligible quorum when a later invocation uses it, without a policy-only rew
 
 `app.simulate({ updates, operationId, authorTimeMs })` can reuse the same local derivation answers on
 an immediately matching `app.submit`. It does not publish a fact or reserve the ID. The
-semantic intent (`tx.opId`) is reused; `tx.factId` is not a stable derivation input. A different
+command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
 invocation or changed reads still require normal execution/validation.
 
 ### VFS, process snapshots and scratchpads
@@ -110,7 +110,7 @@ The command requires writer admission and leaves VFS state unchanged. A mismatch
 rejects the whole operation with `vfs:stale_read` and the path. Unrelated paths can
 change freely. Check for `supportsAssertReads: true` in the response to
 `{ query: 'describe', arguments: {} }`. Older bindings may reject that query and
-will reject the new command. Adding extra fields to `applyFrom` alone does not enforce this check.
+will reject the new command. Extra fields in a write don't enforce this check.
 
 `basedOnReads` must be a nonempty map of canonical absolute paths. Each value may
 be `null` for absence, a positive integer version, a nonempty string matching the
@@ -135,7 +135,7 @@ those pages record, and no byte crosses again. It must come alone (no `text`, `b
 `ref`, `casRef` or `replace: false`), else `vfs:invalid_ref`; a different `pageSize` is
 `vfs:page_size_mismatch`, and `maxFileBytes` applies to the copy.
 
-These are write ACLs, not read confidentiality. Direct commands and staged `applyFrom` use the same
+These are write ACLs, not read confidentiality. Direct commands and those another topic sends use the same
 policy and normalized absolute paths; `.` and `..` are not path segments. Moves and deletes cannot
 cross protected subtrees. Size checks also apply to administrators. Bind account and lock-flag
 topics in the VFS domain, and govern changes to them separately from file writes.

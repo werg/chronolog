@@ -6,7 +6,7 @@ import { LogService, LogSession, createLog, createLogIdentity } from '@chronolog
 
 const source = `
 export const gate = {
-  reduce(state, tx) { return { ok: true, state: { id: tx.payload.id, opId: tx.opId } }; }
+  reduce(state, tx) { return { ok: true, state: { id: tx.payload.id, factId: tx.factId } }; }
 };
 export const apply = {
   reduce(state, tx, ctx) {
@@ -14,7 +14,7 @@ export const apply = {
     const [approval, action] = tx.updates;
     if (tx.updates.length !== 2 || approval.topic !== 'gate' || action.topic !== 'result') ctx.reject('approval_required');
     const current = ctx.topic('gate');
-    if (current.opId !== tx.opId || current.id !== tx.payload.id || approval.input.id !== tx.payload.id) ctx.reject('approval_mismatch');
+    if (current.factId !== tx.factId || current.id !== tx.payload.id || approval.input.id !== tx.payload.id) ctx.reject('approval_mismatch');
     if (tx.payload.fail) ctx.reject('business_rejection');
     return { ok: true, state: tx.payload.id, events: [{ topic: 'applied', payload: tx.payload.id }] };
   }

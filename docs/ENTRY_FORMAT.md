@@ -39,6 +39,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `content` | ids of the content its programs may read | everywhere |
 | `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
+| `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
@@ -187,7 +188,7 @@ missing or wrong, the entry is not there yet. The names are in a part, so nobody
 
 **A request is named by its id, and by its end if it has one.** `["request", id]` is the normal case, with a random id. `["request", id, ends]` is for a
 thing that may happen only once, however often somebody asks for it (`fee-2026-12`): `ends` is a time in ms, or `null` for good. The same id with another
-end is another request. So wherever something goes by the request (random numbers, the page's list of what is waiting), the end goes in as well. Programs
+end is another request. So wherever something goes by the request (the page's list of what is waiting), the end goes in as well. Programs
 get both with every command.
 
 **The id of a named request** is `K(request)` over `BLAKE3(CBOR([log, person, name, ends])) ‖ zeros`, in hex. `person` is the one the mark names (below).
@@ -234,8 +235,23 @@ device never gets the withdrawn contents. So a withdrawal has two forms:
   that of a refused one blocks further tries, which they could withdraw as well. So a lie gains them nothing, and a new device couldn't check it.
 - The id of a request is what remains to be read after withdrawing. Members can test guesses at its name, as above.
 
-**Two ids remain of three.** Programs and random numbers go by the request (log, domain, author, `request`), everything else by the entry's id. The
-intent id goes. A note inside an entry means that entry and needs no id for it.
+**What programs know a command by** (`tx.opId`, and what random numbers are made from) isn't the request's id, since an author writes that as they
+like: somebody could write another member's, or their own a second time for something else. It is
+
+```
+base = K(command)  over  BLAKE3(CBOR([log, domain, by, id, ends?])) ‖ BLAKE3(CBOR([[topic, command, input], …]))
+id   = K(command)  over  base ‖ BLAKE3(CBOR([place …]))
+```
+
+- The first hash is over the request with its author, its log and its domain; `ends` is there where the request has one. The second is over all commands
+  of the entry, without the fuel their author gives, so a write that ran out may come again with more.
+- `place` is the command's place in the entry (`do/n`). What that command sends on to other topics (docs/PARALLEL_FOLDS.md) has a second number, which
+  counts from the number of the entry's commands on.
+- **Signed again it stays the same,** with another date, seed or expectation. An entry that a log takes over has the ids of the log it was written in.
+- **Every replica computes it,** and nothing is kept for it.
+- **The same entry written twice has the same ids.** That a thing was made by this very write is what the entry's id says (`tx.factId`).
+
+The intent id goes. A note inside an entry means that entry and needs no id for it. Everything else goes by the entry's id.
 
 **What an entry sets off** (an effect, such as a payout) has the id `K(effect)` over the entry's id ‖ `BLAKE3(CBOR([command, slot]))`: `command` is the
 command's place in the entry (`do/n`), `slot` the name its program gives it.
@@ -269,6 +285,12 @@ sender knows. The receiver hashes each one, so a wrong one is as good as none, a
 - *Over a link:* the first message that needs a key brings it, and later ones don't.
 - *Shown to somebody outside:* a path, a certificate or an export has one list `keys` with exactly the signers in it.
 
+**Signatures that only a program checks** can stand in a command, such as those of several owners under one payment. Whoever takes the entry can't see
+them, and yet the program needs the keys. So the entry names their owners in `signers`, and their keys count like those of `with`: they travel beside it,
+and it waits where one is missing. The program says from the command alone whose signatures it will check (`bound`). If the entry doesn't name one of
+them, it is refused before the program runs, on every device alike and without a fee: `ENTRY_NEEDS_KEY:<topic>`. One too many does no harm. The session
+fills the part in, so an app has nothing to do but have the keys.
+
 **Whoever lacks a key asks for it by id,** with `keys(logId, ids)` at the service and the same question over every link, whatever was signed. Until it comes
 the entry or vote waits like one whose content is missing. Nothing is refused for that, and nobody votes for what they can't check. Who a key belongs to
 is asked of the service only where that tells it nothing: on a log with hidden authors a device asks for all members' keys at once.
@@ -288,13 +310,15 @@ content = [ part, salt, place, way ]                            as any shown par
 ```
 
 - **The ciphertext** holds `[seed, parts, keys]` without `content`, the only open part. It is always the first one, so everybody counts the others alike.
-  `keys` are the whole keys of everybody who signed inside: who signed `with` the author, who wrote an entry that it takes over or hides, and whose word it
+  `keys` are the whole keys of everybody who signed inside: who signed `with` the author, whom it names in `signers`, who wrote an entry that it takes over or hides, and whose word it
   shows of other logs. They are exactly those, ascending by their bytes, and mostly none. The service can't see whose they are, so it could never ask for
   one that is missing, and voters who can't read the entry would order one that all others wait for in vain. Hence a copy with a key too many or too few
   is none. The keys are no part of the entry and don't change its id. It is
   encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
+- **Somebody outside can connect nothing by the keys.** Whose they are and how many stands under the seal; only the length of the ciphertext shows, and a
+  hidden author's entry always has at least the one of its author, 1,952 bytes, whether the log knows it or not.
 - **Sealed again** under a newer epoch it is another copy of the same entry, with a new signature by the author. Those who sign along aren't needed.
 - The group stands there, since a domain's record can change and each group counts its epochs by itself. The group `default` is 32 zero bytes.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the

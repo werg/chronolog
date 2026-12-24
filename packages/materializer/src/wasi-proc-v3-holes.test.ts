@@ -241,7 +241,7 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const app = await join(identity), std = await seedStandardModules(app.cas)
   const steps = [open('/mnt/disk.img', 0, 9), size(0, 10 * GiB), fill(0, 5 * GiB, 3 * MiB), close(0)]
   const descriptor = await putWasiProcV3Descriptor(app.cas, { ...LIMITS, program: await resident(app.cas, program(steps)) })
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })

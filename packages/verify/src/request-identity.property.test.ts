@@ -11,7 +11,8 @@
  *    ids, each signed anew (new time and nonce, so a new write): once a command id's push was
  *    accepted, every later write with that id is accepted and leaves the repository unchanged, its
  *    request record keeps the first outcome, and `ctx.effectId` and `tx.operationId` are the same
- *    for every write of one command id and differ between command ids.
+ *    for every write of one command id and differ between command ids. `tx.opId` is the same only for
+ *    the same push under the same id.
  */
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
@@ -124,6 +125,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
       const author = members[0]![1].id
       const engine = session.getEngine('app')
       const recorded = new Map<string, unknown>()
+      const written: string[] = []
       // Explicit, increasing author times after the log and its members exist
       let at = Date.now()
       for (const s of steps) {
@@ -135,6 +137,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
           more: [{ topic: 'probe', command: 'note', input: null }],
         })
         const outcome = res.provisionalOutcome!
+        if (outcome.status === 'accepted') written.push(JSON.stringify(s))
         if (recorded.has(s.cmd)) {
           expect(outcome.status, s.cmd).toBe('accepted')
           expect(engine.getTopicState('source')).toEqual(before)
@@ -151,8 +154,9 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
         effectOf.set(n.operationId, n.effect)
       }
       expect(new Set(effectOf.values()).size).toBe(effectOf.size)
-      // Random numbers go by the request too
-      expect(new Set(notes.map(n => n.opId)).size).toBe(effectOf.size)
+      // What a program makes ids of goes by what was asked for too
+      expect(notes).toHaveLength(written.length)
+      for (const [i, n] of notes.entries()) for (const [j, m] of notes.entries()) expect(n.opId === m.opId).toBe(written[i] === written[j])
     }), { numRuns: 8 })
   }, 600_000)
 })

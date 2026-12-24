@@ -118,7 +118,7 @@ describe('chronolog/source on the page log', () => {
     }
   }, 120_000)
 
-  it('applyFrom applies staged source pushes from another topic in the same fact, all or none', async () => {
+  it('applies the pushes another topic sends in the same fact, all or none', async () => {
     const { host, finality } = anchoringService()
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
@@ -133,20 +133,20 @@ describe('chronolog/source on the page log', () => {
       const stager = await app.cas.put(new TextEncoder().encode(`
         export default {
           reduce(state, tx) {
-            return { ok: true, state: { staged: { opId: tx.opId, topics: tx.payload.topics } } };
+            return { ok: true, state: {}, applies: Object.entries(tx.payload.topics).map(([topic, commands]) => ({ topic, commands })) };
           },
           query(state) { return state; },
         };
       `), [], 'public')
       expect((await app.session.bindTopic({ domain: 'os', topic: 'stage', module: `cas:sha256-${stager}`, imports: {} })).ok).toBe(true)
-      expect((await app.session.bindTopic({ domain: 'os', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+      expect((await app.session.bindTopic({ domain: 'os', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports, config: { takesFrom: ['stage'] } })).ok).toBe(true)
       await app.sync()
 
       const c0 = await commit(app.cas, [], 1_700_000_000, 'Staged base\n')
       const c1 = await commit(app.cas, [c0.sha], 1_700_000_100, 'Staged feature\n')
       await app.session.publishContent([c0.tree, c1.tree])
 
-      // Stage two pushes in one fact: both apply with distinct sub-operationIds
+      // Two pushes in one fact: each is a request of its own
       const op = await app.submit({
         operationId: 'vm-git-push',
         updates: [
@@ -162,7 +162,6 @@ describe('chronolog/source on the page log', () => {
               },
             },
           },
-          { topic: 'source', command: 'applyFrom', input: { topic: 'stage' } },
         ],
       })
       await app.sync()
@@ -170,7 +169,7 @@ describe('chronolog/source on the page log', () => {
       expect((await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'main' })).sha).toBe(c0.sha)
       expect((await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'feat' })).sha).toBe(c1.sha)
 
-      // Refusal in a second staged command rolls back the entire fact (atomic all-or-none)
+      // Refusal of a second command rolls back the entire fact (atomic all-or-none)
       const c2 = await commit(app.cas, [c1.sha], 1_700_000_200, 'Should roll back\n')
       await app.session.publishContent([c2.tree])
       const bad = await app.submit({
@@ -188,11 +187,10 @@ describe('chronolog/source on the page log', () => {
               },
             },
           },
-          { topic: 'source', command: 'applyFrom', input: { topic: 'stage' } },
         ],
       })
       await app.sync()
-      expect(await bad.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'source:cannot_delete_default_branch' })
+      expect(await bad.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'source:cannot_delete_default_branch: topic source' })
       // feat did NOT move because the second command failed
       expect((await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'feat' })).sha).toBe(c1.sha)
     } finally {

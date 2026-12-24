@@ -148,7 +148,7 @@ describe('the application session over a log service', () => {
     expect(await rowsOf(b)).toEqual(['a1', 'admin-row'])
     await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: "DELETE FROM tasks WHERE id = 'admin-row'", params: [] }] } })
 
-    // A write is found by its fact id too (what a program sees as tx.opId)
+    // A write is found by its fact id too (what a program sees as tx.factId)
     const named = await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) VALUES (?)', params: ['a2'] }] } }, { operationId: 'named-write' })
     const factId = (await named.inspect()).opId
     // Submitted twice at once (a double click, two handlers): one write
@@ -160,7 +160,7 @@ describe('the application session over a log service', () => {
     await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: "DELETE FROM tasks WHERE id = 'once'", params: [] }] } })
     expect((await (await a.operations.get(factId))!.inspect()).opId).toBe(factId)
     const insertFact = (await insert.inspect()).opId
-    // ... and by the id the program itself saw (op_id(), tx.opId: the intent id)
+    // ... and by the id the program itself saw (op_id(), tx.opId)
     await a.write('tasks', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO tasks(id) SELECT op_id()', params: [] }] } })
     const seen = (await rowsOf(a)).find(id => /^[0-9a-f]{64}$/u.test(id))!
     expect(seen).toBeDefined()

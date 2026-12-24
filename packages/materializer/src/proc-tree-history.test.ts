@@ -43,7 +43,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
       },
     })
     if (!out.ok) throw new Error(out.code)
-    const result = out.value as { ok: boolean; code?: string; state: JsonValue }
+    const result = out.value as { ok: boolean; code?: string; state: JsonValue; applies?: JsonValue }
     if (result.ok) state = result.state
     return result
   }
@@ -56,16 +56,17 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   }
 }
 
-describe('chronolog/proc-tree checkpoints and staged writes', () => {
-  it('stages what a step sends with that step, and tells the first step of a fork that it is one', async context => {
+describe('chronolog/proc-tree checkpoints and what it sends', () => {
+  it('sends what a step writes with that step, and tells the first step of a fork that it is one', async context => {
     const { run, state, next, request } = await harness(context, { topicWrites: ['db'] })
     const writes = { db: [{ command: 'exec', arguments: { statements: [] } }] }
-    const staged = () => (state() as unknown as { staged?: { topics: JsonValue } }).staged?.topics
     const forked = () => (request()!.inputs.quantum as { forked?: boolean }).forked
     const forks = () => (request()!.inputs.quantum as { forks?: object }).forks
     next({ writes })
-    expect(await run('spawn', { pid: 'a' })).toMatchObject({ ok: true })
-    expect(staged()).toEqual(writes)
+    // Handed over with this command, and nothing of it stays in the state for a later one to find
+    expect(await run('spawn', { pid: 'a' })).toMatchObject({ ok: true, applies: [{ topic: 'db', commands: writes.db }] })
+    expect(JSON.stringify(state())).not.toContain('statements')
+    expect(await run('step', { pid: 'a' })).not.toHaveProperty('applies')
     // The nearest refusal: a topic it may not write to
     next({ writes: { other: writes.db } })
     expect(await run('step', { pid: 'a' })).toMatchObject({ code: 'proc:topic_denied' })
