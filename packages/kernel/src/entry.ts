@@ -3,9 +3,10 @@
  * sign along sign. An entry is none by what stands here alone: its format, its names and their order,
  * its root. What the values have to be, and what they mean, is for whoever reads them (`vote.ts`).
  */
-import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, utf8 } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, type Blake3Key, bytesToHex, compareBytes, placeOf, utf8, type Path, type Step } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
+import { idOfKey, type KeyOf, wholeKeys, type WholeKey } from './keys.js'
 
 export const ENTRY_FORMAT = 2
 /** Entries signed together at most, and so the parts' and their way's bound too. */
@@ -73,7 +74,8 @@ export function hashPair(key: Blake3Key, left: Uint8Array, right: Uint8Array): U
   return blake3Keyed(key, block)
 }
 
-function headValue(head: EntryHead): unknown[] {
+/** A head as it stands in an entry's bytes. */
+export function headValues(head: EntryHead): unknown[] {
   if (!isDigest(head.log) || !isDigest(head.by)) throw new EntryError('ENTRY_HEAD', 'log and author are ids of 32 bytes')
   if (typeof head.domain !== 'string' || head.domain.length === 0) throw new EntryError('ENTRY_HEAD', 'an entry names its domain')
   if (head.at !== null && (!Number.isSafeInteger(head.at) || head.at < 0)) throw new EntryError('ENTRY_HEAD', 'the date is in whole ms since 1970')
@@ -81,7 +83,7 @@ function headValue(head: EntryHead): unknown[] {
 }
 
 /** The head's bytes as they are hashed. */
-export const headBytes = (head: EntryHead): Uint8Array => encodeKernelCbor(headValue(head))
+export const headBytes = (head: EntryHead): Uint8Array => encodeKernelCbor(headValues(head))
 
 /** The salt of part `index`: whoever knows it can test guesses for this part only, whoever knows the seed for all. */
 export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
@@ -95,7 +97,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
 const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
-const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
+const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'shown', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
 function assertNames(parts: readonly EntryPart[]): void {
@@ -171,7 +173,7 @@ export interface EntryRequest {
 export const MAX_REQUEST_MS = 32 * 24 * 60 * 60_000
 
 /**
- * The id of a request that its author named, on every device of `person` the same (`onceMark` says who
+ * The id of a request that its author named, on every device of `person` the same (`requestMark` says who
  * that is). Two people, or two pseudonyms of one, get different ones for the same name. Whoever can
  * guess the name can check the guess.
  */
@@ -195,10 +197,25 @@ export function onceRefusal({ ends }: EntryRequest, at: number): 'operation:over
   return ends < at ? 'operation:over' : ends > at + MAX_REQUEST_MS ? 'operation:too_far' : null
 }
 
-/** What a domain keeps of a request that counted once. `person`: the account at the entry's date, or the key's id, as the authority names it. */
-export function onceMark(person: string | Uint8Array, request: { readonly id: string; readonly ends: number | null }): Uint8Array {
-  return hashPair(ONCE, blake3Sync(encodeKernelCbor([person, request.id, request.ends])), new Uint8Array(DIGEST))
+/** A place of a state that can be taken once: the row `key` of the map at `map`, from the top of the domain. */
+export interface OnceRow {
+  readonly log: Uint8Array
+  readonly domain: string
+  /** No path has a null in it: only a request's has (`requestMark`). */
+  readonly map: readonly (Step | null)[]
+  readonly key: Step
 }
+
+/**
+ * What a domain keeps of a row it took once. `taker`: where the state of whoever takes it lies in this domain, so nobody uses up a row that another may use too.
+ * It goes by the row's place and not by what stands there: a private state is written anew under each new key of its group.
+ */
+export const onceMark = (taker: Path | string | Uint8Array, { log, domain, map, key }: OnceRow): Uint8Array =>
+  hashPair(ONCE, blake3Sync(encodeKernelCbor([taker, [log, domain], map])), placeOf(key))
+
+/** A request that counts once is such a row of its own domain, and `person` takes it: the account at the entry's date, or the key's id, as the authority names it. */
+export const requestMark = (person: string | Uint8Array, { log, domain }: Pick<EntryHead, 'log' | 'domain'>, { id, ends }: { readonly id: string; readonly ends: number | null }): Uint8Array =>
+  onceMark(person, { log, domain, map: ['request', ends], key: id })
 
 /** The id of an effect: which command of which entry it comes from (`do/n`), and the slot its program names it by. */
 export const effectId = (entry: Uint8Array, command: number, slot: string): Uint8Array => hashPair(EFFECT, entry, blake3Sync(encodeKernelCbor([command, slot])))
@@ -319,7 +336,8 @@ export const sealHolds = (...seal: Parameters<typeof sealChecks>): boolean => se
 
 const bad = (why: string) => new EntryError('ENTRY_BYTES', why)
 
-function sealValue(seal: EntrySeal): unknown[] {
+/** A seal as it stands in an entry's bytes. */
+export function sealValues(seal: EntrySeal): unknown[] {
   return seal.together === undefined ? [seal.signatures] : [seal.signatures, seal.together.count, seal.together.index, seal.together.path]
 }
 
@@ -339,9 +357,12 @@ function headOf(value: unknown): EntryHead {
   if (value.length !== 5) throw bad('a head has five values')
   const [, log, domain, by, at] = value as [unknown, Uint8Array, string, Uint8Array, number | null]
   const head = { log, domain, by, at }
-  headValue(head)
+  headValues(head)
   return head
 }
+
+/** Head and seal of an entry that is shown in parts. Throws where they are none. */
+export const readHeadAndSeal = (head: unknown, seal: unknown): { readonly head: EntryHead; readonly seal: EntrySeal } => ({ head: headOf(head), seal: sealOf(seal) })
 
 /** An entry in clear: what a public domain holds, and what a private one holds sealed. */
 export interface Entry {
@@ -353,7 +374,7 @@ export interface Entry {
 
 function entryValue(entry: Omit<Entry, 'seal'>, seal: EntrySeal | null): unknown[] {
   entryRoot(entry.seed, entry.parts)
-  return [headValue(entry.head), entry.seed, entry.parts, seal === null ? null : sealValue(seal)]
+  return [headValues(entry.head), entry.seed, entry.parts, seal === null ? null : sealValues(seal)]
 }
 
 export function encodeEntry(entry: Entry): Uint8Array { return encodeKernelCbor(entryValue(entry, entry.seal)) }
@@ -391,27 +412,45 @@ export interface SentEntry {
   readonly seal: EntrySeal
 }
 
-/** What gets sealed: the seed and all parts but `content`. */
-export function entryContents(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
+/** Whose signatures a word for another log's root shows (`["shown/n", of, root, word, …]`, docs/SHOWN.md): the authors of its votes and of what made its steps. What is no word names nobody. */
+export function signersOfWord(word: unknown): Uint8Array[] {
+  const list = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : []), [, steps, votes] = list(word)
+  const shown = [...list(steps).flatMap(step => { const [ask, words] = list(step); return [ask, ...list(words)] }), ...list(votes).slice(1)]
+  return shown.flatMap(entry => { const by = list(list(entry)[0])[3]; return isDigest(by) ? [by] : [] })
+}
+/** The same of all parts of an entry, and of the one inside it that a hidden author signed. */
+const wordSigners = (parts: readonly EntryPart[]): Uint8Array[] =>
+  parts.flatMap(part => (part[0].startsWith('shown/') ? signersOfWord(part[3]) : part[0] === 'entry' && Array.isArray(part[3]) && part[3].every(Array.isArray) ? wordSigners(part[3] as unknown as EntryPart[]) : []))
+const ordered = (keys: readonly WholeKey[]): WholeKey[] => [...keys].sort((a, b) => compareBytes(a[1], b[1]))
+
+/**
+ * What gets sealed: the seed, all parts but `content`, and the whole keys behind the words it shows, each once. Those can't go beside it as elsewhere:
+ * the service would learn whose word a private domain goes by, and nobody but the group could tell that one is missing.
+ */
+export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keyOf: KeyOf = () => null): Uint8Array {
   assertNames(parts)
-  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts])
+  const ids = new Set(wordSigners(parts).map(bytesToHex)), keys = wholeKeys(ids, keyOf)
+  if (keys.length < ids.size) throw new EntryError('ENTRY_VALUE', 'it shows the word of somebody whose key is not here')
+  return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, ordered(keys)])
 }
 
 /** What was sealed in `sent`, or null if it doesn't give the root in clear: then this copy is none, for every member alike. */
-export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] } | null {
+export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents: Uint8Array): { readonly seed: Uint8Array; readonly parts: readonly EntryPart[]; readonly keys: readonly WholeKey[] } | null {
   try {
     const value = decodeKernelCbor(contents)
-    if (!Array.isArray(value) || value.length !== 2) return null
-    const [seed, sealed] = value as [Uint8Array, EntryPart[]]
-    if (!Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
-    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed]
-    return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts } : null
+    if (!Array.isArray(value) || value.length !== 3) return null
+    const [seed, sealed, keys] = value as [Uint8Array, EntryPart[], WholeKey[]]
+    if (!Array.isArray(keys) || !Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
+    const parts = sent.content === null ? sealed : [sent.content.part, ...sealed], needed = new Set(wordSigners(parts).map(bytesToHex)), ids = keys.map(idOfKey)
+    // Exactly those keys, each once: with one missing the members would wait for ever
+    if (ids.length !== needed.size || ids.some((id, i) => id === null || !needed.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], keys[i]![1]) >= 0))) return null
+    return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts, keys } : null
   } catch { return null }
 }
 
 function sentValue(sent: Omit<SentEntry, 'seal'>, seal: EntrySeal | null): unknown[] {
   const { group, epoch, nonce, ciphertext } = sent.sealing, open = sent.content
-  return [headValue(sent.head), sent.root, open === null ? null : [open.part, open.salt, open.place, open.way], [group, epoch, nonce, ciphertext], seal === null ? null : sealValue(seal)]
+  return [headValues(sent.head), sent.root, open === null ? null : [open.part, open.salt, open.place, open.way], [group, epoch, nonce, ciphertext], seal === null ? null : sealValues(seal)]
 }
 
 export function encodeSentEntry(sent: SentEntry): Uint8Array { return encodeKernelCbor(sentValue(sent, sent.seal)) }

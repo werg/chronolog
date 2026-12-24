@@ -68,7 +68,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -216,8 +216,11 @@ import {
   type FamilyImportResult,
 } from './log-session-foreign.js'
 import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
-import { laterSigners, type LogSigners, rootNamed, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
+import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import type { RootAnswer } from '@chronolog/state-tree/path-check'
+import { shownCheck } from './shown-check.js'
+import { showRows, type ShowRowsOptions } from './show-rows.js'
+import type { CheckpointHints } from './log-session-checkpoint-format.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
 import { type LogSessionCheckpointsAccess, addPastCheckpoints, exportCheckpoint, installCheckpoints, signedRoot, standingAt } from './log-session-checkpoints.js'
 import {
@@ -274,6 +277,7 @@ import type {
   FoldedCommand,
   DerivationEvidence,
   LogSessionOptions,
+  ShownWithKeys,
   ContentFallback,
   SessionSyncResult,
   SessionForkOptions,
@@ -2923,6 +2927,18 @@ export class LogSession {
    */
   exportCheckpoint(domain: string, { throughMs, firstQueries }: { readonly throughMs?: number; readonly firstQueries?: readonly PictureQuestion[] } = {}): Promise<LogCheckpointBundle | null> {
     return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs, firstQueries))
+  }
+
+  /**
+   * What another log, a page or Postgres is shown of this one (docs/SHOWN.md): `rows` under the root of `checkpoint`, which enough of this log's signers signed.
+   * `hints`: what came beside it (`decodeCheckpointBundle`), or the base this device made it of. It goes into another log's write as `LogSubmission.shown`.
+   */
+  showRows(checkpoint: Pick<BootCheckpoint, 'domain' | 'votes'>, hints: Pick<CheckpointHints, 'state' | 'authority'>, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys> {
+    return this.#whileOpen(() => showRows({
+      logId: this.logId, keyOf: this.keyOf, states: this.#states, logGenesis: () => this.#logGenesis(),
+      registers: () => this.#authorityView?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#genesis!)),
+      authorityEntries: ids => this.#entries.opened(AUTHORITY_DOMAIN, ids),
+    }, checkpoint, hints, rows, options))
   }
 
   /** The root that enough of the log's signers signed for `checkpoint`, by the votes and the log's `steps` that came with it. Throws where they aren't enough. */
@@ -5759,11 +5775,22 @@ export class LogSession {
    * and queued for the next sync.
    */
   authorCommand(params: Parameters<typeof authorCommand>[1]): Promise<AuthoredWrite> {
+    if (params.shown !== undefined) this.passKeys(params.shown.keys)
     // To a batch program in a private domain content is named by its own hash: a sealed copy goes out
     const write = (content = params.content) => authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? []
     const sealed = names.length > 0 && hash !== undefined && isBatch(this.#modulePrograms?.get(hash, params.domain)) && this.#states.epochs(params.domain) !== null
     return this.#whileOpen(() => this.#requested(async () => sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()))
+  }
+
+  /** Write what goes with no command: a rule for a source (`sourceValue`), a root that somebody signed for one, or both. */
+  authorSource(domain: string, { rule, shown, authorTimeMs }: { readonly rule?: unknown; readonly shown?: ShownWithKeys; readonly authorTimeMs?: number }): Promise<AuthoredWrite> {
+    if (shown !== undefined) this.passKeys(shown.keys)
+    return this.#whileOpen(() => this.#requested(() => commitAuthored(this.#authoringAccess, domain, {
+      at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [],
+      ...(rule === undefined ? {} : { says: [{ relation: 'source', value: rule }] }),
+      ...(shown === undefined ? {} : { shown: shown.rows }),
+    }, { attest: false })))
   }
 
   /**
@@ -5790,6 +5817,7 @@ export class LogSession {
     readonly domain: string
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
+    if (params.shown !== undefined) this.passKeys(params.shown.keys)
     return this.#whileOpen(async () => {
       const { domain } = params, topics = params.parts.map(p => p.topic)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
@@ -6111,7 +6139,7 @@ export class LogSession {
     if (why === 'broken') this.#noteVoidEntry(domain, copy)
   }
 
-  /** Per domain, the copies no reader can read as an entry: a batch naming one goes on without it. */
+  /** Per domain, the copies no reader can read as an entry: votes and batches that name one go on without it. */
   readonly #voidEntries = new Map<string, Set<string>>()
 
   #noteVoidEntry(domain: string, copy: string): void {
@@ -6119,7 +6147,8 @@ export class LogSession {
     if (ids === undefined) this.#voidEntries.set(domain, ids = new Set())
     if (ids.has(copy)) return
     ids.add(copy)
-    if (this.#laneSegments(domain) !== null) this.#store?.putVoidEntry(domain, copy)
+    this.#votesMoved.add(domain)
+    this.#store?.putVoidEntry(domain, copy)
   }
 
   /** Per domain, the service's own page cursor (it only pages: nothing rests on it). */
@@ -6783,8 +6812,11 @@ export class LogSession {
   }
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
-  #foldLog(): { readonly logId: string; readonly familyRootLogId?: string } {
-    return this.#genesis === null ? { logId: this.logId } : { logId: this.logId, familyRootLogId: familyRootOf(this.#genesis) }
+  #shownCheck: ShownCheck | null = null
+
+  #foldLog(): Parameters<typeof foldEngineOptionsOf>[1] {
+    this.#shownCheck ??= shownCheck(this.keyOf)
+    return { logId: this.logId, shown: this.#shownCheck, ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }) }
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
@@ -6983,13 +7015,15 @@ export class LogSession {
     }
     // Listed without their dates, so the list alone doesn't show that these lie behind the base
     if (base) for (const [copy, t] of this.#hiddenDates.get(domain) ?? []) if (t <= base.throughMs) elsewhere.add(copy)
+    // What is in such a copy is no entry, for every reader alike: whoever listed it could not know
+    for (const copy of this.#voidEntries.get(domain) ?? []) elsewhere.add(copy)
     const book = this.#votes.book(domain)
     // A segment after another lane's has a verifier instance of its own, seeded from the one book
     const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
     const floors = [...(base ? [base.throughMs] : []), ...(segment !== undefined && Number.isFinite(segment.from) ? [segment.from - 1] : [])]
     const segmentsOf = (policy: ResolvedSettlement) => view?.signerSegments(policy, floors.length > 0 ? Math.max(...floors) + 1 : Number.NEGATIVE_INFINITY) ?? staticSignerSegments(policy)
     let decidedHere = excluded
-    // A withdrawn entry has no effect, and a replica that lacks it never gets it. So its listings hold
+    // A withdrawn entry has no effect, and a replica that lacks it never gets it; one that nobody can read is none. So their listings hold
     // nothing, at whatever time they name (one it may be sealed under names none): on every replica,
     // whether it holds the entry or not, it counts as decided under each binding
     if (elsewhere.size > 0) {
@@ -9425,8 +9459,9 @@ export class LogSession {
    */
   async #compareRoots(): Promise<void> {
     if (this.#foreground > 0 || this.#folding.size > 0) { this.#compareSoon(); return }
-    const signers = Object.entries(this.#signers().lists.get('roots')?.signers ?? {}).filter(([by]) => by !== this.identity.id)
-    for (const domain of signers.length === 0 ? [] : [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+    const { lists } = this.#signers()
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+      const signers = Object.entries(lists.get(rootsList(lists, domain))?.signers ?? {}).filter(([by]) => by !== this.identity.id)
       const given = new Map<string, { readonly at: GivenRoot; readonly by: string[] }>()
       for (const [by, { since, until }] of signers) for (const at of this.#votes.held(domain)?.rootsBy(by) ?? []) {
         if (at.under.number < since || Math.max(at.atMs, at.through) >= until * 60_000) continue
@@ -9490,7 +9525,7 @@ export class LogSession {
     this.#assertOpen()
     if (!this.#votesRead) return null
     return this.#votes.vote(domain, atMs => {
-      const signer = this.#authorityView?.latest().registers.signerLists.get('roots')?.signers[this.#votes.self]
+      const lists = this.#authorityView?.latest().registers.signerLists, signer = lists?.get(rootsList(lists, domain))?.signers[this.#votes.self]
       return signer !== undefined && Math.max(atMs, root.through) < signer.until * 60_000 ? { root } : null
     })
   }
@@ -12001,6 +12036,7 @@ export class LogSession {
     if (this.#authoringAccessView !== undefined) return this.#authoringAccessView
     const session = this
     return this.#authoringAccessView = {
+      keyOf: this.keyOf,
       domainSpecs: this.#domainSpecs,
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),

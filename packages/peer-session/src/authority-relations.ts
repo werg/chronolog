@@ -303,7 +303,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
   import: record({
-    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', own<DomainLogGenesis>(genesisBytes, v => (v instanceof Uint8Array ? readGenesis(v) : null))), cut: must('cut', viewCut),
+    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', own<DomainLogGenesis>(genesis => genesisBytes(genesis), v => (v instanceof Uint8Array ? readGenesis(v) : null))), cut: must('cut', viewCut),
     grants: may('grants', listChanges), proofs: may('proofs', own(encodeImportProofBundleCbor, decodeImportProofBundleCbor)),
   }),
   track: record({ id: must('id', of(validTrackId)), rule: orNull('rule', own<TrackRule>(canonicalTrackRule, parseTrackRule)) }),

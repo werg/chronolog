@@ -40,6 +40,17 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly intent?: string
   readonly updates?: readonly { readonly topic: string; readonly input: ReducerJsonValue }[]
   /**
+   * Rows of other logs that the write shows (docs/SHOWN.md), checked before the command runs: each `root` is what `by` says, and the rows stand under it. `of` is the
+   * name of a source of this domain, `[log, domain]` for one that introduced itself, or null: then `by` is null too, and only `root` says what it is.
+   * Bytes are lowercase hex. A row that is `taken` was taken by nobody before.
+   */
+  readonly shown?: readonly {
+    readonly of: string | readonly [log: string, domain: string] | null
+    readonly root: string
+    readonly by: { readonly throughMs: number; readonly authorityMs: number; readonly step: { readonly number: number; readonly hash: string }; readonly weight: number } | null
+    readonly rows: readonly { readonly path: readonly (string | number)[]; readonly found: false | 'value' | 'record' | 'map' | 'list' | 'text' | 'bytes'; readonly value: ReducerJsonValue; readonly taken: readonly (string | number)[] | null }[]
+  }[]
+  /**
    * Present when the author wrote without joining (a guest: a grant to `@anyone`, `@signed-in` or its key gives it `write`): the account its
    * sign-in credential names, or `null` for anyone's write, and the name a signed-in guest chose to
    * write under (`displayName`; absent when it stays anonymous). Absent: the author is a member.

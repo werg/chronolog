@@ -384,6 +384,9 @@ longer time, and whatever gives an open one's role more. Taking something away n
 - Whoever signs in with an organization is signed in: what `@signed-in` gets, the organization gets.
 - While a page has a quorum, only a proposal changes or lifts it, whatever it gates. The proposal is
   judged as its proposer's, so that person holds `govern` or the quorum gates it.
+- A proposal that only lets people in (`approve_join`) needs one among the approvers who agreed who may do
+  all of it, at the moment it takes effect. That need not be the proposer. If several may, the one with the lowest id
+  is recorded as who let them in, so that every device records the same.
 
 **When only the quorum lets a device in**, `approvalByProposal()` says so, to the waiting device about itself
 and to approvers about any device:
@@ -567,6 +570,8 @@ After that three keys of the owner count: **the passkey, the recovery code, and 
 - **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
 - **A device and any of the three keys stop what waits.** Not a device alone: a thief who has unlocked one could stop an owner with only the paper code left, for ever.
+- **A key hands on its own place with one yes** of any other device or proof, and at once: whoever asks is the key itself, and the change only puts a new key where it stood, with just what it had (`handsOn`). It gains nothing by that.
+  So a service that lost its votes goes on under a new key, without days that it would have to count itself. With any other change beside it, the rule is as for every change.
 - **Helpers** with enough weight together are the recovery code, not a key beside it.
 - A keyring that is one of the owner's proofs signs nothing else, and only a step replaces it. The service's key is no part of "more than half".
 
@@ -581,7 +586,7 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 
 - **A device that governs the log and signs nothing asks to be let in,** with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
   and is one of the owner's devices, asks along or says yes to it.
-- **No device says yes unasked** to what another one asked for.
+- **No device says yes unasked** to what another device asked for. To a restored service that hands on its place, the first device that governs the log does.
 - `letSign(device, { proofs })` is for the dialog that adds a device: with passkey and code it signs at once, with one of them after the days. Nobody has to come back for it.
 - `removeDevice(device, { proofs })` and `removePerson` remove and make the step in one act. The service refuses what the removed device sends from then on. Everybody else does once the step holds, and `refusedFromMs` says when: now, a day to come, or
   `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step.

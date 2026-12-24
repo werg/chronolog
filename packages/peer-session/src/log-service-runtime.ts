@@ -38,7 +38,7 @@ import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
-import { checkpointBeside, rootNamed, signersOf } from './signed-root.js'
+import { checkpointBeside, rootNamed, rootsList, signersOf } from './signed-root.js'
 import { checkRoot, type ShownEntry } from '@chronolog/state-tree/path-check'
 import { MAX_SIGNERS } from '@chronolog/authority'
 import { isSeatGroup } from './authority-seats.js'
@@ -2286,7 +2286,7 @@ export class LogService {
   /** Whether this key signs the log's roots, or a policy of `domain` names it, or a role that it held at some state of the authority. */
   async #mayVote(log: HostLogState, domain: string, by: PrincipalId): Promise<boolean> {
     if ((log.authority.domainFinality.get(domain) ?? []).some(({ verifier: { policy } }) => isSequencePolicy(policy) && sequenceMembers(policy).some(m => principalOf(m.key) === by))) return true
-    if (Object.hasOwn(log.authority.signerLists.get('roots')?.signers ?? {}, by)) return true
+    if (Object.hasOwn(log.authority.signerLists.get(rootsList(log.authority.signerLists, domain))?.signers ?? {}, by)) return true
     for (const policy of this.#policiesOf(log, domain)) if (await this.#maySign(log, policy, by)) return true
     return false
   }
@@ -2533,7 +2533,7 @@ export class LogService {
         if (standing.joins === undefined) guest = standing
       }
       // An entry of a public domain says whom it lets in and nothing else that only the authority says
-      if (said !== null && said.says.length > 0) return refuse('UNAUTHORIZED', 'ENTRY_SAYS: only entries of the authority say anything of the log')
+      if (said?.says.some(({ relation }) => relation !== 'source') === true) return refuse('UNAUTHORIZED', 'ENTRY_SAYS: only entries of the authority say anything of the log')
     }
 
     // A fold may read the content an entry declares, and every reader fetches it from here: so one
@@ -2596,7 +2596,7 @@ export class LogService {
       if (domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${String(domain)}`)
       const asked = await this.#checkRequest(log, request, 'publish_checkpoint', null)
       if (!asked.ok) throw new Error(`CHECKPOINT_UNAUTHORIZED:${asked.reason}`)
-      const signers = signersOf(logId, log.authority), list = signers.lists.get('roots')!, by = idOf(request.signer)
+      const signers = signersOf(logId, log.authority), purpose = rootsList(signers.lists, domain), list = signers.lists.get(purpose)!, by = idOf(request.signer)
       if (!Object.hasOwn(list.signers, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : `domain:${domain}`, this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
       if (bundle !== undefined) {
         const roots: unknown = bundle.roots, refs: unknown = bundle.refs
@@ -2618,7 +2618,7 @@ export class LogService {
       // The keys are here: each of these signers has just asked for something, or their votes came before the root
       const offers = EntryKeys.offeredCheckpoints(logId, domain), offered = { ...await this.#get<Readonly<Record<string, LogCheckpoint>>>(offers) }
       const keyOf = await this.#keysOfShown(logId, [...votes, ...Object.values(offered).flatMap(o => o.votes)])
-      const { signedBy: { weight, keys }, picture: made } = checkRoot({ ...signers, lists: new Map([['roots', { ...list, need: 1 }]]) }, domain, votes, keyOf)
+      const { signedBy: { weight, keys }, picture: made } = checkRoot({ ...signers, lists: new Map([[purpose, { ...list, need: 1 }]]) }, domain, votes, keyOf)
       if (picture !== undefined) {
         const root = contentRootOf(picture)
         if (made === null || root !== bytesToHex(made)) throw new Error('CHECKPOINT_PICTURE_INVALID')

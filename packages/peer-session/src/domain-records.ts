@@ -7,7 +7,7 @@
  * the genesis check and the authority fold, so that all three refuse the same records.
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
-import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
+import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type ShownCheck } from '@chronolog/kernel'
 import { assertKnownOptions, isPrincipalId, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -311,7 +311,7 @@ export function factFuelOf(record: Pick<DomainRecord, 'factFuel'> | undefined): 
  * family root, once its genesis is known), and a cost schedule whose per-fact cap admits the
  * domain's `factFuel` (the default schedule while it fits).
  */
-export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId: string; readonly familyRootLogId?: string }): {
+export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId: string; readonly familyRootLogId?: string; readonly shown?: ShownCheck }): {
   readonly domain: string
   readonly label: FactLabel
   readonly isDefaultDomain: boolean
@@ -319,6 +319,7 @@ export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId:
   readonly logId: string
   readonly familyRootLogId?: string
   readonly costSchedule?: CostSchedule
+  readonly shown?: ShownCheck
 } {
   const fuel = factFuelOf(record)
   return {
@@ -328,6 +329,7 @@ export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId:
     topics: record.topics,
     logId: log.logId,
     ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
+    ...(log.shown !== undefined ? { shown: log.shown } : {}),
     ...(fuel > DEFAULT_COST_SCHEDULE.perPartMaxFuel ? {
       costSchedule: {
         ...DEFAULT_COST_SCHEDULE,

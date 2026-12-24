@@ -112,7 +112,7 @@ function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, en
   const at = options.authorTimeMs ?? session.now()
   const draft = {
     at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: session.guestCredentialNotes(spec),
-    expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null,
+    expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null, shown: options.shown?.rows ?? [],
     // What it would do once its author agreed
     approved: true,
   }

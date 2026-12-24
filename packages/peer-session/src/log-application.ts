@@ -97,7 +97,7 @@ import {
   encodeCheckpointBundle,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
-import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
+import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
 import { forkStateDigest } from './log-session-branches.js'
@@ -312,6 +312,11 @@ export interface LogSubmission {
    * here a `cas:` reference it should read (one whose node is on the log).
    */
   readonly content?: readonly string[]
+  /**
+   * Rows of other logs that the write shows, with whose word they are (docs/SHOWN.md), and the whole keys behind those words. They are checked wherever
+   * the write folds, before its commands run, and a program gets them as `tx.shown`.
+   */
+  readonly shown?: ShownWithKeys
   /**
    * The person was shown these updates and agreed to them (`LogEntry.approved`). A program that asks for it (a ledger, for whatever
    * spends) refuses a write without it: `ENTRY_NEEDS_APPROVAL:<topic>`. Only the app that holds the session can say so, after asking
@@ -2144,6 +2149,7 @@ export class LogApplicationSession {
         ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
         ...(submission.approved === true ? { approved: true } : {}),
         ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+        ...(submission.shown !== undefined ? { shown: submission.shown } : {}),
         ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         ...(preview !== undefined ? { previews: [preview] } : {}),
       })
@@ -2172,6 +2178,7 @@ export class LogApplicationSession {
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(submission.approved === true ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
       authorTimeMs,
@@ -2215,7 +2222,7 @@ export class LogApplicationSession {
   }
 
   /** Follow a write read back from this device's store (`OwnWrites`). */
-  async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'attest' | 'content'>): Promise<void> {
+  async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'attest' | 'content' | 'shown'>): Promise<void> {
     const { domain, factId } = record
     const updates = commandsOf(entry).map(({ topic, command, input }) => ({ topic, command, input }))
     const folded = this.#outcomes(record)
@@ -2231,6 +2238,7 @@ export class LogApplicationSession {
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
       ...(entry.approved ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [factId],
       authorTimeMs: record.authorTimeMs,
@@ -2335,6 +2343,7 @@ export class LogApplicationSession {
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
       ...(own.content !== undefined ? { content: own.content } : {}),
+      ...(own.shown !== undefined ? { shown: decodeLogWire(own.shown) as ShownWithKeys } : {}),
       // The same commands the person agreed to
       ...(own.approved === true ? { approved: true } : {}),
     })
@@ -2379,7 +2388,7 @@ export class LogApplicationSession {
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'expects' | 'content' | 'signal'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
@@ -2405,6 +2414,7 @@ export class LogApplicationSession {
         ? { family: familyRootOf(this.genesis) } : {}),
       ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(submission.shown !== undefined ? { shown: submission.shown } : {}),
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     submission.signal?.throwIfAborted()
@@ -6471,7 +6481,9 @@ export class LogApplicationSession {
 }
 
 /** What makes a submission the one a simulation ran: its updates and what it relies on (null: not JSON). */
-function simulationKey(submission: Pick<LogSubmission, 'updates' | 'expects'>): string | null {
+function simulationKey(submission: Pick<LogSubmission, 'updates' | 'expects' | 'shown'>): string | null {
+  // Its matching write is told apart by what it says alone
+  if (submission.shown !== undefined) return null
   try {
     return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), expects: submission.expects ?? null } as unknown as JsonValue)
   } catch { return null }

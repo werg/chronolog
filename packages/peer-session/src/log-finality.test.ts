@@ -681,7 +681,7 @@ describe('the cut and equivocating signers', () => {
     // reached anyone here: its one accept against two vetoes, refused
     const unseen = bytesToHex(sha256Sync(utf8('never delivered')))
     const late = await signedVote(k[2]!, { logId: genesis.logId, domain: 'notes', at: clock.t, list: [[unseen, cut - 5]], closed: clock.t - SLACK })
-    expect(await a.ingestPeerVotes('notes', [late.entry])).toMatchObject({ rejected: 0 })
+    expect(await a.ingestPeerVotes('notes', [late.entry], { keys: late.keys })).toMatchObject({ rejected: 0, added: [expect.any(String)] })
     expect(a.finality('notes').finalThroughMs).toBe(cut)
     expect(finalTexts(a)).toEqual(['x'])
     // Cold: the same votes read back from the store give the same cut
@@ -791,9 +791,9 @@ describe('the cut and equivocating signers', () => {
     // The fourth member's own chain: it lists the fact at another time, then only closes
     let last: string | null = null
     const lies = async (list: readonly (readonly [string, number])[] = []) => {
-      const { id: next, entry } = await signedVote(k[3]!, { logId: genesis.logId, domain: 'notes', at: clock.t, after: last, list, closed: clock.t - SLACK })
+      const { id: next, entry, keys } = await signedVote(k[3]!, { logId: genesis.logId, domain: 'notes', at: clock.t, after: last, list, closed: clock.t - SLACK })
       last = next
-      expect((await a.ingestPeerVotes('notes', [entry])).accepted).toHaveLength(1)
+      expect((await a.ingestPeerVotes('notes', [entry], { keys })).accepted).toHaveLength(1)
     }
     // The others hear of a later write alone, so they close the window of the first without it
     const heard = honest.slice(0, listers), deaf = honest.slice(listers)

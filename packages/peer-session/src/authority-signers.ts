@@ -5,8 +5,10 @@
 import {
   areSignerChanges,
   askSigners,
+  firstListsHash,
   firstSigners,
   isSignerKey,
+  listHashes,
   MAX_SIGNERS,
   NO_END,
   saySigners,
@@ -20,6 +22,7 @@ import {
   type SignerChange,
   type SignerList,
   type Signers,
+  type SignersNow,
   type SignersOutcome,
   type SignersRefusal,
   type SignersState,
@@ -112,7 +115,7 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
  * and with a service on the list the service could show it anything. Others come in by steps. The list counts for every domain, also one
  * with an order: whether a batch counts is for those who order, and what the state is after it for this list.
  */
-export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }): void {
+function firstOf(genesis: FirstOfLog): { readonly now: SignersNow; readonly lists: readonly (readonly [string, SignerList])[] } {
   const { devices, proofs, helpers, by, waitMs, need, roots, list } = genesis.signers, creator = genesis.creator
   const lists: [string, SignerList][] = [['roots', equals('roots', roots.keys, roots.quorum)]]
   const [first, ...rest] = genesis.domains ?? []
@@ -122,8 +125,16 @@ export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creato
     if (closers !== null) lists.push([domain === first!.domain ? 'closings' : `closings:${domain}`, closers])
   }
   if (list.keys.length > 0) lists.push(['list', equals('list', list.keys, list.quorum)])
-  regs.signers = firstSigners({ devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need }, lists, { lists: regs.signerLists })
+  return { now: { devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need }, lists }
 }
+export interface FirstOfLog { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }
+
+export function seedSigners(regs: AuthorityRegisters, genesis: FirstOfLog): void {
+  const { now, lists } = firstOf(genesis)
+  regs.signers = firstSigners(now, lists, { lists: regs.signerLists })
+}
+/** What the genesis says of all that in one hash (its part `start`), so somebody elsewhere who is shown a list needs nothing else of it. */
+export const startHash = (genesis: FirstOfLog): string => { const { now, lists } = firstOf(genesis); return firstListsHash(listHashes(now, lists)) }
 
 /** `author` (a key's id) asks or answers in the fact `id`, on the caller's own copy of the registers. */
 export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number): SignersOutcome | SignersRefusal {
