@@ -92,7 +92,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
   const node = { hash: computeCasHash(utf8('mine')), encoded: encodeCasNode(utf8('mine')), partition: 'public' as const }
   return {
     info: host => host.info(),
-    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, copy: 'ab'.repeat(32) })),
+    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, throughMs: at })),
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
     boot: host => host.boot({ logId, reader: req('read', null) }),
