@@ -1,7 +1,7 @@
 import { utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry } from '@chronolog/kernel'
 import { MerklePageFile, type CasPartition, type ContentAddressedStore, type ReadMerklePageFileResult } from '@chronolog/records'
-import { MACHINE_CYCLES_PER_FUEL, MACHINE_PAGE_SIZE } from './machine-name.js'
+import { MACHINE_PAGE_SIZE } from './machine-name.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 
 export * from './machine-name.js'
