@@ -34,7 +34,7 @@ describe('vectors/genesis-v1.json', () => {
     // [seed, parts] in canonical CBOR, and nothing beside it
     const list = v.parts.length < 24 ? hex(Uint8Array.of(0x80 + v.parts.length)) : `98${v.parts.length.toString(16).padStart(2, '0')}`
     expect(v.bytes).toBe(`825820${v.seed}${list}${v.parts.map(p => p.cbor).join('')}`)
-    expect(v.parts.map(p => (JSON.parse(p.json) as [string])[0]).slice(0, 14)).toEqual(['creator', 'account', 'created', 'rules', 'roles', 'grants', 'signers', 'finality', 'signals', 'issuers', 'skew', 'rate', 'origin', 'domains'])
+    expect(v.parts.map(p => (JSON.parse(p.json) as [string])[0]).slice(0, 15)).toEqual(['creator', 'account', 'created', 'rules', 'roles', 'grants', 'signers', 'start', 'finality', 'signals', 'issuers', 'skew', 'rate', 'origin', 'domains'])
 
     const genesis = decodeGenesis(hexToBytes(v.bytes))
     expect(hex(genesisId(genesis))).toBe(v.id)

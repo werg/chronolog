@@ -1,8 +1,8 @@
 /** Writes packages/kernel/vectors/entry-v2.json. Signatures are hedged, so every run makes other ones; `entry.test.ts` checks the file against the text of docs/ENTRY_FORMAT.md. */
 import { writeFileSync } from 'node:fs'
-import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex as hex, hexToBytes, KEY_SCHEME, utf8, NO_STEP } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep } from '@chronolog/kernel'
+import { alongMessage, closingDigest, copyPath, decodeEntry, decodeKernelCbor, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, keysBeside, MAX_REQUEST_MS, onceMark, requestId, requestMark, sealEntries, showPart, STEPS_TOPIC, voteParts, type EntryHead, type EntryPart, type EntrySealing, type AgreementStep } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -14,7 +14,8 @@ const json = (value: unknown) => JSON.stringify(value, (_, v: unknown) => v inst
 const headOf = (over: Partial<EntryHead> = {}): EntryHead => ({ log: fill(0x10), domain: 'notes', by: ada.id, at: 1_766_500_000_000, ...over })
 const values = (h: EntryHead) => ({ log: hex(h.log), domain: h.domain, by: hex(h.by), at: h.at })
 
-interface Sealing { readonly group: number; readonly epoch: number; readonly nonce: number; readonly key: number; readonly instead?: { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] } }
+interface Sealing { readonly group: number; readonly epoch: number; readonly nonce: number; readonly key: number; readonly instead?: { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] }; readonly keys?: (keys: readonly unknown[]) => readonly unknown[] }
+const keyOf = keysBeside(signers.map(s => [KEY_SCHEME, s.key]))
 async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: readonly EntryPart[], sealings: readonly (Sealing | null)[], along: readonly typeof ada[] = [], author = ada) {
   const root = entryRoot(seed, parts), id = entryId(head, root)
   const others = along.map(who => signMLDSA65Sync(who.signingSeed, alongMessage(id)))
@@ -22,7 +23,8 @@ async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: rea
   for (const s of sealings) {
     let sealing: EntrySealing | null = null, contents = new Uint8Array()
     if (s !== null) {
-      contents = Uint8Array.from(entryContents(s.instead?.seed ?? seed, s.instead?.parts ?? parts))
+      contents = Uint8Array.from(entryContents(s.instead?.seed ?? seed, s.instead?.parts ?? parts, keyOf))
+      if (s.keys !== undefined) { const [sealed, inside, keys] = decodeKernelCbor(contents) as unknown[]; contents = Uint8Array.from(encodeKernelCbor([sealed, inside, s.keys(keys as unknown[])])) }
       const { nonce, ciphertext } = await encryptEpochPayload(fill(s.key), BigInt(s.epoch), contents, id, fill(s.nonce, 24))
       sealing = { group: fill(s.group), epoch: s.epoch, nonce, ciphertext }
     }
@@ -30,7 +32,7 @@ async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: rea
     const bytes = sealing === null ? encodeEntry({ head, seed, parts, seal: { signatures } })
       : encodeSentEntry({ head, root, content: parts[0]![0] === 'content' ? showPart(seed, parts, 0) : null, sealing, seal: { signatures } })
     copies.push({
-      good: s?.instead === undefined, copy: hex(copy),
+      good: s?.instead === undefined && s?.keys === undefined, copy: hex(copy),
       sealing: sealing === null ? null : { group: hex(sealing.group), epoch: sealing.epoch, nonce: hex(sealing.nonce), key: hex(fill(s!.key)), contents: hex(contents), ciphertext: hex(sealing.ciphertext) },
       signatures: signatures.map(hex), bytes: hex(bytes),
     })
@@ -59,6 +61,13 @@ const entries = [
 ]
 const inner = headOf({ domain: 'secret' }), innerCopy = entryId(inner, entryRoot(fill(0x68), one))
 const innerValue: EntryPart = ['entry', [2, inner.log, inner.domain, inner.by, inner.at], fill(0x68), one, [[sealEntries([innerCopy], ada.signingSeed)[0]!.signatures[0]!]]]
+// Rows of another log, with the word of two who signed there. In a private domain their keys are inside, and a copy with one too few, one too many or in another order is none
+const voteOf = (by: Uint8Array) => [[2, fill(0x12), 'votes/ledger', by, 1_766_500_000_000], [[['root', 0, 0, fill(0x91)], fill(0x92), 0, [fill(0x93), fill(0x94)]]], [[fill(0x95, 64)]], null]
+const shows: EntryPart[] = [...one, ['shown/0', 'ledger', fill(0x91), [['step', fill(0x96), [['roots', fill(0x97)]], 1, fill(0x98), fill(0x99)], [], ['votes', voteOf(ben.id), voteOf(cleo.id)]], [[['topic', 'transfers', 7], ['topic', 'notes']], [['topic', 'rate'], null]], fill(0x9a, 40)],
+  ['shown/1', null, fill(0x9b), null, [[['topic', 'rate'], null]], fill(0x9c, 40)]]
+entries.push(await entry('public, shows rows of another log', headOf(), fill(0x6d), shows, [null]),
+  await entry('private, shows rows of another log, with the keys of who signed there', headOf({ domain: 'secret' }), fill(0x6e), shows,
+    [first, { ...second, keys: keys => keys.slice(1) }, { ...second, keys: keys => [...keys, [KEY_SCHEME, ada.key]] }, { ...second, keys: keys => [...keys].reverse() }]))
 entries.push(await entry('public, naming the one before it, in a domain without chains', headOf(), fill(0x6c), [...one, ['after', fill(0x78)]], [null]))
 entries.push(await entry('private, the author hidden behind a pseudonym', headOf({ domain: 'secret', by: cleo.id, at: null }), fill(0x69), [innerValue], [first], [], cleo))
 
@@ -225,7 +234,15 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
       [fill(0x11), 'account-2', 'fee-2026-12', at + 5], [fill(0x11), ada.id, 'fee-2026-12', at + 5]] as const)
       .map(([log, person, name, ends]) => ({ log: hex(log), person: JSON.stringify(typeof person === 'string' ? person : { hex: hex(person) }), name, ends, id: requestId(log, person, name, ends) })),
     marks: ([[ada.id, { id: 'fee-2026-12', ends: at + 5 }], [ada.id, { id: 'fee-2026-12', ends: null }], [ada.id, { id: 'fee-2026-12', ends: at + 6 }], [ben.id, { id: 'fee-2026-12', ends: at + 5 }], ['account-1', { id: 'fee-2026-12', ends: at + 5 }]] as const)
-      .map(([person, request]) => ({ person: JSON.stringify(typeof person === 'string' ? person : { hex: hex(person) }), ...request, mark: hex(onceMark(person, request)) })),
+      .map(([person, request]) => ({ log: hex(fill(0x11)), domain: 'app', person: JSON.stringify(typeof person === 'string' ? person : { hex: hex(person) }), ...request, mark: hex(requestMark(person, { log: fill(0x11), domain: 'app' }, request)) })),
+    // Rows of another log: by who takes them, whose they are, and where they stand
+    rows: ([
+      [['topic', 'payments'], 0x12, 'ledger', ['topic', 'transfers', 'out', 'acct:ann'], fill(0x31)], [['topic', 'refunds'], 0x12, 'ledger', ['topic', 'transfers', 'out', 'acct:ann'], fill(0x31)],
+      [['topic', 'payments'], 0x13, 'ledger', ['topic', 'transfers', 'out', 'acct:ann'], fill(0x31)], [['topic', 'payments'], 0x12, 'notes', ['topic', 'transfers', 'out', 'acct:ann'], fill(0x31)],
+      [['topic', 'payments'], 0x12, 'ledger', ['topic', 'transfers', 'out', 'acct:ben'], fill(0x31)], [['topic', 'payments'], 0x12, 'ledger', ['topic', 'transfers', 'out', 'acct:ann'], fill(0x32)],
+      [['topic', 'payments'], 0x12, 'ledger', ['topic', 'transfers', 'out', 'acct:ann'], '7'], [['topic', 'payments'], 0x12, 'ledger', ['topic', 'transfers', 'out', 'acct:ann'], 7],
+      [['topic', 'escrow', 'account', fill(0x41)], 0x12, 'ledger', ['topic', 'Käse', -3], 'Käse'],
+    ] as const).map(([taker, log, domain, map, key]) => ({ taker: json(taker), log: hex(fill(log)), domain, map: json(map), key: json(key), mark: hex(onceMark(taker, { log: fill(log), domain, map, key })) })),
     dates: [[at - 1, 'operation:over'], [at, null], [at + MAX_REQUEST_MS, null], [at + MAX_REQUEST_MS + 1, 'operation:too_far'], [null, null]].map(([ends, refused]) => ({ at, ends, refused })),
     parts: ([
       ['no end', ['request', 'r'], { id: 'r' }], ['an end', ['request', 'r', 5], { id: 'r', ends: 5 }], ['for good', ['request', 'r', null], { id: 'r', ends: null }],

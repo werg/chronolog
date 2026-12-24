@@ -4,22 +4,36 @@
  * next, so a fact costs what it changes and not what the page has. It also says whom and what a fact changed,
  * which is all that seats and audiences are made anew from.
  */
-import { NEVER, PAGE, directCohort, isOwnCohort, isSomebody, keyringSubject, listCohort, orgSubject, type Until } from '@chronolog/authority'
-import type { AuthorityRegistersRecord, DelegationGrant } from './datalog-authority.js'
+import { NEVER, PAGE, accountSubject, directCohort, isOwnCohort, isSomebody, jobCohort, keyringSubject, listCohort, orgSubject, type Until } from '@chronolog/authority'
+import type { AuthorityRegistersRecord, DelegationGrant, WorksFor } from './datalog-authority.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import { deviceSubjectOf, orderingKeys, ordersDomain, principalOfSubject } from './datalog-authority.js'
 import { keysChanged, LayeredMap } from './layered-map.js'
 
 /** The registers that say who is where. */
 export type MemberRegisters = Pick<AuthorityRegistersRecord, 'devices' | 'accounts' | 'keyringScopes' | 'revoked' | 'grants' | 'groupMembers' |
-  'banned' | 'joinGroups' | 'imports' | 'delegations' | 'roleDefs' | 'domainFinality'>
+  'banned' | 'worksFor' | 'joinGroups' | 'imports' | 'delegations' | 'roleDefs' | 'domainFinality'>
 
 /** What a list gives those in one of its cohorts (`listCohort`): a grant to the cohort, for as long as the list is fresh. */
 export type ListGrant = readonly [cohort: string, role: string, target: typeof PAGE, until: number]
 
+/** Whom a key works for: a limited key, or a job's. Undefined for everybody else. */
+export function workerOf(regs: Pick<MemberRegisters, 'worksFor' | 'accounts'>, key: PrincipalId): WorksFor | undefined {
+  const account = regs.accounts.get(key)
+  return regs.worksFor.get(account !== undefined ? accountSubject(account) : deviceSubjectOf(key))
+}
+
+/** Whether `key` works for the person whose device `by` is. Such a device hands it the keys it may have, with no courier (`recipients` of a key group). */
+export function worksForPersonOf(regs: Pick<MemberRegisters, 'worksFor' | 'accounts'>, key: PrincipalId, by: PrincipalId): boolean {
+  const person = regs.accounts.get(by)
+  return person !== undefined && workerOf(regs, key)?.person === person
+}
+
 export interface Members {
   /** The device subjects acting for an account, removed ones too. */
   readonly devices: ReadonlyMap<string, ReadonlyMap<string, true>>
+  /** What works for an account: keys and jobs, removed ones too. */
+  readonly workers: ReadonlyMap<string, ReadonlyMap<string, true>>
   /** Those kept for a scope. */
   readonly keyrings: ReadonlyMap<string, ReadonlyMap<string, true>>
   /** Members with their ends: of each group, and of each cohort of people's own grants (`isOwnCohort`). */
@@ -90,12 +104,12 @@ class Nested<V> {
 }
 
 const EMPTY: Members = {
-  devices: new LayeredMap(), keyrings: new LayeredMap(), members: new LayeredMap(), memberOf: new LayeredMap(), setGrants: new LayeredMap(),
+  devices: new LayeredMap(), workers: new LayeredMap(), keyrings: new LayeredMap(), members: new LayeredMap(), memberOf: new LayeredMap(), setGrants: new LayeredMap(),
   leading: new LayeredMap(), lists: [], otherKeys: new LayeredMap(), ends: new LayeredMap(),
 }
 const NO_REGISTERS: MemberRegisters = {
   devices: new Set(), accounts: new Map(), keyringScopes: new Map(), revoked: new Set(), grants: new Map(), groupMembers: new Map(),
-  banned: new Set(), joinGroups: new Map(), imports: new Map(), delegations: new Map(), roleDefs: new Map(), domainFinality: new Map(),
+  banned: new Set(), worksFor: new Map(), joinGroups: new Map(), imports: new Map(), delegations: new Map(), roleDefs: new Map(), domainFinality: new Map(),
 }
 
 const count = <K>(of: LayeredMap<K, number>, key: K, by: 1 | -1): void => {
@@ -107,6 +121,7 @@ const count = <K>(of: LayeredMap<K, number>, key: K, by: 1 | -1): void => {
 /** The members after a fact, from those before it and the registers on both sides; from nothing without them. */
 export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_REGISTERS, now: MemberRegisters): Members & { readonly changes: MemberChanges } {
   const devices = new Nested(before.devices)
+  const workers = new Nested(before.workers)
   const keyrings = new Nested(before.keyrings)
   const members = new Nested(before.members)
   const memberOf = new LayeredMap(before.memberOf), setGrants = new LayeredMap(before.setGrants)
@@ -168,6 +183,14 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
   for (const account of keysChanged(was.joinGroups, now.joinGroups)) {
     people.add(`acct:${account}`)
     for (const group of now.joinGroups.get(account) ?? []) named.add(orgSubject(group))
+  }
+
+  for (const subject of keysChanged(was.worksFor, now.worksFor)) {
+    const [a, b] = [was.worksFor.get(subject), now.worksFor.get(subject)]
+    if (a?.person !== undefined) workers.change(accountSubject(a.person), w => w.delete(subject))
+    if (b?.person !== undefined) workers.change(accountSubject(b.person), w => w.set(subject, true))
+    if (a === undefined && subject.startsWith('acct:')) named.add(jobCohort(subject.slice(5)))
+    people.add(subject)
   }
 
   // Grants and memberships
@@ -238,7 +261,9 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
     const kept = new Set((memberOf.get(who) ?? NOWHERE).map(([set]) => set))
     for (const [set, until] of has) if (!kept.has(set)) enter(who, set, until)
   }
-  return { devices: devices.all, keyrings: keyrings.all, members: members.all, memberOf, setGrants, leading, lists, otherKeys, ends, changes: { people, named, ways } }
+  // What works for somebody may do more or less when they may
+  for (const who of [...people]) for (const subject of workers.all.get(who)?.keys() ?? []) people.add(subject)
+  return { devices: devices.all, workers: workers.all, keyrings: keyrings.all, members: members.all, memberOf, setGrants, leading, lists, otherKeys, ends, changes: { people, named, ways } }
 }
 
 /** Whether a list the page takes roles from names the key itself, with a role that counts here. */

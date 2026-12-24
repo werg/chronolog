@@ -9,7 +9,7 @@ import type { SettlementKey } from './log-anchors.js'
 import type { BatchVerdict, MemberEquivocation, SequenceCommitteeOptions, SequenceCommitteeStatus } from './sequence-committee.js'
 import { SequenceRuntime, type SequenceBinding } from './sequence-runtime.js'
 import {
-  sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
+  certificateSigners, sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
   type BatchState, type bftPolicy, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy,
 } from './settled-sequence.js'
 
@@ -42,7 +42,7 @@ export class Clock {
 }
 
 /** What `signer` signed in the log, opened anew, which shuts out whoever had it open. */
-export const journalIn = (store: MemoryBytesStore, signer: string, create?: true | 'lost', logId = LOG): Promise<ProtocolStepJournal> =>
+export const journalIn = (store: MemoryBytesStore, signer: string, create?: true, logId = LOG): Promise<ProtocolStepJournal> =>
   ProtocolStepJournal.open({ store, logId, signer, owner: 'test', ...(create === undefined ? {} : { create }) })
 
 /** What a committee's members run. */
@@ -64,8 +64,6 @@ export interface Member<D extends Driver> {
   readonly facts: Set<string>
   readonly equivocations: MemberEquivocation[]
   driver: D | null
-  /** The number in the entry it wrote after it lost its journal. */
-  number: string | null
   /** The application's state at a height, where the policy asks for it; null while this member does not know it. */
   appState: (height: number) => string | null
   /** New keys for the state that this member holds. */
@@ -99,11 +97,11 @@ export class Network<D extends Driver> {
     const policyKeys: SettlementKey[] = weights.map((weight, i) => weight === 1 ? keys[i]!.key : { key: keys[i]!.key, weight })
     this.policy = kind.policy(policyKeys, { intervalMs: 0, ...options })
     this.members = weights.map((_, index) => ({
-      index, store: new MemoryBytesStore(), journal: null, chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, number: null, appState: stateAt, stateKeys: [], skew: 0, ahead: 0,
+      index, store: new MemoryBytesStore(), journal: null, chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, appState: stateAt, stateKeys: [], skew: 0, ahead: 0,
     }))
   }
   get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, NO_STEP, 0) }
-  async start(index: number, options: { create?: true | 'lost'; seed?: number } = { create: true }): Promise<D> {
+  async start(index: number, options: { create?: true; seed?: number } = { create: true }): Promise<D> {
     const m = this.members[index]!, signer = keys[index]!
     m.journal = await journalIn(m.store, signer.key, options.create)
     m.driver = await this.kind.open({
@@ -126,11 +124,7 @@ export class Network<D extends Driver> {
           for (const other of this.members) if (other !== m && (to === undefined || to === other.index)) this.frames.push({ from: index, to: other.index, frame })
         },
         equivocation: proof => { m.equivocations.push(proof) },
-        ownEntry: number => {
-          m.number = number
-          if (!m.facts.has(number)) for (const other of this.members) if (other === m || !this.cut(index, other.index)) { other.facts.add(number); other.driver?.poke() }
-          return m.settled.find(b => b.ids.includes(number))?.height ?? null
-        },
+        votedAfter: height => m.certificates.some(c => c.batch.height > height && certificateSigners(this.policy, c.proof).includes(signer.key)),
       },
     })
     return m.driver

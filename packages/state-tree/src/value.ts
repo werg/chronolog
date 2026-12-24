@@ -2,18 +2,14 @@
  * Values as the tree reads them: canonical CBOR, and a number that is no safe whole one as a double (rust/core/tree/src/cbor.rs).
  * An object and a `Map` with the same members are the same value. `undefined` as an object's member is none; in a list or a `Map` it is null.
  */
-import { encodeCanonicalCbor } from '@chronolog/canonical'
+import { encodeCanonicalCbor, keyText, stepBytes, type Path, type Step } from '@chronolog/canonical'
 
-/** One step of a path: a member of a map (text, bytes or a whole number), or an item of a list (a whole number). */
-export type Step = string | number | bigint | Uint8Array
-/** A path is a list of steps. Nothing here splits a string, so a step may hold any character. */
-export type Path = readonly Step[]
+export type { Path, Step }
 export type Plain = null | boolean | number | bigint | string | Uint8Array
 
 /** The most steps to a value, as in the kernel's encoder. */
 const MAX_DEPTH = 256
 
-const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 /** Bytes that grow. Numbers other than in CBOR are little-endian. */
@@ -74,7 +70,7 @@ export class Bytes {
       if (i === length) { this.#bytes[at] = 0x60 | length; return }
       this.#size = at
     }
-    const bytes = utf8(text)
+    const bytes = keyText(text)
     this.#head(3, bytes.length)
     this.put(bytes)
   }
@@ -157,28 +153,6 @@ const ASCII = /^[\u0000-\u007f]*$/u
 function compare(a: Uint8Array, b: Uint8Array): number {
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return a[i]! - b[i]!
   return 0
-}
-
-/** UTF-8 would write every lone surrogate as the same character, and two keys would share one place. */
-function utf8(text: string): Uint8Array {
-  if (/\p{Surrogate}/u.test(text)) throw new Error('STATE_TREE_KEY: not well-formed text')
-  return encoder.encode(text)
-}
-
-/** A step's kind (1 text, 2 bytes, 3 whole number), then UTF-8, the bytes, or eight bytes little-endian. So `1` and `'1'` are two keys. */
-function stepBytes(step: Step): Uint8Array {
-  const bytes = typeof step === 'string' ? utf8(step) : step instanceof Uint8Array ? step : null
-  if (bytes !== null) {
-    const out = new Uint8Array(1 + bytes.length)
-    out[0] = typeof step === 'string' ? 1 : 2
-    out.set(bytes, 1)
-    return out
-  }
-  if (typeof step === 'bigint' ? BigInt.asIntN(64, step) !== step : !Number.isSafeInteger(step)) throw new Error('STATE_TREE_KEY: a step of a path is text, bytes or a whole number')
-  const out = new Uint8Array(9)
-  out[0] = 3
-  new DataView(out.buffer).setBigInt64(1, BigInt(step as number | bigint), true)
-  return out
 }
 
 export function encodeValue(value: unknown): Uint8Array {

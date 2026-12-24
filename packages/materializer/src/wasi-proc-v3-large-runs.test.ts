@@ -97,7 +97,7 @@ it.each([
   ['3 MB of output', print(30, 100_000), 0, 0],
   ['9 MB of output', print(90, 100_000), 'wasi:output_too_large', 0],
   ['1,000 new files', `(i32.store (i32.const 0) (i32.const 2048)) (i32.store (i32.const 4) (i32.const 1)) ${times(1000, `(i32.store8 (i32.const 2061) (i32.add (i32.const 65) (i32.div_u (local.get $i) (i32.const 676))))
-    ${must(open(14, 1, 66))} ${must('(call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12))')} (drop (call $close (i32.load (i32.const 8))))`)}`, 0, 0],
+    ${must(open(14, 1, 66))} ${must('(call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12))')} (drop (call $close (i32.load (i32.const 8))))`)}`, 0, 'suspended'] , // its first step ends after 800 changed paths
 ] as const)('%s has an outcome, in a one-shot run and in a resident process', async (_name, body, oneShot, resident) => {
   const d = await device()
   const bytes = program(body), context = await d.drive({ ...files(10_000), '/a/b/c': null })
@@ -108,8 +108,8 @@ it.each([
   const table = new DerivationTable({ cas: d.cas, allowed: new Set([fn]), policy: { mode: 'execute' }, sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
   const request = { fn, inputs: { quantum: { entry: '_start' } }, context }
   await table.resolve(request)
-  const output = table.known(request)!.output as { rejected?: string; exitCode?: number }
-  expect(output.rejected ?? output.exitCode).toBe(resident)
+  const output = table.known(request)!.output as { rejected?: string; exitCode?: number; status?: string }
+  expect(output.rejected ?? output.exitCode ?? output.status).toBe(resident)
 })
 
 it('a query answered with as large a value as a topic may hold is recorded', async () => {

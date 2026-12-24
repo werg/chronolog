@@ -20,11 +20,12 @@ const SLACK = 1_000
 type Checkpoints = NonNullable<Parameters<typeof LogApplicationSession.open>[0]['checkpoints']>
 
 async function page() {
-  const notary = createLogIdentity(), owner = createLogIdentity(), writer = createLogIdentity(), admin = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
+  const notary = createLogIdentity(), owner = createLogIdentity(), writer = createLogIdentity(), admin = createLogIdentity(), second = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }, { domain: 'quiet', isDefaultDomain: false, topics: ['quiet'] }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -61,7 +62,7 @@ async function page() {
       expect(entries.filter(e => e.at > cut && e.at <= authority), domain).toEqual([])
     }
   }
-  return { host, owner, writer, admin, genesis, clock, now, open, settle, publish, count, cutOf, consistent }
+  return { host, owner, writer, admin, second, genesis, clock, now, open, settle, publish, count, cutOf, consistent }
 }
 
 /** `target` with some of its methods replaced. */
@@ -120,10 +121,10 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
 describe('an authority checkpoint newer than a domain\'s', () => {
   for (const [change, covered] of [['removed', true], ['removed', false], ['admitted', true]] as const) {
     it(`a new device judges the writes between them by the authority as it stood (${change}, ${covered ? 'after' : 'without'} a checkpoint of the domain), and so do the devices that start from what it publishes`, async () => {
-      const { open, owner, count, writes } = await pair(change, covered)
+      const { open, second: other, count, writes } = await pair(change, covered)
       const whole = await open(undefined, { trust: 'none' })
       expect(await count(whole)).toBe(writes)
-      const second = await open(owner)
+      const second = await open(other)
       expect(second.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
       expect(await count(second)).toBe(writes)
       expect(second.session.finality('app').finalCount).toBe(whole.session.finality('app').finalCount)
@@ -278,14 +279,14 @@ describe('a change of rights the log refused as late', () => {
     await p.publish(app, (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!)
     const whole = await p.open(undefined, { trust: 'none' })
     expect(await seen(p, whole)).toMatchObject({ n: 4, finalCount: 4 })
-    const store = new MemoryBytesStore(), fresh = await p.open(p.owner, { publishEvery: 0 }, store)
+    const store = new MemoryBytesStore(), fresh = await p.open(p.second, { publishEvery: 0 }, store)
     // From the first moment: right, or not final
     if (await p.count(fresh) !== 4) expect(fresh.session.finality('app').finalCount).toBe(0)
     await agrees(p, fresh, whole, 'new')
     expect(await fresh.publishCheckpoint('app')).toHaveLength(1)
     await fresh.close()
     await agrees(p, await p.open(), whole, 'third')
-    await agrees(p, await p.open(p.owner, { publishEvery: 0 }, store), whole, 'again')
+    await agrees(p, await p.open(p.second, { publishEvery: 0 }, store), whole, 'again')
   }, 60_000)
 
   it('a service that gives a refused change and withholds one the log took: nothing past the base is final', async () => {
@@ -415,7 +416,7 @@ describe('a change of rights the log refused as late', () => {
     const whole = await p.open(undefined, { trust: 'none' }), what = `seed ${seed}: ${trace.join(' ')}`
     await agrees(p, await p.open(), whole, what)
     for (const a of admins) await agrees(p, a, whole, `${what}, an administrator`)
-    const last = await p.open(p.owner)
+    const last = await p.open(p.second)
     await last.publishCheckpoint()
     await agrees(p, await p.open(), whole, `${what}, after another checkpoint`)
   }, 60_000)

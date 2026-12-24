@@ -484,7 +484,7 @@ describe('one pool: scheduling', () => {
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
       factId: '3'.repeat(64), authorHex, request: { id: 'c' }, effectiveTimeMs: 1,
-      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, expects: [], content: [],
+      updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, expects: [], content: [], shown: [],
     } as unknown as DomainFoldContext))().catch(() => undefined)
     // Long work holds the only worker; the peer's fact queues first, then this device's write
     const long = started(host.runTask('echo', 'linux-boot', { priority: 'long' }))

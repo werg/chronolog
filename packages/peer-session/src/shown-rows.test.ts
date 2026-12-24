@@ -1,0 +1,141 @@
+/** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
+import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
+import { encodeKernelCbor, shownPart, type ShownRow, type WholeKey } from '@chronolog/kernel'
+import { MemoryBytesStore } from '@chronolog/records'
+import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
+import { afterEach, describe, expect, it } from 'vitest'
+import { sealed, written } from './entries.fixture.js'
+import { notaryPolicy } from './log-anchors.js'
+import { LogApplicationSession } from './log-application.js'
+import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
+import type { ShownWithKeys } from './log-session-types.js'
+
+const TEAM = 'ab'.repeat(32)
+/** Keeps what it is told, and what its write showed. */
+const PROGRAM = `export default {
+  reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.key]: tx.shown === undefined || tx.shown.length === 0 ? tx.payload.value : tx.shown } } },
+  query(state) { return state },
+}`
+const open: LogApplicationSession[] = []
+afterEach(async () => { for (const app of open.splice(0)) await app.close() })
+
+/** A page with one owner. Its service says what is final. */
+async function page(topic: string, sealed: boolean) {
+  const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), [owner, key] = [createLogIdentity(), generateEpochKey()]
+  const genesis = await createLog(host, {
+    finality: notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
+    domains: [{ domain: 'app', ...(sealed ? { privacy: { content: { group: TEAM } } } : {}), isDefaultDomain: true, topics: [topic] }], ...(sealed ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
+  })
+  const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0 })
+    open.push(app)
+    if (sealed) app.session.setGroupKey(TEAM, 1, key)
+    await app.sync()
+    return app
+  }
+  const app = await device(owner), module = 'cas:sha256-' + await app.cas.put(utf8(PROGRAM), [], 'public')
+  const bound = await app.session.bindTopic({ domain: 'app', topic, module, initialState: {} })
+  if (!bound.ok) throw new Error(bound.code)
+  await app.sync()
+  const final = async (count: number) => { await expect.poll(async () => { await app.sync(); return app.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBe(count) }
+  return { log: genesis.logId, host, key, app, owner, final, device }
+}
+type Page = Awaited<ReturnType<typeof page>>
+
+/** Rows of `page` as somebody else gets them. */
+async function shows({ app }: Page, rows: readonly ShownRow[], as?: string, neighbours = false): Promise<ShownWithKeys> {
+  const { base } = (await app.session.exportCheckpoint('app'))!, checkpoint = (await app.session.signCheckpoint(base))!
+  return app.session.showRows(checkpoint, base, rows, { ...(as === undefined ? {} : { as }), neighbours })
+}
+const rule = (log: string, more: Partial<SourceRule> = {}): SourceRule =>
+  ({ of: [log, 'app'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
+const PRICE: ShownRow = { path: ['topic', 'prices', 'tea'], taker: null }
+
+describe.each([[false, false], [true, false], [false, true]])('a page goes by another one (that one sealed: %s, this one: %s)', (from, to) => {
+  it('its program gets what stands there, whose word that is, and the same on every device', async () => {
+    const shop = await page('prices', from), here = await page('payments', to)
+    await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
+    await shop.final(1)
+
+    // Without a word said before: the log's id is enough
+    const shown = await shows(shop, [PRICE]), write = (key: string, value: ShownWithKeys) => here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown: value })
+    const outcome = async (key: string, value: ShownWithKeys) => { const { outcome, rejectionCode } = await (await write(key, value)).materialized(); return rejectionCode ?? outcome }
+    expect(await outcome('a', shown)).toBe('accepted')
+    const said = (await here.app.query<Record<string, unknown[]>>('payments', null))['a']![0]
+    expect(said).toMatchObject({ of: [shop.log, 'app'], by: { weight: 1, step: { number: 0 } }, rows: [{ path: ['topic', 'prices', 'tea'], found: 'value', value: 5, taken: null }] })
+
+    // As a source, by its name
+    const home = await shows(shop, [PRICE], 'shop')
+    expect(await outcome('early', home)).toBe('shown:source')
+    await here.app.session.authorSource('app', { rule: sourceValue('shop', rule(shop.log)) })
+    expect(await outcome('b', home)).toBe('accepted')
+    // The domain holds the root now
+    expect(await outcome('c', { rows: home.rows.map(r => ({ ...r, word: null })), keys: [] })).toBe('accepted')
+    // That nothing stands there tells where something else stands, so a private page says it only when asked to
+    const none: ShownRow[] = [{ path: ['topic', 'other'], taker: null }]
+    if (from) await expect(shows(shop, none, 'shop')).rejects.toThrow('STATE_TREE_NEIGHBOUR')
+    const other = await shows(shop, none, 'shop', true)
+    expect(await outcome('d', other)).toBe('shown:path')
+
+    const state = await here.app.query('payments', null)
+    expect(Object.keys(state as object).sort()).toEqual(['a', 'b', 'c'])
+    await here.app.sync()
+    // Nobody tells a new device any key: they stand beside the entries or in them
+    const second = await here.device(here.owner)
+    expect(await second.query('payments', null)).toEqual(state)
+  }, 60_000)
+})
+
+it('an entry whose sealed keys are not exactly those it needs is none, for everybody alike, and nobody waits for it', async () => {
+  const shop = await page('prices', false), here = await page('payments', true), other = createLogIdentity()
+  await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
+  await shop.final(1)
+  const shown = await shows(shop, [PRICE]), second = await here.device(here.owner)
+  const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
+    const entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
+    const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, epoch: 1, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
+    // The service sees nothing wrong with any of them
+    expect(sent).toMatchObject({ ok: true })
+  }
+  await write('good', keys => keys)
+  const bent: Record<string, (keys: readonly unknown[]) => unknown> = {
+    missing: () => [], none: () => null, twice: keys => [...keys, ...keys], more: keys => [...keys, [KEY_SCHEME, other.publicKey]], another: () => [[KEY_SCHEME, other.publicKey]], scheme: () => [['another', shown.keys[0]![1]]],
+  }
+  for (const [key, change] of Object.entries(bent)) await write(key, change)
+  const after = await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key: 'after', value: 1 } }], shown: { rows: [], keys: [] } })
+  expect(await after.materialized()).toMatchObject({ outcome: 'accepted' })
+  await second.sync()
+  // Also a device that comes later, whom nobody told which ones the others left out
+  const third = await here.device(here.owner)
+  for (const app of [here.app, second, third]) {
+    await expect.poll(async () => { await app.sync(); return Object.keys(await app.query<object>('payments', null)).sort() }, { timeout: 20_000 }).toEqual(['after', 'good'])
+    expect(app.session.invalidEntries().map(e => e.reason.split(':')[0])).toEqual(Object.keys(bent).map(() => 'ENTRY_BROKEN'))
+  }
+  // And the domain closes over them
+  await expect.poll(async () => { await here.app.sync(); return here.app.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(2)
+  expect(await second.query('payments', null)).toEqual(await here.app.query('payments', null))
+}, 60_000)
+
+it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {
+  const shop = await page('prices', false), here = await page('payments', false)
+  await shop.app.write('prices', 'set', { key: 'tea', value: 1 })
+  await shop.final(1)
+  await here.app.session.authorSource('app', { rule: sourceValue('shop', rule(shop.log)) })
+  await here.app.session.authorSource('app', { shown: await shows(shop, [], 'shop') })
+  const { base } = await (async () => { await here.final(2); return (await here.app.session.exportCheckpoint('app'))! })(), checkpoint = (await here.app.session.signCheckpoint(base))!
+  const row = await here.app.session.showRows(checkpoint, base, [{ path: ['topic', 'source/shop', 'roots', 0, 'throughMs'], taker: null }, { path: ['topic', 'source/shop', 'rule', 'of', 0], taker: null }])
+  expect(row.rows[0]!.proof.length).toBeGreaterThan(0)
+  expect(row.rows[0]!.of).toEqual([hexToBytes(here.log), 'app'])
+}, 60_000)
+
+it.each([false, true])('a row that is taken shows until when it can be, and nothing of its neighbours (sealed: %s)', async sealed => {
+  const shop = await page('prices', sealed)
+  await shop.app.write('prices', 'set', { key: 'one', value: { ends: 5, to: 'ann' } })
+  await shop.app.write('prices', 'set', { key: 'two', value: { to: 'ben' } })
+  await shop.final(2)
+  const take = (key: string): ShownRow => ({ path: ['topic', 'prices', key], taker: ['topic', 'payments'] })
+  const { rows, keys } = await shows(shop, [take('one'), take('two')])
+  const { given, takes } = checkShown(encodeKernelCbor([shownPart(0, rows[0]!), keys]), null)
+  expect([given.rows.map(r => r.found === false), takes.map(t => t.ends)]).toEqual([[false, false], [5, null]])
+  if (sealed) await expect(shows(shop, [take('one'), take('three')])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
+}, 60_000)

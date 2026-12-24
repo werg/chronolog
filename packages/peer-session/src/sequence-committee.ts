@@ -58,13 +58,8 @@ export interface SequenceCommitteeHost {
   /** Send a frame to one peer (the `from` of a frame it sent) or to every other member. */
   send(frame: Uint8Array, to?: unknown): void
   equivocation?(proof: MemberEquivocation): void
-  /**
-   * This member's journal was lost, or is an old copy (`bft-qc`). Write an entry of its own with this random
-   * number into the domain, unless it is there. The answer is the height of the batch that holds it, or
-   * null until then. A batch after that one was made after the loss, so the member votes again there.
-   * Without this a member that lost its journal needs a new key.
-   */
-  ownEntry?(number: string): number | null
+  /** Whether a settled batch past `height` carries this member's vote. */
+  votedAfter(height: number): boolean
 }
 
 export type { CommitteeClock }
@@ -88,10 +83,7 @@ export interface SequenceCommitteeOptions {
   /** This member's signing seed. Its public key must be in the policy. */
   readonly signer: { readonly key: string; readonly signingSeed: Uint8Array }
   readonly engine: ProtocolEngineFactory
-  /**
-   * What `signer` signed in this log, one journal for all its committees. If it says that one was lost, a `bft-qc` member
-   * votes again behind an entry of its own (`ownEntry`). A `crash-quorum` one can't (`CONSENSUS_SAFETY_STATE_MISSING`), and needs a new key.
-   */
+  /** What `signer` signed in this log, one journal for all its committees. If that is `lost`, the member only follows, and needs a new key. */
   readonly journal: ProtocolStepJournal
   readonly host: SequenceCommitteeHost
   readonly clock?: CommitteeClock
@@ -111,10 +103,8 @@ export interface AppStateMismatch {
 export type CommitteeWaiting =
   /** After a start: for what the others have of this member. */
   | { readonly state: 'asking'; readonly answered: number; readonly needed: number; readonly silent: readonly string[] }
-  /** This member's journal is lost. It votes again behind the batch that holds its own entry, or under a new key where the host can't write one. */
-  | { readonly state: 'journal-lost'; readonly until: 'next-batch' | 'new-key' }
-  /** So many journals are lost that those left can't settle this batch: it takes a step of the log. */
-  | { readonly state: 'needs-step'; readonly lost: readonly string[]; readonly needed: number }
+  /** This member signed something that its journal doesn't know: it votes again under a new key. */
+  | { readonly state: 'journal-lost' }
 
 export interface SequenceCommitteeStatus {
   readonly height: number
@@ -171,6 +161,11 @@ export async function enterHeight(journal: ProtocolStepJournal, committee: strin
   const old = (await journal.entries(`${committee}/`)).filter(e => e.key !== `${committee}/height` && !e.key.startsWith(`${committee}/${height}/`))
   for (let i = 0; i < old.length; i += 100) await journal.write(old.slice(i, i + 100).map(e => ({ key: e.key, value: null })))
   return height
+}
+
+/** `height`: the last one this journal was at, or 0. A settled batch past it with this member's vote shows that the key signed more than is written here. */
+export async function checkVotes(journal: ProtocolStepJournal, host: Pick<SequenceCommitteeHost, 'votedAfter'>, height: number): Promise<void> {
+  if (!journal.lost && host.votedAfter(height)) await journal.lose()
 }
 
 /** Another member of the same key had a write whose outcome is unknown: that stops all of them until the journal is opened again. */

@@ -1,17 +1,17 @@
 import type { WholeKey } from './log-keys.js'
 import { give, given, said, written } from './entries.fixture.js'
-import { MemoryBytesStore, ContentAddressedStore, parseCasRef } from '@chronolog/records'
+import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
-import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
+import { LogService, LogSession, createLog, createLogIdentity, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
+import { restoreLog } from './log-restore.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { createAuthorityEntry, credentialNote, domainFactKey, guestNameNote, guestStanding, type AuthoredEntry } from './datalog-authority.js'
+import { credentialNote, domainFactKey, guestNameNote, guestStanding, type AuthoredEntry } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { EntryCommand, EntryDraft, EntryStatement, GuestLimits } from '@chronolog/kernel'
 import { claimNote } from '@chronolog/derivations'
 
@@ -707,7 +707,7 @@ describe('guest limits in the fold', () => {
   }, 60_000)
 
   it('a write past the limit waits here for the next window, also while the page is closed, and goes then by itself', async () => {
-    const { clock, host, owned, genesis, open } = await limitedPage('service')
+    const { clock, host, owned, genesis } = await limitedPage('service')
     const visitor = createLogIdentity(), store = new MemoryBytesStore(), now = () => clock.t
     const reopen = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store, now, syncIntervalMs: 0 })
@@ -773,13 +773,11 @@ describe('guest limits in the fold', () => {
     await host.vote()
     await d2.sync()
     await d2.session.writeLateAgain()
-    // Its refusal is final now, so a new entry stands for it, which nobody gets before the window opens
-    const waiting = await sent.inspect()
-    expect(waiting).toMatchObject({ materialized: null, pending: { reason: 'guest-limit', againMs: again }, revisions: [{ factId: sent.id, code: 'limit' }] })
-    await d2.sync()
-    expect([...await factsOf(host, owned.genesis.logId)]).not.toContain(waiting.opId)
+    // Its refusal is final now, and it is written again once the window opens
+    expect(await sent.inspect()).toMatchObject({ opId: sent.id, materialized: null, finalized: false, pending: { reason: 'guest-limit', againMs: again }, revisions: [] })
     clock.t = again + 5
     await d2.session.writeLateAgain()
+    expect(await sent.inspect()).toMatchObject({ pending: null, revisions: [{ factId: sent.id, code: 'limit' }] })
     await d2.sync()
     await host.vote()
     clock.t += 1_500
@@ -800,6 +798,7 @@ describe('guest limits in the fold', () => {
     signIn('acct:visitor')
     const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW
     await app.write('book', 'sign', 'a')
+    await app.sync()
     clock.t += 10
     const waits = await app.write('book', 'sign', 'b')
     expect((await waits.inspect()).pending).toEqual({ reason: 'guest-limit', againMs: again })
@@ -814,8 +813,21 @@ describe('guest limits in the fold', () => {
     await app.session.writeLateAgain()
     await app.sync()
     expect(await waits.materialized()).toMatchObject({ outcome: 'accepted' })
+    // One that reached the service too late, and after its sign-in was over
+    clock.t = again + WINDOW + 5
+    signIn('acct:visitor')
+    const late = await app.write('book', 'sign', 'c')
+    clock.t += WINDOW + 5
+    await host.vote()
+    await app.sync()
+    await app.session.writeLateAgain()
+    expect((await late.inspect()).pending).toEqual({ reason: 'sign-in' })
+    signIn('acct:visitor')
+    await app.session.writeLateAgain()
+    await app.sync()
+    expect(await late.materialized()).toMatchObject({ outcome: 'accepted' })
     await owned.sync()
-    expect(await texts(owned)).toEqual(['a', 'b'])
+    expect(await texts(owned)).toEqual(['a', 'b', 'c'])
     await Promise.all([app.close(), owned.close()])
   }, 60_000)
 

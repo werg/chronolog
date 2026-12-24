@@ -13,6 +13,7 @@
 - [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
 - [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
+- [Going by another log](SHOWN.md): how a write shows rows of another log's state with whose word they are, what a domain keeps of a log it goes by, and rows that count once.
 - [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over them, with the source log's signed consent and no trusted notary.
 - [Verified sharing through pinned execution](VERIFIED_SHARING.md): the common execution and evidence architecture behind observations: a source computation is verified by its exact interpretation, programs and requests, by replay or by proof.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.

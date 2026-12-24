@@ -3,7 +3,7 @@ import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
-import type { ShownEntry, ShownStep } from '@chronolog/state-tree/path-check'
+import type { ShownEntry, ShownStep } from '@chronolog/state-tree/signers'
 import type { ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { DomainDecisions, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
@@ -12,7 +12,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
@@ -697,6 +697,9 @@ export interface CandidateState {
 /** A program a candidate runs a topic under instead of its binding's (`LogSession.openCandidate`). */
 export type CandidateProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
 
+/** What an entry shows of other logs, and the whole keys behind the words in it (they go beside it, `signersOf`, or into what is sealed). */
+export interface ShownWithKeys { readonly rows: readonly ShownRows[]; readonly keys: readonly WholeKey[] }
+
 export interface CandidateSimulationOptions {
   readonly authorTimeMs?: number
   readonly request?: EntryRequest
@@ -705,6 +708,7 @@ export interface CandidateSimulationOptions {
   readonly expects?: readonly EntryExpectation[]
   /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
   readonly content?: readonly string[]
+  readonly shown?: ShownWithKeys
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
   readonly signal?: AbortSignal
 }

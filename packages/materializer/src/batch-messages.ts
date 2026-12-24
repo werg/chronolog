@@ -110,13 +110,13 @@ export const adoptMessage = (module: string, context: BatchContext, before: Batc
 export interface BatchMore {
   readonly nodes: readonly Pick<StateNode, 'bytes' | 'content'>[]
   readonly signatures: readonly boolean[]
-  /** The bytes of a `verdict`, or null if the module gave none. */
-  readonly judges: readonly (Uint8Array | null)[]
+  /** What each module said, or null if it said nothing. */
+  readonly asks: readonly (Uint8Array | null)[]
 }
 export const moreMessage = (more: BatchMore): Uint8Array =>
   message('more', {
     nodes: some(more.nodes.map(({ bytes, content }) => record({ bytes, content: some(content.map(hexToBytes)) }))),
-    signatures: some(more.signatures), judges: some(more.judges),
+    signatures: some(more.signatures), asks: some(more.asks),
   })
 /** A verdict as a module writes it: what one module is told of another's. */
 export const verdictMessage = (verdict: BatchVerdict): Uint8Array => message('verdict', verdict.says !== 'outcome' ? { says: verdict.says }
@@ -149,12 +149,26 @@ export interface NewNode {
   readonly level: number
   readonly near: number
 }
+/** A question to another module, which answers from the message alone (docs/BATCH_PROGRAMS.md, "Asking another module"). */
+export interface ModuleAsk {
+  /** The one that asks, by its number in the call. */
+  readonly fact: number
+  /** Its content hash. */
+  readonly module: string
+  readonly message: Uint8Array
+  /**
+   * How many it may take. Then the module is a program that this one keeps in its state or was handed by the fact, and its bytes are in `modules`. Without: it is a
+   * batch program that the fact declares, and `message` is a `judge`.
+   */
+  readonly instructions?: number
+}
 export interface BatchNeeds {
   readonly kind: 'needs'
   readonly nodes: readonly NodeNeed[]
   readonly signatures: readonly BatchSignature[]
-  /** `fact`: the one that asks, by its number in the call. */
-  readonly judges: readonly { readonly fact: number; readonly module: string; readonly message: Uint8Array }[]
+  readonly asks: readonly ModuleAsk[]
+  /** The programs of those `asks` that have `instructions`. The host keeps them until the call ends, so each is given once. */
+  readonly modules: readonly Uint8Array[]
 }
 /** The root of topic number `topic`, or null if nothing is in it any more. */
 export interface NewRoot { readonly topic: number; readonly root: Uint8Array | null }
@@ -381,9 +395,15 @@ function body(r: Reader): BatchAnswer {
           return { topic: n.whole('topic'), digest, link, wrong: n.has('wrong') }
         }, { max: MAX_BATCH_NEEDS, optional: true }),
         signatures: r.maps('signatures', signatureOf, { optional: true }),
-        judges: r.maps('judges', j => ({ fact: j.whole('fact'), module: j.hex('module'), message: j.bytes('message') }), { optional: true }),
+        asks: r.maps('asks', a => ({
+          fact: a.whole('fact'), module: a.hex('module'), message: a.bytes('message'), ...(a.has('instructions') ? { instructions: a.whole('instructions') } : {}),
+        }), { optional: true }),
+        modules: r.list('modules', (value, what) => {
+          if (!(value instanceof Uint8Array)) throw new BatchMessageError(what)
+          return value
+        }, { optional: true }),
       }
-      if (needs.nodes.length + needs.signatures.length + needs.judges.length === 0) throw new BatchMessageError('it needs nothing')
+      if (needs.nodes.length + needs.signatures.length + needs.asks.length === 0) throw new BatchMessageError('it needs nothing')
       return needs
     }
     case 'ready': return { kind }

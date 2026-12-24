@@ -249,12 +249,12 @@ describe('voters agree on what their first votes left open', () => {
     await net.run(60_000, everyone(net, question, [1, 2, 3]))
     expect(said().length).toBe(before)
     expect(answers(net, question, [0, 1, 2, 3])).not.toContain(null)
-    // Its journal was an old copy, and on what comes after its new entry it may vote. If it spoke since the start, somebody else has its key
-    expect(me.driver!.error?.slice(0, 26) ?? null).toBe(when === 'while it votes' ? 'CONSENSUS_SIGNED_ELSEWHERE' : null)
-    me.afterLoss.add(next.topic)
+    // Its journal was an old copy: this key only follows from here on. If it spoke since the start, it stops, and its next start tells
+    const spoke = when === 'while it votes'
+    expect([me.driver!.error?.slice(0, 26) ?? null, me.journal!.lost]).toEqual([spoke ? 'CONSENSUS_SIGNED_ELSEWHERE' : null, !spoke])
     await split(net, next, voters, [null, A, B, B])
     await net.run(60_000, everyone(net, next, [0, 1, 2, 3]))
-    expect(said().some(a => a.topic === next.topic)).toBe(when !== 'while it votes')
+    expect(said().some(a => a.topic === next.topic)).toBe(false)
     net.stop()
   })
 
@@ -296,7 +296,7 @@ describe('voters agree on what their first votes left open', () => {
       net.stop()
     })
 
-    it.each([['an old copy of its journal', false], ['no journal any more', true]])('and with %s nothing, until something comes after an entry it wrote since', async (_, lost) => {
+    it.each([['an old copy of its journal', false], ['no journal any more', true]])('and with %s nothing any more, while the others go on', async (_, lost) => {
       const net = network(4), voters = net.of(0, 1, 2, 3), all = [0, 1, 2, 3], question = net.placeWhere(0, voters), next = net.placeWhere(1, voters, 'account/ben'), later = net.placeWhere(2, voters, 'account/cleo'), me = net.voters[0]!
       for (const i of all) await net.start(i)
       const old = new MemoryBytesStore()
@@ -313,13 +313,12 @@ describe('voters agree on what their first votes left open', () => {
       me.log.clear()
       me.last = null
       me.agreed.clear()
-      await net.start(0, lost ? { create: 'lost' } : {})
+      await net.start(0, lost ? { create: true } : {})
       net.cut = () => false
       net.exchange()
       expect(await me.driver!.first(question, voters, () => B)).toBeNull()
-      const number = me.number
-      expect(number).toMatch(/^[0-9a-f]{64}$/u)
-      // The others go on without it, also on what it can't have seen: nothing shows that yet
+      expect(me.journal!.lost).toBe(true)
+      // The others go on without it, also on what it never saw
       net.ask(next, voters)
       await me.driver!.settled()
       expect(me.driver!.status(next)).toMatchObject({ phase: 'lost', error: null })
@@ -333,14 +332,11 @@ describe('voters agree on what their first votes left open', () => {
       // Another start changes nothing in that
       me.driver!.close()
       await net.start(0, {})
-      me.afterLoss.add(later.topic)
-      expect(await net.drive(me, voters).first(next, voters, () => A)).toBeNull()
-      expect(await me.driver!.first(later, voters, () => A)).toEqual(A)
+      expect(await net.drive(me, voters).first(later, voters, () => A)).toBeNull()
       await split(net, later, voters, [null, A, B, B])
-      await net.run(60_000, everyone(net, later, all))
-      expect(me.number).toBe(number)
-      expect(net.signed.filter(v => v.by === 0).slice(before).flatMap(v => [...v.places, ...v.agreements]).map(q => q.topic)).not.toEqual([])
-      expect(net.signed.filter(v => v.by === 0).slice(before).flatMap(v => [...v.places, ...v.agreements]).every(q => q.topic === later.topic)).toBe(true)
+      await net.run(120_000, everyone(net, later, all))
+      expect(answers(net, later, all)).not.toContain(null)
+      expect(said()).toBe(before)
       expect(net.saidTwice(0)).toEqual([])
       net.stop()
     })

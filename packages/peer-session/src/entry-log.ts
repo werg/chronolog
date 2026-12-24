@@ -7,10 +7,10 @@
  * What an entry says is no business of this file: it checks that one belongs where it is, that its author's
  * signature holds, and opens it.
  */
-import { bytesToHex, equalBytes, hexToBytes, KEY_SCHEME, throwHostFault, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, throwHostFault, type PrincipalId } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  copyBySealing, decodeAnyEntry, decodeEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest,
+  copyBySealing, decodeAnyEntry, decodeEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
   signatureHolds, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
@@ -80,8 +80,9 @@ function sealsOf(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Arra
   const checks: SignatureCheck[] = [], taken = entry.takes
   const all: (readonly [LogEntry, EntrySeal, typeof ids])[] = [[entry, seal, ids]]
   if (taken !== null) { const id = hexToBytes(taken.entry.id); all.push([taken.entry, taken.signed.seal, { id, copy: id }]) }
-  for (const [{ head, along }, seal, ids] of all) {
-    const missing = [head.by, ...along].find(by => keyOf(by) === null)
+  for (const [{ head, along, shown }, seal, ids] of all) {
+    // An entry that shows a word waits for the keys behind it too, or the fold couldn't judge it
+    const missing = [head.by, ...along, ...shownSigners(shown)].find(by => keyOf(by) === null)
     if (missing !== undefined) return { missing }
     const own = sealChecks(seal, ids, keyOf(head.by)!, along.map(by => keyOf(by)!))
     if (own === null) return null
@@ -124,7 +125,7 @@ export const entryHolds = (outer: OuterEntry, keyOf: KeyOf): boolean => hold(out
 export interface InnerEntry {
   /** A hidden author's is the one inside, with its own id. */
   readonly entry: LogEntry
-  /** What was sealed (`entryContents`). */
+  /** What was sealed (`entryContents`), and the keys that came in it. */
   readonly contents?: Uint8Array
   /** Whole keys that were sealed with it, of those who signed inside. */
   readonly keys?: readonly WholeKey[]
@@ -211,15 +212,15 @@ export function signersOf(entries: readonly Uint8Array[]): Uint8Array[] {
 }
 
 function outerSigners(outer: Entry | SentEntry): Uint8Array[] {
-  return !('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry') ? signersIn(readEntry(outer)) : [outer.head.by]
+  return !('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry' || name === 'shown/0') ? signersIn(readEntry(outer)) : [outer.head.by]
 }
 
 /** Those keys, as far as they are here. */
 export const signerKeys = (entries: readonly Uint8Array[], keyOf: KeyOf): WholeKey[] => wholeKeys(signersOf(entries), keyOf)
 
-/** Everybody who signed something in an entry that was read, its author first. */
-export const signersIn = ({ head, along, takes }: LogEntry): Uint8Array[] =>
-  [...new Map([head.by, ...along, ...takes === null ? [] : [takes.entry.head.by, ...takes.entry.along]].map(id => [bytesToHex(id), id])).values()]
+/** Everybody who signed something in an entry that was read, its author first, and those whose word it shows. */
+export const signersIn = (entry: LogEntry): Uint8Array[] =>
+  [...new Map([entry, ...entry.takes === null ? [] : [entry.takes.entry]].flatMap(({ head, along, shown }) => [head.by, ...along, ...shownSigners(shown)]).map(id => [bytesToHex(id), id])).values()]
 
 /** Of those who signed inside a sealed entry, whom nobody outside sees: the keys that the log isn't known to have (`inLog`). They are sealed with it. */
 export const keysInside = (said: LogEntry, by: Uint8Array, keyOf: KeyOf, inLog: (id: string) => boolean): WholeKey[] =>
@@ -289,6 +290,8 @@ export interface EntryLogHost {
   coming(domain: string, rows: readonly StoredLogEntry[], checks: readonly SignatureCheck[]): Promise<void>
   /** Its signatures hold and it can be read: `leave` it because this device has or wants none of it, `refuse` it, or `later`, when this device can judge it. */
   judge(domain: string, entry: LogEntry, epoch: number | null, source: EntrySource): Promise<Verdict>
+  /** Before an entry is held, wherever it came from: whatever a fold of it needs is loaded (`LogSession.#readyFor`). */
+  ready(entries: readonly LogEntry[]): Promise<void>
   /** A copy is held now. `isNew`: its entry can be read and wasn't here in any copy. */
   held(domain: string, row: KeptEntry, entry: LogEntry | null, isNew: boolean): void
   /** Somebody gave one that is here already. */
@@ -436,7 +439,7 @@ export class EntryLogs {
   /** Whose keys those that wait may need. */
   keysMissing(): string[] {
     const ids = new Set([...this.#unread.values()].flatMap(({ missing }) => missing === 'group' ? [] : [missing]))
-    for (const { row: { entry } } of this.#waiting.values()) { const outer = decodeAnyEntry(entry!), checks = outerChecks({ entry: outer, ...entryIds(outer) }, this.#host.keyOf); if (checks !== null && 'missing' in checks) ids.add(bytesToHex(checks.missing)) }
+    for (const by of signersOf([...this.#waiting.values()].map(({ row }) => row.entry!))) if (this.#host.keyOf(by) === null) ids.add(bytesToHex(by))
     return [...ids]
   }
 
@@ -527,6 +530,7 @@ export class EntryLogs {
           if (verdict === 'later' || verdict === 'too old') { this.#wait({ ...row, ...unsent, ...contents, unchecked: true }, source, options.from, verdict === 'too old' ? entry.head.at! : undefined); continue }
           if (verdict === 'leave') { if (waited) this.#leave(row); accepted.push(copy); continue }
         }
+        if (entry !== null) await this.#host.ready([entry])
         this.#waiting.delete(copy)
         accepted.push(copy)
         // It may have come twice while it was opened
@@ -633,6 +637,7 @@ export class EntryLogs {
         const verdict = await this.#host.judge(domain, opened.entry, 'sealing' in outer.entry ? outer.entry.sealing.epoch : null, 'service')
         if (verdict === 'later' || verdict === 'too old') { this.#unread.set(copy, of); continue }
         if (verdict !== 'take') { held.delete(copy); this.#leave(one.row); continue }
+        await this.#host.ready([opened.entry])
         const row = { ...one.row, ...opened.contents === undefined ? {} : { contents: opened.contents } }
         this.#learn(outer, opened, this.#host.keyOf, false)
         this.hold(domain, row, opened.entry)
@@ -669,7 +674,7 @@ export class EntryLogs {
     const byDomain = new Map<string, { row: KeptEntry; keys: readonly WholeKey[] }[]>()
     for (const row of this.#unsent.values()) {
       const key = this.#host.keyOf(decodeAnyEntry(row.entry!).head.by)
-      if (key !== null) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], { row, keys: [[KEY_SCHEME, key]] }])
+      if (key !== null) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], { row, keys: signerKeys([row.entry!], this.#host.keyOf) }])
     }
     const all = [...byDomain].flatMap(([domain, items]) => items.map(({ row, keys }) => ({ row, given: { domain, entry: row.entry!, keys } })))
     if (byDomain.size > 1 && all.length <= SENT_TOGETHER && await to.all(all.map(e => e.given))) {

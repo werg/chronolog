@@ -8,8 +8,50 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### What an app has to change
 
+A log of an earlier version isn't opened. Make it anew. Each line: what is gone, and what does it now.
+
 | Before | Now |
 | --- | --- |
+| A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. A whole key stays in an `invite`, and with the first entry of its owner |
+| `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `views` as before, and `proofs` |
+| `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery`: a helper need not be on the log |
+| `getGroupEpochInfo`, and opening a session to join a private page | `LogEntrance`: a new device joins first and then reads. `standing` says what the log holds of a key |
+| `status.authorityCheckpointWarnings`, `onAuthorityCheckpointChecked` | `LogSession.wrongRoots` and `onWrongRoot`: each state that signers of roots said wrongly, of any domain |
+| `createLiveView({ persistKey, profileId, storage })`, `createIndexedDbSnapshotStorage` | `createLiveView({ pictures: openPictures({ profileId, logId, account }) })` |
+| `LogService({ autoAnchor })`, `anchor`, `nextAnchorAt`, `info().anchorKeyHex` | `autoVote`, `vote`, `nextVoteAt`, `info().voterId` |
+| `LogService({ casStore, sweepContent })`, `createObjectLogStore`, `sweepUnretainedRoots`, `retainRoot` | One `store`. Content goes with the last entry that names it |
+| `signAnchorStatement`, `signCheckpointClaim`, `publishCheckpointClaim` | `LogSession.giveVote`, `signCheckpoint`, `publishCheckpoint`: a checkpoint is a vote for a root |
+| `reconcileWithHost` | Nothing to call: a sync does it. `status.hostRestored` and `status.onlyHere` tell |
+| Exports with `evidence: 'proof'`, `attestPageSequence`, `decodePageObservationPacket`, `verifyPageObservation` and the page proofs | `share` with `evidence: 'replay'`, or the path of a value to the signed root (`checkPath`) |
+| `registerSubscription`, `subscribeNotices`, `subscribeToForeignExport` and the bad-notice calls | `watchSignals` tells of news, `importExportedView` and `followDelegation` move an import on |
+| `STANDARD_MODULE_SOURCES`, `supersededStandardModule`, `EFFECTS_PROGRAM_SOURCE` | `seedStandardModules(cas, names)`, `standardProgramStanding` |
+| `sequence-verifier.wasm`, `SEQUENCE_VERIFIER_SHA256` | `receipt-verifier.wasm`, for process proofs alone |
+| `WasiProcessDescriptor`, `putWasiProcessDescriptor` and the one-shot process of version 1 | `wasi-proc-v3` |
+| `judges` in a batch program's `needs` and `more` | `asks`, and `modules` for programs it brings along |
+| `create`, `owner` and `store` of a committee's member, `ProtocolStepJournal.open({ fromLog })` | One journal for the key, opened by the session. A key that signed in a log and has no journal there signs nothing more: it is replaced by a step of the signers |
+| Two sessions of one key, each with an empty store, that both sign | A key for each device. `LogService({ voteStore })` keeps a service's journal where it isn't lost with the logs |
+| `anchorsAfter`, `putAnchors`, `ingestPeerEnvelopes`, `ingestPeerAnchors` | Votes are entries: `submitEntries`, `pullAfter`, `ingestPeerVotes` |
+| `assumes: [{ topic, factId }]` in a submission and in `snapshot.picture`; the type `LogTopicAssumption` | `expects: [{ topic, entry }]`; `EntryExpectation` from `@chronolog/kernel`. The codes `ASSUMPTION_FAILED:<topic>` and `ASSUMPTION_CROSS_DOMAIN` stay |
+| `gasLimit` of a command | `fuel` |
+| `QuickJsSandbox` from `@chronolog/peer-session/log-service` | The same from `@chronolog/peer-session/kernel`. A session loads the interpreter as it opens |
+| `commandId` of a write, `target` of a draft | `request: { id }`, `family` (the root log, or null). `LogSubmission.target` stays |
+| `submitAuthorityFact`, `createAuthorityFact`, `buildLogGenesis().facts` | `submitAuthorityEntry`, `createAuthorityEntry` (gives `{ entry, keys, said }`), `buildLogGenesis().entries` |
+| `selfAdmit({ fact })` | `selfAdmit({ join: { entry, keys }, lockboxes })` |
+| `heldFacts`, `ownFact`, `familyFacts` and `importFamilyFacts` with facts, `peerFactTopics` | `heldEntries`, `ownEntry`, the same names with `{ entry, keys }`, `peerEntryTopics` |
+| `ingestPeerFacts(domain, facts)`, `peerFacts(domain, ids)` | `ingestPeerEntries(domain, bytes, { from, keys })`, `peerEntries(domain, copies)`. An entry in another sealing is another copy with the same id |
+| `getEntriesByFactIds` | `entriesNamed(logId, domain, names, { reader })`, which gives `{ entries, keys }` |
+| JSON or CBOR bodies and `Accept` on the service's HTTP routes | One form, `application/x-chronolog` (`LOG_WIRE_TYPE`, `encodeLogValue`, `decodeLogValue`) |
+| Whole keys in `derive.policy.trustedSigners`, in `claimers` and `signerHex` of claims | Ids. A whole key is refused with `DERIVE_SIGNER_INVALID` |
+| Results with `factId` and a log entry from `submitEntries`, `submitTogether`, `selfAdmit` | An `EntryReceipt { id, copy, at }` |
+| The codes `FACT_TOO_LARGE`, `FAMILY_NOT_HOME`, `AUTHORITY_INVALID_SIGNATURE` | `ENTRY_TOO_LARGE`, `FAMILY_OTHER`, `INVALID_SIGNATURE`; an entry nobody can read is `ENTRY_INVALID` |
+| `HIDDEN_WRITE_NEEDS_PSEUDONYM`, thrown | The write waits in the outbox with `MISSING_GROUP_KEY` until the pseudonym is here |
+| `releaseOpId` of an effect's release as a 64-digit hash | The request's own name, up to 256 characters |
+| A WASM reducer handed the states of all topics | Those of the topics its entry names; others in `expects` |
+| `info().voterKeyHex`, `genesis.creatorPublicKeyHex`, whole keys in `signers.keys` of a policy | `info().voterId`, `genesis.creator`, ids. `notaryPolicy`, `sharedPolicy` and `committeePolicy` take either |
+| `relaySignalFrame(logId, frame, to)` | `relaySignalFrame(logId, frame, to, keys)`: a relay hands all four on |
+| `LogSignalsHost.publicKeyHex`, `isListed`, `heardKey`, `resolveKey` | `keyOf`; `relay(topic, frame, to, withKey)` |
+| `key` in a `ShownEntry`; `checkRoot`, `walkSteps`, `certifyDomain`, `createFinalityCertificate` without keys | One list `keys` beside what is shown, and `keyOf` as an argument |
+| An answer without the code `KEY_NEEDED` | A client of its own sends that entry again with its signers' keys |
 | `whenFinal` resolved once votes had decided, before the state showed it | It resolves once everything an app can read shows it, and the change event has come |
 | `whenFinal` rejected with `FOLD_INTERRUPTED` as soon as a fold stopped | It waits for what comes by itself. After five answered syncs that brought nothing it rejects with `FOLD_INTERRUPTED`, `CONTENT_MISSING` or `KEY_MISSING` |
 | `publishCheckpoint` threw `SESSION_NO_HOST` without a service, and the service gathered the signatures of several signers | It works without a service. Whoever holds enough signers' votes has the checkpoint, and a service takes a whole one only |
@@ -19,6 +61,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 | A write that the service refused after it was accepted here kept `materialized: null` in `inspect()`, and `operations.subscribe` said nothing | Both say `status: 'refused'`, `finalized: true` and the refusal in `materialized`, whose `rejectionReason` says why (which content is missing, say). `subscribe` ends with it. The same after a restart |
 | A stopped fold went on with the next sync | It goes on by itself, also with no sync: at once when what it lacks is written to the store (`cas.whenWritten`). A step that ended in a fault of the runtime runs three times, only while the page is visible, and then rests (`pending.resting`) until something changed, `operations.retry` or a long wait |
 | `LogSession` in a log whose policy reckons with voters that lie | Give a session that votes there `engine: loadCommitteeEngine` (`/native`) or `createCommitteeEngine` |
+| An entry for a batch program alone was refused where its author had no `write`, and counted against the guests' limits | The program looks at the author itself. The log keeps nobody out any more |
 
 ### Outer shell
 
@@ -28,12 +71,15 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - A write past the limit isn't sent. It stays in the device's outbox, over a reopen too, and is written again by itself in the next window with the same operation id. `op.inspect().pending` is `{ reason: 'guest-limit', againMs }` meanwhile. `app.guestAllowance(domain?)` says how many are left and until when.
   - `app.withdraw` takes back a write that nobody was given yet at once, without any right.
   - Gone: `quotaRefused`, `requeueQuotaWrites` (`writeLateAgain`), `quota` in finality certificates with `FinalityQuotaPeer` and `finalityExclusionCommitment`, `peers` of `certifyDomain`, and the kept list of guests' entries in checkpoints.
+- **Breaking: every one-shot run takes programs that throw and catch.** The descriptor field `exceptions` and `WASI_PROC_V3_EXCEPTIONS_V1` are gone, and the format is `chronolog-wasi-process-descriptor/v4`: a program with exceptions, refused without the field until now, runs, so results of older versions are not found again and descriptors of the older format are refused. A program without exceptions runs as before, with the same fuel. Its proof makes the same statement. A program that throws or catches can be proven too: the statement names the plain module the runtime runs in its place, which a checker makes from the program's bytes again, with the lowering the certificate names (`chronolog-wasm-exception-lowering/v1`). `WasiProcV3Lowering` has no `none` any more, so an image makes its pinned builds again.
 - **A batch program alone says who may write.** An entry whose commands are all for batch programs was refused when its author had no `write` in the log, and counted against the guest limits. Neither judges it any more, at the service or in a fold, so nobody can freeze through the page what somebody has in a ledger. A program that doesn't look at the author now lets everybody do everything.
 - **Passkeys have one module,** `@chronolog/peer-session/passkey`: ask for one or make one, derive a secret for a named purpose, lock and unlock bytes with it, and hear in one word why it didn't work (`unsupported`, `declined`, `exists`, `failed`). It is one small file that imports nothing.
 - **A log that a service lost comes back whole, from more than one device.** Breaking. Whichever device is there first gives its copy back, also the one that made the page if no device that governs was let in yet. A device that governs and holds more adds it by itself with its next sync, also where the older copy doesn't know it; other members hand in their own entries again.
   - `status.hostRestored` says that the service has the log back, `status.onlyHere` how many entries on this device it isn't known to have.
-  - In such a log the service signs nothing with the key it had, so nothing new becomes final there. It used to go on after the last vote it was shown, and could contradict one that a member had kept.
+  - In such a log the service signs nothing more with the key it had. It used to go on after the last vote it was shown, and could contradict one that a member had kept.
+- **A signer that lost its votes gets a new key, and nobody has to do anything.** Each voter, a device as well as a service, keeps one journal of what it signed. A key that finds a vote of its own in the log which its journal doesn't know signs nothing more there (`votingError` says `CONSENSUS_JOURNAL_BEHIND`; a sync goes on). A service asks for its successor with that last signature, and the first governing device that opens the page puts it on the list, in one step of the signers. Earlier votes count for what came before that step. For a device that signs, a person decides. `LogService({ voteStore })` keeps the journal where it isn't lost with the logs ([FINALITY.md](docs/FINALITY.md#a-voter-that-lost-its-votes)).
   - Gone: `LogSession.reconcileWithHost` (`addToRestored` compares and sends).
+- **A batch program can ask programs that it keeps in its state,** such as contracts. Breaking for batch programs: in `needs` and `more`, `asks` replaces `judges`, and `modules` has the bytes of those that aren't content of the log. Each question says how many instructions the answer may take, and gets a metered instance of its own. docs/BATCH_PROGRAMS.md, "Asking another module".
 - **`wasiProcV3Needs(descriptor)` says all the content a program needs:** what its descriptor links, and the image, which it only names. A copy or a host that walks along links alone misses the image. From `@chronolog/peer-session/kernel`.
 - **A program can limit the fuel of a program it starts,** as `timeout` needs. `chronolog_proc.spawn` takes `maxFuel` in its request, and `posix_spawn` the file action `[5, lo, hi]`. The child gets the least of that, its package's `tool.limits.maxFuel` and what its parent has left. One that uses it up ends with `SIGXCPU`, and the parent pays exactly the budget and goes on.
 - **Process proofs are taken again.** The guest pinned now follows the rules of this runtime, so `verifyWasiProcessProof`, `verifyWasiProcessReceipt` and `adoptWasiProcessProof` accept its proofs, a `DerivationTable` adopts them, and `chronolog_proc.zk_verify` answers 1 or 0. A proof by an earlier guest is refused.
@@ -49,6 +95,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A log keeps the keys behind its ids* once it has seen something signed by them. `session.wantKeys(ids)` asks the service (`keys`) and all links for those it lacks. A relay that lacks a sender's key answers `SIGNAL_AUTHOR_UNKNOWN`, and the sender repeats that signal with its key.
   - *Gone:* `signalKeyId`, `signalRecipientDigest`, `signerId`, `principalIdOfKeyHex`, `keyFingerprint`, `accountBanSubject`, and `authorId` from `@chronolog/kernel` (`@chronolog/canonical` has it).
 
+- **Keys and jobs that work for a person** (docs/AUTHORITY_MODEL.md §2.13). An agent or an app gets a key that does what it was granted and never more than its person may, and that never becomes a device of theirs. `admitLimited` lets one in from the person's own device, `removeDevice` takes it back, and `members()` shows it with `worksFor`. `issueJoinAttestation({ limit })` does the same by a sign-in, with every other device off.
+  - *A job* is an account of its own for which a person answers, and that can change: `setResponsible`, `acceptJob`, `offerForJob`, `jobs`.
+  - `enrollKeyring({ hostHeld: false })` says that the service never has a keyring's secret. Breaking: only such a keyring can be one of the owner's proofs.
+  - Breaking: a join attestation is signed under `chronolog/join-attestation/v6`.
+- **Whoever may write only one topic can do so in a private domain too.** The service asked for `write` on the whole page. A sealed entry doesn't say which topic it is for, so it now takes one from whoever writes anything in that domain, and every device judges the topic. `holdsWithin` answers that question, and `status.canAuthor` is true for such a member.
 - **A log holds entries, and there is one kind.** Breaking: no log of an earlier version can be opened. A write, a change of the authority and a vote are all a signed entry (docs/ENTRY_FORMAT.md): a small head over a tree of parts. It replaces the fact, the batch proof, the envelope with its outer signature and the anchor statement.
   - *A private entry is signed once and sealed once.* Its id stays the same when it is sealed again under a newer key; only the copy is another. Sending a small write in a private domain takes 3,796 bytes instead of 11,259, in a public one 3,679 instead of 5,597, and the service answers with about 200 bytes instead of 7,500 to 15,000.
   - *Bodies on the service's HTTP routes have one form,* `application/x-chronolog`; JSON and `Accept` are gone. `submitEntries`, `submitTogether` and `selfAdmit` answer with a receipt `{ id, copy, at }`.
@@ -176,8 +227,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **`bft-qc` committees run on that driver, and one lying member can no longer stop them.** Breaking for a committee: `SequenceCommittee` is gone, `BatchVoter` takes its place, and all members need the same version.
   - *A member that tells each of the others something else* costs at most one turn through the proposers once messages arrive. Before, a domain could stand still for good.
   - *After every start a member first asks the others what it said before,* and gives no vote until more than two thirds of the weight, itself included, have answered.
-  - *If the others show it a vote that its journal doesn't know,* the journal is an old copy, and the member says nothing more. The driver can vote again behind a batch that holds an entry of its own, but a session can't write that entry yet: until it can, such a member needs a new key, and one whose journal is gone says so when it makes a new one (`create: 'lost'`).
-  - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), the next batch or a new key (`journal-lost`), or a step of the log, because too many lost their journals (`needs-step`).
+  - *If the others show it a vote that its journal doesn't know,* the journal is an old copy or a new one, and the member says nothing more. So does a settled batch with its vote. It votes again under a new key.
+  - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), or a new key (`journal-lost`).
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
   - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.
@@ -232,7 +283,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A log's genesis names the domain its signals go by.** Breaking. `signals` says whose readers get the live signals and which group they are sealed for. Until now it was the default domain, or the first. `createLog({ signals })` sets it, and a copy keeps its parent's.
 
 - **One journal holds all that an ordering key signs in a log.** Breaking for a committee: `joinCommittee` takes no `store`, `owner` or `create`. Its votes go into the session's `signing` journal, and without one it refuses (`SIGNING_JOURNAL_MISSING`). Until now each committee had a journal of its own, so one that was lost before the key first sat in a committee went unnoticed there.
-  - `ProtocolStepJournal.open` refuses where there is no journal, unless it is told `create: true` (the key never signed in this log) or `create: 'lost'`. After a loss the key signs in none of its committees and no batch as a sequencer (`CONSENSUS_JOURNAL_LOST`).
+  - `ProtocolStepJournal.open` refuses where there is no journal, unless it is told `create: true` (the key never signed in this log).
+  - A key that signed something its journal doesn't know signs nothing new in this log any more, in no committee, no batch and no vote (`lost`, `CONSENSUS_JOURNAL_LOST`), also after a restart. It needs a new key.
   - `expectedFence`, `fence` and `ProtocolStepJournal.fenceOf` are gone: opening it shuts out whoever had it open.
   - A batch's place in it is its height under a step of the log's signers, so a key that a step names again can sign a height once more under that step. What it signed under the step before and nobody had is given out first.
 - **A sequencer can keep a journal of what it signed.** `LogSession` and `LogApplicationSession.open` take `signing`, a `ProtocolStepJournal` for the log and the `orderingKey`. A batch is in it before anyone sees the batch, and after a crash the same bytes are given again. A key in use elsewhere and a journal restored from an old copy make `publishBatches` throw instead of signing. See docs/SOVEREIGN_DOMAINS.md §3.
@@ -247,6 +299,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A new orderer gathers for ten minutes* before its first batch (`gatherMs`), and first enters what fell away.
   - *A service keeps the bodies of an ordered domain* for the log's waiting time at least, also if `minAgeMs` of its retention is shorter.
 
+- **A device checks what the signers of roots say.** It compares every root that others sign with the state its own entries give, and in idle time it reads the entries under a state it started from. `status.wrongRoots` names each root that the log doesn't come to, and who signed it; a device that had started there folds the log from the start. `checkpoints.checkAfterMs` and `checkpoints.checkEntries` set when, and up to how many entries.
+  - Gone: `authorityCheckpointWarnings`, `authorityCheckpointChecked` and `onAuthorityCheckpointChecked`, which did it for the authority alone.
 - **A genesis says who signs the roots, and a log can belong to a group.** Breaking.
   - *`signers.roots: { keys, quorum }`*, the creator alone if nothing is said. The list counts for every domain, also for one with an order.
   - *`signers.list: { keys, quorum }`* the same for what the log exports. With `keys: []` it exports nothing. One signature is enough for either unless a step or the genesis sets another number.
@@ -332,6 +386,23 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A quorum that gates `admit` decides over roles and invitations too.** With `admit` in a quorum's `gated`, one holder could still `grant`, `revoke_grant`, `invite` and `revoke_invite` alone, as long as the role held nothing else gated; withdrawing an invitation was never gated. All four now need a proposal (`AUTHORITY_QUORUM_REQUIRED`). A quorum over `govern` alone, the default, still leaves giving a role without `govern` to one administrator, but withdrawing an invitation as owner is now a proposal's, as revoking that role is.
 
 - **A name from a log is only ever looked up among what the log named.** An import, a package file or a topic called `constructor` or `toString` was found in what every JavaScript object inherits. It then failed with an odd error, or counted as there. Now it is missing like any other unknown name. `@chronolog/pack` also keeps a file or an alias called `__proto__`.
+- **A process takes the builds a package pins of the libraries it loads (`tool.builds`), as a one-shot run does.** Until now a notebook kernel compiled each extension module on its first import, for minutes. The builds are asked for on reducer workers too: `executeWasiProcV3` and a derivation table take one option, `programBuilds`, for both kinds of run; `builds` is gone.
+- **A process's step that reads many files starts again a few times, not once for each directory.** It reads ahead as a one-shot run does, across the libraries on a search path too, and linking a package directory loads the sizes of all its files at once. The same step run after its preview first loads what the preview stopped for.
+- **After a run that read more than a store's read cache holds, the cache keeps the smallest nodes, up to half its bound,** where it kept none of them.
+- **Programs that can be stopped nest their calls deeply too.** Breaking: programs built with `compileWasmContinuation` have to be built again, and earlier checkpoints are refused. Python's prompt, notebooks and jobs ended at a few hundred nested calls. Past what the engine's stack holds, the frames now go to memory and from there into the checkpoint, at the same call on every device and wherever a quantum ends. `stackMemoryBytes` is now the most memory for such frames (16 MiB unless given); leave it out unless a program should have less. A program that fills it ends as `wasi:wasm_continuation_depth_exhausted`. A checkpoint holds only the frames in use, where it held the whole stack memory, 256 KiB or more, each time. See `docs/WASM_CONTINUATIONS.md`.
+- **A program asks for up to 64 addresses of a site at once** (`also` in a `chronolog-http/v2` request). One wait and one signed receipt answer all of them, in the order they were named, so an install that needs hundreds of files takes a few steps. `accept` sets the request's `Accept` header. See `docs/PROC_HTTP.md`.
+- **A process may write any number of files.** After 800 changed drive paths it goes on in a next step. Before, a step of more than about 1,300 files was refused whole, however often it was submitted.
+- **A write into a directory of many files no longer starts over for each file the device has only in storage.** A range read asks for everything it lacks at once. One step of a large `npm install` took minutes before.
+- **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
+- **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
+
+### On-log modules
+
+- `chronolog/proc-tree` takes a receipt with `parts` for such a request, and the error `undeliverable`, with which a device ends a wait whose response the process cannot take in.
+
+## [0.3.9] - 2026-12-23
+
+### Outer shell
 
 - **A member gets the right key when two devices start a key epoch at once.** The entry signed first counts, also when the other one reached the service first. The service then kept the other one's lockboxes in their slots and answered that the members had theirs, so a member who was away never got the epoch's key, not even from a device that holds it. A lockbox now counts only while it holds the key the log names for its epoch.
 - **Two devices that each remove somebody at the same moment remove both.** Breaking for a log where this happened: its rights are read anew. A removal and the key epoch it starts are one entry. When another entry had started that epoch, the whole entry fell, and the removed member was back without anybody being told. Now only its key falls: the removal holds, and the group is marked for its next epoch, which the next device that writes starts.

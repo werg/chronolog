@@ -1,7 +1,8 @@
 import { hexToBytes } from '@chronolog/peer-session'
 import {
-  connectLogService, createLogIdentity, IndexedDbBytesStore, LogApplicationSession, QuickJsSandbox,
+  connectLogService, createLogIdentity, IndexedDbBytesStore, LogApplicationSession,
 } from '../../packages/peer-session/src/log-service.ts'
+import { QuickJsSandbox } from '../../packages/materializer/src/quickjs-sandbox.ts'
 
 // Listen before the first await: a module Worker dispatches messages from its first await on, and one
 // that arrives before a listener exists is dropped, leaving the page's call to time out

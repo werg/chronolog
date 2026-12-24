@@ -37,9 +37,6 @@ export interface Voter {
   readonly lacks: Set<number>
   readonly cannotJudge: Set<number>
   readonly asked: { readonly of: number; readonly missing: PlaceMissing }[]
-  /** The number of its own entry after its journal was lost, and the topics whose places come after that. */
-  number: string | null
-  readonly afterLoss: Set<string>
   /** How often it asked for the engine. */
   engines: number
 }
@@ -80,7 +77,7 @@ export class VoteNetwork {
       const seed = new Uint8Array(32).fill(index + 1)
       new DataView(seed.buffer).setUint32(0, index)
       const key = mldsa65PublicKeyFromSeedSync(seed)
-      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], number: null, afterLoss: new Set(), engines: 0 }
+      return { index, seed, key, id: principalIdSync(key), store: new MemoryBytesStore(), log: new Map(), agreed: new Map(), lies: [], driver: null, journal: null, last: null, said: 0, crash: null, lacks: new Set(), cannotJudge: new Set(), asked: [], engines: 0 }
     })
   }
   /** These voters from `START` on, of whom fewer than a third may lie. */
@@ -187,7 +184,6 @@ export class VoteNetwork {
         this.send(voter, bytes)
         return Promise.resolve([vote])
       },
-      after: (number, q) => { voter.number = number; return q.topic !== null && voter.afterLoss.has(q.topic) },
       handOn: votes => { fails('handOn'); if (this.handsOn) for (const id of votes) this.send(voter, voter.log.get(bytesToHex(id))!.bytes) },
       askOwn: heard => {
         // Whoever runs or has said something answers, and is asked again until it does
@@ -209,7 +205,7 @@ export class VoteNetwork {
   }
 
   /** With `create` it has no journal yet. It takes part from the first question on. */
-  async start(index: number, options: { readonly create?: true | 'lost' } = { create: true }): Promise<void> {
+  async start(index: number, options: { readonly create?: true } = { create: true }): Promise<void> {
     const voter = this.voters[index]!, identity = { store: voter.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(voter.key) }
     voter.crash = null
     // What a crash kept from going out goes out now, as it was

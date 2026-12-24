@@ -9,7 +9,7 @@ import type { GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
-import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
+import { can as canOn, capsOf, holdsWithin, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
   applyAuthorityEntry,
@@ -395,6 +395,12 @@ export class LogAuthorityView {
   can(principalHex: string, cap: string, resource: string, cutTimeMs: number, placeMs?: number): boolean {
     const at = this.atTime(cutTimeMs, placeMs)
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
+  }
+
+  /** Whether `principalHex` writes anything now, in `domain` or on the whole page (`holdsWithin`). */
+  writes(principalHex: string, domain?: string): boolean {
+    const at = this.latest()
+    return holdsWithin(at.state, deviceSubjectOf(principalHex), 'write', at.timeMs, domain)
   }
 
   readonly #declared = new WeakMap<AuthorityRegisters, readonly string[]>()

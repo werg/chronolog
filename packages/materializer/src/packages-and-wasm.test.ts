@@ -255,7 +255,7 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, WASM and derivations'
       const first = await reduce(sandbox, cas, hybridPkg.ref, { delta: 19 })
       expect(await reduce(sandbox, cas, hybridPkg.ref, { delta: 23 }, first)).toBe(42)
       expect(await reduce(sandbox, cas, pureWasmPkg.ref, {})).toEqual({ fromWasm: 42 })
-      expect(sandbox.wasmSandbox.cachedModuleCount).toBe(2)
+      expect(sandbox.wasmSandbox?.cachedModuleCount).toBe(2)
     } finally { sandbox.dispose() }
   })
 
@@ -400,12 +400,13 @@ describe('chronolog:wasm: a large module compiles asynchronously, never in the c
     expect(prepared.results[0]).toMatchObject({ ok: true, value: { state: 42 } })
     expect(prepared.results[1]).toMatchObject({ ok: true, value: { state: { fromWasm: 42 } } })
     expect(prepared.syncLarge).toBe(0)
-    expect(prepared.restarts).toBe(2)
+    // Once for the runtime itself, which comes with a sandbox's first call into WebAssembly, and once for each module
+    expect(prepared.restarts).toBe(3)
     setSyncWasmCompiles(true)
     let syncOnly: Awaited<ReturnType<typeof run>>
     try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
     expect(syncOnly.syncLarge).toBe(2)
-    expect(syncOnly.restarts).toBe(0)
+    expect(syncOnly.restarts).toBe(1)
     // Tier-1: the same values and usage (fuel included) either way
     expect(syncOnly.results).toEqual(prepared.results)
   })

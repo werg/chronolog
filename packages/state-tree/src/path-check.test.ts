@@ -1,58 +1,21 @@
 import { readFileSync } from 'node:fs'
-import { KEY_SCHEME, principalIdSync, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, KEY_SCHEME, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { copyBySealing, entryId, entryRoot, keysBeside, showPart, sealEntries, voteParts, type EntryPart } from '@chronolog/kernel'
-import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
+import type { EntryPart } from '@chronolog/kernel'
+import { signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { Tree, WitnessError } from './index.js'
-import { checkPath, checkRoot, walkSteps, type LogSigners, type PathEvidence, type PathQuestion, type ShownEntry, type ShownStep } from './path-check.js'
-
-const fill = (n: number): Uint8Array => new Uint8Array(32).fill(n)
-const LOG = fill(0x11), OTHER_LOG = fill(0x12), AT = 1_766_500_000_000, F = AT - 5, A = AT - 7
-const person = (n: number) => {
-  const seed = fill(n), key = mldsa65PublicKeyFromSeedSync(seed), by = principalIdSync(key)
-  return { seed, key, by, id: bytesToHex(by) }
-}
-type Person = ReturnType<typeof person>
-const [phone, laptop, tablet, thief, passkey, code, service] = [1, 2, 3, 4, 5, 6, 7].map(person) as [Person, Person, Person, Person, Person, Person, Person]
-
-/** The keys that come beside what is shown, each once, those of people who signed nothing among them. */
-const KEYS = [phone, laptop, tablet, thief, passkey, code, service].map(p => [KEY_SCHEME, p.key] as const), keyOf = keysBeside(KEYS)
-
-/** An entry as somebody is shown it: only the parts with these numbers. */
-function shown(by: Person, parts: readonly EntryPart[], { log = LOG, domain = 'authority', at = AT, only = parts.map((_, i) => i), sealing = undefined as Uint8Array | undefined } = {}): ShownEntry {
-  const head = { log, domain, by: by.by, at }, seed = fill(0x5e), id = entryId(head, entryRoot(seed, parts))
-  const [seal] = sealEntries([sealing === undefined ? id : copyBySealing(id, sealing), fill(0x77)], by.seed)
-  return { head, parts: only.map(i => showPart(seed, parts, i)), seal: seal!, ...(sealing === undefined ? {} : { sealing }) }
-}
-const idOf = (entry: ShownEntry, parts: readonly EntryPart[]): Uint8Array => entryId(entry.head, entryRoot(fill(0x5e), parts))
-const hash = (step: StepName): Uint8Array => Uint8Array.from(step.hash.match(/../gu)!, h => parseInt(h, 16))
-
-const usual = (...on: readonly (readonly [Person, number])[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(on.map(([p, weight]) => [p.id, { weight, until: NO_END, since: 0 }]))) as SignerList
-function logSigners(lists: readonly (readonly [string, SignerList])[], log = LOG): LogSigners {
-  const into = new Map<string, SignerList>()
-  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS, need: null }, lists, { lists: into })
-  return { log: bytesToHex(log), signers, lists: into, before: new Map() }
-}
-interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string }
-/** A step that the passkey asks for and the code says yes to. */
-function madeStep(changes: readonly SignerChange[], step: StepName, { asks = passkey, says = [code], kinds = {}, word = { yes: {} }, about, log = LOG, domain = 'authority' }: StepSaid = {}): ShownStep {
-  const parts: EntryPart[] = [['say/0', 'signers_ask', { changes, step: { number: step.number, hash: hash(step) } }]], ask = shown(asks, parts, { log, domain })
-  return { ask, words: says.map(p => shown(p, [['say/0', 'signers_say', { ask: about ?? idOf(ask, parts), step: { number: step.number, hash: hash(step) }, word }]], { log, domain })), kinds }
-}
+import { A, AT, F, fill, hash, keyOf, KEYS, laptop, logSigners, madeStep, OTHER_LOG, passkey, phone, service, shown, tablet, thief, took, usual, vote as voteOf, type Person, type VoteSaid } from './path-check.fixture.js'
+import { checkPath, type PathEvidence, type PathQuestion } from './path-check.js'
+import { checkRoot, walkSteps, type ShownEntry, type ShownStep } from './signers.js'
 
 const STATE = { notes: { ann: 'hello', ben: 'there' }, account: { ada: 7 } }
 let tree: Tree, root: Uint8Array
 beforeAll(() => { tree = Tree.of(STATE); root = tree.root })
 
-interface VoteSaid { readonly step?: StepName; readonly through?: number | null; readonly authority?: number; readonly over?: Uint8Array; readonly picture?: Uint8Array; readonly domain?: string; readonly log?: Uint8Array; readonly at?: number; readonly only?: number[]; readonly sealing?: Uint8Array }
-/** The parts of a vote: after `request` come `under` and `root`. */
-function vote(by: Person, { step = NO_STEP, through = F, authority = A, over = root, domain = 'votes/app', only = [1, 2], picture, ...rest }: VoteSaid = {}): ShownEntry {
-  const parts: EntryPart[] = [['request', 'r'], ...voteParts({ under: step, root: { through, authority, root: over, ...(picture === undefined ? {} : { picture }) } })]
-  expect(parts.map(p => p[0])).toEqual(['request', 'under', 'root'])
-  return shown(by, parts, { domain, only, ...rest })
-}
+/** Over the state here, unless it says another root. */
+const vote = (by: Person, said: VoteSaid = {}): ShownEntry => voteOf(by, { over: root, ...said })
 
 const from = logSigners([['roots', usual([phone, 1], [laptop, 1], [service, 1])]])
 const ask = (more: Partial<PathQuestion> = {}): PathQuestion => ({ from, domain: 'app', path: ['notes', 'ann'], ...more })
@@ -79,8 +42,8 @@ describe('what a log says at a path', () => {
     expect(() => checkPath(ask(), shows([vote(phone, { over: fill(9) }), vote(laptop, { over: fill(9) })]))).toThrow(WitnessError)
   })
 
-  it('goes by the weights on the list, and by one list for all domains', () => {
-    const own = logSigners([['roots', usual([service, 3], [phone, 1], [laptop, 1])], ['roots:app', usual([phone, 1])]])
+  it('goes by the weights on the list, and by a list of its own where the domain has one', () => {
+    const own = logSigners([['roots', usual([phone, 1])], ['roots:app', usual([service, 3], [phone, 1], [laptop, 1])], ['roots:other', usual([laptop, 1])]])
     expect(checkPath(ask({ from: own }), shows([vote(service)])).signedBy).toMatchObject({ weight: 3, need: 3, all: 5 })
     expect(() => checkPath(ask({ from: own }), shows([vote(phone), vote(laptop)]))).toThrow('PATH_TOO_FEW: signed with weight 2, and it takes 3')
   })
@@ -158,13 +121,6 @@ describe('steps', () => {
   /** The laptop goes, the tablet comes. */
   const swap: readonly SignerChange[] = [{ remove: [laptop.id] }, { admit: tablet.id, lists: { roots: 1 } }], kinds = { [tablet.id]: 'device' } as const
   const again: readonly SignerChange[] = [{ remove: [phone.id] }]
-  /** What the log itself makes of a step, which knows its keys. */
-  function took(start: LogSigners, changes: readonly SignerChange[], kind: 'device' | 'keyring' = 'device'): LogSigners {
-    const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(start.before) }
-    askSigners(start.log, state, 'ask', passkey.id, changes, start.signers.step, AT, () => kind)
-    expect(saySigners(start.log, state, 'ask', 'word', code.id, { yes: {} }, start.signers.step, AT, () => kind)).toMatchObject({ step: { number: start.signers.step.number + 1 } })
-    return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
-  }
   const one = took(from, swap), two = took(one, again), first = madeStep(swap, NO_STEP, { kinds }), second = madeStep(again, one.signers.step)
   const by = (step: StepName, ...who: Person[]) => who.map(p => vote(p, { step }))
   const refuses = (steps: readonly ShownStep[], votes: readonly ShownEntry[], why: string | RegExp, question: Partial<PathQuestion> = {}) => { expect(() => checkPath(ask(question), shows(votes, { steps }))).toThrow(why) }

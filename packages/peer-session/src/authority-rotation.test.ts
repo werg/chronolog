@@ -41,7 +41,7 @@ async function log(old: readonly Identity[], young: readonly Identity[]) {
     session.passKeys([owner, ...old, ...young].map(({ publicKey }) => [KEY_SCHEME, publicKey]))
     return session
   }
-  const own = open(owner), olds = old.map(k => open(k)), youngs = young.map(k => open(k))
+  const own = open(owner), stores = new Map([...old, ...young].map(k => [k.id, new MemoryBytesStore()])), olds = old.map(k => open(k, stores.get(k.id))), youngs = young.map(k => open(k, stores.get(k.id)))
   await give(own, 'authority', facts)
   /** Everyone syncs through the first and signs what is due, twice. */
   const round = async (sessions: readonly LogSession[], ms = SLACK + 10) => {
@@ -53,7 +53,7 @@ async function log(old: readonly Identity[], young: readonly Identity[]) {
     }
     for (const r of others) await reconcilePeerSessions(hub!, r)
   }
-  return { clock, owner, genesis, facts, open, own, olds, youngs, round }
+  return { clock, owner, genesis, facts, stores, open, own, olds, youngs, round }
 }
 const through = (s: LogSession) => s.finality('authority').finalThroughMs!
 /** The authority's cut and every decision at or before it. */
@@ -330,7 +330,7 @@ it('an offline certificate refuses a late rotation as the replicas do', async ()
 })
 
 it('a log whose replaced signer was away waits at the rotation, and goes on when it comes back days later', async () => {
-  const { clock, owner, own, olds, youngs, open, round } = await log(people(1), people(1))
+  const { clock, owner, own, olds, youngs, stores, open, round } = await log(people(1), people(1))
   const all = [own, ...olds, ...youngs]
   await round(all)
   const at = clock.t += 5
@@ -343,7 +343,7 @@ it('a log whose replaced signer was away waits at the rotation, and goes on when
   for (let i = 0; i < 3; i++) await round([own, ...youngs], 86_400_000)
   expect(through(own)).toBe(stopped)
   const facts = own.heldEntries('authority')!, votes = votesOf(own, 'authority')
-  const again = [owner, ...olds.map(s => s.identity), ...youngs.map(s => s.identity)].map(k => open(k))
+  const again = [owner, ...olds.map(s => s.identity), ...youngs.map(s => s.identity)].map(k => open(k, stores.get(k.id)))
   for (const s of again) { await give(s, 'authority', facts); await s.ingestPeerVotes('authority', votes) }
   for (let i = 0; i < 2; i++) await round(again)
   for (const s of again) expect([through(s) > at, s.factStatus('authority', turned.factId)]).toEqual([true, 'final'])

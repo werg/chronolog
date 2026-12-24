@@ -69,7 +69,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -169,7 +169,7 @@ export interface FactAttestation {
 
 /** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
 const SIMULATION_REUSE_MS = 10_000
-import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
+import { previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -192,14 +192,16 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, type OwnDraft, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
+  type DerivationModule, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
-import { type LogSessionRecoveryAccess, addToRestored, exportHistory, restoreHost } from './log-session-recovery.js'
+import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
 import type { FamilyEntry, FamilyImportResult, LogSessionForeignAccess } from './log-session-foreign.js'
 import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
-import { checkRoot, type RootAnswer } from '@chronolog/state-tree/path-check'
-import { laterSigners, type LogSigners, rootNamed, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
+import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
+import { checkRoot, type RootAnswer } from '@chronolog/state-tree/signers'
+import type { ShowRowsOptions } from './show-rows.js'
+import type { CheckpointHints } from './log-session-checkpoint-format.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
 import { type LogSessionCheckpointsAccess, addPastCheckpoints, exportCheckpoint, installCheckpoints, signedRoot, standingAt } from './log-session-checkpoints.js'
 import {
@@ -257,6 +259,7 @@ import type {
   FoldedCommand,
   DerivationEvidence,
   LogSessionOptions,
+  ShownWithKeys,
   ContentFallback,
   SessionSyncResult,
   SessionForkOptions,
@@ -555,10 +558,6 @@ export {
   activateForeignImport,
 } from './log-session-authority-commands.js'
 export {
-  type LogHistorySource,
-  restoreLog,
-} from './log-session-recovery.js'
-export {
   LOG_HISTORY_MAX_ENTRIES,
   LOG_HISTORY_FORMAT,
   LOG_HISTORY_MAX_FACTS,
@@ -575,6 +574,7 @@ export type { ContentFetchLimits } from './content-fetch.js'
 
 /** Simulations, branches and forks: loaded with the first. */
 const branches = () => import('./log-session-branches.js')
+const recovery = () => import('./log-session-recovery.js')
 /** What goes between logs: loaded with the first. */
 const foreign = () => import('./log-session-foreign.js')
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
@@ -2941,6 +2941,18 @@ export class LogSession {
     return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain, throughMs, firstQueries))
   }
 
+  /**
+   * What another log, a page or Postgres is shown of this one (docs/SHOWN.md): `rows` under the root of `checkpoint`, which enough of this log's signers signed.
+   * `hints`: what came beside it (`decodeCheckpointBundle`), or the base this device made it of. It goes into another log's write as `LogSubmission.shown`.
+   */
+  showRows(checkpoint: Pick<BootCheckpoint, 'domain' | 'votes'>, hints: Pick<CheckpointHints, 'state' | 'authority'>, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys> {
+    return this.#whileOpen(async () => (await import('./show-rows.js')).showRows({
+      logId: this.logId, keyOf: this.keyOf, states: this.#states, logGenesis: () => this.#logGenesis(),
+      registers: () => this.#authorityView?.latest().registers ?? AuthorityRegisters.initial(authorityGenesisOf(this.#genesis!)),
+      authorityEntries: ids => this.#entries.opened(AUTHORITY_DOMAIN, ids),
+    }, checkpoint, hints, rows, options))
+  }
+
   /** The root that enough of the log's signers signed for `checkpoint`, by the votes and the log's `steps` that came with it. Throws where they aren't enough. */
   signedRoot(checkpoint: BootCheckpoint, steps?: readonly ShownStep[]): Promise<RootAnswer> {
     return this.#whileOpen(() => signedRoot(this.#checkpointsAccess, checkpoint, steps))
@@ -4434,7 +4446,7 @@ export class LogSession {
   async #putNodes(cas: ContentToSend, host: LogServiceApi, hashes: readonly string[], roots: readonly string[]): Promise<void> {
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0
-    const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
+    const guestCred = !this.#mayWriteIn() && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
     // Independent immutable uploads overlap. Only the last request names roots,
@@ -4517,7 +4529,7 @@ export class LogSession {
         nodes.push({ hash: slice[i]!, encoded: got.body, partition: 'public' })
       }
     }
-    const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
+    const guestCred = !this.#mayWriteIn() && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
     const request = this.#request('put_content', this.logId, {
@@ -4824,12 +4836,12 @@ export class LogSession {
 
   /** Export the locally held signed entries and notary receipts, by time range or entry id. Sealed entries named by id disclose their plaintext. */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport> {
-    return this.#whileOpen(() => exportHistory(this.#recoveryAccess, request))
+    return this.#whileOpen(async () => (await recovery()).exportHistory(this.#recoveryAccess, request))
   }
 
   /** Restore the locally held verified entries onto a service with the genesis notary key. Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
   restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
-    return this.#whileOpen(() => restoreHost(this.#recoveryAccess))
+    return this.#whileOpen(async () => (await recovery()).restoreHost(this.#recoveryAccess))
   }
 
   #hostRestored: string | null = null
@@ -4859,7 +4871,7 @@ export class LogSession {
     return this.#whileOpen(async () => {
       const store = this.hostRestored
       if (store === null) return
-      if (await addToRestored(this.#recoveryAccess)) this.#noteAdded({ store, onlyHere: this.onlyHere })
+      if (await (await recovery()).addToRestored(this.#recoveryAccess)) this.#noteAdded({ store, onlyHere: this.onlyHere })
     })
   }
 
@@ -5667,8 +5679,6 @@ export class LogSession {
   /** Whose keys the service has, as far as this device knows: what they signed goes to it without. */
   readonly #keysThere = new Set<string>()
   readonly #keysCame = new Set<() => void>()
-  /** Whether any reader of the log can ask for this key: the service has it, or it is a member's. */
-  readonly keyInLog = (id: string): boolean => this.#keysThere.has(id) || this.#authorityView?.latest().registers.devices.has(id as PrincipalId) === true
 
   /** `ask` is asked for keys that are missing here, until the returned function is called. */
   askForKeys(ask: (ids: readonly PrincipalId[]) => void): () => void {
@@ -5771,11 +5781,20 @@ export class LogSession {
     return this.#authorityView?.can(this.identity.publicKeyHex, action, this.logId, Number.MAX_SAFE_INTEGER) ?? false
   }
 
+  /**
+   * Whether it lets this device write anything in `domain`, or anywhere: somebody may hold `write` for one topic alone. One that has
+   * not joined writes what a grant to `@anyone` opens as a guest (`guestStanding`).
+   */
+  #mayWriteIn(domain?: string): boolean {
+    const view = this.#authorityView
+    return view !== null && isJoined(view.latest().registers, this.identity.id) && view.writes(this.identity.id, domain)
+  }
+
   #guestCredential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null = null
 
   /** What a guest's entry says of its sign-in and its name, attached when this device writes as a guest (`opensWrites`). */
   #guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[] {
-    const asGuest = domainLabel(spec) === 'public' && this.#authorityView !== null && !this.#authorityAllowsMe('write') &&
+    const asGuest = domainLabel(spec) === 'public' && this.#authorityView !== null && !this.#mayWriteIn(spec.domain) &&
       opensWrites(this.#authorityView.latest().registers)
     return asGuest && this.#guestCredential !== null ? [
       credentialNote(this.#guestCredential.accountId, this.#guestCredential.attestation),
@@ -5900,7 +5919,22 @@ export class LogSession {
     const write = (content = params.content) => authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? []
     const sealed = names.length > 0 && hash !== undefined && isBatch(this.#modulePrograms?.get(hash, params.domain)) && this.#states.epochs(params.domain) !== null
-    return this.#whileOpen(() => this.#requested(async () => sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()))
+    return this.#whileOpen(() => this.#requested(async () => {
+      if (params.shown !== undefined) await this.#takeShown(params.shown)
+      return sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()
+    }))
+  }
+
+  /** Write what goes with no command: a rule for a source (`sourceValue`), a root that somebody signed for one, or both. */
+  authorSource(domain: string, { rule, shown, authorTimeMs }: { readonly rule?: unknown; readonly shown?: ShownWithKeys; readonly authorTimeMs?: number }): Promise<AuthoredWrite> {
+    const says = rule === undefined ? [] : [{ relation: 'source', value: rule }]
+    return this.#whileOpen(() => this.#requested(async () => {
+      await this.#takeShown(shown, says)
+      return commitAuthored(this.#authoringAccess, domain, {
+        at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [],
+        ...(says.length > 0 ? { says } : {}), ...(shown === undefined ? {} : { shown: shown.rows }),
+      }, { attest: false })
+    }))
   }
 
   /**
@@ -5928,6 +5962,7 @@ export class LogSession {
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
     return this.#whileOpen(async () => {
+      if (params.shown !== undefined) await this.#takeShown(params.shown)
       const { domain } = params, topics = params.parts.map(p => p.topic)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
       for (;;) {
@@ -6961,9 +6996,29 @@ export class LogSession {
     }
   }
 
+  /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`#readyFor`). */
+  #shownCheck: ShownCheck | null = null
+  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value) }
+  #checkSources(): ShownCheck {
+    if (this.#shownCheck === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
+    return this.#shownCheck
+  }
+
+  /** What this device itself is about to write of another log. */
+  #takeShown(shown: ShownWithKeys | undefined, says: LogEntry['says'] = []): Promise<void> {
+    if (shown !== undefined) this.passKeys(shown.keys)
+    return this.#readyFor([{ shown: shown?.rows ?? [], says }])
+  }
+
+  /** Before these are folded: the code that judges them is here. */
+  async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[]): Promise<void> {
+    if (this.#shownCheck === null && entries.some(bringsSource)) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+  }
+
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
-  #foldLog(): { readonly logId: string; readonly familyRootLogId?: string } {
-    return this.#genesis === null ? { logId: this.logId } : { logId: this.logId, familyRootLogId: familyRootOf(this.#genesis) }
+
+  #foldLog(): Parameters<typeof foldEngineOptionsOf>[1] {
+    return { logId: this.logId, shown: this.#sources, ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }) }
   }
 
   /** An engine with the domain's programs and initial bindings, nothing applied. */
@@ -7428,15 +7483,15 @@ export class LogSession {
 
   /**
    * When this device's write `factId` is written again, dated by then, with the same request id: 0 now, a time, `Infinity` once something else has
-   * happened, null never. Late ones are now. One past the limit for guests that nobody was given waits in the outbox until its author can write again, and
-   * so does one that got too old meanwhile; if the device didn't know of the others' writes and sent it, it waits until its refusal is final and it can't
-   * count any more. So nobody has to come back and write anything anew, and nothing counts twice. `throughMs`: a checkpoint through it takes the
+   * happened, null never. A late one, and one past the limit for guests, waits until its author can write again (`#mayWriteFrom`). If the device didn't
+   * know of the others' writes and sent one past the limit, it waits before that until its refusal is final and it can't count any more. So nobody has to come back and write anything anew, and nothing counts twice. `throughMs`: a checkpoint through it takes the
    * place of the entries before.
    */
   #againAt(domain: string, factId: string, throughMs = Number.NEGATIVE_INFINITY): number | null {
     const late = this.#lateRewritable(domain, factId)
     if (!late && this.#pastLimit(domain, factId) === null) return null
-    if (!this.#unsent.has(factId)) return late || this.factStatus(domain, factId) === 'final' ? 0 : Number.POSITIVE_INFINITY
+    // Somebody has it, and it may count after all
+    if (!late && !this.#unsent.has(factId) && this.factStatus(domain, factId) !== 'final') return Number.POSITIVE_INFINITY
     const entry = this.#entries.known.get(domain)!.get(factId)!
     return entry.head.at! <= throughMs ? 0 : this.#mayWriteFrom(domain, entry)
   }
@@ -7445,9 +7500,9 @@ export class LogSession {
   waitingAsGuest(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' } | null {
     const domain = [...this.#ownUndecided].find(([, ids]) => ids.has(factId))?.[0]
     if (domain === undefined) return null
-    const past = this.#pastLimit(domain, factId), unsent = this.#unsent.has(factId)
-    if (past === null && !(unsent && this.#lateRewritable(domain, factId))) return null
-    const from = unsent ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
+    const past = this.#pastLimit(domain, factId), late = this.#lateRewritable(domain, factId)
+    if (past === null && !late) return null
+    const from = late || this.#unsent.has(factId) || this.factStatus(domain, factId) === 'final' ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
     return from === Number.POSITIVE_INFINITY ? { reason: 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
   }
 
@@ -7685,7 +7740,7 @@ export class LogSession {
   }
 
   #mayWriteNow(domain: string, topics: readonly string[]): boolean {
-    if (this.#authorityAllowsMe('write') || this.#authorityView?.latest().registers.programsDecide(domain, topics) === true) return true
+    if (this.#mayWriteIn(domain) || this.#authorityView?.latest().registers.programsDecide(domain, topics) === true) return true
     return domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#authorityView != null && opensWrites(this.#authorityView.latest().registers)
   }
 
@@ -8877,6 +8932,8 @@ export class LogSession {
     readonly onAppState: (listener: () => void) => () => void
     readonly validate: (batch: SequenceBatch, chain: SequenceChain, stands: boolean) => BatchVerdict
     readonly decided: (certificate: SequenceCertificate) => Promise<void>
+    /** Those of the settled batches that this device has. */
+    readonly certificates: () => readonly SequenceCertificate[]
   } {
     if (this.#laneSegments(domain) === null) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
     return {
@@ -8906,6 +8963,7 @@ export class LogSession {
       },
       validate: (batch, chain, stands) => this.#judgeBatch(domain, batch, chain, stands),
       decided: async certificate => { await this.ingestCertificates([certificate]) },
+      certificates: () => this.sequenceCertificates(domain),
     }
   }
 
@@ -9173,10 +9231,7 @@ export class LogSession {
    */
   async #signedBefore(journal: ProtocolStepJournal, domain: string): Promise<SequenceCertificate | 'missing' | null> {
     const lane = this.#laneRecord(domain)!, { height } = lane.chain
-    const now = (c: SequenceCertificate) => Number(sameStep(c.batch.step, lane.step))
-    // This step last: taken from the log, the last one compared is where the key goes on
     const held = this.sequenceCertificates(domain).filter(c => !this.#comparedBatches.has(c))
-      .sort((a, b) => now(a) - now(b) || a.batch.step.number - b.batch.step.number || a.batch.height - b.batch.height)
     for (const c of held) {
       const known = await journal.lastUnder(domain, c.batch.step)
       // Another key's batch, from before or after this one sequenced the domain, says nothing about this journal
@@ -9186,18 +9241,18 @@ export class LogSession {
     }
     const last = await journal.last(domain, 'batch')
     if (last === null) return null
-    const signed = () => unpackCertificate(this.logId, domain, decodeKernelCbor(last.bytes!))
+    const signed = () => unpackCertificate(this.logId, domain, decodeKernelCbor(last.bytes))
     if (!sameStep(last.step, lane.step)) {
       // Signed under a later step already: this device does not know of it yet
       if (await journal.lastUnder(domain, lane.step) !== null) return 'missing'
-      return last.settled || last.bytes === null || lane.begun ? null : signed()
+      return last.settled || lane.begun ? null : signed()
     }
     if (lane.begun && last.n <= height) {
       // The chain went past it without it: that place is gone
       if (!last.settled) await journal.settled({ domain, kind: 'batch', step: last.step, n: last.n }, last.id)
       return null
     }
-    return last.bytes !== null && (last.n === height + 1 || !last.settled) ? signed() : 'missing'
+    return last.n === height + 1 || !last.settled ? signed() : 'missing'
   }
   async #settleSigned(journal: ProtocolStepJournal, domain: string, { batch }: SequenceCertificate): Promise<void> {
     // The journal lets go of its bytes at the next height: by then the store has to have them
@@ -9484,7 +9539,7 @@ export class LogSession {
 
   /**
    * Whether this device's next vote lists this copy for the first time. One whose content isn't here isn't listed: it is closed over all the same,
-   * so it doesn't hold up the others. Nor is one past the guest limits, which is no part of the log.
+   * so it doesn't hold up the others.
    */
   #unlisted(domain: string, { copy, at, entry }: Votable): boolean {
     const book = this.#votes.held(domain), self = this.#votes.self
@@ -9701,7 +9756,7 @@ export class LogSession {
 
   /** `said` with the votes of enough signers for its root, as far as this device holds them; null: too few. */
   async #withVotes(said: LogCheckpoint): Promise<LogCheckpoint | null> {
-    const { domain, votes: own, picture, ...rest } = said, signers = this.#signers(), list = signers.lists.get('roots'), named = rootNamed(own)
+    const { domain, votes: own, picture, ...rest } = said, signers = this.#signers(), list = signers.lists.get(rootsList(signers.lists, domain)), named = rootNamed(own)
     if (list === undefined || named === null) return null
     const agreed = this.#votes.held(domain)?.latestRoot({
       under: signers.signers.step, enough: list.need, signers: new Map(Object.entries(list.signers).map(([by, { weight, until }]) => [by, { weight, untilMs: until * 60_000 }])),
@@ -9775,8 +9830,9 @@ export class LogSession {
    */
   async #compareRoots(): Promise<void> {
     if (this.#foreground > 0 || this.#folding.size > 0) { this.#compareSoon(); return }
-    const signers = Object.entries(this.#signers().lists.get('roots')?.signers ?? {}).filter(([by]) => by !== this.identity.id)
-    for (const domain of signers.length === 0 ? [] : [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+    const { lists } = this.#signers()
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
+      const signers = Object.entries(lists.get(rootsList(lists, domain))?.signers ?? {}).filter(([by]) => by !== this.identity.id)
       const given = new Map<string, { readonly at: GivenRoot; readonly by: string[] }>()
       for (const [by, { since, until }] of signers) for (const at of this.#votes.held(domain)?.rootsBy(by) ?? []) {
         if (at.under.number < since || Math.max(at.atMs, at.through) >= until * 60_000) continue
@@ -9799,7 +9855,7 @@ export class LogSession {
 
   /** Give this device's vote to a root that another signer gave and that it found right, where it takes more than one: each of them has the checkpoint then. */
   async #standFor(domain: string, { under, through, authority, root }: GivenRoot): Promise<void> {
-    const signers = this.#signers(), list = signers.lists.get('roots'), book = this.#votes.held(domain), self = this.identity.id
+    const signers = this.#signers(), list = signers.lists.get(rootsList(signers.lists, domain)), book = this.#votes.held(domain), self = this.identity.id
     if (list === undefined || book === undefined || !Object.hasOwn(list.signers, self) || !sameStep(under, signers.signers.step)) return
     // It has said so already, or something of later
     if ([...book.rootsBy(self)].some(r => r.through >= through && sameStep(r.under, under))) return
@@ -9913,7 +9969,7 @@ export class LogSession {
     this.#assertOpen()
     if (!this.#votesRead) return null
     const vote = await this.#votes.vote(domain, atMs => {
-      const signer = this.#authorityView?.latest().registers.signerLists.get('roots')?.signers[this.#votes.self]
+      const lists = this.#authorityView?.latest().registers.signerLists, signer = lists?.get(rootsList(lists, domain))?.signers[this.#votes.self]
       return signer !== undefined && Math.max(atMs, root.through) < signer.until * 60_000 ? { root } : null
     })
     if (vote !== null) this.#votesGoOut()
@@ -9929,7 +9985,6 @@ export class LogSession {
   #votesHost(store: BytesStore | null): SessionVotesHost {
     return {
       logId: this.logId, identity: this.identity, store, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) },
-      domains: () => [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()],
       votesOn: domain => this.votesOn(domain),
       give: (domain, entry) => this.#whileOpen(() => this.#entries.give(votesDomain(domain), entry)),
       seal: async (domain, contents, id) => domainLabel(this.#specOf(domain)) === 'public' ? null : this.sealVote(domain, contents, id),
@@ -10322,6 +10377,7 @@ export class LogSession {
     const { published } = started, rows = await store.domainRows(domain, published && loadAfter(published)), snapshot = kept ? await store.foldSnapshot(domain) : undefined
     const entries = rows.entries.flatMap(row => { const entry = this.#entries.row(domain, row.copy) === undefined ? keptEntry(row) : null; return entry === null ? [] : [{ row, entry }] })
     if (rows.votes.length > 0) await this.#entries.take(votesDomain(domain), rows.votes, 'store')
+    await this.#readyFor(entries.map(({ entry }) => entry))
     // From here to the fold in one go: nobody sees half of it
     const known = this.#entries.known.get(domain)!
     this.#startedOwn.delete(domain)
@@ -11752,6 +11808,7 @@ export class LogSession {
         await this.#prewarm(checks, 'ingest')
       },
       judge: (domain, entry, epoch, source) => this.#judge(domain, entry, epoch, source),
+      ready: entries => this.#readyFor(entries),
       settled: (domain, copy, atMs) => this.#votes.held(domain)?.lists(copy) === true || this.#pastCut(domain, atMs),
       held: (domain, row, entry, isNew) => {
         this.#holdTag(domain, row.copy)
@@ -12192,6 +12249,7 @@ export class LogSession {
     if (this.#branchesAccessView !== undefined) return this.#branchesAccessView
     const session = this
     return this.#branchesAccessView = {
+      readyFor: entries => this.#readyFor(entries),
       domainSpecs: this.#domainSpecs,
       syncBindings: (...args) => this.#syncBindings(...args),
       flushDeferredFolds: (...args) => this.flushDeferredFolds(...args),
@@ -12203,7 +12261,7 @@ export class LogSession {
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
       identity: this.identity,
-      authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
+      mayWriteIn: (...args) => this.#mayWriteIn(...args),
       get authorityView() { return session.#authorityView },
       get privateContentBridge() { return session.#privateContentBridge },
       logId: this.logId,
@@ -12320,6 +12378,7 @@ export class LogSession {
       get outside() { return session.outside },
       get authorityView() { return session.#authorityView },
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
+      mayWriteIn: (...args) => this.#mayWriteIn(...args),
       get rewrappedTotal() { return session.#rewrappedTotal },
       set rewrappedTotal(value) { session.#rewrappedTotal = value },
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
@@ -12506,14 +12565,13 @@ export class LogSession {
     if (this.#authoringAccessView !== undefined) return this.#authoringAccessView
     const session = this
     return this.#authoringAccessView = {
+      keyOf: this.keyOf,
       domainSpecs: this.#domainSpecs,
       now: this.#now,
-      keyOf: this.keyOf,
-      keyInLog: this.keyInLog,
       getGroupKey: (...args) => this.getGroupKey(...args),
       lowestEpochAt: (...args) => this.#lowestEpochAt(...args),
       get authorityView() { return session.#authorityView },
-      authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
+      mayWriteIn: (...args) => this.#mayWriteIn(...args),
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       identity: this.identity,
       logId: this.logId,
@@ -12598,6 +12656,7 @@ export class LogSession {
     if (this.#persistenceAccessView !== undefined) return this.#persistenceAccessView
     const session = this
     return this.#persistenceAccessView = {
+      readyFor: entries => this.#readyFor(entries),
       states: this.#states, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, voteCursors: this.#voteCursors,
       addedToRestored: added => { this.#added = added },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },

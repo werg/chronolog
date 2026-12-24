@@ -1,6 +1,6 @@
 import { CasMissingNodeError, type ContentAddressedStore } from '@chronolog/records'
 import { HostFaultError, MissingDependencyError, isHostAllocationFailure } from './sandbox-errors.js'
-import { isHostStackOverflow } from './wasm-sandbox.js'
+import { isHostStackOverflow } from './sandbox-errors.js'
 
 /**
  * Errors a CAS call raises because of the program's own input (a malformed hash, an oversized

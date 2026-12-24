@@ -11,7 +11,8 @@ import {
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
-import { afterAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { BatchModules } from '../../peer-session/src/batch-binding.js'
 import { give as giveTo, held, sealed as sealedBy, written } from '../../peer-session/src/entries.fixture.js'
 import { MAX_WAITING, outerEntry } from '../../peer-session/src/entry-log.js'
 import type { AuthoredEntry } from '../../peer-session/src/datalog-authority.js'
@@ -361,6 +362,29 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(a.interruptedFolds.size).toBe(0)
     expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.reason ?? 'accepted').sort()).toEqual(['accepted', 'no_verdict', 'no_verdict', 'no_verdict'])
     await a.close()
+  })
+
+  it('asks another module only where the author agreed to the command', async () => {
+    // The program of the tests, but one that wants to have its commands approved
+    const load = Reflect.get(BatchModules.prototype, 'load'), spy = vi.spyOn(BatchModules.prototype, 'load').mockImplementation(async function (this: BatchModules, ...args) {
+      const program = await load.apply(this, args)
+      if (program !== null) Object.assign(program, { about: { ...program.about, approves: true } })
+      return program
+    })
+    onTestFinished(() => { spy.mockRestore() })
+    const { a, clock, module, open } = await setUp(sealed), hash = module.slice('cas:sha256-'.length)
+    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const input = judged(hexToBytes(hash), judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1')
+    const ask = (approved: boolean) => {
+      clock.t += 10
+      return a.authorCommand({ domain: DOMAIN, topic, command: 'entry', content: [hash], input, approved })
+    }
+    await expect(ask(false)).rejects.toThrow('ENTRY_NEEDS_APPROVAL:')
+    await ask(true)
+    expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.outcome)).toEqual(['accepted'])
+    const cold = await coldCopy(a, open)
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    for (const s of [a, cold]) await s.close()
   })
 
   it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {

@@ -65,6 +65,18 @@ export class BatchMachine {
 
   /** Send a message and read the answer, for at most so many instructions. */
   call(message: Uint8Array, maxInstructions: number): { readonly answer: BatchAnswer; readonly instructions: number; readonly bytes: number } {
+    const { said, instructions } = this.say(message, maxInstructions, MAX_BATCH_MESSAGE_BYTES)
+    try {
+      // The decoder copies what it hands out, so nothing of the answer lies in the module's memory
+      return { answer: readAnswer(said), instructions, bytes: said.length }
+    } catch (error) {
+      if (error instanceof BatchMessageError) throw new Stopped('message', error.message)
+      throw error
+    }
+  }
+
+  /** The same for bytes that mean something only to whoever asks. They still lie in the module's memory. */
+  say(message: Uint8Array, maxInstructions: number, maxBytes: number): { readonly said: Uint8Array; readonly instructions: number } {
     const most = BigInt(Math.max(0, Math.floor(maxInstructions)))
     this.#fuel.value = most
     batchCounters.calls++
@@ -86,16 +98,9 @@ export class BatchMachine {
     const packed = BigInt.asUintN(64, raw)
     const at = Number(packed >> 32n)
     const length = Number(packed & 0xffff_ffffn)
-    if (length > MAX_BATCH_MESSAGE_BYTES) throw new Stopped('size', `an answer of ${length} bytes`)
+    if (length > maxBytes) throw new Stopped('size', `an answer of ${length} bytes`)
     if (at + length > this.memoryBytes) throw new Stopped('message', 'an answer outside the memory')
-    try {
-      // The decoder copies what it hands out, so nothing of the answer lies in the module's memory
-      const answer = readAnswer(new Uint8Array(this.#memory.buffer, at, length))
-      return { answer, instructions: Number(most - (this.#fuel.value as bigint)), bytes: length }
-    } catch (error) {
-      if (error instanceof BatchMessageError) throw new Stopped('message', error.message)
-      throw error
-    }
+    return { said: new Uint8Array(this.#memory.buffer, at, length), instructions: Number(most - (this.#fuel.value as bigint)) }
   }
 
   #run(call: () => unknown): unknown {

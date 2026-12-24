@@ -613,6 +613,28 @@ the two votes meet on a device, it keeps both, counts nothing that signer said f
 (`finality(domain).forks`; `onEvidence` tells when votes came). `notaryPolicy` trusts the
 service with more: its key alone decides everything.
 
+### A voter that lost its votes
+
+Two votes of a key after the same one are a lie and cost it its voice. So each voter, a device, a service or a member of a
+committee, writes down what it signs before anybody sees it, in one journal for the key and the log
+(`ProtocolStepJournal`). A journal that is gone, or older than what the log shows, can't say what else the key signed. Such a
+key is `lost`: it signs nothing new in that log, in any domain, for good. Its earlier votes stay valid.
+
+Another key takes its place by an ordinary step of the signers ([who signs](AUTHORITY_MODEL.md#211-who-signs-for-the-log)).
+A device that lost its store is let in again like any new device. A service does it without anybody noticing:
+
+1. It knows by itself. In a log that was given back, or where a vote of its own arrives that it doesn't have, it compares its
+   journal with the log. `LogServiceOptions.voteStore` puts the journal into a store that isn't lost or set back together with the
+   logs. If all it signed is back, it goes on under the same key. A vote that was written down and not stored goes out
+   first, as it was. In every other case, and wherever it isn't sure, the key counts as lost.
+2. The lost key signs one thing more: it asks for its successor (`{ service: old, with: new }`). The new key comes of the service's own and
+   of the step before, so the service keeps no list of keys.
+3. The first device of the owner that syncs gives the service what it lacks, and then says yes by itself. Nobody has to click.
+4. The new key lists what is not settled yet and closes nothing for one window (`slackMs`), so that whoever has more of the log, or
+   votes of the old key, can bring it.
+
+A vote of the old key that turns up later is one more vote in its chain. It proves no lie, since that key signed nothing beside it.
+
 ### Weighted signers
 
 A policy may weigh its keys: `committeePolicy([{ key: a, weight: 4 }, b, c, d], q)` names four
@@ -722,7 +744,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
 | Checkpoints | `LogCheckpoint` at the final cut `F`, whose root enough of the log's signers gave in votes. Facts dated `<= F` can't appear later, so reinsertion can't happen |
 | Persistence | Facts, votes, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). While it is restored, the service checks votes with the entries they name (`RestorePage`), and nothing of it counts before the end. It signs nothing in that log with the key it had, since it can't know its last vote. A device with a service votes only once it has read the votes there (a boot or a pull), so its own key goes on with its chain on an emptied store |
+| Recovery (`restoreHost`) | A device gives an empty service the facts and votes it holds, and others add what they have beyond that copy (docs/ARCHITECTURE.md, "A restored log says so and takes more"). While it is restored, the service checks votes with the entries they name (`RestorePage`), and nothing of it counts before the end. What becomes of its own votes: [a voter that lost its votes](#a-voter-that-lost-its-votes) |
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by the open window |
@@ -825,8 +847,7 @@ facts the service gives while they fold to something else: it is dropped with ev
 checkpoint taken under it, and the device replays the log. Any other difference shows nothing: a
 service that lost a fact or the end of the log gives another history too, so the device goes on from
 its checkpoint and asks again. A history that does not end within 4,096 pages is an error of its own
-(`AUTHORITY_HISTORY_INCOMPLETE`). Every device checks this in the
-background, also where no domain needs the history. A kept fold's digest names the authority facts it
+(`AUTHORITY_HISTORY_INCOMPLETE`). A kept fold's digest names the authority facts it
 stands on in the same way.
 
 **A device's own writes before its base is replaced.** A rebase forgets the facts behind its cut. A
@@ -856,6 +877,27 @@ what its own entries come to, and if they agree, it votes for the same root. Eac
 votes has the checkpoint. The one that made it offers it to linked devices at once and hands it to the service, whole, or
 with a later sync if the service is away. The service gathers nothing and refuses a checkpoint with too few votes
 (`checkpoint-without-service.test.ts`).
+
+#### What a device checks itself
+
+A root that a signer votes for says: these entries come to this state. Anybody with the entries can check that, so no device
+goes by the signers' word for longer than it has to. The root at a cut `(throughMs, authorityMs)` is one thing on every
+device: the state after the last final entry dated through `throughMs`, with everything bound that the authority had bound by
+`authorityMs`, however the device came there and whatever it has folded since.
+
+- **Every root that others sign** is compared with the state that this device's own entries give at the same cut, as soon as it has
+  them all. That holds with one signer as with a committee, for the authority as for every other domain. It costs a hash where
+  the state was kept, and otherwise one fold of the past at a time, never while somebody waits.
+- **A state it started from** on others' signatures is looked at once, in idle time (`checkpoints.checkAfterMs`, 10 s after opening): a
+  session of its own reads the log from the genesis on, starts from no signed state and keeps nothing
+  (`LogSession.checkBases`). If the state comes out as it was signed, it is from then on the device's own word. In a log with more
+  than `checkpoints.checkEntries` entries (5,000) the signatures stand until the device has the entries for another reason.
+- **If another state comes out, those who signed said what the log doesn't hold.** `status.wrongRoots` names the domain, the cut, the
+  root and the signers. A device that had started there folds the log from the start and shows that.
+- **No verdict** where the service no longer has all of the entries, or this device lacks a key. Then the signatures are all there is.
+
+Nothing on the page waits for any of this. A signer alone can so mislead a new device for as long as it takes to read the
+entries, and never without leaving its signature under the lie.
 
 #### Checkpoints from peers
 
