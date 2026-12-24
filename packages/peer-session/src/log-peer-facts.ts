@@ -865,6 +865,12 @@ export class PeerFactLink {
     this.#send({ t: 'committee', d: domain, frame })
   }
 
+  /** Ask the peer for these copies of entries. */
+  askEntries(domain: string, copies: readonly string[]): void {
+    if (this.#closed || !this.#accepts(domain)) return
+    for (let at = 0; at < copies.length; at += MAX_WANT_IDS) this.#send({ t: 'want', d: domain, s: 'f', ids: copies.slice(at, at + MAX_WANT_IDS) })
+  }
+
   /** Start reconciling `domain` (the initiator calls it on open; either side may call it again). */
   reconcile(domain: string): void {
     if (!this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
@@ -1331,7 +1337,11 @@ export class PeerFactLink {
         await this.#receiveCheckpointNodes(message)
         return
       case 'neg': {
-        if (!this.#accepts(message.d)) return
+        if (!this.#accepts(message.d)) {
+          // Whoever asks would else wait for good
+          if (message.m !== null) this.#send({ t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 })
+          return
+        }
         const key = `${message.s}:${message.d}`
         if (message.m === null) {
           this.#endComparison(key)
@@ -1377,8 +1387,7 @@ export class PeerFactLink {
         const missed = (session.tags?.missed(message.d, result.accepted) ?? []).filter(copy => !this.#missed.has(copy))
         for (const copy of missed) this.#missed.add(copy)
         if (missed.length > 0) this.#send({ t: 'want', d: message.d, s: 'v', ids: missed })
-        const again = session.peerListedAgain(message.d)
-        if (again.length > 0) this.#send({ t: 'want', d: message.d, s: 'f', ids: again })
+        this.askEntries(message.d, session.peerListedAgain(message.d))
         this.#reject(result.rejected)
         return
       }

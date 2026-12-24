@@ -358,7 +358,10 @@ export interface BootResponse {
 }
 
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
-export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
+export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'> & {
+  /** Of a vote that counts: the entries it lists that the service took from nobody so far, at most `MAX_WANTED`. Its voter gives them. */
+  readonly wants?: readonly string[]
+}
 
 /** The entry declares content of which these nodes are nowhere on the service: whoever has them sends them (`putContent`), and the entry again. */
 export interface ContentUnavailable {
@@ -429,6 +432,11 @@ export type SubmitEntryResult =
       readonly reason: string
     }
   | ContentUnavailable
+  /**
+   * Its author's key has no right in a domain whose programs decide themselves what a key may do. The service runs none and keeps no such entry
+   * by itself: it handed it on to so many voters, and takes it once one of them names it. The author's session keeps it queued.
+   */
+  | { readonly ok: false; readonly code: 'VOTERS_JUDGE'; readonly voters: number; readonly reason: string }
   /**
    * Dated further ahead of the service's clock than the domain allows. Nothing is wrong with the
    * entry: replicas hold it until due, and the author's session keeps it queued and sends it again.
@@ -520,6 +528,8 @@ export interface PendingEntry {
   readonly said: LogEntry | null
   /** The whole keys of those who signed it. */
   readonly keys: readonly WholeKey[]
+  /** What it names, as a vote, that isn't here. */
+  readonly wants: readonly string[]
 }
 
 /** A relayed signal as a reader receives it. */
@@ -1182,6 +1192,8 @@ export interface PullAfterResponse {
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
   readonly nextVotes: string
+  /** Entries that votes on the domain name and the service doesn't hold, at most `MAX_WANTED`: whoever has one gives it. */
+  readonly wants?: readonly string[]
   /** For another host of the log (`boxesAfter`): the lockboxes past its cursor, and how to go on. */
   readonly lockboxes?: readonly GroupLockbox[]
   readonly nextBoxes?: string

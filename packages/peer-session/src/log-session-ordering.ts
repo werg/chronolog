@@ -71,6 +71,8 @@ export interface LogSessionOrderingAccess {
   readonly voidEntries: ReadonlyMap<string, ReadonlySet<string>>
   readonly checkpointBases: ReadonlyMap<string, LogBase>
   contentHere(domain: string, entry: LogEntry): boolean
+  /** Another member's batch names entries that aren't here. */
+  heedProposed(domain: string, missing: readonly string[], by: string | undefined): void
   readonly declaredContent: DeclaredContent
   readonly lanes: SessionLanes
   laneRecord(domain: string): LaneRecord | undefined
@@ -123,7 +125,7 @@ export interface SequenceHost {
   readonly appState: (chain: SequenceChain, format: string, key?: number) => string | null
   /** Call `listener` when the application's state may have become known (`attachAppState`). */
   readonly onAppState: (listener: () => void) => () => void
-  readonly validate: (batch: SequenceBatch, chain: SequenceChain, stands: boolean) => BatchVerdict
+  readonly validate: (batch: SequenceBatch, chain: SequenceChain, stands: boolean, by?: string) => BatchVerdict
   readonly decided: (certificate: SequenceCertificate) => Promise<void>
   /** Those of the settled batches that this device has. */
   readonly certificates: () => readonly SequenceCertificate[]
@@ -445,7 +447,7 @@ export class SessionOrdering {
   }
 
   /** What this device makes of another member's batch over `domain`'s chain (`SequenceCommitteeHost.validate`). */
-  #judgeBatch(domain: string, batch: SequenceBatch, chain: SequenceChain, stands: boolean): BatchVerdict {
+  #judgeBatch(domain: string, batch: SequenceBatch, chain: SequenceChain, stands: boolean, by?: string): BatchVerdict {
     const lane = this.#s.laneRecord(domain)
     const policy = lane?.policy
     if (lane === undefined || policy === undefined || policy === null || lane.chain.height !== chain.height || lane.chain.head !== chain.head) return 'wait'
@@ -466,17 +468,18 @@ export class SessionOrdering {
     const floor = Math.max(chain.floorMs, batch.atMs - policy.windowMs)
     const placed = new Set(lane.order)
     let lacks = batch.authorityMs > ceiling || batch.authorityMs < this.#s.authorityView!.startsAtMs
-    const named: LogEntry[] = []
+    const named: LogEntry[] = [], missing: string[] = []
     for (const id of batch.ids) {
       const f = times.get(id)
       // A member votes only for what it can settle itself: a certificate is then proof that a quorum holds the entries and their content
-      if (f === undefined) { lacks ||= voided?.has(id) !== true; continue }
+      if (f === undefined) { if (voided?.has(id) !== true) missing.push(id); continue }
       // Late, or dated after the batch: no honest member names it
       if (!placed.has(f.id) && (f.t < floor || f.t > batch.atMs)) return 'invalid'
       if (!placed.has(f.id)) named.push(f.entry)
       if (!placed.has(f.id) && !this.#s.contentHere(domain, f.entry)) lacks = true
     }
-    if (lacks) return 'wait'
+    if (missing.length > 0) this.#s.heedProposed(domain, missing, by)
+    if (lacks || missing.length > 0) return 'wait'
     // A change that is final here and that the batch leaves out, however either is dated: whoever is removed gets nothing in any more because somebody keeps quiet about it
     if (!stands && (!this.#goesAlike(domain, named, batch.authorityMs, ceiling) || !this.#looksAlike(domain, named, batch.authorityMs, ceiling) ||
         named.some(entry => !this.#wasInTime(domain, entry, batch.authorityMs) && this.#standingAt(entry, batch.authorityMs) !== null))) return 'wait'
@@ -514,7 +517,7 @@ export class SessionOrdering {
         this.#appStateListeners.add(heard)
         return () => { this.#appStateListeners.delete(heard) }
       },
-      validate: (batch, chain, stands) => this.#judgeBatch(domain, batch, chain, stands),
+      validate: (batch, chain, stands, by) => this.#judgeBatch(domain, batch, chain, stands, by),
       decided: async certificate => { await this.#s.ingestCertificates([certificate]) },
       certificates: () => this.#s.sequenceCertificates(domain),
     }

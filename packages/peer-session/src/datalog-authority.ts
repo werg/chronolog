@@ -6011,6 +6011,7 @@ export type HostRequestAction =
   | 'give_copy'
   | 'put_content'
   | 'signal_poll'
+  | 'take_offers'
   | 'fetch_lockbox'
   | 'list_lockboxes'
   | 'lockbox_presence'

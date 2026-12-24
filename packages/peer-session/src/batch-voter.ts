@@ -545,7 +545,8 @@ export class BatchVoter {
   async #judge(question: VoteQuestion, digest: string): Promise<'valid' | 'invalid' | 'wait'> {
     const at = this.#at(question), batch = at?.batches.get(digest)
     if (at === null || batch === undefined) return 'invalid'
-    const verdict = await batchVerdict(this.#options, this.#clock.now(), at.chain, batch, this.#stands(at, digest), { mismatch: m => { this.#mismatch = m }, early: ms => { this.#wake(at, ms) } })
+    const proposed = [...this.#held.values()].find(m => m.kind === 'proposal' && m.height === at.height && m.answer === digest), by = proposed && this.#members[proposed.member]!.key
+    const verdict = await batchVerdict(this.#options, this.#clock.now(), at.chain, batch, this.#stands(at, digest), { by, mismatch: m => { this.#mismatch = m }, early: ms => { this.#wake(at, ms) } })
     // The driver writes down that it holds, and may have to propose it again after a restart
     if (verdict === 'valid') this.#journal.stage([{ key: `${this.#committee}/${at.height}/batch/${digest}`, value: batch }])
     return verdict

@@ -74,6 +74,8 @@ import type { LogStanding } from './authority-standing.js'
 import type { SharedBranchParent } from './shared-branch.js'
 import type { createEffectDeliverySupervisor, EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
 import {
+  ENTRY_OFFER_SIGNAL,
+  type EntryOffer,
   LOG_CHANGED_SIGNAL,
   NOTICE_MAX_ENTRIES,
   lockboxTag,
@@ -1817,6 +1819,7 @@ export class LogApplicationSession {
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
       if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
+      if (!app.#closed && app.session.offersDue()) app.#moved()
     })
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
     if (app.session.canWatchSignals && app.#intervalMs > 0) {
@@ -5716,6 +5719,7 @@ export class LogApplicationSession {
       if (this.#hostGone) { this.#syncAgain = false; return }
       this.#scheduleVoteDue()
       this.#scheduleCheckpointDue()
+      if (this.#pushed) void this.session.takeOffers().catch(() => undefined)
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
@@ -6960,6 +6964,11 @@ export class LogApplicationSession {
    * The log's change notice: sync, unless links already carried the change (`CHANGE_*`).
    */
   #heardChange(notice: unknown): void {
+    if (isRecordLike(notice) && notice.voters === true) {
+      if (this.session.votersCame()) this.#moved()
+      // It may say nothing else
+      if (noticeTags(notice)?.length === 0 && notice.votes !== true && notice.lockboxes === undefined) return
+    }
     const named = noticeTags(notice)
     if (isRecordLike(notice) && Array.isArray(notice.asked)) for (const one of notice.asked as unknown[]) {
       if (Array.isArray(one) && typeof one[0] === 'string' && Number.isSafeInteger(one[1])) this.session.heardAsk(one[0], one[1] as number, null)
@@ -7103,6 +7112,10 @@ export class LogApplicationSession {
             this.#heardChange(relayed.payload)
             continue
           }
+          if (relayed.topic === ENTRY_OFFER_SIGNAL) {
+            if (!this.#closed && !this.#paused) await this.session.ingestOffer(relayed.payload as EntryOffer).catch(() => undefined)
+            continue
+          }
           if (relayed.topic === LOG_VOTES_TOPIC) {
             // Nobody waits for it, and what isn't right in it is dropped
             void this.#tagRelay.take(relayed.payload).catch(() => undefined)
@@ -7127,7 +7140,11 @@ export class LogApplicationSession {
       let openedAt = 0
       try {
         await this.session.watchSignals({ ring, after }, batch => {
-          if (openedAt === 0) openedAt = Date.now()
+          if (openedAt === 0) {
+            openedAt = Date.now()
+            void this.session.takeOffers(true).catch(() => undefined)
+            if (this.session.votersCame()) this.#moved()
+          }
           ring = batch.ring
           after = batch.cursor
           // The first batch answers the stream's signed request: it is open. Back after a drop,

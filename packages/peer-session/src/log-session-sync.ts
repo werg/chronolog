@@ -16,7 +16,7 @@ import type { LogSession } from './log-session.js'
 // EPOCH_UNKNOWN: the change that starts the epoch is still on its way there, or the write is sealed again
 // EPOCH_EXPIRED: kept until the application layer starts the group's next epoch (`#rotateStale`
 // after a sync), then sealed under the new key
-const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED', 'EPOCH_UNKNOWN'])
+const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED', 'EPOCH_UNKNOWN', 'VOTERS_JUDGE'])
 
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {
@@ -70,6 +70,10 @@ export interface LogSessionSyncAccess {
   /** Sends what the claims of these entries name, which the service has by now. Nothing waits for it, and what fails is let go. */
   publishResults(domain: string, entries: readonly LogEntry[]): void
   noteHostHolds(hashes: readonly string[]): void
+  /** The service handed a write on to those who can judge it, or nobody was there, and doesn't keep it. */
+  noteOffered(domain: string, id: string): Promise<void>
+  /** Whether a write waits until something changes that could have the voters judge it otherwise. */
+  withVoters(domain: string, id: string): boolean
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: string): Promise<Uint8Array | null>
   refreshAuthority(): Promise<boolean>
@@ -107,7 +111,8 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     list.push(item)
     byDomain.set(item.domain, list)
   }
-  const refuse = (domain: string, item: PendingOutboxItem, code: string, reason?: string) => {
+  const refuse = async (domain: string, item: PendingOutboxItem, code: string, reason?: string): Promise<void> => {
+    if (code === 'VOTERS_JUDGE') await session.noteOffered(domain, item.factId)
     rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
     if (RETRYABLE_SUBMIT_CODES.has(code)) return
     if (session.isOrdered(domain, item.factId)) { ordered = true; return }
@@ -136,7 +141,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           let bytes = 0
           for (; at < items.length && batch.length < SUBMIT_BATCH_ENTRIES; at++) {
             const item = items[at]!
-            if (heldBack.has(item.factId)) continue
+            if (heldBack.has(item.factId) || session.withVoters(domain, item.factId)) continue
             if (session.agedAt(item, now) && !session.agedAt(item, checkedAt)) { agedMeanwhile = true; break }
             // A batch stays well inside a request body: a large entry goes in a batch of its own
             const size = (item.row.entry ?? item.row.unsealed!).length
@@ -183,7 +188,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               list.push(item)
               rewrap.set(res.currentEpoch, list)
             } else {
-              refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
+              await refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
             }
           }
           // The service only says that there is a newer one. Which it is, the log says, and the push runs before this sync's pull
@@ -194,7 +199,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               // Only a principal the log no longer lets write has lost these writes; anyone else
               // waits for a member to seal the new key to it
               if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
-                for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
+                for (const item of list) await refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
                 for (const item of list) rejected.push({ factId: item.factId, code: 'AWAITING_GROUP_KEY', reason: `${domainLabel(spec)}@${epoch}` })
               }
@@ -210,7 +215,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
                 rewrappedCount += 1
                 session.rewrappedTotal += 1
               } else {
-                refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
+                await refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
               }
             }
           }
