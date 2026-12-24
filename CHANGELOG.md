@@ -302,7 +302,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it.
+- **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it. `./browser` takes it from the same file, so a page that uses both holds it once. Who copies `browser.mjs` by itself has to copy `live-view.mjs` too.
 - **Programs whose calls nest deeply can run (`compileDeepCalls`).** A build step for a finished WebAssembly module: past a counted depth its call frames lie in a second memory instead of on the engine's stack, so depth is bounded by memory and is the same on every device. Shallow calls run an unchanged copy. A program that fills that memory ends as `stack_exhausted`. See `docs/WASM_DEEP_CALLS.md`.
 - **A `wasi-proc-v3` command may be such a program,** so an interpreter of a page's shell can nest its calls as deep as its memory for frames holds. One that uses up that memory ends like one past the counted depth.
 - **A program can load something once and write itself out with it** (`guests/self-image`, a small Rust crate). The result is an ordinary module whose data are the program's memory after loading, so each instance goes on from there. Making it is an ordinary `wasi-cas-v1` derivation. See `docs/WASM_IMAGES.md`.
