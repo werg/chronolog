@@ -159,11 +159,12 @@ describe('a log whose members vote while they are there', () => {
   }, 120_000)
 
   it('counts a person once, whatever they let work for them and however many devices they have', async () => {
-    const { clock, k, ids, open, sessions, owner, logId, entries } = await world(6, 5), workers = Array.from({ length: 3 }, () => createLogIdentity()), second = createLogIdentity()
+    const { clock, k, ids, open, sessions, owner, logId, entries } = await world(6, 5), workers = Array.from({ length: 3 }, () => createLogIdentity()), second = createLogIdentity(), nobody = createLogIdentity()
     clock.t += 1_000
     // The sixth person comes with two devices, and with three keys that work for them
     const more = createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.t, assertions: [
       ...admitAs(second.publicKeyHex, 'voter', 'person-5'),
+      ...admitAs(nobody.publicKeyHex, 'voter'),
       ...workers.flatMap(w => [{ relation: 'admit' as const, principalHex: w.publicKeyHex, worksFor: 'person-5' }, { relation: 'grant' as const, subject: `pid:${w.id}`, role: 'voter', target: 'page' }]),
     ] })
     const all = [...sessions, ...await Promise.all([second, ...workers].map(x => open(x)))]
@@ -172,7 +173,7 @@ describe('a log whose members vote while they are there', () => {
     expect(all.map(s => s.authority!.can(s.identity.id, 'anchor', logId, clock.t + 1))).toEqual([...sessions, second].map(() => true).concat(workers.map(() => false)))
     await run(clock, all, CALL - 1_000, HOUR / 4)
     await settle(clock, all)
-    // Six voters and the owner of the log may vote, by any of their devices
+    // Six voters and the owner of the log may vote, by any of their devices, and nobody who belongs to no account, whoever let them in
     for (const s of all) {
       const now = s.authority!.signerSegments(s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
       expect([now.from, now.signers.length, now.liars]).toEqual([NEXT, 6, 1])

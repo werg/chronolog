@@ -333,7 +333,7 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 ### Members who validate while present
 
 With `signers: { keys, present: { oneLiarIn } }` whoever holds `anchor` on the page votes while they are there, one key a person
-(`member-presence.ts`). `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
+(`member-presence.ts`). A person is an account: a device that belongs to none never votes, or somebody with many of them would count as many people. `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
 with the same number: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
 
 Who votes stays the same for a period of an hour and is fixed five minutes before it begins.

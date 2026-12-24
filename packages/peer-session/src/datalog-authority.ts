@@ -1940,7 +1940,10 @@ export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, pri
 
 /** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. What works for somebody never holds it. */
 export function enrolledIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, at: number = regs.timeMs): Enrolled {
-  return new Map([...authorityPrincipals(regs)].filter(key => capable(genesis, regs, key, 'anchor', PAGE, at)).map(key => [key, approverKey(regs, key)]))
+  return new Map([...authorityPrincipals(regs)].flatMap(key => {
+    const account = regs.accounts.get(key)
+    return account !== undefined && capable(genesis, regs, key, 'anchor', PAGE, at) ? [[key, accountSubject(account)] as const] : []
+  }))
 }
 
 /**
