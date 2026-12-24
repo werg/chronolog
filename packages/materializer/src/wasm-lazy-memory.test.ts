@@ -92,10 +92,10 @@ function wasm(text: string): Uint8Array {
 
 const MAX_MEMORY = at(IMAGE_PAGES * 2)
 
-async function setup(polls: 'fuel' | 'io', residency = true) {
+async function setup(polls: 'fuel' | 'io', residency = true, text = WAT) {
   const store = new CountingStore()
   const cas = new ContentAddressedStore({ store })
-  const compiled = await compileWasmContinuation(wasm(WAT), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls, residency })
+  const compiled = await compileWasmContinuation(wasm(text), { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls, residency })
   const program = await putWasmContinuationProgram(cas, compiled, 'public')
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: MAX_MEMORY, maxFuel: 10_000_000 }
   const run = async (on: ContentAddressedStore, quantum: Record<string, unknown>, memory?: 'lazy' | 'eager') => {
@@ -159,6 +159,8 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
     // A cold store that lost page 77's leaf
     const missing = await pageLeaf(s.cas, await checkpointMemoryRoot(s.cas, s.checkpoint), 77)
     s.store.lost.add(missing)
+    // Nor does a kept instance hold it
+    clearWarmContinuationInstances()
     const failed = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })
       .then(res => ({ output: res.output }), (error: unknown) => ({ error: error as Error }))
     expect('error' in failed && failed.error.message).toBe(`MISSING_DEPENDENCY:cas/${missing}`)
@@ -533,6 +535,30 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect((perfCounters()['wasm-continuation.warm-instance-miss'] ?? 0) - missesBeforeMove).toBe(1)
     expect(m1.output).toEqual(m2.output)
     clearWarmContinuationInstances()
+  })
+
+  it('a step in a kept instance that reads more pages than the store holds in memory writes the checkpoint of a cold one', async () => {
+    clearWarmContinuationInstances()
+    // The first step fills every page; the second reads them all and changes one
+    const s = await setup('io', true, `(module
+      (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32))) (memory (export "memory") ${IMAGE_PAGES / 16})
+      (func $sum (result i32) (local $p i32) (local $sum i32)
+        (loop $l (local.set $sum (i32.add (local.get $sum) (i32.load (local.get $p)))) (br_if $l (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${PAGE}))) (i32.const ${at(IMAGE_PAGES)})))) (local.get $sum))
+      (func (export "_start") (local $p i32)
+        (loop $l (i32.store (local.get $p) (i32.add (local.get $p) (i32.const 1))) (br_if $l (i32.lt_u (local.tee $p (i32.add (local.get $p) (i32.const ${PAGE}))) (i32.const ${at(IMAGE_PAGES)}))))
+        (drop (call $wait (i32.const 0)))
+        (i32.store (i32.const ${at(900)}) (call $sum))
+        (drop (call $wait (i32.const 0)))))`)
+    const step = async (memory: 'lazy' | 'eager') => (await s.run(new ContentAddressedStore({ store: s.store, maxCacheBytes: 256 * 1024 }), { checkpointRoot: s.checkpoint }, memory)).output
+    const hits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    s.store.loaded.clear()
+    const warm = await step('lazy')
+    expect((perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0) - hits).toBe(1)
+    // The checkpoint and the nodes above the pages, not the pages
+    expect(s.store.loaded.size).toBeLessThan(100)
+    expect(warm).toMatchObject({ status: 'suspended' })
+    clearWarmContinuationInstances()
+    expect(warm).toEqual(await step('eager'))
   })
 
   it('non-resident continuations reuse warm instances with retained snapshots and match cold runs bit-for-bit', async () => {

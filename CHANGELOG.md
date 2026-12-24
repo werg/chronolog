@@ -655,6 +655,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A program that loads libraries waits for each and goes on there.** Before, its step started again for each library whose build wasn't loaded yet. In Node, `import scipy.linalg` in the OS's Python took 22 s instead of 37 s in one run, `import numpy` 16 s instead of 20 s. Results stay the same.
 - **A program waits for content the device has yet to fetch.** Before, each file that was only in the log ended the run, and the reducer and the program did all their work again once it had come. A cold device pays this for every file of an image it reads for the first time. Results stay the same.
 - **A program that loaded libraries stays in memory between two steps**, as one without them did. At most 160 MB are kept, for at most 90 seconds, and they are let go when a program that starts needs them. Results stay the same.
+- **A program kept in memory may touch many pages in one step.** Its next checkpoint compared them with the last one by loading each from the store, one at a time, and the step failed with `WASI_PROC_V3_MERKLE_MEMORY_WRITE_LIMIT` after 256. They are compared by their hash now.
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
 

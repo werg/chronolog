@@ -1354,8 +1354,14 @@ async function writeDirtyMerkleMemory(
         return { rootRef: casRef(pf.commit()), dirty }
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          const loaded = await cas.ensureLoaded(err.hash, partition === 'public' ? 'public' : 'any')
+          const readPart = partition === 'public' ? 'public' : 'any'
+          const loaded = await cas.ensureLoaded(err.hash, readPart)
           if (!loaded) throw err
+          // An instance that was kept has not read the image it went on from, so all that names its pages may be missing
+          if (attempt === 0 && prevRootHash !== null) {
+            await prefetchMerklePages(cas, prevRootHash, Array.from({ length: Math.ceil((prevMemory?.byteLength ?? 0) / CHECKPOINT_PAGE_SIZE) }, (_, i) => i),
+              { partition, leaves: false, fetch: hashes => cas.ensureLoadedMany(hashes, readPart) })
+          }
           continue
         }
         throw err
