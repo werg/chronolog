@@ -8,6 +8,8 @@ import {
   ACCESS, canTrap, F32, F64, I32, I64, nanResult, PAGE_AT_LOCAL, PAGE_IN_SLOT, PAGE_KNOWN, PAGE_ON_TOP, PAGE_PROVED, PAGE_RANGE, reject, summarizeBody, walkBody,
   type BodySummary, type BodyWalk, type FunctionType, type NumericType, type PageKnowledge, type StopSite, type WalkRegion,
 } from './wasm-body-walk.js'
+import { assertWasmCompilable, WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
+import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import {
   encodeS64, instrumentWasmModule, skipImmediates, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT,
   WASM_LOCALS_PER_DEPTH_UNIT, WASM_MAX_CALL_DEPTH, WasmReader, type WasmInstrumentationOptions,
@@ -48,8 +50,6 @@ const FRAME_PAGES = 64
 const MAP_PAGES = 16
 /** A function without a loop that calls only such functions runs on to its end when all of it is no more than this many instructions. */
 const SHORT = 2048
-/** More locals than any engine takes in one function. */
-const MOST_LOCALS = 50_000
 
 export interface PausingOptions extends Pick<WasmInstrumentationOptions, 'allowWasiImports' | 'allowProcImports' | 'allowHttpWait'> {
   readonly memoryMaxBytes: number
@@ -358,7 +358,7 @@ const LOAD: Record<NumericType, number> = { [I32]: 0x28, [I64]: 0x29, [F32]: 0x2
 const STORE: Record<NumericType, number> = { [I32]: 0x36, [I64]: 0x37, [F32]: 0x38, [F64]: 0x39 }
 
 /** Emits one function: its ordinary form, or the one that begins at a frame. */
-function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed: boolean): { readonly type: number; readonly code: ByteWriter } {
+function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed: boolean): { readonly type: number; readonly locals: number; readonly code: ByteWriter } {
   const { walk, body, type, slices } = plan
   const { ops, subs, start, immediate, dead, charge, canonical, kept, regions, elseOf } = walk, imported = source.imports.length
   const w = new ByteWriter(body.length * 2 + 64)
@@ -437,6 +437,20 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
   // ---- the resumed form's ways into the middle
   interface Entered { readonly region: WalkRegion; next: number }
   const entered: Entered[] = []
+  /**
+   * Branches to the one of `places[from..to)` that `entering` lies in, from inside `nested` blocks of its own. A search, not a
+   * table: tables have an entry for each site in every block around it, and LLVM has a function of 318 KB with 6,598 sites
+   * under thousands of blocks, whose tables came to 16 MB. An engine takes no function over 7.6 MB.
+   */
+  const goToPlace = (places: WalkRegion['places'], from: number, to: number, nested: number): void => {
+    if (to - from === 1) { w.op(0x0c).u32(nested + from + 1); return }
+    const middle = (from + to) >>> 1
+    w.get(entering()).i32(places[middle]!.first).op(0x4d, 0x04, 0x40)
+    goToPlace(places, from, middle, nested + 1)
+    w.op(0x05)
+    goToPlace(places, middle, to, nested + 1)
+    w.end()
+  }
   const enterRegion = (region: WalkRegion): void => {
     const state: Entered = { region, next: 0 }
     entered.push(state)
@@ -445,13 +459,10 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
     for (let i = params.length - 1; i >= 0; i--) w.set(slot(base + i, params[i]!))
     for (let i = 0; i <= places.length; i++) w.op(0x02, 0x40)
     open += places.length + 1
-    const first = places[0]!.first, last = places.at(-1)!.last
-    w.get(entering()).i32(first + 1).op(0x6b, 0x0e).u32(last - first + 1)
-    for (let number = first, place = 0; number <= last; number++) {
-      while (places[place]!.last < number) place++
-      w.u32(places[place]!.first <= number ? place + 1 : 0)
-    }
-    w.u32(0).end()
+    // The ordinary way first: a loop comes by here each time round
+    w.get(entering()).op(0x45, 0x0d).u32(0)
+    goToPlace(places, 0, places.length, 0)
+    w.end()
     open--
     params.forEach((t, i) => { w.get(slot(base + i, t)) })
   }
@@ -674,12 +685,13 @@ function emitFunction(source: Source, plan: FunctionPlan, names: Names, resumed:
   w.get(fuel).setGlobal(names.fuel).end()
 
   const locals = [...walk.locals.slice(resumed ? 0 : walk.params), ...added]
-  if (locals.length > MOST_LOCALS) reject('too_many_locals')
+  if (locals.length > WASM_ENGINE_LIMITS.locals - (resumed ? 1 : type.params.length + 1)) reject('wasm_limit_locals')
   const runs: [number, NumericType][] = []
   for (const t of locals) { const last = runs.at(-1); if (last?.[1] === t) last[0]++; else runs.push([1, t]) }
   const code = new ByteWriter(w.length + 64).u32(runs.length)
   for (const [n, t] of runs) code.u32(n).op(t)
-  return { type: resumed ? names.types.of([I32], type.results) : names.deep(type), code: code.bytes(w.view()) }
+  if (code.length + w.length > WASM_ENGINE_LIMITS.function_size) reject('wasm_limit_function_size')
+  return { type: resumed ? names.types.of([I32], type.results) : names.deep(type), locals: locals.length, code: code.bytes(w.view()) }
 }
 
 /** `(start, size)`: every page of the range is there, or asked for. A range past the end of the address space ends there: its operation traps. */
@@ -694,6 +706,25 @@ function rangeCheck(names: Names): ByteWriter {
   w.get(at).i32(12).op(0x74).call(names.miss).end()
   w.get(at).get(last).op(0x49, 0x04, 0x40).get(at).i32(1).op(0x6a).set(at).op(0x0c).u32(1).end().end()
   return w.end()
+}
+
+/**
+ * Whether the form that begins at a frame is sure to be within what an engine takes, from the ordinary form. If not, it has
+ * to be made when the program is admitted: a program that can be stopped but not resumed would have no outcome.
+ */
+function resumesWithin({ walk, layout }: FunctionPlan, ordinary: { readonly locals: number; readonly code: ByteWriter }): boolean {
+  let bytes = 2 * ordinary.code.length + 16 * layout.values.length + 512, locals = ordinary.locals + walk.params + 16
+  for (const s of walk.sites) { bytes += 96 + 16 * s.results.length; locals += s.results.length }
+  const under = new Map(walk.sites.map(s => [s.number, s.operands.length]))
+  // A place takes what lies under it off the stack and puts it there again
+  for (const { places, params } of walk.regions.values()) {
+    if (places.length === 0) continue
+    locals += params.length
+    bytes += 16 * params.length
+    for (const { first } of places) bytes += 64 + 8 * under.get(first)!
+  }
+  // A block takes three bytes at least
+  return bytes <= WASM_ENGINE_LIMITS.function_size && locals <= WASM_ENGINE_LIMITS.locals && locals * bytes / 3 <= WASM_COMPILE_BUDGET
 }
 
 /** Which functions may stop: those that loop, call through the table, recurse or are long, and those that call one. */
@@ -764,6 +795,7 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
       const plan = planOf(i)
       if (plan.walk.sites.length > 0) for (const c of summaries[i]!.calls) if (c >= imported) callees.add(c)
       const emitted = emitFunction(source, plan, names, false)
+      if (plan.walk.sites.length > 0 && !resumesWithin(plan, emitted)) resumeModule([i])
       add(emitted.type, emitted.code)
     }
     // Past the slice's mark: the end of the fuel, or -1 for a stop if the host says so, or on with the fuel there is
@@ -866,7 +898,9 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     ]))
     section(out, 10, vector(code.map(c => (w: ByteWriter) => { w.u32(c.length).bytes(c.view()) })))
     if (source.data !== null) section(out, 11, new ByteWriter(source.data.length).bytes(source.data))
-    return withTypes(types, out)
+    const program = withTypes(types, out)
+    assertWasmCompilable(program)
+    return program
   }
 
   const resumeModule = (wanted: Iterable<number> = source.bodies.keys()): PausingResumeModule => {
@@ -905,7 +939,9 @@ export function compilePausing(bytes: Uint8Array, options: PausingOptions): Paus
     section(out, 3, vector(functionTypes.map(t => (w: ByteWriter) => { w.u32(t) })))
     section(out, 9, vector(plans.map((p, i) => (w: ByteWriter) => { w.u32(2).u32(resumeTable).i32(p.number).end().op(0).u32(1).u32(first + i) })))
     section(out, 10, vector(code.map(c => (w: ByteWriter) => { w.u32(c.length).bytes(c.view()) })))
-    return { bytes: withTypes(types, out), callees }
+    const program = withTypes(types, out)
+    assertWasmCompilable(program)
+    return { bytes: program, callees }
   }
   const known = new Map<number, { readonly layout: FrameLayout; readonly sites: ReadonlyMap<number, SiteFrame> }>()
   const framesOf = (number: number): { readonly layout: FrameLayout; readonly sites: ReadonlyMap<number, SiteFrame> } => {

@@ -1,12 +1,14 @@
 /**
  * What the pausing pass (docs/OWN_PAUSING.md) costs, on the programs of `checks.mjs` and `resume.mjs`: plain, metered as
  * now, metered and made pausable by Asyncify as now, and by the pass, also stopped after a third and resumed.
- *   npx tsx bench/pausing/pass.ts [part of a name]        npx tsx bench/pausing/pass.ts file.wasm ...   sizes and the time to compile
+ *   npx tsx bench/pausing/pass.ts [part of a name]        npx tsx bench/pausing/pass.ts [today] file.wasm ...   sizes and the time to compile
  */
 import { readFileSync } from 'node:fs'
 import { assemble } from '../../packages/materializer/src/wasm-deep-calls-test-programs.js'
-import { compileWasmContinuation } from '../../packages/materializer/src/wasm-continuation-compiler.js'
-import { WASM_FUEL_GLOBAL_EXPORT } from '../../packages/materializer/src/wasm-instrumentation.js'
+import { compileWasmContinuation, compileWasmContinuationSync, loadWasmContinuationCompiler } from '../../packages/materializer/src/wasm-continuation-compiler.js'
+import { isDynamicMain } from '../../packages/materializer/src/wasm-dynamic-linking.js'
+import { lowerWasmExceptions } from '../../packages/materializer/src/wasm-exception-lowering.js'
+import { instrumentWasmModule, WASM_FUEL_GLOBAL_EXPORT, WasmReader } from '../../packages/materializer/src/wasm-instrumentation.js'
 import { compilePausing } from '../../packages/materializer/src/wasm-pausing.js'
 import { PausingRunner } from '../../packages/materializer/src/wasm-pausing-run.fixture.js'
 
@@ -28,13 +30,42 @@ const PROGRAMS: Record<string, string> = {
 const time = (f: () => void): number => { const t = performance.now(); f(); return performance.now() - t }
 const kib = (n: number): string => `${(n / 1024).toFixed(0)} KiB`
 
-function sizes(file: string): void {
-  const bytes = new Uint8Array(readFileSync(file)), main = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(i => i.name === 'dlopen')
+/** The size of the largest function of a module. */
+function largest(bytes: Uint8Array): number {
+  const r = new WasmReader(bytes)
+  r.pos = 8
+  while (r.pos < bytes.length) {
+    const id = r.byte(), size = r.u32(), end = r.pos + size
+    if (id === 10) { let most = 0; for (let n = r.u32(); n > 0; n--) { const body = r.u32(); most = Math.max(most, body); r.pos += body } return most }
+    r.pos = end
+  }
+  return 0
+}
+
+/** One line for each form of a program: its size, its largest function, the time to make it and the engine's to load it. `today`: Asyncify's too, which takes minutes and GBs. */
+async function sizes(file: string, today: boolean): Promise<void> {
+  const raw = new Uint8Array(readFileSync(file)), main = isDynamicMain(raw)
   const options = { memoryMaxBytes: 1 << 30, allowWasiImports: true, allowProcImports: true, allowHttpWait: true, ...(main ? { linking: 'main' as const } : {}) }
-  let program!: ReturnType<typeof compilePausing>, resume!: ReturnType<typeof program.resumeModule>
-  const all = time(() => { program = compilePausing(bytes, { ...options, pages: 'checked' }) }), second = time(() => { resume = program.resumeModule() })
-  const engine = time(() => { new WebAssembly.Module(program.bytes) }), engineResume = time(() => { new WebAssembly.Module(resume.bytes) }), enginePlain = time(() => { new WebAssembly.Module(bytes) })
-  console.log(`${file.split('/').at(-1)}: ${program.functions} functions, ${kib(bytes.length)}; metered ${kib(program.canonical.length)}; pausing ${kib(program.bytes.length)}, both in ${all.toFixed(0)} ms; resume module ${kib(resume.bytes.length)} in ${second.toFixed(0)} ms; engine: plain ${enginePlain.toFixed(0)}, pausing ${engine.toFixed(0)}, resume ${engineResume.toFixed(0)} ms`)
+  console.log(file.split('/').at(-1))
+  const row = (form: string, make: () => Uint8Array): Uint8Array | null => {
+    let bytes!: Uint8Array
+    try {
+      const made = time(() => { bytes = make() }), loaded = time(() => { new WebAssembly.Module(bytes as BufferSource) })
+      console.log(' ', form.padEnd(24), kib(bytes.length).padStart(11), ' largest function', kib(largest(bytes)).padStart(10), ' made in', made.toFixed(0).padStart(7), 'ms, loaded in', loaded.toFixed(0).padStart(5), 'ms, most memory so far', (process.resourceUsage().maxRSS / 1024).toFixed(0), 'MiB')
+      return bytes
+    } catch (error) { console.log(' ', form.padEnd(24), String(error).slice(0, 300)); return null }
+  }
+  const source = row('plain', () => lowerWasmExceptions(raw, main ? 'main' : 'static'))!
+  row('metered', () => instrumentWasmModule(source, options).bytes)
+  for (const pages of [undefined, 'checked'] as const) {
+    let program: ReturnType<typeof compilePausing> | undefined
+    const checked = pages === undefined ? '' : ', page checks'
+    row(`pausing${checked}`, () => (program = compilePausing(source, { ...options, ...(pages === undefined ? {} : { pages }) })).bytes)
+    if (program !== undefined) row(`  all resumed${checked}`, () => program!.resumeModule().bytes)
+  }
+  if (!today) return
+  await loadWasmContinuationCompiler()
+  for (const residency of [false, true]) row(`Asyncify${residency ? ', page checks' : ''}`, () => compileWasmContinuationSync(raw, { maxMemoryBytes: 1 << 30, stackMemoryBytes: 1 << 20, polls: 'io+fuel', residency, allowWasi: true }).bytes)
 }
 
 async function measure(name: string, text: string): Promise<void> {
@@ -77,5 +108,5 @@ async function measure(name: string, text: string): Promise<void> {
 }
 
 const wanted = process.argv.slice(2)
-if (wanted.some(w => w.endsWith('.wasm'))) wanted.forEach(sizes)
+if (wanted.some(w => w.endsWith('.wasm'))) for (const file of wanted.filter(w => w !== 'today')) await sizes(file, wanted.includes('today'))
 else for (const [name, text] of Object.entries(PROGRAMS)) if (wanted.length === 0 || wanted.some(w => name.includes(w))) await measure(name, text)

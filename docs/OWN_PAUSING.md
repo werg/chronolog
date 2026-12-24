@@ -86,8 +86,14 @@ number of the function. A form resumes the frame inside its own through that tab
 `resumeModule` makes one for any set of functions. One for each function serves best: the engine keeps what it has made
 of it for every later stop. A form for one function of CPython takes 2 to 3 ms. A program that is never stopped loads none.
 
-Entering in the middle: each block that contains a site begins with a branch on the site to the part
-after the call. A loop does so only on its first round. What such a place needs of the operand stack is in locals.
+Entering in the middle: each block that contains a site begins with a search for the part after the call that the site
+lies in. A loop does so only on its first round. What such a place needs of the operand stack is in locals. A jump table
+in each block would need an entry for every site in it, at every level: LLVM has a function of 311 KiB with 6,598 sites
+under 4,322 blocks, one in the other, whose tables came to 16 MB. An engine takes no function over 7.6 MB.
+
+A program is refused, for the same reason on every device, if one of its functions is over a limit of the engines or over
+the compile budget in either form. Whether the second form can be is told from an upper bound of its size, and only a
+function above that has its second form made when the program is admitted.
 
 A stopped program can go on in its instance, or in a fresh one from its memory, its globals and its frames. CPython
 stopped 298 times in its instance spent 62 ms on stops, and 763 ms on the 367 functions that got a second form. The four
@@ -144,9 +150,36 @@ It is plain TypeScript without Binaryen, whose 10 MB no longer have to load wher
    instance, and have to end as the canonical one. Frames have to be the same whatever was stopped before.
 4. Built. Page checks with what is known. In the tests every page is absent and garbage until the program asks for it, and
    a build that proves its checks tells the host of each access that it does not check.
-5. Deep calls (`ContinuationFrames`), side modules, signals, and `fork`, which use the same frames.
+5. Deep calls, side modules, signals, waits and `fork`, which use the same frames: see "The switch".
 6. CPython, the C compiler and the libraries of the OS image under both, then Asyncify goes. CPython ran once by hand so
    far: all pages absent, stopped 44 times, with the memory, output and fuel of the canonical module.
+
+## Tests
+
+`wasm-pausing.test.ts` compares the first few random programs. `npx tsx bench/pausing/search.ts first count` compares as
+many as wanted: at 20 fuel limits, stopped at the places they pass, with all pages absent, and frame by frame.
+
+## The switch
+
+What has to be there before Asyncify can go:
+
+- **Waits.** A read or poll that would block has to be a stop: the call is made again after the resume. The site of an
+  import that may wait is a stop like that of a loop, with its operands in the frame.
+- **Deep calls.** Today a function whose chunk is full asks the host to run it on an empty stack
+  ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)). Here the same can be a stop on entry: the frames below move to
+  the host's memory, the function begins with its arguments on an empty stack, and its caller goes on through its second
+  form. The depths at which this happens and what it costs have to stay those of today.
+- **Side modules.** Their functions need numbers of their own in a frame, and calls between modules take the depth
+  parameter along.
+- **Fork.** A fork is a stop whose frames are resumed twice.
+- **Signals, page misses, warm instances, checkpoints.** The host's half (`wasm-continuation-prototype.ts`) has to write and
+  read these frames in place of Asyncify's memory. A warm instance can go on where it stopped, so a wait costs no
+  snapshot. The format of a checkpoint and the transform's name change.
+- **The programs of the OS image** are built again, which then takes seconds, or not built ahead at all.
+
+What goes then: Binaryen in `wasm-continuation-compiler.ts`, `wasm-deep-calls.ts` and `wasm-fork-compiler.ts` (about 1,500
+lines), the stripped copies (`wasm-strip-residency.ts`), the patches in `tools/binaryen`, and Binaryen as a dependency of
+what runs. The tests use its text parser and can go on doing so.
 
 ## Open
 

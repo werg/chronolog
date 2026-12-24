@@ -255,3 +255,22 @@ export function randomModule(seed: number): RandomModule {
     args: functions[entry]!.params.map(t => t === I64 ? BigInt(next(1000)) - 500n : t === I32 ? next(1000) - 500 : next(1000) / 8),
   }
 }
+
+/** `run(x)`: a `switch` of `cases` that fall through, so as many blocks one in the other, and in each a call that may stop. */
+export function nestedModule(cases: number): Uint8Array<ArrayBuffer> {
+  const u = (n: number): number[] => [...encodeU32(n)], sized = (body: readonly number[]): number[] => u(body.length).concat(body)
+  const section = (id: number, body: readonly number[]): number[] => [id].concat(sized(body))
+  // work(n): goes round n + 1 times
+  const work = [1, 1, I32, 0x03, 0x40, 0x20, 1, 0x41, 3, 0x6a, 0x21, 1, 0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x41, 0x7f, 0x47, 0x0d, 0, 0x0b, 0x20, 1, 0x0b]
+  const run = [1, 1, I32]
+  for (let i = 0; i < cases; i++) run.push(0x02, 0x40)
+  run.push(0x20, 0, 0x0e, ...u(cases - 1))
+  for (let i = 0; i < cases; i++) run.push(...u(i))
+  for (let i = 0; i < cases; i++) run.push(0x0b, 0x20, 1, 0x41, i & 3, 0x10, 0, 0x6a, 0x21, 1)
+  run.push(0x20, 1, 0x0b)
+  return new Uint8Array([
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...section(1, [1, 0x60, 1, I32, 1, I32]), ...section(3, [2, 0, 0]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, 3, 0x72, 0x75, 0x6e, 0, 1, 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 2, 0]),
+  ].concat(section(10, [2].concat(sized(work), sized(run)))))
+}
