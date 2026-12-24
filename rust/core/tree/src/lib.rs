@@ -9,6 +9,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod allowance;
 pub mod cbor;
 pub mod dense;
 pub mod hash;
