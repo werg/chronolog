@@ -1,6 +1,6 @@
 /** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
 import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, shownPart, type ShownRow } from '@chronolog/kernel'
+import { encodeKernelCbor, shownPart, type ShownRow, type WholeKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -93,8 +93,7 @@ it('an entry whose sealed keys are not exactly those it needs is none, for every
   const shown = await shows(shop, [PRICE]), second = await here.device(here.owner)
   const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
     const entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
-    const contents = (bytes: Uint8Array) => { const [seed, parts, keys] = decodeKernelCbor(bytes) as [unknown, unknown, unknown[]]; return encodeKernelCbor([seed, parts, change(keys)]) }
-    const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, epoch: 1, key: here.key, contents })] })
+    const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, epoch: 1, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
     // The service sees nothing wrong with any of them
     expect(sent).toMatchObject({ ok: true })
   }

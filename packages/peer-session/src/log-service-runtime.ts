@@ -1,7 +1,7 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, type CheckedEntry, checkedEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
-import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
+import { closableThrough, closesAt, DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
@@ -218,7 +218,6 @@ const EntryKeys = {
   counted: (logId: string) => `${LogStoreKeys.log(logId)}signers-counted`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   /** What each signer offers as the domain's checkpoint, by its id, until enough of them signed the same. */
-  offeredCheckpoints: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpf/${encodeURIComponent(domain)}`,
   /** Set while the domain's current checkpoint may still hold what the log withdrew or hid since: its bundle goes with the next one. */
   outdatedCheckpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cpo/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
@@ -884,7 +883,7 @@ export class LogService {
       this.#announced.delete(logId)
       const payload: LogChangeNotice | null = log === undefined ? null : {
         mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-        // Statements are named by a flag alone: a linked member that took none since syncs for them
+        // Votes are named by a flag alone: a linked member that took none since syncs for them
         entries: announced === undefined ? [] : announced.entries,
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
@@ -2601,7 +2600,10 @@ export class LogService {
       // wrote here at that time: a member's write, or a guest's counted against the limits
       const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
+      // For a batch program: it decides itself who may do what, and whoever hasn't joined says nothing beside it
+      const free = registers.programsDecide(domain, said === null ? null : commandTopics(said)) && !said?.notes.some(note => !GUEST_NOTES.has(note.relation))
       for (const writer of writers) {
+        if (free && writer.entry === said) continue
         if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, domain)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
@@ -2659,12 +2661,11 @@ export class LogService {
   }
 
   /**
-   * Keep a checkpoint of a domain's final state, signed by those who sign for the log. The request comes from one of
-   * them, or from who may `anchor` the domain: what stands beside the root isn't signed, and somebody else could spoil it. Where
-   * it takes more signers than those in it, it waits for the others to offer the same root, and is null until then. The
-   * service can't tell whether the cut is final, and no reader asks it to: they check the signatures, and what is there against the root.
+   * Keep a checkpoint of a domain's final state, signed by enough of those who sign for the log: whoever holds their votes brings it whole.
+   * The request comes from one of them, or from who may `anchor` the domain: what stands beside the root isn't signed, and somebody else
+   * could spoil it. The service can't tell whether the cut is final, and no reader asks it to: they check the signatures, and what is there against the root.
    */
-  publishCheckpoint(logId: string, request: SignedHostRequest<PublishedCheckpoint>): Promise<BootCheckpoint | null> {
+  publishCheckpoint(logId: string, request: SignedHostRequest<PublishedCheckpoint>): Promise<BootCheckpoint> {
     return this.#run(async () => {
       const log = await this.#getLog(logId), { domain, throughMs, before, votes, state, bundle, picture } = request.body
       if (this.#isStranger(log, idOf(request.signer))) throw new Error('CHECKPOINT_UNAUTHORIZED')
@@ -2689,33 +2690,14 @@ export class LogService {
       const named = Array.isArray(votes) && votes.length <= MAX_SIGNERS ? rootNamed(votes) : null
       if (named === null || !Number.isSafeInteger(throughMs) || throughMs > named.cut.throughMs || named.cut.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, domain)) throw new Error('CHECKPOINT_VOTES_INVALID')
       if (state !== null && ((await this.#get<ContentMark>(LogStoreKeys.content(logId, state)))?.[0] ?? 0) < ContentState.WHOLE) throw new Error('CHECKPOINT_STATE_UNKNOWN: put the state first')
-      // Each is right for itself; whether they are enough comes after
-      // The keys are here: each of these signers has just asked for something, or their votes came before the root
-      const offers = EntryKeys.offeredCheckpoints(logId, domain), offered = { ...await this.#get<Readonly<Record<string, LogCheckpoint>>>(offers) }
-      const keyOf = await this.#keysOfShown(logId, [...votes, ...Object.values(offered).flatMap(o => o.votes)])
-      const { signedBy: { weight, keys }, picture: made } = checkRoot({ ...signers, lists: new Map([[purpose, { ...list, need: 1 }]]) }, domain, votes, keyOf)
+      // Their keys are here: each of these signers has given its vote before the root counted
+      const { picture: made } = checkRoot(signers, domain, votes, await this.#keysOfShown(logId, votes))
       if (picture !== undefined) {
         const root = contentRootOf(picture)
         if (made === null || root !== bytesToHex(made)) throw new Error('CHECKPOINT_PICTURE_INVALID')
         if (((await this.#get<ContentMark>(LogStoreKeys.content(logId, root)))?.[0] ?? 0) === ContentState.NONE) throw new Error('CHECKPOINT_PICTURE_UNKNOWN: put the picture as content first')
       }
-      let cp: LogCheckpoint = { domain, throughMs, before, votes, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) }
-      if (weight < list.need) {
-        const others = Object.values(offered).filter(o => { const root = rootNamed(o.votes)!; return sameStep(root.under, named.under) && root.stateRoot === named.stateRoot && root.cut.throughMs === named.cut.throughMs && root.cut.authorityMs === named.cut.authorityMs })
-        const all = new Map([...others.flatMap(o => o.votes), ...votes].map(vote => [bytesToHex(vote.head.by), vote]))
-        if ([...all.keys()].reduce((sum, key) => sum + (list.signers[key]?.weight ?? 0), 0) < list.need) {
-          // One of each signer: the next takes its place, with the content it names
-          const [first] = Object.keys(keys)
-          offered[first!] = cp
-          this.#put(offers, offered)
-          await this.#nameContent(logId, contentNamer.offered(domain, first!), [...bundle?.roots ?? [], ...(state === null ? [] : [state]), ...(picture === undefined ? [] : [contentRootOf(picture)])])
-          return null
-        }
-        // The picture that enough of them name, whoever of them brought it
-        const { picture: _, ...rest } = cp, agreed = checkRoot(signers, domain, [...all.values()], keyOf).picture
-        const shown = agreed === null ? undefined : [picture, ...others.map(o => o.picture)].find(p => p !== undefined && contentRootOf(p) === bytesToHex(agreed))
-        cp = { ...rest, votes: [...all.values()], ...(shown ? { picture: shown } : {}) }
-      }
+      const cp: LogCheckpoint = { domain, throughMs, before, votes, ...(bundle ? { bundle } : {}), ...(picture ? { picture } : {}) }
       const key = EntryKeys.checkpoint(logId, domain), prev = await this.#get<LogCheckpoint>(key)
       const names = [...bundle?.roots ?? [], ...(cp.picture === undefined ? [] : [contentRootOf(cp.picture)])]
       if (names.length > 0) await this.#nameContent(logId, contentNamer.checkpoint(domain, throughMs), names)
@@ -2729,12 +2711,6 @@ export class LogService {
           await this.#dropCheckpoints(logId, domain, throughMs)
         }
         if (domain !== AUTHORITY_DOMAIN && prev && throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log, domain, prev)
-      }
-      const over = Object.keys(offered).filter(signer => offered[signer]!.throughMs <= throughMs)
-      if (over.length > 0) {
-        for (const signer of over) { delete offered[signer]; await this.#nameContent(logId, contentNamer.offered(domain, signer), []) }
-        if (Object.keys(offered).length === 0) this.#del(offers)
-        else this.#put(offers, offered)
       }
       return cp
     })
@@ -3192,11 +3168,11 @@ export class LogService {
     const closings: number[] = [], next = new Map<string, VoteDuty>()
     for (const { domain, signs, duty } of held) {
       if (signs === null) continue
-      const { slackMs, intervalMs } = signs
+      const { intervalMs } = signs
       const before = await lastAt(domain)
       let { closed } = duty, closeThrough = Number.NEGATIVE_INFINITY, closeAt = Infinity
       for (const other of held) for (const t of domain === AUTHORITY_DOMAIN && other.duty.lateMs !== undefined ? [...other.marks, other.duty.lateMs] : other.marks) {
-        const at = t + Math.max(slackMs, other.windowMs)
+        const at = closesAt(signs, t, other.windowMs)
         if (at <= now) closeThrough = Math.max(closeThrough, t)
         else closeAt = Math.min(closeAt, at)
       }
@@ -3286,8 +3262,8 @@ export class LogService {
     const marks = markWrites(duty.marks ?? [], reached.map(c => c[1] ?? now), longestMs, now)
     const lateMs = domain !== AUTHORITY_DOMAIN && reached.some(c => c[1] !== null && c[1] <= said.closed) ? said.closed : duty.lateMs
     // Closed once behind the last entry, and behind the latest date that a hidden one can have
-    const closeAts = [...(duty.closeAtMs === null ? [] : [duty.closeAtMs]), ...reached.map(c => (c[1] ?? now) + policy.slackMs)].filter(at => at - policy.slackMs > said.closed)
-    const lastHidden = said.hidden.reduce((at, [, until]) => Math.max(at, until + policy.slackMs), 0)
+    const closeAts = [...(duty.closeAtMs === null ? [] : [duty.closeAtMs]), ...reached.map(c => closesAt(policy, c[1] ?? now))].filter(at => at - policy.slackMs > said.closed)
+    const lastHidden = said.hidden.reduce((at, [, until]) => Math.max(at, closesAt(policy, until)), 0)
     const closeAtMs = closeAts.length > 0 ? closeAts.reduce((a, b) => Math.max(a, b), from) : lastHidden > 0 ? lastHidden : null
     this.#put(dutyKey, { ...said, cursor, deferred, closeAtMs, marks, ...(lateMs !== undefined ? { lateMs } : {}) } satisfies VoteDuty)
     return nextDue((await voter.journal.last(domain, 'entry'))!.n + policy.intervalMs, pendingNew, closeAtMs, deferred)
@@ -3298,7 +3274,7 @@ export class LogService {
    * Each is in the journal before it is stored with the duty after it, so no two ever follow the same one. A vote says
    * nothing about what is dated later than itself, so an entry that hides its date is listed again until it can't be.
    */
-  async #say(log: HostLogState, { key, journal }: Voter, domain: string, { slackMs }: ResolvedSettlement, duty: VoteDuty, reached: readonly Listed[], closes: boolean, given: ServiceVote[]): Promise<VoteDuty> {
+  async #say(log: HostLogState, { key, journal }: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, reached: readonly Listed[], closes: boolean, given: ServiceVote[]): Promise<VoteDuty> {
     const { genesis: { logId }, authority: { signers: { step: under } } } = log, now = this.#now(), skew = this.#maxFutureSkewMs(log.genesis, domain)
     const hidden = new Map([...duty.hidden, ...reached.flatMap(([copy, at]) => at === null ? [[copy, now + skew] as const] : [])])
     // What it has closed it can't list any more
@@ -3307,7 +3283,7 @@ export class LogService {
     let { closed } = duty, before: { readonly n: number; readonly id: string } | null = await journal.last(domain, 'entry')
     for (let from = 0; from === 0 || from < all.length; from += LISTED_AT_ONCE) {
       const at = Math.max(now, (before?.n ?? -1) + 1), last = from + LISTED_AT_ONCE >= all.length
-      if (last && closes) closed = Math.max(closed, at - slackMs)
+      if (last && closes) closed = Math.max(closed, closableThrough(policy, at - policy.slackMs))
       const parts: EntryPart[] = [['after', before === null ? null : hexToBytes(before.id)], ...voteParts({
         under, list: all.slice(from, from + LISTED_AT_ONCE).map(([copy, t]) => ({ copy: hexToBytes(copy), at: t })), closed: last && closes && closed >= 0 ? closed : null,
       })]

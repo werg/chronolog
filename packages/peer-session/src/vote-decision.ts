@@ -246,7 +246,7 @@ export interface VoteQuestion {
 }
 
 /** The greatest value that voters of `seg` weighing `need` together reach (-Infinity: they never weigh that much). */
-function reachedBy(seg: SignerSegment<string>, valueOf: (by: string) => number, need: number): number {
+export function reachedBy(seg: SignerSegment<string>, valueOf: (by: string) => number, need: number): number {
   let w = 0
   for (const [value, weight] of seg.signers.map((s, i) => [valueOf(s), voteWeight(seg, i)] as const).filter(([, weight]) => weight > 0).sort((a, b) => b[0] - a[0])) {
     w += weight

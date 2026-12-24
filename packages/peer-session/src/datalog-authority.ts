@@ -2645,6 +2645,15 @@ export class AuthorityRegisters {
     return [...this.bindings.values()].filter(b => b.topics.some(t => names.includes(t)))
   }
 
+  /**
+   * Whether an entry of `domain` with commands on `topics` is for batch programs alone. They have lists of their own of who may do what,
+   * so neither the log's `write` nor its guest limits judge it. `null`: the topics are sealed, and the domain has such a program.
+   */
+  programsDecide(domain: string, topics: readonly string[] | null): boolean {
+    const bound = [...this.bindings.values()].filter(b => b.domain === domain && b.interpreterRef === BATCH_INTERPRETER_REF).flatMap(b => b.topics)
+    return topics === null ? bound.length > 0 : topics.length > 0 && topics.every(topic => bound.includes(topic) || bound.includes(templateOf(topic) ?? topic))
+  }
+
   /** The registers a genesis seeds: its creator's key, role definitions and grants. */
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
@@ -3196,7 +3205,7 @@ function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, p
   // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
   const named = registryNameRefusal(regs, verifier, 'finality', position) ?? usesRefusal(domainUsesAt(regs, domain, position), verifier, domain)
   if (named !== null) return named
-  // The program that name runs judges certificates of the policy's kind, or anchor statements
+  // The program that name runs judges certificates of the policy's kind, or votes
   const { profile } = registryAt(regs, verifier, position)!
   return (isSequencePolicy(policy) ? profile !== sequenceProfile(policy.kind) : SEQUENCE_KINDS.some(kind => profile === sequenceProfile(kind)))
     ? reject('DOMAIN_LANE_FINALITY_MISMATCH', `${verifier} runs ${profile}`) : null

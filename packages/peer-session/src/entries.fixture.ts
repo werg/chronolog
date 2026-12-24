@@ -1,6 +1,6 @@
 import { hexToBytes, KEY_SCHEME, principalIdSync } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, keysBeside, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry } from '@chronolog/kernel'
+import { decodeAnyEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, keysBeside, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry, type WholeKey } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { sealFor, type TakeOptions } from './entry-log.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
@@ -48,8 +48,8 @@ export const held = (session: Pick<LogSession, 'heldEntries'>, domain: string, i
   session.heldEntries(domain)?.find(e => e.said.id === id)
 
 
-/** `entry` as its author seals it for a group. `hidden`: the author's pseudonym in it, which is then all that others see of who wrote it. `contents`: what somebody else would seal instead. */
-export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIdentity, 'signingSeed'>, { group, epoch, key, hidden, contents = c => c }: { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly hidden?: Uint8Array; readonly contents?: (contents: Uint8Array) => Uint8Array }): Promise<GivenEntry> {
+/** `entry` as its author seals it for a group. `hidden`: the author's pseudonym in it, which is then all that others see of who wrote it. `inside`: the keys sealed with it, in place of those it has to have. */
+export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIdentity, 'signingSeed'>, { group, epoch, key, hidden, inside }: { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly hidden?: Uint8Array; readonly inside?: readonly WholeKey[] }): Promise<GivenEntry> {
   let { head, seed, parts } = openly(entry.entry), keys = entry.keys, signer = author.signingSeed
   if (hidden !== undefined) {
     const as = mldsa65PublicKeyFromSeedSync(hidden)
@@ -57,6 +57,6 @@ export async function sealed(entry: AuthoredEntry, author: Pick<LogPrincipalIden
     keys = [[KEY_SCHEME, as]]; signer = hidden
   }
   const id = entryId(head, entryRoot(seed, parts)), content = parts[0]?.[0] === 'content' ? showPart(seed, parts, 0) : null
-  const sealing = await sealFor(group, epoch, key, contents(entryContents(seed, parts, keysBeside(keys))), id), [seal] = sealEntries([entryCopy(id, sealing)], signer)
+  const sealing = await sealFor(group, epoch, key, inside === undefined ? entryContents(seed, parts, keysBeside(entry.keys)) : encodeKernelCbor([seed, content === null ? parts : parts.slice(1), inside]), id), [seal] = sealEntries([entryCopy(id, sealing)], signer)
   return { entry: encodeSentEntry({ head, root: entryRoot(seed, parts), content, sealing, seal: seal! }), keys }
 }

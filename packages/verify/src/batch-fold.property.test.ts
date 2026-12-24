@@ -265,13 +265,15 @@ describe('a program over several topics', () => {
       [factOf(1003, { ...pay, to: 'page' }), 'topic:other_program'],
       [factOf(1004, { ...pay, to: 'else/1' }), 'topic:other_program'],
       [factOf(1005, { ...pay, fuel: 1_001 }), 'FACT_FUEL_EXCEEDED'],
-      [factOf(1006, pay, {}, undefined, outsider), 'UNAUTHORIZED_WRITE:account/1'],
       [two, 'topic:one_command'],
       [factOf(1010, pay, { expects: [{ topic: 'account/1', entry: 'e'.repeat(64) }] }), 'ASSUMPTION_FAILED:account/1'],
     ]
     const root = digestOf(e)
     expect((await e.fold(refused.map(([f]) => ({ ...row(f), authority: alone })))).map(o => o.reason)).toEqual(refused.map(([, why]) => why))
     expect([program.calls, digestOf(e), e.foldHeads().authors.size]).toEqual([0, root, 0])
+    // Whoever the log lets write nothing: the program judges them
+    expect(await e.fold([{ ...row(factOf(1011, pay, {}, undefined, outsider)), authority: alone }])).toMatchObject([{ status: 'accepted' }])
+    expect(program.calls).toBe(1)
   })
 
   it('a program that asks for its author\'s approval runs no command without it, and it costs nothing', async () => {

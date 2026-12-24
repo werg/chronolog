@@ -38,7 +38,7 @@ This code executes in the deterministic sandbox on each replica. The host choose
 Run `pnpm tsx examples/admission-trace.mjs`. Alice's reservation reaches
 the reader first. Bob's has an earlier signed time, so the reader replays
 the two facts and prints `open` with Bob holding the seat. Only Alice
-has delivered her reservation to the service when it anchors the log.
+has delivered her reservation to the service when it votes on the log.
 After synchronization the reader prints `final` with Alice holding the
 seat and Bob's fact marked `refused`. The [trace](../examples/admission-trace.mjs)
 creates fresh identities on each run. Compare the outcomes and the

@@ -7,7 +7,7 @@
  * What an entry says is no business of this file: it checks that one belongs where it is, that its author's
  * signature holds, and opens it.
  */
-import { bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, throwHostFault, type PrincipalId } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
   copyBySealing, decodeAnyEntry, decodeEntry, decodeKernelCbor, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
@@ -15,7 +15,7 @@ import {
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
-import { idOfKey, keysBeside, type KeyOf, wholeKeys, type WholeKey } from './log-keys.js'
+import { keysBeside, type KeyOf, wholeKeys, type WholeKey } from './log-keys.js'
 import type { ResultNode } from './log-result-nodes.js'
 import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 
@@ -44,6 +44,9 @@ export function readOpened(logId: string, domain: string, { entry: bytes, sealin
 
 /** The group `label` as an entry names it: `default` is 32 zero bytes. */
 const groupOf = (label: FactLabel): Uint8Array => label === 'default' ? new Uint8Array(32) : hexToBytes(label)
+
+/** A sealed copy as somebody without the group's key sees it. `at` is null where its author hides, and `by` a pseudonym then. */
+export interface SealedCopy { readonly row: KeptEntry; readonly by: PrincipalId; readonly at: number | null; readonly epoch: number }
 
 export interface OuterEntry { readonly entry: Entry | SentEntry; readonly id: Uint8Array; readonly copy: Uint8Array }
 
@@ -124,6 +127,7 @@ export interface InnerEntry {
   readonly entry: LogEntry
   /** What was sealed (`entryContents`), and the keys that came in it. */
   readonly contents?: Uint8Array
+  /** Whole keys that were sealed with it, of those who signed inside. */
   readonly keys?: readonly WholeKey[]
 }
 /**
@@ -142,12 +146,14 @@ export async function openEntry({ entry, id, copy }: OuterEntry, groupKey: (epoc
   }
   const inside = contents === null ? null : readContents(entry, contents)
   if (inside === null) return 'broken'
-  const { keys } = inside, known = keysBeside(keys, keyOf)
-  if (entry.head.at === null) { const inner = hiddenEntry({ head: entry.head, copy }, inside.parts, contents!, known); return typeof inner === 'string' || 'missing' in inner ? inner : { ...inner, keys } }
-  const read = readEntry({ head: entry.head, ...inside }, { id, copy })
+  const { seed, parts, keys } = inside, known = keysBeside(keys, keyOf)
+  if (entry.head.at === null) return withKeys(hiddenEntry({ head: entry.head, copy }, parts, contents!, known), keys)
+  const read = readEntry({ head: entry.head, seed, parts }, { id, copy })
   // The service couldn't check who signed along
-  return signedAlong(read, entry.seal, { id, copy }, known) ?? { entry: read, contents: contents!, keys }
+  return withKeys(signedAlong(read, entry.seal, { id, copy }, known) ?? { entry: read, contents: contents! }, keys)
 }
+
+const withKeys = (opened: InnerEntry | NotOpened, keys: readonly WholeKey[]): InnerEntry | NotOpened => keys.length > 0 && typeof opened !== 'string' && 'entry' in opened ? { ...opened, keys } : opened
 
 /** Whether what nobody but the group could check holds too: who signs along, and an entry taken over. */
 function signedAlong(entry: LogEntry, seal: EntrySeal, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): NotOpened | null {
@@ -251,7 +257,7 @@ export function keptEntry(row: KeptEntry): LogEntry | null {
   if (!('sealing' in entry)) return readEntry(entry, ids)
   const inside = row.contents === undefined ? null : readContents(entry, row.contents)
   if (inside === null) return null
-  if (entry.head.at !== null) return readEntry({ head: entry.head, ...inside }, ids)
+  if (entry.head.at !== null) return readEntry({ head: entry.head, seed: inside.seed, parts: inside.parts }, ids)
   const inner = entryFromPart(inside.parts.at(-1)!)
   return readEntry(inner, { id: entryId(inner.head, entryRoot(inner.seed, inner.parts)), copy: ids.copy })
 }
@@ -359,7 +365,7 @@ export class EntryLogs {
   readonly #unsent = new Map<string, KeptEntry>()
   /** Held for others: this device lacks a key to read it, the group's or that of somebody who signed it. */
   /** `missing`: `group`, or the id of the key. */
-  readonly #unread = new Map<string, { readonly domain: string; readonly missing: string }>()
+  readonly #unread = new Map<string, { readonly domain: string; readonly missing: string; head?: SealedCopy }>()
   #sending: Promise<unknown> = Promise.resolve()
   readonly #listeners = new Set<(domain: string, entries: readonly LogEntry[]) => void>()
 
@@ -410,6 +416,22 @@ export class EntryLogs {
     return undefined
   }
 
+  /** The entries of `domain` here that this device can't open for want of the group's key: what anybody sees of them. */
+  * sealed(domain: string): Generator<SealedCopy> {
+    for (const [copy, of] of this.#unread) {
+      if (of.domain !== domain || of.missing !== 'group') continue
+      if (of.head === undefined) {
+        const row = this.row(domain, copy)!, outer = decodeAnyEntry(row.entry!)
+        if (!('sealing' in outer)) continue
+        of.head = { row, by: bytesToHex(outer.head.by) as PrincipalId, at: outer.head.at, epoch: outer.sealing.epoch }
+      }
+      yield of.head
+    }
+  }
+
+  /** One of them. */
+  sealedCopy(domain: string, copy: string): KeptEntry | undefined { return this.#unread.get(copy)?.missing === 'group' ? this.row(domain, copy) : undefined }
+
   /** Whose keys those that wait may need. */
   keysMissing(): string[] {
     const ids = new Set([...this.#unread.values()].flatMap(({ missing }) => missing === 'group' ? [] : [missing]))
@@ -447,7 +469,7 @@ export class EntryLogs {
       const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
       if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
       const secret = await keyOf(sent.sealing.epoch), contents = secret === null ? null : await openSealing(sent, id, secret), inside = contents === null ? null : readContents(sent, contents)
-      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
+      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, seed: inside.seed, parts: inside.parts, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
     }
     return out
   }
@@ -510,10 +532,7 @@ export class EntryLogs {
         // It may have come twice while it was opened
         if (held.has(copy)) continue
         const kept = { ...row, ...unsent, ...contents }
-        // Those of a private domain's words the service has never heard of
-        const inside = 'entry' in opened ? new Set(opened.keys?.map(idOfKey)) : new Set(), known = (id: Uint8Array): boolean => inside.has(bytesToHex(id))
-        if ('entry' in opened && opened.keys !== undefined) this.#host.learn(opened.keys.map(key => hexToBytes(idOfKey(key)!)), keysBeside(opened.keys), false)
-        this.#host.learn([...outerSigners(outer.entry), ...entry === null ? [] : signersIn(entry).filter(id => !known(id))], keyOf, source === 'service' || (stored && one.unsent !== true))
+        this.#learn(outer, opened, keyOf, source === 'service' || (stored && one.unsent !== true))
         this.hold(domain, kept, entry)
         if (source === 'peer') held.get(copy)!.byPeer = true
         if (!('entry' in opened)) this.#unread.set(copy, { domain, missing: missingIn(opened) })
@@ -615,8 +634,8 @@ export class EntryLogs {
         if (verdict === 'later' || verdict === 'too old') { this.#unread.set(copy, of); continue }
         if (verdict !== 'take') { held.delete(copy); this.#leave(one.row); continue }
         await this.#host.ready([opened.entry])
-        if (opened.keys !== undefined) this.#host.learn(opened.keys.map(key => hexToBytes(idOfKey(key)!)), keysBeside(opened.keys), false)
         const row = { ...one.row, ...opened.contents === undefined ? {} : { contents: opened.contents } }
+        this.#learn(outer, opened, this.#host.keyOf, false)
         this.hold(domain, row, opened.entry)
         // It may have stood under another id until now
         this.#host.drop(one.row, null)
@@ -627,6 +646,12 @@ export class EntryLogs {
       this.#tell(domain, readable)
     }
     return more
+  }
+
+  /** Whose signatures are held with an entry is known by key from now on. Of those inside a sealed one the service knows nothing. */
+  #learn(outer: OuterEntry, opened: InnerEntry | { readonly missing: unknown }, keyOf: KeyOf, there: boolean): void {
+    this.#host.learn(outerSigners(outer.entry), keyOf, there)
+    if ('entry' in opened && 'sealing' in outer.entry) this.#host.learn(signersIn(opened.entry), keysBeside(opened.keys ?? [], keyOf), false)
   }
 
   /** The service gave `given` of a domain, and that was all it has: what is held here beside them goes to it again, at best effort. */
