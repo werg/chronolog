@@ -75,7 +75,7 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
     await host.vote(genesis.logId)
     for (const app of apps) await app.caughtUp()
   }
-  const rows = async (app: LogApplicationSession, topic = 'proc') => await app.query(topic, null) as Row[]
+  const rows = async (app: LogApplicationSession, topic = 'proc'): Promise<Row[]> => await app.query(topic, null)
   const entry = (app: LogApplicationSession, id: string) => held(app.session, 'app', id)!.said
   return { clock, now, host, genesis, ada, ben, A, open, run, settle, rows, entry }
 }

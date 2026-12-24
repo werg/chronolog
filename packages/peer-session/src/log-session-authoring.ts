@@ -547,7 +547,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
         make(claims)
         const moved = session.foldMoves(domain) !== movedAt
         const final = await known(entry) ?? (dated || moved ? null : await attest(entry))
-        const confirmed: AttestedFold['answers'] = final?.answers ?? new Map()
+        const confirmed: AttestedFold['answers'] = final?.answers ?? new Map<string, never>()
         if (final !== null && executions.size === confirmed.size && [...executions].every(([key, a]) => {
           const b = confirmed.get(key)
           return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot

@@ -178,6 +178,8 @@ const VOTE_RUN_ENTRIES = 64 * LISTED_AT_ONCE, SEEN_RUN_ENTRIES = 4096
 const MAX_ASKED = 256
 /** Entries that come within this share of the time a voter waits are one mark: a duty holds a hundred or so, however busy the log is. */
 const MARKS_PER_WAIT = 50
+/** Whether what somebody sent is a list of times. */
+const isTimes = (times: unknown): times is readonly number[] => Array.isArray(times) && times.every(t => Number.isSafeInteger(t) && t >= 0)
 /**
  * `marks` with these dates, which came at `now`. Those dated ahead are marks of their own, `[last, first, last]`, each of dates about as
  * far ahead (a tenth): so whoever dates ahead holds up nobody else.
@@ -3275,8 +3277,8 @@ export class LogService {
    */
   askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly times: readonly number[] }>): Promise<void> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId), { domain, times } = request.body, now = this.#now()
-      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Array.isArray(times) || times.length === 0 || times.length > DEADLINES_EACH || !times.every(t => Number.isSafeInteger(t) && t >= 0)) return
+      const log = await this.#getLog(logId), { domain } = request.body, times: unknown = request.body.times, now = this.#now()
+      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !isTimes(times) || times.length === 0 || times.length > DEADLINES_EACH) return
       const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1), joined = this.#allows(log, by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', logId)
       if (policy === undefined || !(joined || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
       const signs = this.#dutyPolicy(log, domain) !== null || this.#dutyPolicy(log, AUTHORITY_DOMAIN) !== null, person = joined ? log.authority.accountOf(by) ?? by : ''

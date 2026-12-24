@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { bytesToHex as hex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
-import { type AgreementStep, type VoteQuestion } from '@chronolog/kernel'
+import { bytesToHex as hex, NO_STEP, type StepName } from '@chronolog/canonical'
+import type { AgreementStep, VoteQuestion } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
@@ -360,7 +360,7 @@ describe('voters agree on what their first votes left open', () => {
     const refused: [SignerSegment<string>, typeof shown][] = [
       // Too few of the old ones, up to another time than agreed, or up to where nobody begins
       [now, { ...shown, votes: shown.votes.slice(1, 3) }],
-      [now, { ...shown, closing: { ...shown.closing!, count: 1 } }],
+      [now, { ...shown, closing: { ...shown.closing, count: 1 } }],
       [now, net.close(old, now.from - 1)],
       [{ ...now, from: now.from + 1 }, shown],
       // By the new ones themselves, or by some nobody knows here

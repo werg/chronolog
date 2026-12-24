@@ -15,7 +15,7 @@
  * key says nothing any more (`ProtocolStepJournal.lost`), and its holder needs a new one.
  */
 import { bytesToHex, compareBytes, hexToBytes, sameStep, sha256Sync, type StepName } from '@chronolog/canonical'
-import { byStep, encodeKernelCbor, overClosing, type AgreementStep, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
+import { encodeKernelCbor, overClosing, type AgreementStep, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { Agreement, agreementPlace, agreementQuorum, ROUND_WINDOW, sameWord, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict } from './agreement.js'

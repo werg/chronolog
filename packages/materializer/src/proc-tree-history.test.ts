@@ -50,7 +50,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   const proc = (pid: string) => (state as unknown as { procs: Record<string, { stateRoot: string; incarnation: number; step: number }> }).procs[pid]!
   return { run, proc, executions: () => invocations, request: () => request as { readonly inputs: Record<string, JsonValue> } | undefined, commands(next: JsonValue) { commands = next },
     /** The next entry is dated `date`, and its author's clock said `saw`. */
-    dated(date: number, saw: number) { time = date - 1; clock = saw },
+    dated: (date: number, saw: number): void => { time = date - 1; clock = saw },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
     /** Fields the next quantum's output also carries (a child it spawns). */
     next: (extra: Record<string, JsonValue>) => { once = extra },
