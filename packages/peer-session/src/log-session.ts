@@ -7416,15 +7416,15 @@ export class LogSession {
 
   /**
    * When this device's write `factId` is written again, dated by then, with the same request id: 0 now, a time, `Infinity` once something else has
-   * happened, null never. Late ones are now. One past the limit for guests that nobody was given waits in the outbox until its author can write again, and
-   * so does one that got too old meanwhile; if the device didn't know of the others' writes and sent it, it waits until its refusal is final and it can't
-   * count any more. So nobody has to come back and write anything anew, and nothing counts twice. `throughMs`: a checkpoint through it takes the
+   * happened, null never. A late one, and one past the limit for guests, waits until its author can write again (`#mayWriteFrom`). If the device didn't
+   * know of the others' writes and sent one past the limit, it waits before that until its refusal is final and it can't count any more. So nobody has to come back and write anything anew, and nothing counts twice. `throughMs`: a checkpoint through it takes the
    * place of the entries before.
    */
   #againAt(domain: string, factId: string, throughMs = Number.NEGATIVE_INFINITY): number | null {
     const late = this.#lateRewritable(domain, factId)
     if (!late && this.#pastLimit(domain, factId) === null) return null
-    if (!this.#unsent.has(factId)) return late || this.factStatus(domain, factId) === 'final' ? 0 : Number.POSITIVE_INFINITY
+    // Somebody has it, and it may count after all
+    if (!late && !this.#unsent.has(factId) && this.factStatus(domain, factId) !== 'final') return Number.POSITIVE_INFINITY
     const entry = this.#entries.known.get(domain)!.get(factId)!
     return entry.head.at! <= throughMs ? 0 : this.#mayWriteFrom(domain, entry)
   }
@@ -7433,9 +7433,9 @@ export class LogSession {
   waitingAsGuest(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' } | null {
     const domain = [...this.#ownUndecided].find(([, ids]) => ids.has(factId))?.[0]
     if (domain === undefined) return null
-    const past = this.#pastLimit(domain, factId), unsent = this.#unsent.has(factId)
-    if (past === null && !(unsent && this.#lateRewritable(domain, factId))) return null
-    const from = unsent ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
+    const past = this.#pastLimit(domain, factId), late = this.#lateRewritable(domain, factId)
+    if (past === null && !late) return null
+    const from = late || this.#unsent.has(factId) || this.factStatus(domain, factId) === 'final' ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
     return from === Number.POSITIVE_INFINITY ? { reason: 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
   }
 
@@ -9395,7 +9395,7 @@ export class LogSession {
 
   /**
    * Whether this device's next vote lists this copy for the first time. One whose content isn't here isn't listed: it is closed over all the same,
-   * so it doesn't hold up the others. Nor is one past the guest limits, which is no part of the log.
+   * so it doesn't hold up the others.
    */
   #unlisted(domain: string, { copy, at, entry }: Votable): boolean {
     const book = this.#votes.held(domain), self = this.#votes.self
