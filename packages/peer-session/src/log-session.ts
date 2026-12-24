@@ -7317,8 +7317,11 @@ export class LogSession {
   /** From when on this device can write again in `domain` what `entry` says, under the sign-in it was written with: 0 now, `Infinity` once its author signs in again. */
   #mayWriteFrom(domain: string, entry: LogEntry): number {
     const { credential } = this.#signInOf(entry), allowance = this.#allowance(domain, credential)
+    if (allowance === null) return 0
+    // It was written in somebody's name, and isn't sent as nobody's where anyone may write
+    if (credential !== null && (allowance === 'none' || credential.expiresAtMs < this.#nextTime(domain))) return Number.POSITIVE_INFINITY
     // A grant that is gone comes back by nothing its author does: written again, it says so
-    return allowance === 'none' ? credential === null ? 0 : Number.POSITIVE_INFINITY : allowance === null || allowance.left > 0 ? 0 : allowance.again
+    return allowance === 'none' || allowance.left > 0 ? 0 : allowance.again
   }
 
   /** The sign-in that `entry` goes out with when it is written again: this device's present one, where that is the same account's. */
