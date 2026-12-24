@@ -64,6 +64,8 @@ export interface OwnWriteRecord {
   readonly content?: readonly string[]
   /** What it shows of other logs (`LogSubmission.shown`), wire-encoded. */
   readonly shown?: string
+  /** When the request ends, if it counts once (`LogSubmission.once`): signed again it keeps that. */
+  readonly ends?: number | null
   /** Its first outcome in this device's fold (null: none yet). */
   readonly first: 'accepted' | 'rejected' | null
   /** Its facts, oldest first: the first signed, then each rebase or rewrite. */

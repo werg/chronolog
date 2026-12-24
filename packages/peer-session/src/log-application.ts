@@ -24,7 +24,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, EntryRequest, FoldInterruption, DomainRows, LogEntry, GuestLimits } from '@chronolog/kernel'
 import { commandIdOf, decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -284,6 +284,13 @@ export interface LogSubmission {
    * elsewhere (another device of the author) is the same request to them.
    */
   readonly operationId?: string
+  /**
+   * What may happen only once however often you ask for it, on whichever of your devices: `{ name: 'fee-2026-12', ends: null }`. The log counts the first
+   * one that its program accepts and refuses each later one (`operation:counted:<entry>`). `ends` is a time in ms, at most 32 days ahead, and `null` for good;
+   * with another end it is another request. It goes by the person: two people who ask for the same name get one each. It makes the write's operation id
+   * (`LogOperation.operationId`), so there is no `operationId` beside it. One that was refused for good may be submitted again.
+   */
+  readonly once?: { readonly name: string; readonly ends: number | null }
   readonly authorTimeMs?: number
   /**
    * Carry this write's reducer derivation claims (`chronolog:derive`):
@@ -2158,27 +2165,46 @@ export class LogApplicationSession {
     // asked for: refused as late (it reached the signers after its window), it is written again
     const datedByClock = submission.authorTimeMs === undefined
     submission = this.#fromSimulation(submission)
-    const operationId = submission.operationId
-    if (operationId === undefined) return this.#submit(submission, datedByClock)
+    let request: EntryRequest | undefined
+    try { request = this.#requestOf(submission) } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))) }
+    if (request === undefined) return this.#submit(submission, datedByClock)
+    const operationId = request.id
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission, datedByClock)
+    const run = this.#submit(submission, datedByClock, request)
       .catch(error => { throw operationError(error, operationId, 'submit') })
       .finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
     return run
   }
 
-  async #submit(submission: LogSubmission, datedByClock: boolean): Promise<LogOperation> {
+  /** The request that a submission names, or undefined: then the write gets an id of its own. */
+  #requestOf({ operationId, once }: Pick<LogSubmission, 'operationId' | 'once'>): EntryRequest | undefined {
+    if (once === undefined) return operationId === undefined ? undefined : { id: operationId }
+    if (operationId !== undefined || typeof once.name !== 'string' || once.name.length === 0 || (once.ends !== null && !(Number.isSafeInteger(once.ends) && once.ends >= 0))) {
+      throw Object.assign(new Error('ONCE_INVALID'), { code: 'ONCE_INVALID' })
+    }
+    return this.session.requestNamed(once.name, once.ends)
+  }
+
+  /** Whether this write is refused for good, so that the same request is free again: nobody counts it, unless an earlier entry did. */
+  #free({ domain, factId, ...record }: StoredOperation): boolean {
+    const now = this.#outcomes({ ...record, domain, factId })
+    return now?.outcome === 'rejected' && now.rejectionCode?.startsWith('operation:counted') !== true && this.session.factStatus(domain, factId) === 'final'
+  }
+
+  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
-    const operationId = submission.operationId
+    const operationId = request?.id
     if (operationId !== undefined) {
       if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
       const existing = await this.operations.get(operationId)
-      if (existing !== null) return existing
+      if (existing !== null && !(submission.once !== undefined && this.#free(this.#operations.get(operationId)!))) return existing
       // Stored, but its record not (the page closed between the two): the same request, not a second one
-      const lost = await this.session.ownEntryFor(operationId)
+      // It is asked for again: what was said of the earlier one is over
+      if (existing !== null) await this.#own.acknowledge(operationId)
+      const lost = existing !== null ? null : await this.session.ownEntryFor(operationId)
       if (lost !== null) return this.#recoverOperation(operationId, lost, submission)
     }
     const [first, ...rest] = submission.updates
@@ -2259,7 +2285,7 @@ export class LogApplicationSession {
         ...(datedByClock ? { datedByClock } : {}),
         ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
         // Programs see it as `tx.operationId`
-        ...(operationId !== undefined ? { request: { id: operationId } } : {}),
+        ...(request !== undefined ? { request } : {}),
         ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
         ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
         ...(submission.approved === true ? { approved: true } : {}),
@@ -2294,6 +2320,7 @@ export class LogApplicationSession {
       ...(submission.approved === true ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
+      ...(request?.ends !== undefined ? { ends: request.ends } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
       authorTimeMs,
@@ -2355,6 +2382,7 @@ export class LogApplicationSession {
       ...(entry.approved ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
+      ...(entry.request?.ends !== undefined ? { ends: entry.request.ends } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [factId],
       authorTimeMs: record.authorTimeMs,
@@ -2454,7 +2482,7 @@ export class LogApplicationSession {
       datedByClock: true,
       ...(rest.length > 0 ? { more: rest } : {}),
       ...(own.family === true ? { family: familyRootOf(this.genesis) } : {}),
-      request: { id: own.operationId },
+      request: { id: own.operationId, ...(own.ends !== undefined ? { ends: own.ends } : {}) },
       ...(own.attest !== undefined ? { attest: own.attest } : {}),
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
@@ -2492,7 +2520,7 @@ export class LogApplicationSession {
   #fromSimulation(submission: LogSubmission): LogSubmission {
     const sim = this.#simulated
     this.#simulated = null
-    if (sim === null || submission.operationId !== undefined || submission.authorTimeMs !== undefined) return submission
+    if (sim === null || submission.operationId !== undefined || submission.once !== undefined || submission.authorTimeMs !== undefined) return submission
     if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission
     return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }
   }
@@ -2505,7 +2533,7 @@ export class LogApplicationSession {
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
@@ -2521,12 +2549,12 @@ export class LogApplicationSession {
     this.#checkExpectations(domain, submission.expects)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
     // Without the caller's, an id and a time chosen here: the matching submit can run as this did
-    const chosen = submission.operationId === undefined && submission.authorTimeMs === undefined
-    const operationId = submission.operationId ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
+    const request = this.#requestOf(submission), chosen = request === undefined && submission.authorTimeMs === undefined
+    const operationId = request?.id ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
     this.#simulated = null
     const { outcomes, topicStates } = await this.session.simulateCommand({
-      domain, parts, request: { id: operationId }, authorTimeMs,
+      domain, parts, request: request ?? { id: operationId }, authorTimeMs,
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
         ? { family: familyRootOf(this.genesis) } : {}),
       ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
@@ -2578,10 +2606,11 @@ export class LogApplicationSession {
   }
 
   /** A single-topic write: the reducer gets `input` as `tx.payload`, `command` as `tx.intent`. */
-  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly authorTimeMs?: number; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
+  write(topic: string, command: string, input: unknown, options: { readonly operationId?: string; readonly once?: LogSubmission['once']; readonly authorTimeMs?: number; readonly target?: 'log' | 'family' } = {}): Promise<LogOperation> {
     return this.submit({
       updates: [{ topic, command, input }],
       ...(options.operationId !== undefined ? { operationId: options.operationId } : {}),
+      ...(options.once !== undefined ? { once: options.once } : {}),
       ...(options.authorTimeMs !== undefined ? { authorTimeMs: options.authorTimeMs } : {}),
       ...(options.target !== undefined ? { target: options.target } : {}),
     })

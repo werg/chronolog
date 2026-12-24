@@ -23,7 +23,7 @@ import { type ContentPlace, DeclaredContent } from './declared-content.js'
 import type { BatchVerdict } from './sequence-committee.js'
 import { claimsIn } from '@chronolog/derivations'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
-import { laneSegments, SessionLanes, type LaneRecord, type LaneSegment } from './log-session-lane.js'
+import { laneSegments, reachedBy, SessionLanes, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { CONTACT_MS, ContactClock, type ContactTime, type GivenUp } from './contact-clock.js'
 import { sequenceBindingRef, type HeldSince, type SequenceWait, type Since, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
 import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
@@ -75,7 +75,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { bringsSource, commandIdOf, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, commandIdOf, prewarmSignatures, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -6100,6 +6100,12 @@ export class LogSession {
     return this.#signedInGuestsVersion
   }
 
+  /** The request of this person that is called `name`, on each of their devices the same: the domain counts it once (docs/ENTRY_FORMAT.md §3). */
+  requestNamed(name: string, ends: number | null): EntryRequest {
+    const person = this.#authorityView?.account(this.identity.id, Number.MAX_SAFE_INTEGER) ?? this.#guestCredential?.accountId ?? hexToBytes(this.identity.id)
+    return { id: requestId(hexToBytes(this.logId), person, name, ends), ends }
+  }
+
   #makeAuthorityOracle(): AuthorityOracle {
     return {
       reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position) ?? false,
@@ -6561,8 +6567,8 @@ export class LogSession {
     const now = { withdrawn: this.#withdrawnNow(domain).size, chain: this.#laneRecord(domain) === undefined ? from.chain : this.#lanes.chainRow(domain) }
     const lane = this.#laneRecord(domain), at = new Map(lane?.order.map((id, i) => [id, i]))
     const rows = logRowsAfter(on?.rows ?? from, fresh.map(({ factId, entry }): FoldedEntry => {
-      const t = entry.head.at!, place = at.get(factId), floorMs = place === undefined ? null : lane!.floors[place]!
-      return { id: factId, t, ...(floorMs === null ? {} : { batch: { reachedMs: Math.min(floorMs - 1, lane!.cuts[place!]!) } }) }
+      const t = entry.head.at!, place = at.get(factId)
+      return { id: factId, t, ...(place === undefined ? {} : { batch: { reachedMs: reachedBy(lane!, place) } }) }
     }), now)
     this.#logRowsMade.set(domain, { from, ids: history.map(r => r.factId), rows })
     return rows
@@ -10931,12 +10937,13 @@ export class LogSession {
 
   /** `rows` as the engine takes them: each at its own place in the log. */
   #placed(domain: string, rows: readonly LogRow[], options: Pick<FoldRowsOptions, 'live' | 'committed' | 'shown'>): FoldRow[] {
-    const authority = this.#makeAuthorityOracle(), view = this.#authorityView, tail = options.live === true ? this.#tailOf(domain) : undefined
+    const authority = this.#makeAuthorityOracle(), view = this.#authorityView, tail = options.live === true ? this.#tailOf(domain) : undefined, lane = this.#laneRecord(domain)
     return rows.map(row => {
       const { id, entry, t } = row, kept = tail?.get(id)
       const taken = kept !== undefined && this.#sameBindings(domain, kept.at, positionOf(row)) ? kept.folded : undefined
       return {
         entry, authority, authorityPosition: t, placeMs: positionOf(row),
+        ...(lane !== undefined && row.rank !== undefined ? { decidedMs: reachedBy(lane, row.rank) } : {}),
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
         ...(taken !== undefined ? { folded: taken } : {}),
         // What this fold of the entry uses replaces what an earlier fold of it used
@@ -11544,7 +11551,7 @@ export class LogSession {
         // A new key writes all of the state anew: for that it has to be here
         const finalMs = settled.applied > 0 ? positionOf(final[settled.applied - 1]!) : base === undefined ? 0 : base.positionMs
         for (const [engine, atMs] of [[settled.engine, finalMs], [going.engine, Number.MAX_SAFE_INTEGER]] as const) {
-          if (this.#states.anew(domain, atMs)) await engine.hydrateTopics().catch(() => { perfCount('session.state-key.waits') })
+          if (this.#states.anew(domain, atMs)) await engine.hydrate().catch(() => { perfCount('session.state-key.waits') })
         }
         this.#settledEngines.set(domain, { ...settled, withdrawn })
         this.#settledFactIds.set(domain, new Set(final.slice(0, settled.applied).map(r => r.id)))

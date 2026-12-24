@@ -211,13 +211,15 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
-- **Signed anew,** a late entry keeps id and end. If the new date is past the end, it isn't written again, and the person is told that it has ended.
+- **Signed anew,** a late entry keeps id and end. If the new date is past the end, it is refused with `operation:over`, and the person is told so.
+- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name.
 - **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
   that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
   are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
   the state of whoever takes it lies. What stands in the row isn't in the mark, since a private state is written anew under each new key of its group.
-- The mark has the id of the entry that counts beside it. It stands under the domain's root, or two devices could judge the next entry differently. It
-  goes once nothing dated up to the end can come in any more.
+- **It stands at `["once", day, "<log>/<domain>", mark]`** under the domain's root, or two devices could judge the next entry differently. `day` is the end in
+  whole days since 1970, or `ever` without an end, and the value is the id of the entry that counts. A day goes with all its marks, once nothing dated on it
+  or before can come in any more. A device that opened the state asks for a single mark when an entry needs it, however many there are.
 - **In a domain that settles its topics singly** the mark is one more topic which the entry writes, called `once/<log>/<domain>/<mark>`: it has a place there,
   and an entry with the same mark comes after it. Otherwise nobody could say which of two entries on different topics was first.
 

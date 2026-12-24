@@ -1,6 +1,6 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, FoldInterruptedError, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
+import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
 import { entryBy } from './entry.fixture.js'
 import type { EntryDraft, LogEntry } from './log-entry.js'
 import type { ShownRows } from './shown.js'
@@ -88,12 +88,12 @@ describe('what an entry shows of another log', () => {
     expect(e.getTopicState('source/shop')).toEqual({ rule: 1, roots: [], ended: false })
   })
 
-  it('a row that is taken stops the fold where nothing keeps marks: nobody decides anything about it', async () => {
-    const e = engine(), taking = (...paths: string[]) => does('a', 'take', [show(1, true, { rows: paths.map(p => ({ path: [p], taker: ['topic', 'a'] })) })])
+  it('a row is taken once, by the entry that is accepted', async () => {
+    const e = engine(), taking = (command: string, ...paths: string[]) => does('a', command, [show(1, true, { rows: paths.map(p => ({ path: [p], taker: ['topic', 'a'] })) })])
     await e.fold(rows([fact({ commands: [], says: [rule()] })]))
-    expect(said(await e.fold(rows([taking('one', 'two'), does('a', 'x')])))).toEqual(['shown:taken', 'accepted'])
-    await expect(e.fold(rows([does('a', 'y'), taking('one'), does('a', 'z')]))).rejects.toThrow(FoldInterruptedError)
-    expect(e.getTopicState('a')).toEqual([['x'], ['y']])
+    // Two of one mark in one entry, refused by its program, taken, and taken before
+    expect(said(await e.fold(rows([taking('x', 'one', 'two'), taking('bad', 'one'), taking('y', 'one'), taking('z', 'two'), does('a', 'x')])))).toEqual(['shown:taken', 'no', 'accepted', 'shown:taken', 'accepted'])
+    expect((e.getTopicState('a') as unknown[][]).map(([command]) => command)).toEqual(['y', 'x'])
   })
 
   it('comes to the same however many facts run at once', async () => {

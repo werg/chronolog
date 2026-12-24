@@ -630,7 +630,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   let cleanForkResult: CleanForkReconstructionResult | undefined
   // The fork goes on from the state this session folded from the base (never a root the service
   // names: a checkpoint can be stale, of another height, or wrong)
-  await baseEngine.hydrateTopics()
+  await baseEngine.hydrate()
   let sharedStateRoot = stateRootOf(baseEngine)
 
   if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {

@@ -2,7 +2,7 @@ import type { EntryHead, FoldedFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { FoldedTail } from './folded-tail.js'
 
-const fact = (state: unknown): FoldedFact => ({ reads: new Map(), outcomes: [], change: { head: { opId: '', authorTimestampMs: 0 }, author: '', states: new Map([['t', state]]), written: ['t'], topics: new Set(), bindings: new Map(), results: [], importedId: null } })
+const fact = (state: unknown): FoldedFact => ({ reads: new Map(), outcomes: [], change: { head: { opId: '', authorTimestampMs: 0 }, author: '', states: new Map([['t', state]]), written: ['t'], topics: new Set(), bindings: new Map(), results: [], importedId: null, marks: [] } })
 const ids = (n: number) => Array.from({ length: n }, (_, i) => `f${i}`)
 const MB = 1024 * 1024
 const judges = (...times: number[]) => new Map(times.map(t => [`a${t}`, { head: { at: t } as EntryHead }]))
