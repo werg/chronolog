@@ -170,7 +170,8 @@ The SQL execution profile provides:
   - `defineSqlReducer({ content: { photos: ['image'] }, … })` for a program of your own, or `withContent(db, state, columns, input)` before its `db.commit()`.
   - A cell holds a `cas:sha256-…` reference, a description of a file as JSON, or any text or JSON with such in it.
   - Content that is new there has to be declared by the write, so that everybody can get it: in a public domain what the input names is, in a private one name it in
-    `submit({ updates, content: [id] })`. Otherwise the write ends as `content:undeclared`.
+    `submit({ updates, content: [id] })`. Otherwise the write ends as `content:undeclared`. Content of your own you store as private first, and the write brings sealed copies of it
+    ([content you bring yourself](STATE_TREE.md#content-you-bring-into-a-private-domain)).
   - Give a renamed table its new name in `content` (`CONTENT_TABLE_RENAMED`). A table that is dropped lets go of its content.
   - **What stands in any other column is a text like any other, and the log doesn't keep the content for it.**
 - Three execution modes enforced by SQLite's C authorizer:

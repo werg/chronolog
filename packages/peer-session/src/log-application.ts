@@ -372,7 +372,8 @@ export interface LogSubmission {
    * Content ids (64-hex) the write declares beyond the content references its updates carry
    * (`LogEntry.content`): what its programs may read, which the service holds before it settles
    * the write. A write to a private domain declares its private content references itself; name
-   * here a `cas:` reference it should read (one whose node is on the log).
+   * here a `cas:` reference it should read. What this device stored as private goes to the readers of
+   * the domain as sealed copies, with all that it links; a public domain refuses it at once.
    */
   readonly content?: readonly string[]
   /**

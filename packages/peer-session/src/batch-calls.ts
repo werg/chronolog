@@ -1,19 +1,16 @@
 /** What a session does with batch programs on request (docs/BATCH_PROGRAMS.md). It is loaded with the first such call: a page whose log has no batch program loads none of it. */
-import { decodeKernelCbor, TopicState, TopicTree, type DomainFoldEngine, type TreeState } from '@chronolog/kernel'
+import { TopicState, TopicTree, type DomainFoldEngine, type TreeState } from '@chronolog/kernel'
 import { equalBytes, templateOf } from '@chronolog/canonical'
-import { throwHostFault } from '@chronolog/crypto'
 import type { BatchChanges } from '@chronolog/materializer/batch-program'
-import { CasMissingNodeError, decodeCasNode, hashCasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import type { Path } from '@chronolog/state-tree'
 import type { BatchBinding } from './batch-binding.js'
 import { isBatch, type BatchQuery } from './batch-config.js'
 import { earlierBindings, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
-import type { StateKey, StateRef } from './domain-tree.js'
+import type { StateRef } from './domain-tree.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
 import type { LogProgram, ModulePrograms } from './log-programs.js'
 import type { LogRows } from './log-rows.js'
-import { openBody, sealedEpoch } from './log-sealed-content.js'
 import type { DomainStates } from './log-session-states.js'
 import type { BatchBindRefused, BatchFinalState, BatchPayloadBound, FinalCut, LogSessionSnapshot } from './log-session-types.js'
 import { exactNames, syncBinding } from './binding-sync.js'
@@ -35,7 +32,6 @@ export interface BatchCallsAccess {
   bindings(): readonly BindRegister[]
   interpreterRef(name: string): string
   programFor(binding: BindRegister): Promise<LogProgram>
-  fetchContent(hashes: readonly string[]): Promise<unknown>
 }
 
 /** The states of batch programs' topics among `states`. */
@@ -115,25 +111,6 @@ export class BatchCalls {
     return { root, ...(final === null ? {} : { cut: final.cut }), witness: witness! }
   }
 
-  /** What a fact declares, the service sees. So in a private domain a batch program's content goes sealed for the readers, unless it lies open for anyone anyway. */
-  async sealDeclared(domain: string, hashes: readonly string[]): Promise<readonly string[]> {
-    const { places, nodes } = await this.access.states.sealContent(domain, this.access.states.key(domain, this.access.states.epochOf(domain, Number.MAX_SAFE_INTEGER)!), hashes)
-    for (const { bytes, links } of nodes) await this.access.programs.options.cas.put(bytes, links, 'public')
-    this.access.states.places(domain).tell(places, nodes.map(node => node.hash))
-    return hashes.map(hash => places.get(hash)!)
-  }
-
-  /** What each fact of a private domain declares came sealed: this opens it into `cas`, and says what it is. */
-  async openDeclared(cas: ContentAddressedStore, domain: string, ids: readonly string[], atMs: number): Promise<readonly string[]> {
-    const last = this.access.states.epochOf(domain, atMs)!
-    await this.access.fetchContent(ids)
-    return Promise.all(ids.map(async id => {
-      const hash = await openDeclared(cas, epoch => (this.access.states.numberOf(domain, epoch) ?? Infinity) <= last ? this.access.states.keyNamed(domain, epoch) : null, id)
-      if (hash !== id) this.access.states.places(domain).tell([[hash, id]])
-      return hash
-    }))
-  }
-
   /** The register that `a` makes, or makes of `bound`, as the authority fold does. */
   #next(a: Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>, domain: string, bound?: BindRegister): BindRegister {
     const { module, exportName, imports, builtins, topics, config, interpreter = DEFAULT_INTERPRETER } = a, interpreterRef = this.access.interpreterRef(interpreter)
@@ -170,33 +147,4 @@ export class BatchCalls {
     await program.ready()
     return { program, engine }
   }
-}
-
-/**
- * What a fact of a private domain declares as `id`: the hash of the content that lies sealed there, with all of it opened into `cas`. Or `id` itself, if that is no
- * copy for the readers, or something in it isn't what it says. That follows from what `id` leads to alone, which `cas` holds already, so all readers find the same.
- * `keyOf`: null for an epoch that wasn't yet.
- */
-export async function openDeclared(cas: ContentAddressedStore, keyOf: (epoch: string) => StateKey | null, id: string): Promise<string> {
-  const nodes: { hash: string; bytes: Uint8Array; partition: CasPartition }[] = [], seen = new Set<string>()
-  let own: string | null = null
-  for (const way: { readonly at: string; readonly name: string | null }[] = [{ at: id, name: null }]; way.length > 0;) {
-    const { at, name } = way.pop()!, copy = await cas.get(at, 'public')
-    if (copy === null) throw new CasMissingNodeError(at, 'public')
-    // It lies in the clear, as all below it does
-    if (at === name) continue
-    const key = keyOf(sealedEpoch(copy.bytes))
-    if (key === null) return id
-    try {
-      const [bytes, places, partition] = decodeKernelCbor(openBody(key, copy.bytes)) as [Uint8Array, string[], CasPartition], hash = hashCasNode(bytes), names = decodeCasNode(bytes).links
-      if (name !== null && name !== hash || names.length !== places.length || places.some(place => !copy.links.includes(place)) || partition !== 'public' && partition !== 'private') return id
-      own ??= hash
-      if (seen.has(at)) continue
-      seen.add(at)
-      nodes.push({ hash, bytes, partition })
-      names.forEach((link, i) => { way.push({ at: places[i]!, name: link }) })
-    } catch (error) { throwHostFault(error); return id }
-  }
-  await cas.putManyVerified(nodes.reverse())
-  return own!
 }

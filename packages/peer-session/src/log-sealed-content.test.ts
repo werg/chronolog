@@ -3,8 +3,8 @@ import { encodeKernelCbor } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { stateKeyOf } from './domain-tree.js'
-import { openDeclared } from './batch-calls.js'
 import { ContentPlaces, openBody, sealBody, sealedEpoch } from './log-sealed-content.js'
+import { openDeclared } from './own-content.js'
 import { openSealed, sealContent } from './private-content.js'
 
 const store = () => new ContentAddressedStore({ store: new MemoryBytesStore() })

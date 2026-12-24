@@ -24,9 +24,12 @@ export interface ContentAccess {
   entries(): Iterable<readonly [string, ReadonlyMap<string, LogEntry>]>
   /** Under which label a domain's entries lie. */
   labelOf(domain: string): FactLabel | undefined
+  /** What is bound, as the log says it: in a private domain with the names of the sealed copies. */
   bindings(): readonly BindRegister[]
   /** The states of the public domains, by topic. */
   openStates(): Iterable<ReadonlyMap<string, unknown>>
+  /** Fetches nodes into `cas` that are called so in the clear, such as sealed copies: with `links` also all that they link. */
+  fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<unknown>
 }
 
 export interface DomainStatesAccess extends ContentAccess {
@@ -80,9 +83,18 @@ export class DomainStates {
     return parts
   }
 
+  /** Those of the parts with these hashes that are on this device. A private domain's may also have come with a write, among the content that anyone may have. */
+  async here(domain: string, hashes: readonly string[]): Promise<readonly (CasNode | null)[]> {
+    const kept = await this.parts(domain).read(hashes), cas = this.#at.epochs(domain) === null ? undefined : this.#at.cas()
+    if (cas === undefined || !kept.includes(null)) return kept
+    const others = await cas.getMany(hashes.filter((_, i) => kept[i] === null), 'public')
+    let at = 0
+    return kept.map(node => node ?? others[at++]!)
+  }
+
   /** The parts with these hashes, from here or from elsewhere. */
   async nodes(domain: string, hashes: readonly string[]): Promise<readonly CasNode[]> {
-    const parts = this.parts(domain), here = await parts.read(hashes)
+    const parts = this.parts(domain), here = await this.here(domain, hashes)
     const lacking = [...new Set(hashes.filter((_, i) => here[i] === null))]
     if (lacking.length === 0) return here as readonly CasNode[]
     const fetched = new Map((await this.#at.fetchNodes(lacking)).map((node, i) => [lacking[i]!, node]))
@@ -102,7 +114,7 @@ export class DomainStates {
       })
       const keys = isPublic ? undefined : { of: (epoch: number) => this.key(domain, epoch), named: (epoch: string) => this.keyNamed(domain, epoch) }
       // Whatever comes next needs it
-      if (!isPublic) this.#content().catch(() => { /* Whoever needs it asks again */ })
+      if (!isPublic) this.content().catch(() => { /* Whoever needs it asks again */ })
     }
     return shared
   }
@@ -273,7 +285,7 @@ export class DomainStates {
   places(domain: string): ContentPlaces { return this.#shared(domain).places }
 
   /** Loaded with the first private domain. */
-  #content(): Promise<PrivateContent> {
+  content(): Promise<PrivateContent> {
     this.#contentLoaded ??= import('./private-content.js').then(({ PrivateContent }) => new PrivateContent(this, this.#at))
     this.#contentLoaded.catch(() => { this.#contentLoaded = null })
     return this.#contentLoaded
@@ -284,23 +296,23 @@ export class DomainStates {
   async sealContent(domain: string, key: StateKey, hashes: readonly string[]): Promise<Copies>
   /** Null if that takes copies of more than `most` bytes. */
   async sealContent(domain: string, key: StateKey, hashes: readonly string[], most: number): Promise<Copies | null>
-  async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.#content()).seal(domain, key, hashes, most) }
-  async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.#content()).openClaimed(...asked) }
+  async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.content()).seal(domain, key, hashes, most) }
+  async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.content()).openClaimed(...asked) }
   /** Opens into `cas` what of `hashes` lies sealed, with `links` also all that is below. The answer is what lies in the clear (`PrivateContent.open`). */
   async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
-    return this.privateDomains().length === 0 ? hashes : (await this.#content()).open(cas, hashes, links)
+    return this.privateDomains().length === 0 ? hashes : (await this.content()).open(cas, hashes, links)
   }
 
   /** Those of `hashes` that the service may be asked for (`PrivateContent.askable`). In a log without private domains all are. */
-  async askable(hashes: readonly string[]): Promise<readonly PublicName[]> { return hashes.length === 0 || this.privateDomains().length === 0 ? publicNames(hashes) : (await this.#content()).askable(hashes) }
+  async askable(hashes: readonly string[]): Promise<readonly PublicName[]> { return hashes.length === 0 || this.privateDomains().length === 0 ? publicNames(hashes) : (await this.content()).askable(hashes) }
   /** Of `hashes` those that the service may not hear of (`PrivateContent.fetchUnknown`). */
-  async fetchUnknown(...asked: Parameters<PrivateContent['fetchUnknown']>): Promise<void> { return (await this.#content()).fetchUnknown(...asked) }
+  async fetchUnknown(...asked: Parameters<PrivateContent['fetchUnknown']>): Promise<void> { return (await this.content()).fetchUnknown(...asked) }
   /** Asks for those of `hashes` that may be asked for. The others count as absent. */
-  async askNamed(hashes: readonly string[], ask: (names: readonly PublicName[]) => Promise<ContentAnswer>): Promise<ContentAnswer> { return this.privateDomains().length === 0 ? ask(publicNames(hashes)) : (await this.#content()).askNamed(hashes, ask) }
+  async askNamed(hashes: readonly string[], ask: (names: readonly PublicName[]) => Promise<ContentAnswer>): Promise<ContentAnswer> { return this.privateDomains().length === 0 ? ask(publicNames(hashes)) : (await this.content()).askNamed(hashes, ask) }
   /** Throws if a read of a public domain asks for what this device knows from a private one alone (`PrivateContent.refuseForeign`). */
-  async refuseForeign(hashes: readonly string[]): Promise<void> { if (this.privateDomains().length > 0) await (await this.#content()).refuseForeign(hashes) }
+  async refuseForeign(hashes: readonly string[]): Promise<void> { if (this.privateDomains().length > 0) await (await this.content()).refuseForeign(hashes) }
   /** The service gave nodes that name these. */
-  async heard(names: readonly string[]): Promise<void> { if (names.length > 0 && this.privateDomains().length > 0) (await this.#content()).hear(names) }
+  async heard(names: readonly string[]): Promise<void> { if (names.length > 0 && this.privateDomains().length > 0) (await this.content()).hear(names) }
 
   /** Whether a private state, or what it leads to, says where this lies. */
   knows(hash: string): boolean { return [...this.#topics.values()].some(({ places }) => places.find(hash) !== undefined) }

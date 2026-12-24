@@ -1,5 +1,5 @@
 /** A log whose programs run WASM modules that write files into its repository and its drive. */
-import { bytesToBase64, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, utf8 } from '@chronolog/canonical'
 import { compileWasmContinuation, putWasiProcV3Descriptor, putWasmContinuationProgram, seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { casRef, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, putBlobDag, sha1Hex } from '@chronolog/records'
 import { expect, onTestFinished } from 'vitest'
@@ -165,4 +165,19 @@ export async function push(app: LogApplicationSession, name: string, text: strin
 export const caught = async (app: LogApplicationSession) => {
   let timer: ReturnType<typeof setTimeout> | undefined
   await Promise.race([app.caughtUp(), new Promise((_, fail) => { timer = setTimeout(() => { fail(new Error('not caught up: ' + JSON.stringify([...app.session.interruptedFolds.values()]).slice(0, 1500))) }, 5_000) })]).finally(() => { clearTimeout(timer) })
+}
+
+/** `host`, and all that somebody tells it. */
+export function watched(host: LogService) {
+  const said: string[] = []
+  const words = (value: unknown): void => {
+    if (value instanceof Uint8Array) said.push(Buffer.from(value).toString('latin1'), bytesToHex(value))
+    else if (typeof value === 'string') said.push(value)
+    else if (value !== null && typeof value === 'object') { for (const [key, item] of Object.entries(value)) { said.push(key); words(item) } }
+  }
+  const own = new Proxy(host, { get: (of, name) => {
+    const call = Reflect.get(of, name, of) as unknown
+    return typeof call !== 'function' ? call : (...args: unknown[]) => { words(args); return (call as (...args: unknown[]) => unknown).apply(of, args) }
+  } })
+  return { host: own, said }
 }

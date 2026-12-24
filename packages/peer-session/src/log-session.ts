@@ -92,6 +92,7 @@ import { openEnds } from './authority-ends.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
+import type { OwnContent } from './own-content.js'
 import { isBatch, type BatchQuery } from './batch-config.js'
 import type { BatchChanges } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
@@ -234,6 +235,7 @@ import {
   authorCommand,
   commitAuthored,
   openOwn,
+  refusePrivate,
   sealForNow,
   signAgain,
   publishDeclaredContent,
@@ -1709,10 +1711,13 @@ export class LogSession {
         bad: (domain, hash) => { this.#states.parts(domain).bad(hash) },
         epoch: (domain, atMs) => this.#states.epochOf(domain, atMs),
         keys: (domain, epoch) => this.#states.topicKeys(domain, epoch),
-        declared: async (domain, ids, atMs) => (await this.#batchCalls()).openDeclared(modules.cas, domain, ids, atMs),
+        declared: async (domain, ids, atMs) => (await this.#ownContent()).declared(modules.cas, domain, ids, atMs, true),
         content: async hash => { if (await modules.cas.get(hash, 'public') === null) await this.fetchContent([hash]) },
       }),
       ...(modules.maxMemoryBytes !== undefined ? { maxMemoryBytes: modules.maxMemoryBytes } : {}),
+      runs: binding => this.#runOf(binding),
+      opens: binding => this.#opens(binding),
+      declared: async (...asked) => (await this.#ownContent()).read(...asked),
       deriveHost: binding => {
         const descriptors = bindingDerivations(binding)
         if (descriptors === null) return undefined
@@ -2921,7 +2926,7 @@ export class LogSession {
     if (pending.length > 1) {
       const missing = new Set<string>()
       for (const binding of pending) for (const hash of await programs.missing(binding)) missing.add(hash)
-      if (missing.size > 0) await this.fetchContent([...missing], undefined, { isPublic: true }).catch(() => undefined)
+      if (missing.size > 0) await this.fetchContent([...missing], undefined, { isPublic: !pending.some(b => this.#isOpened(b)) }).catch(() => undefined)
     }
     for (const b of pending) {
       const program = await this.#programFor(b, programs)
@@ -3017,7 +3022,7 @@ export class LogSession {
     if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
     if (missing.length > 0) {
-      try { await this.fetchContent(missing, undefined, { isPublic: true }) }
+      try { await this.fetchContent(missing, undefined, { isPublic: !this.#isOpened(b) }) }
       catch (cause) {
         if (b.takes === undefined) throw cause
         throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]!, cause })
@@ -3025,6 +3030,8 @@ export class LogSession {
       const absent = await programs.missing(b)
       if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]! })
     }
+    // Without the group's key it can't be known what it runs, and nothing runs it: with one its first call asks again
+    if (this.#runOf(b) === undefined) await this.#opens(b).catch((error: unknown) => { if (!(error instanceof FoldInterruptedError) || error.reason !== 'key-missing') throw error })
     try { return await programs.prepare(b) } catch (cause) {
       throw cause instanceof FoldInterruptedError ? cause : new FoldInterruptedError({ reason: 'missing-content', missing: contentResourceHashes([b.module]), detail: 'BATCH_PROGRAM_MISSING:' + b.topics[0]!, cause })
     }
@@ -3033,10 +3040,13 @@ export class LogSession {
   /** What a fold runs for what is dated `atMs`; for `MAX_SAFE_INTEGER`, what is bound and holds now. */
   #bindingsAt(atMs: number): ReadonlyMap<string, BindRegister> { return this.#authorityView?.bindings(atMs, atMs === Number.MAX_SAFE_INTEGER ? this.#now() : atMs) ?? NO_BINDINGS }
 
-  /** The log's on-log bindings as this session's authority view holds them now (empty before it has one). */
+  /**
+   * The log's on-log bindings as this session's authority view holds them now (empty before it has one). In a private domain content that
+   * the binding names by its sealed copy stands here by its own hash, once this device opened it.
+   */
   bindings(): readonly BindRegister[] {
     this.#assertOpen()
-    return this.#authorityView === null ? [] : [...this.#authorityView.bindings(Number.MAX_SAFE_INTEGER).values()]
+    return this.#authorityView === null ? [] : [...this.#authorityView.bindings(Number.MAX_SAFE_INTEGER).values()].map(b => this.#runOf(b) ?? b)
   }
 
   /** The program a topic of a domain runs now, when it is bound on-log to a module. */
@@ -3079,13 +3089,14 @@ export class LogSession {
     fetchContent: hashes => this.fetchContent(hashes),
     entries: () => this.#entries.known,
     labelOf: domain => domain === AUTHORITY_DOMAIN ? 'public' : domainLabel(this.#domainSpecs.get(domain)),
-    bindings: () => this.bindings(),
+    bindings: () => [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []],
     openStates: () => [...this.#engines.values()].filter(({ label }) => label === 'public').map(engine => engine.topicStates()),
+    fetchOpen: (...asked) => this.#fetchOpen(...asked),
     fetchNodes: async hashes => {
       // Into a store of its own: the parts are kept with the domain's others
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
       let cause: unknown
-      if (this.host !== null || this.#hasContentFallback()) await this.#fetchNodesInto(cas, this.host, publicNames(hashes), null, { links: false }).catch((error: unknown) => { cause = error })
+      await this.#fetchOpen(cas, hashes, false).catch((error: unknown) => { cause = error })
       return Promise.all(hashes.map(async hash => {
         const node = await cas.get(hash, 'public')
         // Also where the connection failed: a fold that needs it waits for this node
@@ -3582,12 +3593,45 @@ export class LogSession {
       bindings: () => [...this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []],
       interpreterRef: name => this.#resolveRegistry(name, Number.MAX_SAFE_INTEGER)?.ref ?? '',
       programFor: binding => this.#programFor(binding),
-      fetchContent: hashes => this.fetchContent(hashes),
     }))
     this.#batchCallsLoaded.catch(() => { this.#batchCallsLoaded = null })
     return this.#batchCallsLoaded
   }
   #batchCallsLoaded: Promise<BatchCalls> | null = null
+
+  /** Content that somebody names in a private domain, loaded with the first such name. */
+  #ownContent(): Promise<OwnContent> {
+    this.#ownContentLoaded ??= import('./own-content.js').then(({ OwnContent }) => new OwnContent({
+      states: this.#states,
+      cas: () => this.#modulePrograms!.options.cas,
+      fetchContent: hashes => this.fetchContent(hashes),
+      fetchOpen: (...asked) => this.#fetchOpen(...asked),
+      declaredAfter: (domain, atMs) => [...this.#entries.known.get(domain)?.values() ?? []].flatMap(entry => entry.head.at! > atMs ? entry.content : []).slice(0, 256),
+    }))
+    this.#ownContentLoaded.catch(() => { this.#ownContentLoaded = null })
+    return this.#ownContentLoaded
+  }
+  #ownContentLoaded: Promise<OwnContent> | null = null
+
+  /** What bindings of private domains run, by domain and program, as far as they were opened here. */
+  readonly #opened = new Map<string, Pick<BindRegister, 'module' | 'imports' | 'config'>>()
+  #runOf(b: BindRegister): BindRegister | undefined {
+    const own = this.#opened.get(`${b.domain} ${b.programHash}`)
+    return own !== undefined ? { ...b, ...own } : (domainLabel(this.#domainSpecs.get(b.domain)) ?? 'public') === 'public' ? b : undefined
+  }
+  /** Then what it runs goes by its own hash, which the service may not hear. */
+  #isOpened(b: BindRegister): boolean { return this.#opened.has(`${b.domain} ${b.programHash}`) }
+  async #opens(b: BindRegister): Promise<BindRegister> {
+    if (this.#runOf(b) === undefined) this.#opened.set(`${b.domain} ${b.programHash}`, await (await this.#ownContent()).runs(b))
+    return this.#runOf(b)!
+  }
+
+  /** `program` as a binding of `domain` may name it to anybody (`OwnContent.bound`). It throws where it names private content that would have to go out openly. */
+  async #nameable<T extends Omit<BindTopicParams, 'domain' | 'topic'>>(domain: string, program: T): Promise<T> {
+    const sealed = this.#modulePrograms !== null && this.#states.epochs(domain) !== null
+    await refusePrivate(this.#authoringAccess, sealed ? contentResourceHashes([program.initialState ?? null]) : bindContent(program))
+    return sealed ? (await this.#ownContent()).bound(domain, program) : program
+  }
 
   /** Read a topic through its program's `query(state, input, ctx)`. A batch program is asked a `BatchQuery`, and `topic` may be a name with a `*` that it is bound to. */
   async query(domain: string, topic: string, input: unknown): Promise<unknown> {
@@ -3841,6 +3885,11 @@ export class LogSession {
       return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#askContentNamed(requested))
     }
     return cas === undefined ? 0 : this.#fetchContentInto(cas, hashes, progress)
+  }
+
+  /** Fetches nodes that are called so in the clear, such as sealed copies. */
+  async #fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<void> {
+    if (this.host !== null || this.#hasContentFallback()) await this.#fetchNodesInto(cas, this.host, publicNames(hashes), null, links ? undefined : { links: false })
   }
 
   async #fetchContentInto(cas: ContentAddressedStore, hashes: readonly string[], progress?: {
@@ -4913,6 +4962,7 @@ export class LogSession {
   async bindTopic(params: BindTopicParams): Promise<BindTopicResult> {
     this.#assertOpen()
     assertBindConfig(params)
+    params = await this.#nameable(params.domain, params)
     const bound = this.#authorityView?.latest().registers.bindingsOf(namesOf(params))[0]
     if (bound !== undefined && bound.domain === params.domain) {
       const { domain: _domain, ...rebind } = params
@@ -4933,6 +4983,7 @@ export class LogSession {
   async bindTopics(list: readonly BindTopicParams[]): Promise<BindTopicResult[]> {
     this.#assertOpen()
     for (const params of list) assertBindConfig(params)
+    list = await Promise.all(list.map(params => this.#nameable(params.domain, params)))
     const view = this.#authorityView
     const registers = view?.latest().registers
     const results: (BindTopicResult | undefined)[] = list.map(() => undefined)
@@ -4999,6 +5050,7 @@ export class LogSession {
     assertBindConfig(params)
     const bound = this.#authorityView?.latest().registers.bindingsOf(namesOf(params))[0]
     if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${namesOf(params).join(', ')} is not bound` }
+    params = await this.#nameable(bound.domain, params)
     const plan = this.#planRebind(params, bound)
     if (!('assertion' in plan)) return plan
     const problem = await this.#batchProblem(plan.assertion, bound.domain, bound)
@@ -6508,13 +6560,13 @@ export class LogSession {
    * and queued for the next sync.
    */
   authorCommand(params: Parameters<typeof authorCommand>[1]): Promise<AuthoredWrite> {
-    // To a batch program in a private domain content is named by its own hash: a sealed copy goes out
     const write = (content = params.content) => authorCommand(this.#authoringAccess, { ...params, ...(content !== undefined ? { content } : {}) })
-    const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? []
-    const sealed = names.length > 0 && hash !== undefined && isBatch(this.#modulePrograms?.get(hash, params.domain)) && this.#states.epochs(params.domain) !== null
+    const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? [], programs = this.#modulePrograms
+    // In a private domain the sealed copies go out of what this device keeps as private, and to a batch program of all that may not lie open
+    const sealed = names.length > 0 && programs !== null && this.#states.epochs(params.domain) !== null
     return this.#whileOpen(() => this.#requested(async () => {
       if (params.shown !== undefined) await this.#takeShown(params.shown)
-      return sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()
+      return sealed ? write(await (await this.#ownContent()).names(params.domain, names, params.authorTimeMs, hash !== undefined && isBatch(programs.get(hash, params.domain)))) : write()
     }))
   }
 
@@ -7631,6 +7683,7 @@ export class LogSession {
       const binding = view.bindingOfProgram(domain, hash)
       if (binding === undefined) continue
       if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
+      if (this.#runOf(binding) === undefined) await this.#opens(binding).catch(() => undefined)
       engine.registerProgram(await programs.prepare(binding))
     }
   }
@@ -13295,6 +13348,8 @@ export class LogSession {
       initialBindings: this.#initialBindings,
       settledHistory: this.#settledHistory,
       baseEngine: domain => this.#baseEngine(domain),
+      get hostHolds() { return session.#at.holds },
+      triedContent: async (...asked) => (await this.#ownContent()).tried(...asked),
       startsAfter: domain => this.startsAfter(domain),
       holdEarlier: domain => this.holdEarlier(domain),
       checkpointBaseOf: domain => this.checkpointBaseOf(domain),

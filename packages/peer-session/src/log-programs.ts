@@ -76,6 +76,11 @@ export interface ModuleProgramOptions {
   readonly localAuthor?: string
   /** For bindings under the interpreter `batch`. */
   readonly batch?: BatchSource
+  /** What a binding of a private domain runs, where it names sealed copies: undefined until `opens` has looked (own-content.ts). */
+  readonly runs?: (binding: BindRegister) => BindRegister | undefined
+  readonly opens?: (binding: BindRegister) => Promise<BindRegister>
+  /** What a write of a private domain that declares content lets its programs read, with it in `cas`. */
+  readonly declared?: (cas: ContentAddressedStore, domain: string, write: Pick<DomainFoldContext, 'updates' | 'content' | 'effectiveTimeMs'>) => Promise<readonly string[]>
 }
 
 /**
@@ -245,7 +250,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   // refused, the same way on every replica of this build (the fold commits it as a refusal)
   const unrunnable = binding.interpreterRef === QUICKJS_INTERPRETER_REF ? null
     : new ProgramRejectedError('vm:module_rejected', `interpreter ${binding.interpreter} (${binding.interpreterRef || 'unresolved'}) does not run here`)
-  const selfImportsJson = JSON.stringify(binding.imports)
   type Nested = NonNullable<ReducerInvocationInput['topicBindings']>[string]
   /** What a nested read of a topic runs, one object for each program: a worker is sent it once. */
   const nestedOf = new Map<string, Nested>()
@@ -258,7 +262,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       module: b.module,
       export: b.exportName,
       ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
-      ...(b.imports !== binding.imports && JSON.stringify(b.imports) !== selfImportsJson ? { imports: b.imports } : {}),
+      ...(b.imports !== run!.imports && JSON.stringify(b.imports) !== JSON.stringify(run!.imports) ? { imports: b.imports } : {}),
     }
     nestedOf.set(hash, made)
     return made
@@ -269,17 +273,19 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   }
   const topicBindings = (programs: ReadonlyMap<string, string>): ReducerInvocationInput['topicBindings'] => options.bindingOf === undefined ? undefined
     : lazyRecord({ has: topic => programAt(programs, topic) !== undefined, names: () => programs.keys(), get: topic => programAt(programs, topic)! })
+  let run = options.runs === undefined ? binding : options.runs(binding)
   // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
-  const derive = options.deriveHost?.(binding)
+  let derive = run && options.deriveHost?.(run)
+  const opened = async () => { const own = await options.opens!(binding); if (run === undefined) { run = own; derive = options.deriveHost?.(own) } }
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
   const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
     const bindings = topicBindings(topicPrograms)
     return {
-      ...bindingStart(binding, label, options),
+      ...bindingStart(run!, label, options),
       // A module that imports `chronolog:derive` loads for reads too
       ...(derive !== undefined ? { derive } : {}),
       // The binding's signed config, deep-frozen as `ctx.config` (part of the program hash)
-      ...(binding.config !== undefined ? { config: binding.config as JsonValue } : {}),
+      ...(run!.config !== undefined ? { config: run!.config as JsonValue } : {}),
       logId: options.logId,
       topics: topics as Readonly<Record<string, JsonValue>>,
       foldHeads,
@@ -312,14 +318,18 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       // Programs find their command in the input too: there as well, only the fold hands on what another topic sent
       const asked = input as { readonly command?: unknown; readonly action?: unknown } | null | undefined
       if (ctx.from === undefined && (asked?.command === APPLY || asked?.action === APPLY)) throw new ProgramRejectedError(`APPLY_ONLY_BY_FOLD:${ctx.topic}`)
+      if (run === undefined) await opened()
+      const host = derive
+      const declared = ctx.label === 'public' || ctx.content.length === 0 || options.declared === undefined ? declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label)
+        : await options.declared(options.cas, binding.domain, ctx)
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
-        ...(derive === undefined ? {} : { derive: {
-          answer: (request, view, factId) => derive.answer(request, view, factId),
+        ...(host === undefined ? {} : { derive: {
+          answer: (request, view, factId) => host.answer(request, view, factId),
           resolve: async (request, view, factId, resolving) => {
-            if (derive.answer(request, view) === undefined) ctx.beforeWork()
-            await derive.resolve(request, view, factId, { ...resolving, beforeWork: doubted => { ctx.beforeWork(doubted) } })
+            if (host.answer(request, view) === undefined) ctx.beforeWork()
+            await host.resolve(request, view, factId, { ...resolving, beforeWork: doubted => { ctx.beforeWork(doubted) } })
           },
         } }),
         method: 'reduce',
@@ -357,7 +367,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         maxFuel: Math.max(1, ctx.meter.remaining),
         priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',
         // What another topic sent names only content that its program could read, or made
-        contentReads: { declared: [...declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label),
+        contentReads: { declared: [...declared,
           ...(ctx.from !== undefined ? contentResourceHashes([input ?? null]) : [])] },
       }
       const res = await options.sandbox.invoke(invocation)
@@ -387,6 +397,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     },
     async query(state, input, queryOptions) {
       if (unrunnable !== null) throw unrunnable
+      if (run === undefined) await opened()
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         method: 'query',
@@ -438,8 +449,10 @@ export class ModulePrograms {
   readonly #programs = new Map<string, LogProgram>()
   readonly options: ModuleProgramOptions
   constructor(options: ModuleProgramOptions) {
-    this.options = { ...options, bindingOf: (hash, domain) => { const program = this.get(hash, domain); return isBatch(program) ? undefined : program?.binding } }
+    this.options = { ...options, bindingOf: (hash, domain) => { const program = this.get(hash, domain); return program === undefined || isBatch(program) ? undefined : this.#runs(program.binding) } }
   }
+
+  #runs(binding: BindRegister): BindRegister { return this.options.runs?.(binding) ?? binding }
 
   /** A domain's program for `programHash` (a hash names code; derivation grants and claims belong to one domain). */
   get(programHash: string, domain: string): LogProgram | undefined {
@@ -450,7 +463,7 @@ export class ModulePrograms {
   async prepare(binding: BindRegister): Promise<LogProgram> {
     if (binding.interpreterRef !== BATCH_INTERPRETER_REF || this.options.batch === undefined) return this.forBinding(binding)
     const { BatchBinding, modules } = await this.options.batch.load(), key = JSON.stringify([binding.domain, binding.programHash]), held = this.#programs.get(key)
-    const program = isBatch(held) ? held : new BatchBinding(binding, { logId: this.options.logId, modules })
+    const program = isBatch(held) ? held : new BatchBinding(await this.options.opens?.(binding) ?? binding, { logId: this.options.logId, modules })
     this.#programs.set(key, program)
     await program.ready()
     return program
@@ -477,7 +490,7 @@ export class ModulePrograms {
 
   /** Content hashes of the binding's module and import targets absent from the CAS, and of what a batch program begins with. */
   async missing(binding: BindRegister): Promise<readonly string[]> {
-    const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])
+    const { module, imports } = this.#runs(binding), refs = new Set<string>([module, ...Object.values(imports)])
     if (binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
     const converter = binding.takes?.migrationProgram
     for (const ref of [converter?.pkgRef, converter?.testPkgRef]) if (ref !== undefined) refs.add(ref)

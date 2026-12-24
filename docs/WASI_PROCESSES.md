@@ -118,6 +118,9 @@ claimed answers itself by default; a checkpoint takes them as claimed unless
 `modules.derive.verify` says otherwise ([lazy replicas](#lazy-replicas)).
 In a private domain a run works in the same way and comes to the same. What it writes is sealed
 for the readers of the domain when a write or a state names it ([copies of content](STATE_TREE.md)).
+A long input, or an answer from the web for a program that waits for one, goes in as private content of the write:
+`const { hash } = await putBlobDag(app.cas, bytes, 'private')`, then `submit({ updates, content: [hash] })` with `casRef(hash)` where the command names it
+(a run's `stdinRef`, say). Every member's device can read it then.
 
 ## Lazy replicas
 
