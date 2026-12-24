@@ -190,7 +190,7 @@ describe('a write that counts once', () => {
       clock.ms += 20
       await phone.caughtUp()
       await phone.recheckOwnWrites()
-      const again = (await (await phone.operations.get(named.operationId ?? phone.session.requestNamed(named.once!.name, named.once!.ends).id))!.inspect()).opId
+      const again = (await (await phone.operations.get(named.operationId ?? phone.session.requestNamed(named.once.name, named.once.ends).id))!.inspect()).opId
       expect(again).not.toBe(first.id)
       const effect = (entry: string) => bytesToHex(effectId(hexToBytes(entry), 0, 'go'))
       expect(await phone.query('paid', null)).toEqual([effect(again)])

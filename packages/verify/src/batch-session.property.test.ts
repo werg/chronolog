@@ -215,7 +215,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     clock.t += 10
     await send(a, pay('p1', 'p2', 30))
     expect([await balance(a, 'p1'), await balance(a, 'p2')]).toEqual([970, 1_030])
-    const { factId } = await send(a, give('p1', 'p3', 5))
+    await send(a, give('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
     const after = a.captureSnapshot(), ask = { name: READ, ask: utf8('p1') }
     expect(amountOf(await a.queryAtSnapshot(before, DOMAIN, 't0', ask) as Uint8Array)).toBe(1_000)
