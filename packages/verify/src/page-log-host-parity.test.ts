@@ -60,8 +60,8 @@ afterAll(async () => {
 
 /** A Node worker host whose first worker runs (a host still starting runs calls in process, which would prove nothing). */
 /** A Node worker host with its first worker listening; at most `maxWorkers` (a test counting workers never depends on the core count). */
-async function readyWorkerHost(maxWorkers = 2): Promise<WorkerReducerHost> {
-  const host = createSourceReducerHost({ maxWorkers })
+async function readyWorkerHost(maxWorkers = 2, spareAfterMs?: number): Promise<WorkerReducerHost> {
+  const host = createSourceReducerHost({ maxWorkers, ...(spareAfterMs !== undefined ? { spareAfterMs } : {}) })
   hosts.push(host)
   sandboxes.push(host.sandbox({}))
   for (let i = 0; i < 3_000 && !host.workersReady && !host.degraded; i++) await new Promise(resolve => setTimeout(resolve, 10))
@@ -332,7 +332,8 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     const s = await programSetup()
     const inProcess = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(inProcess)
-    const host = await readyWorkerHost()
+    // No call counts as long here: with every worker on long work the next runs in process, and on a slow machine each case would be
+    const host = await readyWorkerHost(2, 3_600_000)
     const onWorker = host.sandbox({ sqliteDriver: await createSqliteCasDriver() })
     sandboxes.push(onWorker)
 
