@@ -5314,9 +5314,9 @@ export class LogApplicationSession {
   async sync(): Promise<void> {
     await this.#askAnew()
     this.#allKeysAsked = true
-    // If open()'s initial boot sync is already in flight and no new local writes arrived since,
-    // await it directly instead of queueing a redundant second full pullAfter cycle.
-    if (this.#syncing !== null && this.#bootCycleRunning && this.session.pendingCount === 0) {
+    // The first cycle of an opening page serves as well while it still reads and nothing was written here since. Once it has read
+    // (a join ends there already), what this device did since is not in what it hands on.
+    if (this.#syncing !== null && this.#bootCycleRunning && this.#reading !== null && this.session.pendingCount === 0) {
       while (this.#syncing !== null) await this.#syncing
     } else {
       await this.#cycle()
