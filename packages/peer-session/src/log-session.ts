@@ -3091,7 +3091,7 @@ export class LogSession {
   })
 
   /** Asks the service for those of `hashes` whose names it knows. The others count as absent. */
-  #askNamed(hashes: readonly string[]): Promise<ContentAnswer> {
+  #askContentNamed(hashes: readonly string[]): Promise<ContentAnswer> {
     return this.#states.askNamed(hashes, names => this.#getContentOnce(names))
   }
 
@@ -3767,7 +3767,7 @@ export class LogSession {
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
       const host = this.host
-      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#askNamed(requested))
+      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#askContentNamed(requested))
     }
     return cas === undefined ? 0 : this.#fetchContentInto(cas, hashes, progress)
   }
@@ -4521,7 +4521,7 @@ export class LogSession {
    * content store), so each node is asked for once.
    */
   requestContent(hashes: readonly string[]): Promise<ContentAnswer> {
-    return this.#askNamed(hashes)
+    return this.#askContentNamed(hashes)
   }
 
   /** Those of `hashes` that a service may be asked for: in a log with private domains, those whose names it knows anyway. */
