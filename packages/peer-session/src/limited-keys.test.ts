@@ -1,5 +1,5 @@
 /** Keys and jobs that work for a person, on a page whose content is encrypted. */
-import { epochNo } from './log-testing.js'
+import { epochNo, newestNo } from './log-testing.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -101,7 +101,7 @@ describe('a key that works for a person', () => {
     expect(await reads()).toBe(true)
     await p.boss.sync()
     await p.boss.removePerson(ANN)
-    expect([p.boss.members().some(m => m.principalHex === agent.id), epochOf(p.boss)]).toEqual([false, 2])
+    expect([p.boss.members().some(m => m.principalHex === agent.id), newestNo(p.boss.session, TEAM)]).toEqual([false, 2])
     await p.close()
   }, 120_000)
 })

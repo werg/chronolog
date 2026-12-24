@@ -208,6 +208,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *Breaking:* `LogApplicationSession.history()` and `LogSession.ownFactOfCommand()` return promises. `heldFacts()` is `null` until `holdEarlier(domain)` has read the earlier entries.
   - *The device store* has another layout: the log stands under `le/`, in the order of its times.
 
+- **Joining ends as soon as the log is read.** A new device of an owner waited for ten requests in a row; now for three: the join, the page, its program. Keys for others and a place among the signers come after that, beside what its person does. If the tab closes first, or a request of it fails, the next opening does it.
 - **A small page has a checkpoint too.** An administrator's device published one after 256 settled entries, so a new device read a page with ten entries as a chain of signed entries, together with everything about its rights. Now it also publishes once nothing more has settled for 15 s (`checkpoints.quietMs`), and at once when somebody is invited or gets a key. Several administrators' devices take turns, so one of them does it.
 
 - **A new device shows a small page after one request.** The boot answer carries the content of the checkpoints it offers (`BootResponse.content`), and a device shows what stands on them while it still asks for the signers' statements. Ten notes take one request and 45 KB, where it was two requests one after the other and 116 KB without a checkpoint, or four and 93 KB with one (72 KB with five devices, before that 192 KB). `small-page-opening.test.ts` holds this for public and private pages. The authority's checkpoint is published with each of a domain's, so neither has to wait for what the other lacks.
@@ -415,6 +416,19 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 ### On-log modules
 
 - `chronolog/proc-tree` takes a receipt with `parts` for such a request, and the error `undeliverable`, with which a device ends a wait whose response the process cannot take in.
+
+## [0.3.10] - 2026-12-23
+
+### Outer shell
+
+- **A member always gets its keys, whoever let it in.** When a second person's agreement or another administrator let a device in, only a device that holds the group's key could deliver it, and it did so only in a sync of its own. If a link brought the news before the service's notice did, or something else on the device pulled the log, that sync never came: the new device waited up to ten minutes, with nothing said. A device now looks at what it owes after every change of the log or of its keys, by whatever way it came: linked members get their keys at once, and a sync delivers the rest. There is one delivery for all of it.
+- **`status.owedKeys` says which keys a device owes and could not deliver** (`{ group, epoch, principalHex }`), the other side of `missingKeys`. It keeps trying while any is owed. A delivery that fails or gets no answer no longer keeps the sync from publishing content and fetching the device's own keys, nor a later delivery from starting.
+- **A member whose published wrap key is none keeps nobody else from a key.** Sealing to it failed, and with it every delivery and every new epoch of the group. That member is now left out until it publishes a usable one.
+- **Of several devices online that owe the same key, one delivers it.** Each of them asked the service whether the key was there, and each that could start a group's next epoch did. The one that made the change now acts first, and the others follow only if it is still missing. A change notice names the lockboxes the service stored (`LogChangeNotice.lockboxes` is a list of tags, `lockboxTag`, no longer `true`), so the others know without asking, and a member that waits for its key syncs only for its own.
+- **A checkpoint or execution claims a device owes are no longer left out** when another session on the device pulled the log's news first: a sync for them comes within ten minutes.
+- **A rotation asks the service nothing more.** The device that started an epoch asked at its next sync whether the lockboxes it had just stored were there.
+
+### On-log modules
 
 ## [0.3.9] - 2026-12-23
 
