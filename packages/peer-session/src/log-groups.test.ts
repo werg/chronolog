@@ -27,7 +27,8 @@ const { periodMs: HOUR, noticeMs } = VOTING_PERIODS, NEXT = Math.ceil(1_766_400_
 
 describe('a log whose voters are enough for two groups', () => {
   it('draws them by itself once three draws came before it, and each group decides its topics alone', async () => {
-    const clock = { t: NEXT - HOUR / 2 }, owner = createLogIdentity(), k = Array.from({ length: 16 }, () => createLogIdentity())
+    const clock = { t: NEXT - HOUR / 2 }, owner = createLogIdentity({ signingSeed: new Uint8Array(32).fill(99), wrapSeed: new Uint8Array(64).fill(99) })
+    const k = Array.from({ length: 16 }, (_, i) => createLogIdentity({ signingSeed: new Uint8Array(32).fill(i + 1), wrapSeed: new Uint8Array(64).fill(i + 1) }))
     const settles = (more: object): SettlementPolicy => ({ signers: { keys: k.map(x => x.id), present: { oneLiarIn: 16, groups: 2 } }, ...more })
     const { genesis, entries: first } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t - 1_000, finality: settles({}),

@@ -87,7 +87,7 @@ const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 
     expectedSourceHash: bytesToHex(sha256Sync(nativeBytes)), maxMemoryBytes: 65536,
     stackMemoryBytes: 65536, constructorFuelLimit: 100000,
   });
-  console.log(JSON.stringify({ continuation: { ...program, bytes: [...program.bytes] }, native: { ...native, bytes: [...native.bytes] } }));
+  console.log(JSON.stringify({ continuation: { ...program, bytes: [...program.bytes], prepared: [...program.prepared] }, native: { ...native, bytes: [...native.bytes] } }));
 `], { cwd: root, encoding: 'utf8' }).trim())
 
 const PROBE_FN = `
@@ -153,7 +153,7 @@ async function finitePrefixProbe(wasmModule) {
 }
 
 async function continuationProbe() {
-  const program = { ...CONTINUATION_PROGRAM, bytes: Uint8Array.from(CONTINUATION_PROGRAM.bytes) };
+  const program = { ...CONTINUATION_PROGRAM, bytes: Uint8Array.from(CONTINUATION_PROGRAM.bytes), prepared: Uint8Array.from(CONTINUATION_PROGRAM.prepared) };
   const hashes = [];
   const schedule = [3, 11, 5];
   let checkpoint;

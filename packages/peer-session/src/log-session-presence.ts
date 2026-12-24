@@ -104,7 +104,7 @@ export class SessionPresence {
     const call = this.call()
     if (call === null || this.#heard.from !== call.from || this.#heard.numbers.size === 0) return
     const voters = new Set(call.voters.groups[0]), all = [...this.#host.links()], linked = all.filter(({ peer }) => voters.has(peer)), { id } = this.#host.identity
-    for (const link of linked.length > 0 || voters.has(id) ? linked : all) {
+    for (const link of linked.length > 0 ? linked : all) {
       const given = this.#givenTo(link, call.from), rest = [...this.#heard.numbers].filter(([key]) => !given.has(key))
       if (rest.length === 0) continue
       for (const [key] of rest) given.add(key)

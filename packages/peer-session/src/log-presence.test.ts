@@ -12,6 +12,8 @@ import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js
 import { loadCommitteeEngine } from './native.js'
 import { askedAt, liarsAmong, presenceOf } from './member-draw.js'
 import { ANSWER_MS, CALL_MS, VOTING_PERIODS } from './periods.js'
+import type { TagRelay } from './log-session-tags.js'
+import { openTagMail, packTagMail, placeOf, sortTagMail } from './tag-mail.js'
 import { giveVotes } from './votes.fixture.js'
 
 /** Who votes is settled every hour by those who are there (docs/FINALITY.md#members-who-validate-while-present), in sessions without any service. */
@@ -248,4 +250,85 @@ describe('a log whose members vote while they are there', () => {
     const creator = createLogIdentity()
     expect(() => buildLogGenesis({ creator, creatorAccountId: 'a', createdAtMs: START, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['one'], finality: { signers: { keys: [creator.id], present: { oneLiarIn: 10 } } } }] })).toThrow(/while they are there only where they do so/u)
   })
+
+  it('takes in one who has no link to any voter and sends its number over the relay', async () => {
+    const { clock, ids, sessions } = await world(6, 5), voters = sessions.slice(1, 5), newcomer = sessions[5]!
+    // Newcomer stands before the call, then has no direct peer link at the call
+    await run(clock, [...voters, newcomer], CALL - 1_000, HOUR / 4)
+    const online = new Set([...voters, newcomer].map(s => s.identity.id)), byPlace = new Map(voters.map(s => [placeOf(s.identity.id), s]))
+    let relayed = 0
+    const delivered: Promise<void>[] = []
+    const relay: TagRelay = {
+      online: () => online,
+      send: mail => {
+        relayed += mail.length
+        for (const [place, part] of sortTagMail(openTagMail(packTagMail(mail)))) {
+          const to = byPlace.get(place)
+          if (to?.tags !== null && to !== undefined) delivered.push(to.tags.receiveMail(relay, part))
+        }
+      },
+    }
+    newcomer.tagRelay = relay
+    await run(clock, voters, CALL + 1_000, 1_000)
+    await newcomer.publishVotes()
+    await Promise.all(delivered)
+    expect(relayed).toBe(voters.length)
+    await settle(clock, voters)
+    for (const s of voters) expect(votersAt(s, NEXT)).toEqual([...ids.slice(1)].sort())
+    for (const s of sessions) await s.close()
+  }, 60_000)
+
+  it('does not split honest voters when a liar shows its number to only one of them or withholds it from them', async () => {
+    // Part A: liar tells only one honest voter; honest gossip spreads the number to all honest voters
+    const a = await world(5), [liarA] = a.sessions.slice(4), honestA = a.sessions.slice(0, 4)
+    await run(a.clock, a.sessions, CALL - 1_000, HOUR / 4)
+    a.clock.t = CALL + 1_000
+    for (const s of a.sessions) await s.publishVotes()
+    await reconcilePeerSessions(liarA!, honestA[1]!)
+    await settle(a.clock, honestA)
+    for (const s of honestA) expect(votersAt(s, NEXT)).toEqual([...a.ids].sort())
+    for (const s of a.sessions) await s.close()
+
+    // Part B: liar hides its number from honest voters and submits a present entry claiming itself there
+    const b = await world(5), honestB = b.sessions.slice(0, 4), liarB = b.sessions[4]!
+    await run(b.clock, b.sessions, CALL - 1_000, HOUR / 4)
+    await run(b.clock, honestB, CALL + ANSWER_MS - 1_000)
+    b.clock.t = CALL + ANSWER_MS
+    const { validators } = liarB.authority!.latest().registers, now = { from: Number.NEGATIVE_INFINITY, seed: '', groups: [[...b.ids].sort()], liars: liarsAmong(10, 5) }
+    const forged = presenceOf(askedAt(validators, now, NEXT, HOUR), new Map(b.ids.map(id => [id, ''])), HOUR)
+    expect(await liarB.submitAuthority([{ relation: 'present', ...forged }])).toMatchObject({ ok: true })
+    await reconcilePeerSessions(liarB, honestB[0]!)
+    await settle(b.clock, honestB)
+    for (const s of honestB) {
+      expect(presentEntries(s).map(({ id }) => s.factStatus(AUTHORITY_DOMAIN, id)).sort()).toEqual(['final', 'refused'])
+      expect(votersAt(s, NEXT)).toEqual([...b.ids.slice(0, 4)].sort())
+    }
+    for (const s of b.sessions) await s.close()
+  }, 120_000)
+
+  it('passes numbers through a peer that does not vote now when no voter link is open', async () => {
+    const { clock, ids, sessions } = await world(6, 5), left = sessions.slice(0, 2), right = sessions.slice(2, 5), bridge = sessions[5]!
+    await run(clock, sessions, CALL - 1_000, HOUR / 4)
+    const viaBridge = async () => {
+      await gossip(left)
+      await gossip(right)
+      await reconcilePeerSessions(left[0]!, bridge)
+      await reconcilePeerSessions(right[0]!, bridge)
+      await reconcilePeerSessions(left[0]!, bridge)
+      await gossip(left)
+      await gossip(right)
+    }
+    const step = async (until: number, stepMs = 1_000) => {
+      while (clock.t < until) {
+        clock.t = Math.min(until, clock.t + stepMs)
+        for (const s of sessions) await s.publishVotes()
+        await new Promise(r => setTimeout(r, 2))
+        await viaBridge()
+      }
+    }
+    await step(FIXED + 10_000)
+    for (let turn = 0; turn < 1_500 && sessions.some(s => presentEntries(s).some(({ id }) => s.factStatus(AUTHORITY_DOMAIN, id) === 'provisional')); turn++) await step(clock.t + 100, 100)
+    for (const s of sessions) expect(votersAt(s, NEXT)).toEqual([...ids].sort())
+    for (const s of sessions) await s.close()
+  }, 120_000)
 })
