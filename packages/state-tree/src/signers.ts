@@ -89,7 +89,7 @@ function readSaid(parts: readonly EntryPart[]): Said | null {
 function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds }: ShownStep, keyOf: KeyOf): LogSigners {
   const no = (reason: string) => new PathError('PATH_STEP', `step ${signers.step.number + 1}: ${reason}`)
   if (words.length > 2 * MAX_SIGNERS) throw no('too many words')
-  const state: SignersState = { signers, lists: new Map(lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(before) }
+  const state: SignersState = { signers, lists: new Map(lists), steps: new Map(), asks: new Map(), before: new Map(before) }
   let asked = '', admitted: ReadonlySet<string> = new Set()
   const kindOf = (key: string) => (admitted.has(key) && Object.hasOwn(kinds, key) ? kinds[key]! : null)
   for (const [i, shown] of [ask, ...words].entries()) {

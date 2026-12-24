@@ -137,7 +137,9 @@ fn change(v: &Value) -> Change {
             settings: settings(&v["settings"]),
         }
     } else if has("goesOn") {
-        Change::GoesOn(by_name(&v["goesOn"], |end| (n(&end[0]), ids(&end[1]).into_iter().collect())))
+        Change::GoesOn(by_name(&v["goesOn"], |end| {
+            (n(&end[0]), ids(&end[1]).into_iter().collect())
+        }))
     } else {
         Change::Orders(by_name(&v["orders"], |o| o.as_str().unwrap().into()))
     }

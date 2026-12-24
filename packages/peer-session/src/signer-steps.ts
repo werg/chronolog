@@ -25,13 +25,13 @@ export interface SignersAnswer { readonly ask: string; readonly step: StepName |
 
 export interface WhoSigns extends Signers { readonly lists: ReadonlyMap<string, SignerList> }
 
-const stateOf = (regs: AuthorityRegisters): SignersState => ({ signers: regs.signers, lists: regs.signerLists, ended: regs.signersEnded, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore })
+const stateOf = (regs: AuthorityRegisters): SignersState => ({ signers: regs.signers, lists: regs.signerLists, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore })
 
 export function signersWaiting(regs: AuthorityRegisters): SignersWaiting[] {
   const state = stateOf(regs), next = (after: number): string => String(after + 1)
   return [...state.asks].sort(([, a], [, b]) => a.at - b.at).map(([ask, a]) => {
     const { keys, dueMs } = askNow(state, a), taken = a.after === state.signers.step.number ? undefined : { number: a.after + 1, hash: state.steps.get(next(a.after))!.hash }
-    return { ask, by: principalOf(a.author), changes: a.changes, keys, yes: Object.keys(a.yes).map(principalOf), dueMs, ...(taken !== undefined ? { insteadOf: taken } : {}) }
+    return { ask, by: principalOf(a.author), changes: a.changes, keys, yes: a.yes.map(principalOf), dueMs, ...(taken !== undefined ? { insteadOf: taken } : {}) }
   })
 }
 
@@ -68,8 +68,8 @@ export async function answerWith(desk: SignersDesk, ask: string, by: readonly Ow
   for (const key of by) {
     const regs = desk.regs(), waits = regs.signersAsks.get(ask)
     if (waits === undefined) break
-    if (!no && 'id' in key && key.id in waits.yes) continue
-    await said(desk, key, { relation: 'signers_say', ask, word: no ? { no: true } : { yes: {} }, step: askNow(stateOf(regs), waits).step })
+    if (!no && 'id' in key && waits.yes.includes(key.id)) continue
+    await said(desk, key, { relation: 'signers_say', ask, word: no ? { no: true } : { yes: true }, step: askNow(stateOf(regs), waits).step })
   }
   return came(desk, ask)
 }

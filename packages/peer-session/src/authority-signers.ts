@@ -140,7 +140,7 @@ export const startHash = (genesis: FirstOfLog): string => { const { now, lists }
 
 /** `author` (a key's id) asks or answers in the fact `id`, on the caller's own copy of the registers. */
 export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number): SignersOutcome | SignersRefusal {
-  const state: SignersState = { signers: regs.signers, lists: regs.signerLists, ended: regs.signersEnded, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore }
+  const state: SignersState = { signers: regs.signers, lists: regs.signerLists, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore }
   const orders = orderingIds(regs)
   const kindOf: KeyKind = (key, beside = []) => {
     const id = principalOf(key), account = regs.accounts.get(id)

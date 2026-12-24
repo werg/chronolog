@@ -35,7 +35,7 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
   const regs = async () => host.authorityRegisters(genesis.logId)
   const step = async () => { const { step: { number, hash } } = (await regs()).signers; return { number, hash } }
   const ask = async (author: LogPrincipalIdentity, ...changes: SignerChange[]) => submit(author, [{ relation: 'signers_ask', changes, step: await step() }])
-  const say = async (author: LogPrincipalIdentity, id: string, word: SignersWord = { yes: {} }) => submit(author, [{ relation: 'signers_say', ask: id, word, step: await step() }])
+  const say = async (author: LogPrincipalIdentity, id: string, word: SignersWord = { yes: true }) => submit(author, [{ relation: 'signers_say', ask: id, word, step: await step() }])
   const waiting = async () => [...(await regs()).signersAsks.keys()]
   return { genesis, identity, vote: () => host.vote(genesis.logId), hand, nextAt: () => host.nextVoteAt(genesis.logId), now: () => now, submit, ask, say, waiting, regs, history, pass: (ms: number) => { now += ms }, reopen: () => { host = open() } }
 }
@@ -105,8 +105,8 @@ describe('who signs for a log', () => {
     expect(await p.submit(owner, [{ relation: 'revoke_device', principalHex: phone.id }])).toBe('ok')
     expect(id in (await p.regs()).signerLists.get('roots')!.signers).toBe(true)
     expect(await p.ask(code, { remove: [id] })).toBe('ok')
-    expect(await p.say(passkey, (await p.waiting())[0]!, { yes: { [id]: { app: null } } })).toBe('ok')
-    expect([...(await p.regs()).signersEnded.keys()].sort()).toEqual([`closings/${id}`, `list/${id}`, `roots/${id}`])
+    expect(await p.say(passkey, (await p.waiting())[0]!)).toBe('ok')
+    expect((await p.regs()).signersAsks.size).toBe(0)
     // Two steps, and the removed one is no device that could come back by itself
     expect(await p.ask(owner, admit)).toBe('SIGNERS_INVALID')
   })
@@ -216,7 +216,7 @@ describe('who signs for a log', () => {
     // The owner names the step before it
     p.pass(6 * DAY)
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes: [{ remove: [phone.id] }, { admit: laptop.id, lists: { roots: 1, closings: 1, list: 1 } }], step: start }])).toBe('ok')
-    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: {} }, step: start }])).toBe('ok')
+    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: true }, step: start }])).toBe('ok')
     const now = await p.regs()
     expect([now.signers.step.number, now.signers.step.keys, now.signers.former, now.signersBefore.size, Object.keys(now.signers.devices)]).toEqual([1, { passkey: true, code: true, half: false }, [], 0, [laptop.id]])
     expect(await orderers()).toEqual([...before, [1, before[0]![1]]])
@@ -254,7 +254,7 @@ describe('who signs for a log', () => {
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('SIGNERS_INVALID')
     expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('ok')
-    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: {} }, step: start }])).toBe('ok')
+    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: true }, step: start }])).toBe('ok')
     expect([await ends(), await ends('authority')]).toEqual([[[1, T - 500, []]], []])
     const here = root(await p.regs())
     expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history).registers)).toBe(here)
@@ -318,7 +318,7 @@ describe('who signs for a log', () => {
     expect(await p.submit(owner, [good, { relation: 'display_name', displayName: 'Ada' }])).toBe('AUTHORITY_MALFORMED')
     for (const bad of [
       { ...good, changes: [] }, { ...good, changes: [{ by: [], waitMs: -1 }] }, { ...good, changes: [{ admit: 'x', lists: {} }] }, { ...good, step: { number: -1, hash: step.hash } }, { ...good, step: { number: 0, hash: 'x' } },
-      { relation: 'signers_say', ask: 'x', word: { yes: {} }, step }, { relation: 'signers_say', ask: step.hash, word: { yes: true }, step }, { relation: 'signers_say', ask: step.hash, word: { from: 5, to: 1 }, step },
+      { relation: 'signers_say', ask: 'x', word: { yes: true }, step }, { relation: 'signers_say', ask: step.hash, word: { yes: {} }, step }, { relation: 'signers_say', ask: step.hash, word: { from: 5, to: 1 }, step },
     ] as unknown as SignersAssertion[]) expect([bad, await p.submit(owner, [bad]).catch((e: unknown) => (e as Error).message.split(':')[0])]).toEqual([bad, 'AUTHORITY_MALFORMED'])
     expect(await p.ask(owner, { orders: { app: bytesToHex(encodeKernelCbor({})) } })).toBe('ok')
     // A genesis that mixes the keys opens no log

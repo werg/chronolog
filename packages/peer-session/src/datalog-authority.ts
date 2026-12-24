@@ -1655,7 +1655,6 @@ export interface AuthorityRegistersRecord {
   /** Who signs for the log, by purpose, and whose keys change that (`signers.ts` of `@chronolog/authority`). */
   readonly signers: Signers
   readonly signerLists: ReadonlyMap<string, SignerList>
-  readonly signersEnded: ReadonlyMap<string, Readonly<Record<string, readonly string[]>>>
   readonly signerSteps: ReadonlyMap<string, StepRecord>
   readonly signersAsks: ReadonlyMap<string, SignersAsk>
   readonly signersBefore: ReadonlyMap<string, SignersBefore>
@@ -2306,7 +2305,6 @@ export class AuthorityRegisters {
   readonly audiences: Map<string, AudienceRegister>
   signers: Signers = NO_SIGNERS
   readonly signerLists: Map<string, SignerList>
-  readonly signersEnded: Map<string, Readonly<Record<string, readonly string[]>>>
   readonly signerSteps: Map<string, StepRecord>
   readonly signersAsks: Map<string, SignersAsk>
   readonly signersBefore: Map<string, SignersBefore>
@@ -2389,7 +2387,6 @@ export class AuthorityRegisters {
       this.cohorts = new LayeredMap()
       this.audiences = new LayeredMap()
       this.signerLists = new LayeredMap()
-      this.signersEnded = new LayeredMap()
       this.signerSteps = new LayeredMap()
       this.signersAsks = new LayeredMap()
       this.signersBefore = new LayeredMap()
@@ -2460,7 +2457,6 @@ export class AuthorityRegisters {
     this.audiences = cloneMap(src.audiences)
     this.signers = src.signers
     this.signerLists = cloneMap(src.signerLists)
-    this.signersEnded = cloneMap(src.signersEnded)
     this.signerSteps = cloneMap(src.signerSteps)
     this.signersAsks = cloneMap(src.signersAsks)
     this.signersBefore = cloneMap(src.signersBefore)
@@ -2605,7 +2601,6 @@ export class AuthorityRegisters {
       audiences: this.audiences,
       signers: this.signers,
       signerLists: this.signerLists,
-      signersEnded: this.signersEnded,
       signerSteps: this.signerSteps,
       signersAsks: this.signersAsks,
       signersBefore: this.signersBefore,
@@ -2677,7 +2672,6 @@ export class AuthorityRegisters {
     for (const [k, v] of record.audiences) r.audiences.set(k, v)
     r.signers = record.signers
     for (const [k, v] of record.signerLists) r.signerLists.set(k, v)
-    for (const [k, v] of record.signersEnded) r.signersEnded.set(k, v)
     for (const [k, v] of record.signerSteps) r.signerSteps.set(k, v)
     for (const [k, v] of record.signersAsks) r.signersAsks.set(k, v)
     for (const [k, v] of record.signersBefore) r.signersBefore.set(k, v)

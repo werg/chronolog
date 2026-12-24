@@ -4019,7 +4019,7 @@ export class LogApplicationSession {
    * comes after it (`goOnWithout`).
    */
   async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    const by = options.with ?? [this.identity], gone = by[0] === undefined || options.insteadOf !== undefined ? null : letGo(this.#signersDesk.regs(), changes, by[0].id)
+    const by = options.with ?? [this.identity], gone = by[0] === undefined || options.insteadOf !== undefined ? null : letGo(this.#signersDesk.regs(), changes, 'id' in by[0] ? by[0].id : '')
     return changeSigners(this.#signersDesk, [...changes, ...gone === null ? [] : await this.#ends(gone, !stepAtOnce(this.#signersDesk.regs(), by))], by, options.insteadOf)
   }
 

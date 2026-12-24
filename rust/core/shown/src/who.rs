@@ -176,16 +176,13 @@ pub fn changes(item: &Item) -> Option<Vec<Change>> {
         .filter(|all| (1..=MAX_CHANGES).contains(&all.len()))?;
     let read = all.iter().map(change).collect::<Option<Vec<_>>>()?;
     let once = |of: fn(&Change) -> bool| read.iter().filter(|c| of(c)).count() <= 1;
-    (once(|c| matches!(c, Change::Orders(_))) && once(|c| matches!(c, Change::GoesOn(_)))).then_some(read)
+    (once(|c| matches!(c, Change::Orders(_))) && once(|c| matches!(c, Change::GoesOn(_))))
+        .then_some(read)
 }
 
-/// The votes that a yes brings of those it lets go are for the log itself: here only their form counts.
 pub fn word(item: &Item) -> Option<Word> {
     if let Some([yes]) = item.fields(["yes"]) {
-        by_id(yes, MAX_SIGNERS, |votes| {
-            by_name(votes, 256, |id| id.or_null(Item::hex)).map(|_| ())
-        })?;
-        return Some(Word::Yes);
+        return yes.bool()?.then_some(Word::Yes);
     }
     if let Some([no]) = item.fields(["no"]) {
         return no.bool()?.then_some(Word::No);

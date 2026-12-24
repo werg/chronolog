@@ -49,7 +49,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   remove_person: [{ accountId: 'ann' }, { seat: ['home', 7] }],
   audience: [{ name: 'editors', question: { caps: ['write'], target: PAGE } }, { name: 'editors', question: null }],
   signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: [], waitMs: 0 }], step }],
-  signers_say: [{ ask: hash('ask'), word: { yes: {} }, step }],
+  signers_say: [{ ask: hash('ask'), word: { yes: true }, step }],
   present: [{ from: T0, came: [ann], gone: [] }, { from: T0, came: [], gone: [ann, ben].sort() }],
   opens: [{ from: T0, number: some(32, 4) }],
   refresh: [{ people: ['acct:ann', `pid:${ben}`] }],
