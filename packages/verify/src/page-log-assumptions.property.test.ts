@@ -13,8 +13,8 @@ import {
 } from '@chronolog/peer-session'
 
 /**
- * Layer 3: optimistic concurrency on page-log writes. A write that assumes topics' last writes
- * (`UnsignedFact.assumes`) is refused whole exactly when one of them moved: whatever the order of
+ * Layer 3: optimistic concurrency on page-log writes. A write that expects topics' last writes
+ * (part `expects`) is refused whole exactly when one of them moved: whatever the order of
  * writes, the assumptions (the true last write, a stale one, `null`) and the parts (several topics
  * in one write, a part the program refuses), each write is accepted iff every assumption names the
  * topic's last accepted write in the reference model and its parts succeed, and a topic moves only

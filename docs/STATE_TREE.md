@@ -261,7 +261,7 @@ A checkpoint is a header with the root of a domain's state at its final cut, sig
 - **The next checkpoint** uploads the parts that are new.
 - **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the statement that a quiet log is
   still up to date, stands in the signed header and not under the root.
-- Beside the root the header has what a device needs to go on with the signers' statements (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
+- Beside the root the header has what a device needs to go on with the signers' votes (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
 
 ## 5. What a page author or an agent notices
 
@@ -370,7 +370,7 @@ the tree covers, content is the databases' own nodes:
 | Wall, 300 posts in a list | 99,521 | 9 pages, 109 KB (29 KB) | all 9 | none | none |
 | The same posts as an object by id | | 11 pages, 129 KB (31 KB) | 2 pages, 21 KB (5 KB) | none | none |
 
-The state today is the checkpoint's header with its topics; it also has what a device needs to go on with the signers' statements, which the pages do not have.
+The state today is the checkpoint's header with its topics; it also has what a device needs to go on with the signers' votes, which the pages do not have.
 
 - **For pages with a database the tree itself saves little.** What saves is that each node is encrypted by itself. Today a *private* chat of 300 messages is one block of about
   700 KB, written and read whole (computed from the parts). Then a write adds about 15 KB.

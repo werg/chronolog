@@ -17,7 +17,7 @@ word, but hands over every fact it covers.
 | Object | Format | Holds |
 | --- | --- | --- |
 | Genesis node | `genesisBytes` | The source's public genesis. Its hash rule (`genesisLogId`) gives the log id, so the node pins the source |
-| Fact set | `chronolog-page-facts/v1` | The covered signed facts, per domain, in authored order. Each fact is its own content node (`encodeSignedFact`) |
+| Fact set | `chronolog-page-facts/v1` | The covered signed entries, per domain, in authored order. Each entry is its own content node (`encodeWholeEntry`) |
 | Certificate | `chronolog-page-observation/v1` | Source, genesis node, observed domain, fact set, projection, result |
 | Consent | a replay certificate of the outbox's consent query, linked as `consent` | The source's signed declaration of who may receive an export |
 | Packet | `{ certificate, nodes }` | A certificate and the content nodes needed to verify it. Transport-independent |
@@ -42,7 +42,7 @@ computation, and the receiver checks the computation. Who produced it does not m
 
 ## Coverage
 
-On a page log the facts are signed facts (`SignedFact`) in domains. An observation covers an exact
+On a page log the facts are signed entries ([ENTRY_FORMAT.md](ENTRY_FORMAT.md)) in domains. An observation covers an exact
 set of them:
 
 - every fact of the **authority domain** the producer holds (admissions, roles, bindings, key
@@ -56,20 +56,17 @@ produce the same node and the same coverage digest.
 **No notary.** Coverage, order and the authority position of every fact come from what the authors
 signed: the author time and the fact id. No notary receipt, service watermark or service cursor
 enters a certificate or its verification. This is the log's own model ([FINALITY.md](FINALITY.md),
-"Observation coverage and anchors"): every domain folds in authored order `(authorTime, factId)`
+"Observation coverage and votes"): every domain folds in authored order `(authorTime, factId)`
 (`compareAuthored`), and each fact is checked against the authority state folded from the authority
 facts dated at or before it (`evaluateLogAuthority`). A certificate is therefore correct for its covered set
 whatever any service says, and a receiver can check it with no service at all.
 
-**Anchors are optional evidence of completeness, not of correctness.** A certificate says "these
-facts give this result". It does not say "these are all the facts". Under the optional-notary design
-a receiver that also holds a domain's anchor statements can check that a covered set equals the
-domain's accepted facts through a final cut `F`. The planned certificate field `cut: { throughMs,
-anchors }` will carry each settlement signer's statement chain for the domain up to the statement
-that seals `F` (a statement lists only newly covered entries, so a citation needs the chain, not one
-hash), checked against the domain's finality binding as `decideDomain` does. It is not implemented
-yet and stays optional: leaving it out changes nothing about what a certificate covers. Without it,
-the receiver uses the knowledge rule below.
+**Votes are optional evidence of completeness, not of correctness.** A certificate says "these
+facts give this result". It does not say "these are all the facts". A receiver that also holds the
+signers' votes on a domain can check that a covered set equals the domain's accepted facts through a
+final cut. A certificate field that carries the cut and those votes is planned and not implemented yet.
+It stays optional: leaving it out changes nothing about what a certificate covers. Without it, the
+receiver uses the knowledge rule below.
 
 **Knowledge, not freshness.** As in the v2 protocol, a receiver joins the coverage of every
 certificate it has verified from a source (per source and domain) into its required coverage `K`. A
@@ -104,14 +101,14 @@ inserted earlier in authored order refolds from the genesis.
 
 ## Private logs
 
-A private domain's facts travel as envelopes. An observation of a private domain must disclose
-the **decrypted inner facts**: each carries its author's signature, so the receiver can check
-authorship, target and order, and replay. That is full disclosure of the covered facts to the
+A private domain's entries are sealed. An observation of a private domain must disclose what is in
+them: each entry travels as it was sealed, with its opened contents beside it. The receiver checks
+that the contents give the root under the author's signature, so it can check authorship, target and
+order, and replay. That is full disclosure of the covered facts to the
 receiver, decided by the source when it shares: `share` makes such a replay only when asked
 (`evidence: 'replay'`, otherwise `PAGE_OBSERVATION_REPLAY_UNASKED`), the owner hands it to its recipient only, and the outbox never
-publishes one (`PAGE_OUTBOX_PRIVATE_REPLAY`). The receiver cannot check that the disclosed inner
-facts are exactly the envelopes stored on the log (it lacks the key), so coverage there is "these
-signed facts", not "the domain's envelopes".
+publishes one (`PAGE_OUTBOX_PRIVATE_REPLAY`). Without the key, the receiver cannot check that the
+sealed bytes hold those same contents.
 
 ## Delivery
 
@@ -121,8 +118,8 @@ receiver trusts none of them.
 **Outbox on the source log.** `outbox.send(name, target)` requires consent covering `target`,
 prepares the export's certificate (with its consent), publishes the packet's nodes as public content
 of the source log, and writes one outbox fact to the source log's outbox topic: `{ to, name,
-certificate }`. An export of a private domain is refused (it would publish the inner facts). The fact declares the certificate's content
-(`UnsignedFact.content`), so a service settles it only once it holds the packet. The outbox topic is
+certificate }`. An export of a private domain is refused (it would publish what was sealed). The entry names the certificate's content
+(part `content`), so a service settles it only once it holds the packet. The outbox topic is
 an ordinary topic in a public domain of the source, bound to a small pinned program
 (`PAGE_OUTBOX_PROGRAM`) by an administrator (`outbox.install(domain)`). A private page needs one
 public domain for its outbox.
@@ -181,10 +178,10 @@ signed facts.
 
 ## What this does not establish
 
-- That a certificate covers every fact of its source. Coverage is exact; completeness needs anchors
+- That a certificate covers every fact of its source. Coverage is exact; completeness needs votes
   (optional) or the receiver's accumulated knowledge.
 - That consent was not withdrawn after the covered outbox facts.
-- Facts about a private domain's envelopes: an observation covers the disclosed inner facts.
+- What a private domain's sealed bytes hold: an observation covers the disclosed contents.
 - Anything about derivations, foreign imports or private content reads (unsupported replay profile).
 
 ## Device authorization
