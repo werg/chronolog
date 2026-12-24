@@ -108,6 +108,8 @@ export interface BatchCommandBound {
 export interface BatchCommand {
   readonly entry: LogEntry
   readonly input: Uint8Array
+  /** The time that counts: its batch's where the log orders in batches, else its author's date. From entry to entry it never goes back. */
+  readonly atMs: number
   /** Its place in the log, by which it is known what was bound then and which key a private state is written with. From entry to entry it never goes back. */
   readonly placeMs: number
 }

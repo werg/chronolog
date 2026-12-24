@@ -28,7 +28,7 @@ export class FoldedTail {
 
   get size(): number { return this.#facts.size }
   has(id: string): boolean { return this.#facts.has(id) }
-  get(id: string): Pick<KeptFact, 'folded' | 'at'> | undefined { return this.#facts.get(id) }
+  get(id: string): Pick<KeptFact, 'folded' | 'at' | 'clock'> | undefined { return this.#facts.get(id) }
 
   /** The authority is now `entries`, at `version`: what stands at or after one that is new would be judged by it. */
   judgedBy(version: number, entries: ReadonlyMap<string, Pick<LogEntry, 'head'>>): this {
@@ -42,7 +42,7 @@ export class FoldedTail {
   }
 
   /** `version`: the authority it was judged by; with another than the last one it isn't kept. */
-  put(id: string, folded: FoldedFact, at: number, version: number, settles: boolean): void {
+  put(id: string, folded: FoldedFact, at: number, clock: number, version: number, settles: boolean): void {
     if (version !== this.#version) return
     this.delete(id)
     const bytes = FACT_BYTES + roughBytes([...folded.change?.states.values() ?? []])
@@ -51,7 +51,7 @@ export class FoldedTail {
       if (settles || oldest === undefined) return
       this.delete(oldest)
     }
-    this.#facts.set(id, { folded, at, bytes })
+    this.#facts.set(id, { folded, at, clock, bytes })
     this.#bytes += bytes
   }
 
