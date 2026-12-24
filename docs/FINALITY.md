@@ -460,6 +460,11 @@ with a key that only the two share. A tag proves nothing to a third, so a signat
   may lie is so. The device compares it with what it holds. If that comes to something else, it asks any of them for the list, which the digest checks. `PlaceVoter` says it with `saysCame`, and
   `PlaceHistories` goes by it. In random networks with liars such a device found the same as the members for every entry, and was never behind them.
 
+- **Not built yet: tags on ordinary pages,** where a few signers wait only for each other, private domains too. It changes no format. A vote that only signers asked for goes out by tag alone. Once each
+  `intervalMs`, one vote on the authority signs all that went out so (`signs`). It does so at once when somebody waits who doesn't sign, for a root or a certificate, before the signers change, and
+  when a tab is hidden or closes. What it takes: the service passes on who asked for a closing (today it doesn't say), not where a domain hides its authors; `companions` and `voters` for domains that
+  close by time; sealed votes in `SessionTags.receive`; and a higher limit on votes a minute (`VOTES_EACH`). Until the signature is there, an entry is final only for the signers.
+
 ### Histories by topic
 
 `topic-histories.ts` decides the same question topic by topic. Signers vote on what comes next in the
