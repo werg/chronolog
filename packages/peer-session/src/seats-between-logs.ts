@@ -7,7 +7,8 @@ import { bytesToHex, NO_STEP, type PrincipalId, type StepName } from '@chronolog
 import type { ShownRow } from '@chronolog/kernel'
 import type { EarlyVote, SourceRecord } from '@chronolog/state-tree/shown'
 import { personOf } from './authority-members.js'
-import { heardLongAgo, heardOf, logOf } from './authority-sources.js'
+import { heardOf, logOf } from './authority-sources.js'
+import { heardLongAgo, removedPath } from './source-rules.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters } from './datalog-authority.js'
 import type { ShownWithKeys } from './log-session-types.js'
 import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews } from './seat-news.js'
@@ -33,12 +34,20 @@ export async function showSeat(there: ShowRowsAccess, signed: SignedAuthority, s
   return seat === null ? null : { says: seat.says, shown: await show(there, signed, source, from, seat.rows) }
 }
 
+/** The same by a proof's early word: for the place of a device that it bars (`BarredDevice`). Null: it bars none in this seat. */
+export async function showPlace(there: ShowRowsAccess, { vote, registers, throughMs }: EarlyAuthority, source: string, audiences: readonly string[], device: PrincipalId, from?: StepName): Promise<SaidWithRows | null> {
+  const seat = ownSeat(source, audiences, there.treeOf(registers), device, throughMs)
+  const barred = Object.keys(registers.signers.devices).filter(id => registers.revoked.has(id as PrincipalId)).sort()
+  if (seat === null || barred.length === 0) return null
+  return { says: seat.says, shown: await show(there, { votes: { vote, opens: [] }, registers }, source, from, [...seat.rows, ...barred.map(id => ({ path: removedPath(id), taker: null }))]) }
+}
+
 /** The names under which a log goes by the authority of `log`. */
 export const namesOf = (here: AuthorityRegisters, log: string): readonly string[] =>
   [...here.sources].filter(([, { record }]) => logOf(record) === `${log}/${AUTHORITY_DOMAIN}`).map(([name]) => name).sort()
 
-/** What was said early of `there` that puts somebody out in `here`: by a key that may, as far as `here` can see. */
-export async function earlyBetween(here: AuthorityRegisters, there: ShowRowsAccess, signed: SignedAuthority | null, early: readonly EarlyAuthority[]): Promise<readonly SaidWithRows[]> {
+/** What was said early of `there` that puts somebody out in `here`: by a key that may, as far as `here` can see. `device`: and that this one is in the place of one it bars. */
+export async function earlyBetween(here: AuthorityRegisters, there: ShowRowsAccess, signed: SignedAuthority | null, early: readonly EarlyAuthority[], device?: PrincipalId): Promise<readonly SaidWithRows[]> {
   const { signers } = there.registers(), devices = Object.keys(signers.devices).sort(), out: SaidWithRows[] = []
   for (const name of namesOf(here, there.logId)) {
     const { record } = here.sources.get(name)!, { steps, ended, rule } = record as SourceRecord, heard = heardOf(record) ?? 0
@@ -55,6 +64,12 @@ export async function earlyBetween(here: AuthorityRegisters, there: ShowRowsAcce
         const under = grounds === null ? null : await show(there, signed!, name, seen, grounds.rows)
         const said = await show(there, { votes: { vote, opens: grounds?.opens ?? [] }, registers }, name, under === null ? seen : signers.step, rows)
         out.push({ says, shown: { rows: [...under?.rows ?? [], ...said.rows], keys: [...new Map([...under?.keys ?? [], ...said.keys].map(key => [bytesToHex(key[1]), key])).values()] } })
+      }
+      const free = Object.values(here.sources.get(name)!.barred).find(b => b.atMs === throughMs && b.place === null && b.seat !== null)
+      if (out.length === 0 && bars !== null && device !== undefined && free !== undefined) {
+        const own = [...here.groupMembers.values()].flatMap(m => (m.member === deviceSubjectOf(device) ? [fromOf(m.group)] : [])).flatMap(f => (f?.source === name ? [f.audience] : []))
+        const seat = await showPlace(there, { throughMs, by, vote, registers }, name, Object.keys(free.held).filter(a => !own.includes(a)).sort(), device, seen)
+        if (seat !== null && seat.says.some(s => s.relation === 'seated' && s.people.some(p => p.seat === free.seat))) out.push(seat)
       }
       // The next one is looked at once this one is in
       if (out.length > 0) return out

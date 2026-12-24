@@ -5,9 +5,9 @@
 import { accountSubject, endMs, fromOf, NEVER, PAGE, subjectKind } from '@chronolog/authority'
 import { equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import { MAX_SHOWN, MAX_SHOWN_ROWS, type SeatOpened, type ShownRow } from '@chronolog/kernel'
-import { ageOf, mayHaveLost, type SeatedAssertion, type SeatShown } from './authority-sources.js'
+import { ageOf, type SeatedAssertion, type SeatShown } from './authority-sources.js'
 import type { AuthorityTree } from './authority-tree.js'
-import { removedPath } from './shown-check.js'
+import { mayHaveLost, removedPath } from './source-rules.js'
 import { personOf } from './authority-members.js'
 import { deviceSubjectOf, type AuthorityRegisters, type GroupMemberRegister } from './datalog-authority.js'
 
@@ -134,7 +134,7 @@ export function earlyNews(here: AuthorityRegisters, source: string, there: Autho
   if (register === undefined) return []
   let rows = new Rows(source)
   const full = (): void => { if (rows.size > 0) out.push(rows.news()); rows = new Rows(source) }
-  for (const device of signers ?? []) if (there.registers.revoked.has(device as PrincipalId) && !register.barred.includes(device)) rows.add(...removedPath(device))
+  for (const device of signers ?? []) if (there.registers.revoked.has(device as PrincipalId) && !Object.hasOwn(register.barred, device)) rows.add(...removedPath(device))
   if (rows.size >= EARLY_ROWS) full()
   const seats = new Map([...there.registers.seats].map(([who, s]) => [s.seat, who]))
   for (const audience of audiencesOf(here, source)) {
@@ -147,12 +147,13 @@ export function earlyNews(here: AuthorityRegisters, source: string, there: Autho
         const ends = until === undefined ? null : Math.min(endMs(until), endMs(seen.until))
         // Their seat is as it was, and as long as they have it here
         if (same && ends !== null && ends >= (m.untilMs ?? NEVER)) continue
-        if (!same && !mayHaveLost(seen, known, row.lost, row.left)) continue
+        // Written anew when a device came: still theirs, unless a proof asks and they never were in it
+        if (!same && !mayHaveLost(seen, known, row.lost, row.left) && (signers === null || devicesOf(here, m).some(d => there.sits(person, deviceSubjectOf(d)) !== null))) continue
         rows.add('audience', audience, 'left')
         const best = same ? undefined : devicesOf(here, m).map(device => ({ deviceHex: device, seat: there.seat(audience, person, deviceSubjectOf(device), at) })).find(d => d.seat !== null)
         if (best !== undefined) rows.show(audience, { deviceHex: best.deviceHex, ...best.seat! })
         else rows.seat(audience, seen.seat, seen.cohort)
-      }
+      } else if (signers !== null && person === undefined) rows.seat(audience, seen.seat, seen.cohort)
       rows.add('audience', audience, 'lost')
       if (rows.size >= EARLY_ROWS) full()
     }

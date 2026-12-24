@@ -85,6 +85,10 @@ function readSaid(parts: readonly EntryPart[]): Said | null {
   return relation === 'signers_say' && ask !== null && isSignersWord(said['word']) ? { step, ask, word: said['word'] } : null
 }
 
+/** Whose yes made a step that `walkSteps` took. */
+export const yesOf = ({ ask, words }: ShownStep): readonly string[] =>
+  [ask, ...words.filter(({ parts }) => { const said = readSaid(parts.map(p => p.part)); return said !== null && 'word' in said && 'yes' in said.word })].map(({ head }) => bytesToHex(head.by))
+
 /** Who signs after one more step, by the log's own rule. */
 function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds }: ShownStep, keyOf: KeyOf): LogSigners {
   const no = (reason: string) => new PathError('PATH_STEP', `step ${signers.step.number + 1}: ${reason}`)

@@ -1,12 +1,13 @@
 import { perfTime, setOwn } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
+import type { AuthorityCheck } from './authority-sources.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { presentSegment } from './member-presence.js'
 import { staticSignerSegments, withStops, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import type { GuestStanding, LogEntry, ShownCheck } from '@chronolog/kernel'
+import type { GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
@@ -122,10 +123,10 @@ export class LogAuthorityView {
 
   readonly #onEntry: ((id: string) => void) | undefined
   /** What checks an entry that shows another log. */
-  readonly #check: () => ShownCheck | undefined
+  readonly #check: () => AuthorityCheck | undefined
 
   /** `onEntry` hears the id of each entry as it is first taken. */
-  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void, check: () => ShownCheck | undefined = () => undefined) {
+  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void, check: () => AuthorityCheck | undefined = () => undefined) {
     this.#genesis = genesis
     this.#check = check
     this.#onEntry = onEntry

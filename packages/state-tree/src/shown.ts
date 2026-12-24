@@ -9,7 +9,7 @@ import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, is
 import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey } from '@chronolog/kernel'
 import { checkAll, type Answer } from './check.js'
-import { checkRoot, opened, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
+import { checkRoot, opened, PathError, rootsList, walkSteps, yesOf, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source
 
@@ -98,6 +98,8 @@ export class ShownKeyMissing extends Error {
 export interface Word {
   /** The step it starts from and all after it, one by one. Begins with `NO_STEP` only if that is the genesis of this log. */
   readonly through: readonly SeenStep[]
+  /** For each of these: null if two of the owner's keys made it, or a group, and else whose yes did. */
+  readonly madeBy: readonly (readonly string[] | null)[]
   readonly root: string
   readonly throughMs: number
   readonly authorityMs: number
@@ -273,7 +275,7 @@ export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknow
   if (!Array.isArray(steps) || !Array.isArray(votes)) throw no('it has where it starts, the steps and the votes')
   if (votes[0] !== 'votes' && votes[0] !== 'early') throw new ShownError('shown:kind', 'this version reads votes shown one by one')
   const from = startOf([log, domain], start, steps.length > 0), key: KeyOf = by => { const known = keyOf(by); if (known === null) throw new ShownKeyMissing(by as Uint8Array); return known }
-  const through: SeenStep[] = [{ ...plainStep(from.signers.step), made: null }]
+  const through: SeenStep[] = [{ ...plainStep(from.signers.step), made: null }], madeBy: (readonly string[] | null)[] = [null]
   try {
     let last = from
     for (const step of steps as unknown[]) {
@@ -282,11 +284,12 @@ export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknow
       const { signers: { step: { number, hash, keys } } } = last
       if (number !== before.step.number + 1) throw no('its steps do not follow one another')
       through.push({ number, hash, made: { keys, at: (read.words.at(-1) ?? read.ask).head.at!, waitMs: before.need !== null || (keys.passkey && keys.code) ? 0 : before.waitMs } })
+      madeBy.push(before.need !== null || Object.values(keys).filter(Boolean).length > 1 ? null : yesOf(read))
     }
-    if (votes[0] === 'early') return { through, by: [], weight: 0, need: 0, total: 0, ...earlyOf(last, domain, votes, root, key) }
+    if (votes[0] === 'early') return { through, madeBy, by: [], weight: 0, need: 0, total: 0, ...earlyOf(last, domain, votes, root, key) }
     const { root: signed, signedBy, asOf } = checkRoot(last, domain, votes.slice(1).map(voteOf), key)
     if (!equalBytes(signed, root)) throw no('its votes are for another root')
-    return { through, root: bytesToHex(root), ...asOf, by: Object.keys(signedBy.keys), weight: signedBy.weight, need: signedBy.need, total: signedBy.all }
+    return { through, madeBy, root: bytesToHex(root), ...asOf, by: Object.keys(signedBy.keys), weight: signedBy.weight, need: signedBy.need, total: signedBy.all }
   } catch (error) {
     if (error instanceof PathError) throw no(error.message)
     throw error
@@ -302,17 +305,17 @@ function assertEnough({ by, weight, total }: Word, { who, need }: Pick<SourceRul
 
 /**
  * The steps a record has after a word that goes through these, and those that fell away: a step after one that is held takes the place of what came after that one here,
- * where the source's own rule lets it. So nobody has to show the one that fell. Null: the word leads to no step that could follow those here.
+ * where the source's own rule lets it. So nobody has to show the one that fell. `fresh`: so many are new here. Null: the word leads to no step that could follow those here.
  */
-function goOn(held: readonly SeenStep[], through: readonly SeenStep[]): { readonly steps: readonly SeenStep[]; readonly fell: readonly SeenStep[] } | null {
+function goOn(held: readonly SeenStep[], through: readonly SeenStep[]): { readonly steps: readonly SeenStep[]; readonly fell: readonly SeenStep[]; readonly fresh: number } | null {
   const met = through.findLastIndex(step => held.some(h => sameStep(h, step))), at = held.findIndex(h => met >= 0 && sameStep(h, through[met]!))
   if (at < 0) return null
   const [next, over] = [through[met + 1], held[at + 1]]
-  if (next === undefined) return { steps: held, fell: [] }
+  if (next === undefined) return { steps: held, fell: [], fresh: 0 }
   if (over !== undefined) {
     if (over.made === null || next.made === null || next.made.at < over.made.at || !goesOver(over.made.keys, next.made.at - over.made.at, next.made.keys, over.made)) return null
   }
-  return { steps: [...held.slice(0, at + 1), ...through.slice(met + 1)].slice(-MAX_HELD_STEPS), fell: held.slice(at + 1) }
+  return { steps: [...held.slice(0, at + 1), ...through.slice(met + 1)].slice(-MAX_HELD_STEPS), fell: held.slice(at + 1), fresh: through.length - met - 1 }
 }
 
 /** Whether this root is of a time at which the next step was made: whoever signed it so was asked no more. */
@@ -323,37 +326,36 @@ function overtaken(steps: readonly SeenStep[], { step, throughMs }: Pick<HeldRoo
 
 /**
  * What a word makes of a record, and the root it was brought for. The record is the same object if nothing changed. `at`: the entry's date.
- * A signer that was taken off the list lies as it likes: what it says of the time after counts for nothing, and it can end the source no more.
+ * A signer that was taken off the list lies as it likes, of any time: so a root counts under the last step alone, and one that is held goes if it is of a time after it.
+ * `barred`: devices that one of the owner's proofs put out. What they sign counts for nothing, nor does a step that took their yes, until one that two of the owner's keys made (`settled`).
  */
-export function takeWord(record: SourceRecord, word: Word, at: number | null = null, barred: readonly string[] = []): { readonly record: SourceRecord; readonly held: HeldRoot } {
+export function takeWord(record: SourceRecord, word: Word, at: number | null = null, barred: readonly string[] = []): { readonly record: SourceRecord; readonly held: HeldRoot; readonly settled: boolean } {
   const { rule, ended } = record, on = goOn(record.steps, word.through), step = plainStep(word.through.at(-1)!)
   // Of two roots for one time one signer lied. The next step says who signs from then on
   if (ended !== null && !('split' in ended && on !== null && !sameStep(on.steps.at(-1)!, record.steps.at(-1)!))) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
   if (word.early === undefined) assertEnough(word, rule)
-  if (word.by.some(id => barred.includes(id))) throw new ShownError('shown:word', 'one of those who signed was put out there')
-  if (on === null) throw new ShownError('shown:step', 'it leads to no step that could follow those seen here')
+  const fresh = on === null || on.fresh === 0 ? [] : word.madeBy.slice(-on.fresh), settled = fresh.includes(null), out = (id: string) => !settled && barred.includes(id)
+  if (word.by.some(out)) throw new ShownError('shown:word', 'one of those who signed was put out there')
+  if (on === null || fresh.some(by => by?.some(out) === true)) throw new ShownError('shown:step', 'it leads to no step that could follow those seen here')
   const { root, throughMs, authorityMs, weight } = word, held: HeldRoot = { root, throughMs, authorityMs, step, weight }
   if (at !== null && throughMs > at + MAX_AHEAD_MS) throw new ShownError('shown:early', 'it is of a time that has not come')
-  if (overtaken(on.steps, held)) throw new ShownError('shown:step', 'who signs had changed by the time it is of')
+  if (!sameStep(on.steps.at(-1)!, step)) throw new ShownError('shown:step', 'who signs there has changed since')
   if (word.early !== undefined) {
     // It adds no root to the record: the next one of enough signers comes after it, whatever it said
-    if (on.fell.length > 0 || !sameStep(on.steps.at(-1)!, step)) throw new ShownError('shown:step', 'who signs there has changed')
+    if (on.fell.length > 0) throw new ShownError('shown:step', 'who signs there has changed')
     if (throughMs <= (record.roots[0]?.throughMs ?? 0)) throw new ShownError('shown:old', 'enough signers said a newer one')
-    return { record: on.steps === record.steps ? record : { ...record, steps: on.steps, ended: null, roots: ended !== null ? [] : record.roots.filter(r => !overtaken(on.steps, r)) }, held }
+    return { record: on.steps === record.steps ? record : { ...record, steps: on.steps, ended: null, roots: ended !== null ? [] : record.roots.filter(r => !overtaken(on.steps, r)) }, held, settled }
   }
-  if (on.fell.length > 0 && rule.stronger === 'stop') return { record: { ...record, ended: { step } }, held }
+  if (on.fell.length > 0 && rule.stronger === 'stop') return { record: { ...record, ended: { step } }, held, settled }
   const roots = ended !== null ? [] : record.roots.filter(r => !on.fell.some(gone => sameStep(gone, r.step)) && (on.steps === record.steps || !overtaken(on.steps, r)))
   const other = roots.find(r => r.throughMs === throughMs && r.authorityMs === authorityMs && sameStep(r.step, step) && r.root !== root)
-  if (other !== undefined) {
-    if (!sameStep(on.steps.at(-1)!, step)) throw new ShownError('shown:step', 'who signs has changed since, and another root of that time is held here')
-    return { record: { ...record, steps: on.steps, ended: { split: [other.root, root] } }, held }
-  }
+  if (other !== undefined) return { record: { ...record, steps: on.steps, ended: { split: [other.root, root] } }, held, settled }
   const newest = Math.max(throughMs, ...roots.map(r => r.throughMs)), stands = (r: HeldRoot) => rule.old === null || r.throughMs >= newest - rule.old
   if (!stands(held)) throw new ShownError('shown:old', 'a newer root was seen here')
   const has = roots.some(r => r.root === root && r.throughMs === throughMs && r.authorityMs === authorityMs)
-  if (has && on.steps === record.steps) return { record, held }
+  if (has && on.steps === record.steps) return { record, held, settled }
   const next = (has ? roots : [...roots, held]).filter(stands).sort((a, b) => b.throughMs - a.throughMs || b.authorityMs - a.authorityMs || (a.root < b.root ? -1 : 1)).slice(0, MAX_HELD_ROOTS)
-  return { record: { ...record, steps: on.steps, roots: next, ended: null }, held }
+  return { record: { ...record, steps: on.steps, roots: next, ended: null }, held, settled }
 }
 
 /** The root that a record holds, or why it doesn't. */
@@ -402,6 +404,8 @@ export interface ShownTaken {
   readonly record: SourceRecord | null
   /** The rows it takes. Whether somebody took one before, the reader's own state says. */
   readonly takes: readonly OnceMark[]
+  /** It brought a step that two of the owner's keys made: nobody is barred any more (`takeWord`). */
+  readonly settled?: true
 }
 
 /** The marks of the rows that are taken. `at`: the entry's date; a row that says until when it can be taken can't be later. */
@@ -442,10 +446,10 @@ export function takeShown(shown: ShownRows, record: SourceRecord | null, at: num
   const source: SourceOf = [hexToBytes(rule.of[0]), rule.of[1]]
   if (!may.early && isEarly(shown.word)) throw notHere()
   const said = shown.word === null ? null : word(source, root, shown.word)
-  const { record: next, held } = said === null ? { record, held: heldRoot(record, root) } : takeWord(record, said, at, may.barred)
+  const { record: next, held, settled } = said === null ? { record, held: heldRoot(record, root), settled: false } : takeWord(record, said, at, may.barred)
   if (next.ended === null) fitsRule(next, shown.rows, at)
   const read = readRows(shown, held)
-  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at) : [] }
+  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at) : [], ...(may.early && settled ? { settled } : {}) }
 }
 
 /**

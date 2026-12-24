@@ -212,7 +212,7 @@ import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import { type RootAnswer, checkRoot } from '@chronolog/state-tree/signers'
 import { keysChanged } from './layered-map.js'
-import { logOf, seatOver } from './authority-sources.js'
+import { logOf, seatOver, type AuthorityCheck } from './authority-sources.js'
 import type { ShowRowsAccess, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { SaidWithRows, SignedAuthority } from './seats-between-logs.js'
@@ -2322,7 +2322,7 @@ export class LogSession {
 
   #ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView {
     if (this.#authorityView === null) {
-      this.#authorityView = new LogAuthorityView(genesis, id => { this.#noteKnown(AUTHORITY_DOMAIN, id) }, () => this.#sources)
+      this.#authorityView = new LogAuthorityView(genesis, id => { this.#noteKnown(AUTHORITY_DOMAIN, id) }, () => this.#shownCheck ?? undefined)
       // Folds made without the log's authority are redone under it
       this.#dropFolds()
     }
@@ -3198,14 +3198,18 @@ export class LogSession {
 
   /**
    * Show the seat of this device's person to a log that goes by this one under the name `source`: that they are in one of these audiences, by
-   * the newest state signed. `whole`: from this log's first step on, for a reader that hasn't seen the last one. Null: nothing signed says so yet.
+   * the newest state signed. `whole`: from this log's first step on, for a reader that hasn't seen the last one. Where one of the owner's proofs put out a device that signs and this
+   * one is in the same seat, it shows itself for that one's place by that word. Null: nothing signed says so yet.
    */
   seatFor(source: string, audiences: readonly string[], whole = false): Promise<SaidWithRows | null> {
     return this.#whileOpen(async () => {
       // First, or the other log would never hear that this seat lost its right
       await this.tellFollowed()
       const signed = await this.#signedAuthority(), step = whole ? NO_STEP : this.#signers().signers.step
-      return signed === null ? null : (await import('./seats-between-logs.js')).showSeat(this.#showAccess, signed, source, audiences, this.identity.id, step)
+      const { showPlace, showSeat } = await import('./seats-between-logs.js'), seat = signed === null ? null : await showSeat(this.#showAccess, signed, source, audiences, this.identity.id, step)
+      if (seat !== null) return seat
+      const { proofs } = this.#signers().signers, word = (await (await import('./early-word.js')).earlyAuthority(this.#earlyAccess, signed?.throughMs ?? 0)).find(({ by }) => by in proofs)
+      return word === undefined ? null : showPlace(this.#showAccess, word, source, audiences, this.identity.id, step)
     })
   }
 
@@ -3227,7 +3231,7 @@ export class LogSession {
       const signed = await this.#signedAuthority(), { earlyBetween, newsBetween, namesOf } = await import('./seats-between-logs.js')
       if (namesOf(here, this.logId).length === 0) return []
       const news = signed === null ? [] : await newsBetween(here, this.#showAccess, signed, device)
-      return news.length > 0 ? news : earlyBetween(here, this.#showAccess, signed, await (await import('./early-word.js')).earlyAuthority(this.#earlyAccess, signed?.throughMs ?? 0))
+      return news.length > 0 ? news : earlyBetween(here, this.#showAccess, signed, await (await import('./early-word.js')).earlyAuthority(this.#earlyAccess, signed?.throughMs ?? 0), device)
     })
   }
 
@@ -5311,7 +5315,7 @@ export class LogSession {
     if (t - 1 < view.startsAtMs) return null
     const before = view.atTime(t - 1)
     await Promise.all([prepareAuthorityHooks({ entries: [said], registers: before.registers }), this.#readyFor([said])])
-    const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, before.evaluation, said, t, undefined, this.#sources)
+    const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, before.evaluation, said, t, undefined, this.#shownCheck ?? undefined)
     return applied.ok ? null : { ok: false, code: applied.code, reason: applied.reason }
   }
 
@@ -7474,8 +7478,8 @@ export class LogSession {
   }
 
   /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`#readyFor`). */
-  #shownCheck: ShownCheck | null = null
-  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value), early: (...given) => this.#checkSources().early(...given), seated: (...given) => this.#checkSources().seated(...given) }
+  #shownCheck: AuthorityCheck | null = null
+  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value), seated: (...given) => this.#checkSources().seated(...given) }
   #checkSources(): ShownCheck {
     if (this.#shownCheck === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
     return this.#shownCheck

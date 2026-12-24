@@ -214,7 +214,7 @@ function newInvitations(before: AuthorityRegisters, after: AuthorityRegisters, g
 function takesAnothersDevice(before: AuthorityRegisters, after: AuthorityRegisters, governors: readonly Governor[], author: PrincipalId): boolean {
   const accountOf = (hex: PrincipalId) => before.accounts.get(hex) ?? before.keyringOwners.get(hex)?.accountId
   const mine = accountOf(author)
-  for (const hex of after.revoked) {
+  for (const hex of after.revoked.keys()) {
     if (before.revoked.has(hex) || hex === author) continue
     const account = accountOf(hex)
     if (account !== undefined && account === mine) continue

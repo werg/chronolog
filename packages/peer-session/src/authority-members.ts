@@ -86,7 +86,7 @@ const EMPTY: Members = {
   leading: new LayeredMap(), ends: new LayeredMap(),
 }
 const NO_REGISTERS: MemberRegisters = {
-  devices: new Set(), accounts: new Map(), keyringScopes: new Map(), revoked: new Set(), grants: new Map(), groupMembers: new Map(),
+  devices: new Set(), accounts: new Map(), keyringScopes: new Map(), revoked: new Map(), grants: new Map(), groupMembers: new Map(),
   banned: new Set(), worksFor: new Map(), joinGroups: new Map(), roleDefs: new Map(), domainFinality: new Map(),
 }
 

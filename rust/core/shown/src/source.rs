@@ -249,7 +249,7 @@ impl Record {
         if at.is_some_and(|at| held.through_ms > at.saturating_add(MAX_AHEAD_MS)) {
             return Err(Refused::Early);
         }
-        if overtaken(&steps, &held) {
+        if steps[steps.len() - 1].step != step {
             return Err(Refused::Step);
         }
         let fell = &self.steps[stay..];
@@ -271,9 +271,6 @@ impl Record {
             .filter(same_time)
             .find(|r| r.step == step && r.root != root)
         {
-            if steps[steps.len() - 1].step != step {
-                return Err(Refused::Step);
-            }
             self.ended = Some(End::Split(other.root, root));
             self.steps = steps;
             return Ok(held);

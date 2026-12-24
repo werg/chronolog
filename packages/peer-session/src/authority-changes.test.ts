@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
-import type { ShownCheck } from '@chronolog/kernel'
+import type { AuthorityCheck } from './authority-sources.js'
+import { readSources, settleSources } from './source-rules.js'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
@@ -34,8 +35,8 @@ const program = (module: string) => ({ module, exportName: 'default', imports: {
 const hex = 'c'.repeat(64)
 
 /** Takes any root and any seat: what is asked here is what comes of them. */
-const believes: ShownCheck = {
-  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true, early: () => ({ refused: 'none here' }),
+const believes: AuthorityCheck = {
+  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true, rules: { readSources, settleSources },
   take: ({ of, root, rows }, record) => ({ record, takes: [], ended: false, given: { of, root, by: { throughMs: T0, authorityMs: T0, step: { number: 0, hash: hex }, weight: 1 },
     rows: rows.map(({ path }) => (path[0] === 'seats' ? { path, found: 'record' as const, value: new Uint8Array(64), taken: null } : { path, found: 'value' as const, value: 0xffff_ffff, taken: null })) } }),
 }

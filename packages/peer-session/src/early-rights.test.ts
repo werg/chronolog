@@ -5,6 +5,7 @@ import type { LogApplicationSession } from './log-application.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { both, closeAll, grant, says, service, until } from './seats-between-logs.fixture.js'
 import { votesDomain } from './entry-log.js'
+import { LogEntrance } from './log-entrance.js'
 import { signedVote } from './votes.fixture.js'
 
 afterEach(closeAll)
@@ -25,6 +26,14 @@ async function olgas(there = service(), here = there) {
   const alone = async (who: LogPrincipalIdentity) => { await home.owner.close(); await page.owner.close(); for (const [one, app] of own) if (one !== who) await app.close(); return own.get(who)! }
   const hears = (who: readonly LogPrincipalIdentity[], is: readonly boolean[]) => until(async () => { await b.sync(); return stands(...who) }, is, 10_000)
   return { ...all, own, b, cem, phone, laptop, tablet, alone, stands, hears }
+}
+
+/** A new device that signs in at the Home as Olga. */
+async function signIn(home: Awaited<ReturnType<typeof olgas>>['home'], who: LogPrincipalIdentity): Promise<LogApplicationSession> {
+  const app = await home.device(who)
+  await app.join({ accountId: 'olga', attestation: home.host.issueJoinAttestation(home.genesis.logId, { deviceHex: who.publicKeyHex, accountId: 'olga', issuedAtMs: Date.now() }) })
+  await app.sync()
+  return app
 }
 
 it('of three devices only the third is there, which signs nothing: whom it removes is out on another page within seconds', async () => {
@@ -112,3 +121,55 @@ it('an administrator puts the owner out neither at home nor elsewhere, and no se
   expect(await home.host.submitEntries(home.genesis.logId, { domain: votesDomain('authority'), items: [vote] })).toMatchObject([{ ok: false }])
   await hears([phone, laptop, tablet, ben], [true, true, true, false])
 }, 60_000)
+
+it('a thief with the passkey puts a device in the place of the owner\'s phone, and the phone with the code has everything back', async () => {
+  const { home, page, ann, ben, b, phone, laptop, tablet, own, hears, stands } = await olgas(), thief = createLogIdentity(), z = await signIn(home, thief)
+  const mine = home.owner
+  await own.get(laptop)!.close(); await own.get(tablet)!.close()
+  expect((await z.removeDevice(phone.id, { proofs: [passkey] })).stands).toEqual({ in: 'everywhere', waitsFor: [] })
+  const way = (who: LogPrincipalIdentity, app: LogApplicationSession) => new LogEntrance({ host: page.host, logId: page.genesis.logId, identity: who }).join({ seatOf: app.session, source: 'home', audiences: ['writer'] }, app.session.seatSecrets)
+  await way(thief, z)
+  await hears([thief, phone, laptop, ann, ben], [true, false, true, true, true])
+  // Whoever looks at the page's people sees a device replaced, and nobody new
+  expect(b.members().find(m => m.principalHex === thief.id)).toMatchObject({ replaces: phone.id })
+  expect(b.members().filter(m => m.replaces !== undefined)).toHaveLength(1)
+  // The word is used up
+  const second = createLogIdentity(), y = await signIn(home, second)
+  await expect(way(second, y)).rejects.toThrow()
+  expect(Object.keys(z.whoSigns().devices)).toEqual([phone.id])
+  // The phone is told, though it is let in nowhere any more
+  await mine.sync()
+  expect(mine.wasRemoved()).toMatchObject({ byHex: thief.id, own: true, signs: true })
+  // Its key and the code are two of the owner's keys: a new device on the same phone, with nobody to wait for
+  const anew = createLogIdentity(), n = await signIn(home, anew)
+  const { stands: gone } = await n.removeDevice(thief.id, { proofs: [phone, code] })
+  expect(gone.in).toBe('everywhere')
+  expect(Object.keys(n.whoSigns().devices)).toEqual([anew.id])
+  await until(async () => { await n.sync(); return (await n.session.seatFor('home', ['writer'])) !== null }, true)
+  await way(anew, n)
+  await hears([thief, anew, laptop, ann, ben], [false, true, true, true, true])
+  // And the passkey goes, so that it does this no second time
+  const fresh = createLogIdentity()
+  expect((await n.changeSigners([{ proofs: { [fresh.id]: 'passkey', [code.id]: 'code' }, helpers: null }], { with: [anew, code] })).step).not.toBe(null)
+  const third = createLogIdentity(), x = await signIn(home, third)
+  // With nobody there who signs. The passkey that was replaced says nothing
+  await n.close()
+  expect((await x.removeDevice(anew.id, { proofs: [passkey] })).stands.in).toBe('here')
+  await new Promise(r => setTimeout(r, 1_500))
+  await b.sync()
+  expect(stands(anew)).toEqual([true])
+}, 180_000)
+
+it('a phone that signs put out the owner\'s new device: once the passkey speaks, that one is in the phone\'s place', async () => {
+  const { page, phone, tablet, own, home, hears } = await olgas(), t = own.get(tablet)!, there = await page.device(tablet)
+  // Said by the phone alone, of a state that its Home never had
+  const regs = home.owner.session.authority!.latest().registers
+  expect(regs.signers.step.number).toBe(0)
+  await home.owner.removeDevice(tablet.id)
+  await hears([tablet, phone], [false, true])
+  const anew = createLogIdentity(), n = await signIn(home, anew)
+  await n.removeDevice(phone.id, { proofs: [passkey] })
+  await new LogEntrance({ host: page.host, logId: page.genesis.logId, identity: anew }).join({ seatOf: n.session, source: 'home', audiences: ['writer'] }, n.session.seatSecrets)
+  await hears([anew, phone, tablet], [true, false, false])
+  await t.close(); await there.close()
+}, 120_000)
