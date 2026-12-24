@@ -1,6 +1,6 @@
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { decodeEntry, draftParts, encodeEntry, encodeKernelCbor } from '@chronolog/kernel'
+import { decodeEntry, draftParts, encodeEntry, encodeKernelCbor, sealHolds } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, putTreeDag, sha1Hex } from '@chronolog/records'
 import { expect, it } from 'vitest'
@@ -8,7 +8,8 @@ import { NO_SEED, type ApprovalObject } from './approval.js'
 import { diffLines, visible, type Shown, type ShownChange } from './approval-view.js'
 import { alsoKind, approvalPurpose, entryKind, keyKind, NotShown, readAuthority, readMerge } from './approval-page.js'
 import { LogApplicationSession } from './log-application.js'
-import { alsoApproved, signsAlso, type AlsoSigns, type Approver } from './log-approver.js'
+import { alsoApproved, approvedId, signsAlso, type AlsoSigns, type Approver } from './log-approver.js'
+import { receiveApprover, sendApprover } from './approver-port.js'
 import { approvedBy, checkedObjects, testApprovalWindow, testPasskey } from './approved-by.js'
 import { createApprovedAuthorityEntry } from './session-approvals.js'
 import { writeStatement } from './authority-relations.js'
@@ -229,6 +230,18 @@ it('where two keys are asked for, a window that has one of them gets nothing int
     expect(route()).toBe('four')
   } finally { await app.close() }
 }, 60_000)
+
+it('shows two entries of one call as one, also asked from a Worker, and signs each', async () => {
+  const window = testApprovalWindow({ origin: ORIGIN }), owner = createLogIdentity(), log = 'ab'.repeat(32), [sent] = sendApprover([{ approved: window.approver }]).args, [came] = receiveApprover([sent]) as [{ approved: Approver }]
+  const route = (branch: string) => ({ log, creator: owner.id, domain: 'authority', draft: { request: { id: 'cd'.repeat(32) }, says: [{ relation: 'route', value: writeStatement({ relation: 'route', key: 'default', branch })[1] }] } })
+  const drafts = [route('two'), route('three')], signers = await Promise.all([came.approved.ask({ ...drafts[0]!, more: true }), came.approved.ask(drafts[1]!)])
+  expect(window.shown.map(s => s.writes.length)).toEqual([2])
+  const at = Date.now(), seed = new Uint8Array(32).fill(7), seals = await Promise.all(signers.map(s => s.seal({ at, seed, sealing: null })))
+  for (const [i, seal] of seals.entries()) {
+    const by = signers[i]!.publicKey, id = approvedId({ log, creator: owner.id, domain: 'authority', by: principalIdSync(by), at, seed, parts: draftParts({ ...drafts[i]!.draft, approved: { from: ORIGIN } }, seed) })
+    expect(sealHolds(seal, { id, copy: id }, by)).toBe(true)
+  }
+})
 
 it('compares texts line by line, and joined again they are both', () => {
   let n = 7

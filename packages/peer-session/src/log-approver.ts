@@ -14,6 +14,8 @@ export interface ApprovalAsk {
   /** `AUTHORITY_DOMAIN` for statements of the log's authority. */
   readonly domain: string
   readonly draft: EntryDraft
+  /** Another entry of the same call follows at once: whoever approves is asked about all of them together. */
+  readonly more?: true
 }
 
 /** Whoever said yes to one `ApprovalAsk`. */
@@ -36,6 +38,8 @@ export interface ApprovedEntry extends Omit<ApprovalAsk, 'draft'> {
   readonly at: number
   readonly seed: Uint8Array
   readonly parts: readonly EntryPart[]
+  /** As in the `ApprovalAsk`. */
+  readonly more?: true
 }
 
 /** A second key of the same person, for a log that takes two (`ApprovalRule.need`). */
@@ -71,8 +75,8 @@ export function alsoApproved(approver: Approver, second: AlsoSigns): Approver {
     async ask(ask) {
       const draft = { ...ask.draft, along: [principalIdSync(second.publicKey)] }, signer = await approver.ask({ ...ask, draft }), by = principalIdSync(signer.publicKey)
       return { ...signer, also: second.publicKey, seal: async entry => {
-        const { at, seed } = entry, { log, creator, domain } = ask
-        const seal = await signer.seal(entry), signature = await second.sign({ log, creator, domain, by, at, seed, parts: draftParts({ ...draft, approved: { from: signer.askedFrom } }, seed) })
+        const { at, seed } = entry, { log, creator, domain, more } = ask
+        const seal = await signer.seal(entry), signature = await second.sign({ log, creator, domain, by, at, seed, parts: draftParts({ ...draft, approved: { from: signer.askedFrom } }, seed), ...(more ? { more } : {}) })
         return { ...seal, signatures: [...seal.signatures, signature] }
       } }
     },

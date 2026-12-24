@@ -302,6 +302,7 @@ import {
   lockboxChunks,
   MAX_LOCKBOX_PRESENCE,
   LOG_BATCH_BYTES,
+  checkEntrySize,
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES,
   errorMessage,
@@ -5057,7 +5058,8 @@ export class LogSession {
    * get it when that has answered, so that one it refuses leaves no trace. Where none answers, the links have it at once and
    * the service gets it later (`#sendChanges`). `ownChanges` says how it stands until it is in force for everybody.
    */
-  #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+  async #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
+    checkEntrySize(made.entry)
     if (this.#outside !== null) return this.#changeFromOutside(made, lockboxes)
     return this.#trackAuthorityWrite((async () => {
       const { said } = made, { id } = said, asks = this.host !== null && this.#online, { row } = entryRow(this.logId, this.#specOf(AUTHORITY_DOMAIN)!, made.entry)
@@ -6227,7 +6229,7 @@ export class LogSession {
         },
         signedIn: (entry: LogEntry, timeMs: number) => this.#authorityView!.signedIn(entry, timeMs),
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
-        approved: (entry: LogEntry, topic: string, position: number) => this.#authorityView!.approved(entry, topic, position),
+        approved: (entry: LogEntry, topic: string, position: number, domain: string) => this.#authorityView!.approved(entry, topic, position, domain),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),

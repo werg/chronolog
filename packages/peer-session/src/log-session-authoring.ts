@@ -20,7 +20,7 @@ import type { ActUntil, AttestedFold, LogSessionDerivationsAccess, OwnDraft, Pre
 import { claimsFor, commandTopics } from './log-session-derivations.js'
 import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
-import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
+import { checkEntrySize } from './log-session-wire-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
@@ -522,10 +522,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     }
     const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
     entry = { ...entry, copy: row.copy }
-    // It has to fit one request: refused here, before it is stored or acknowledged, rather than left in
-    // an outbox that every sync fails to deliver
-    const bytes = (row.entry ?? row.unsealed!).length
-    if (bytes > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${bytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+    checkEntrySize(row.entry ?? row.unsealed!)
     placed = await session.inDomain(domain, async () => {
       // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
       options.signal?.throwIfAborted()

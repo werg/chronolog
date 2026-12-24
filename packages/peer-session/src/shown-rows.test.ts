@@ -6,6 +6,7 @@ import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { checkedRows } from './approval-shown.js'
 import { testApprovalWindow } from './approved-by.js'
+import { admitAs } from './datalog-authority.js'
 import { sealed, written } from './entries.fixture.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
@@ -168,18 +169,25 @@ it('a source that a domain keeps for its programs counts until it is taken back,
   await expect(other.setSource('shop', is, { for: 'app' })).rejects.toThrow(/UNAUTHORIZED/u)
 }, 60_000)
 
-it('which log stands behind a guarded name changes only with an approval, given in a window that shows it', async () => {
+it('whoever guards a program guards the names it goes by, too: another log behind one takes an approval, given in a window that shows it', async () => {
   const origin = 'https://home.example', window = testApprovalWindow({ origin }), owner = createLogIdentity(), shop = await page('prices', false)
   const here = await page('payments', true, false, { owner, passkey: (await window.key(owner.id)).id }), is = { logId: shop.log, domain: 'app' }, sources = () => here.app.session.getEngine('app').hasTopic('source/shop')
-  await here.app.setApproval({ origin, on: ['topic:payments', 'topic:source/shop'] })
-  await expect(here.app.setSource('shop', is, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED:source/shop' })
+  // Where nothing of the domain is guarded, whoever may bind there says it
+  const helper = createLogIdentity()
+  expect((await here.app.session.submitAuthority(admitAs(helper.id, 'admin', 'helper'))).ok).toBe(true)
+  const other = await here.device(helper)
+  await here.app.setApproval({ origin, on: ['branch:main'] })
+  await other.sync()
+  await other.setSource('stock', is, { for: 'app' })
+  await here.app.setApproval({ origin, on: ['branch:main', 'topic:payments'] }, { approved: window.approver })
+  await other.sync()
+  // Only the program is named, and nobody changes what it goes by alone, neither its owner nor one who may bind
+  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, is, { for: 'app' })).rejects.toMatchObject({ code: `APPROVAL_REQUIRED:source/${name}` })
   expect(sources()).toBe(false)
   await here.app.setSource('shop', is, { for: 'app', approved: window.approver })
   expect(sources()).toBe(true)
   expect(window.shown.at(-1)!.writes[0]).toMatchObject({ title: 'Change which log shop is?', facts: expect.arrayContaining([['For the programs of', 'app'], ['Log', shop.log]]) })
   await expect(here.app.setSource('shop', null, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED:source/shop' })
-  // Names that nobody guards are said as before
-  await here.app.setSource('other', is, { for: 'app' })
 }, 60_000)
 
 it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {

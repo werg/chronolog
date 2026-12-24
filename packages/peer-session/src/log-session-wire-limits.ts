@@ -42,6 +42,10 @@ export const SUBMIT_BATCH_ENTRIES = 256
  * limit), and a page of entries carries beyond its first entry.
  */
 export const LOG_BATCH_BYTES = 2 * 1024 * 1024
+/** An entry has to fit one request. Said where it is made: once it is kept, every sync would fail to deliver it. */
+export function checkEntrySize(entry: Uint8Array): void {
+  if (entry.length > LOG_BATCH_BYTES) throw new Error(`ENTRY_TOO_LARGE:${entry.length}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+}
 
 /** Target for a multi-node upload or download. A single larger CAS node travels alone. */
 export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024

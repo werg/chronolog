@@ -106,6 +106,13 @@ async function run(name: keyof typeof engines): Promise<void> {
     await popup.click(yes)
     assert.deepEqual(await answerOf('two'), { answer: [key, key] })
 
+    // In a log: the owner's device alone gets nothing in, the window does, and everybody reads it
+    popup = await ask('log')
+    await popup.waitForSelector(yes)
+    assert.match((await popup.locator('main').textContent())!, /other/u)
+    await popup.click(yes)
+    assert.deepEqual(await answerOf('log'), { answer: { alone: 'APPROVAL_REQUIRED', before: null, after: 'other', later: 'other' } })
+
     // No, a page that lies, something this window doesn't know, and closed
     popup = await ask('merge')
     await popup.click('.approval-no:enabled')
