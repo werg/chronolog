@@ -6,7 +6,7 @@
  * nothing. So nothing else has to outlast a restart, but for the steps of an agreement (`VoteAgreements`).
  */
 import { bytesToHex, compareBytes, hexToBytes, NO_STEP, utf8 } from '@chronolog/canonical'
-import { NEXT_CLOSING, settlementDigest, type AgreementStep, type SettledPlace, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
+import { NEXT_CLOSING, settlementDigest, type AgreementStep, type CameIn, type SettledPlace, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AnswerVerdict, CommitteeClock } from './agreement.js'
@@ -16,7 +16,7 @@ import { closingAt, mayStand, votesIn, wordOn, wordsOn, type Place, type PlaceHi
 import { closingFrom, closingUpTo, type PlaceTimes } from './voting-periods.js'
 import { CLOSES, enoughToSettle, firstNamed, namedByMost, placeSettled, placeVote, type MayComeNext, type PlaceJudging, type PlaceVotes, type TopicEntry } from './topic-histories.js'
 import { VoteAgreements, type AnswerProposal, type VoteAgreementTiming } from './vote-agreements.js'
-import { placeKey, type VoteBook } from './vote-book.js'
+import { cameKey, placeKey, type VoteBook } from './vote-book.js'
 import { mayLie, reachedBy } from './vote-decision.js'
 
 export interface PlaceVoterTimes extends PlaceTimes {
@@ -36,6 +36,8 @@ export interface PlaceVoterHost {
   readonly clock: CommitteeClock
   readonly times: PlaceVoterTimes
   readonly timing?: Partial<VoteAgreementTiming>
+  /** Whether it says what came in with each closing (`CameIn`), for those who don't get the votes of its group. */
+  readonly saysCame?: boolean
   readonly histories: PlaceHistories
   book(): VoteBook
   /** Every entry held that writes some topic and is dated after `PlaceHistories.closedMs`, and since when. */
@@ -48,7 +50,7 @@ export interface PlaceVoterHost {
   journal(): Promise<ProtocolStepJournal>
   engine(): Promise<ProtocolEngineFactory>
   /** Give this in a vote, and read it. False where another session votes for this key by now. */
-  vote(said: { readonly places?: readonly TopicPlace[]; readonly closed?: number; readonly agreements?: readonly AgreementStep[] }): Promise<{ readonly id: string } | null>
+  vote(said: { readonly places?: readonly TopicPlace[]; readonly closed?: number; readonly came?: CameIn; readonly agreements?: readonly AgreementStep[] }): Promise<{ readonly id: string } | null>
   /** See that the others hold these votes and what they name. */
   handOn(votes: readonly string[]): void
   /** These are missing here, for a proposal by `by`. */
@@ -162,6 +164,7 @@ export function judgeSettlement(host: Judging, book: VoteBook, stretch: Stretch,
 export interface Saying {
   readonly places: readonly TopicPlace[]
   readonly closed: number | null
+  readonly came: CameIn | null
   readonly againMs: number
 }
 
@@ -172,7 +175,7 @@ export interface Saying {
 const closingBefore = ({ times, groupsAt }: Pick<PlaceVoterHost, 'times' | 'groupsAt'>, ms: number): number => Math.max(closingUpTo(times, ms - times.waitMs - 1), (groupsAt(ms)?.from ?? Number.NEGATIVE_INFINITY) - 1)
 
 /** What a voter says by what it holds. It changes nothing. */
-export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'times' | 'held' | 'mayComeNext' | 'groupsAt'>, book: VoteBook, nowMs: number): Saying {
+export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'times' | 'held' | 'mayComeNext' | 'groupsAt' | 'saysCame'>, book: VoteBook, nowMs: number): Saying {
   const { histories, times, self } = host, dueMs = closingUpTo(times, nowMs - times.waitMs), clock = { nowMs, aheadMs: times.aheadMs }
   /** What this voter named, and where its own words wait to be reached. */
   const mine = new Set<string>(), waiting = new Set<string>()
@@ -242,7 +245,17 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
     // That a single place closes is said only where others wait for it
     if (said.entry !== null && (said.entry !== closing || histories.namedByOthers(place.key, self))) places.push({ ...place.question, entry: said.entry === closing ? NEXT_CLOSING : hexToBytes(said.entry.id) })
   }
-  return { places, closed, againMs }
+  return { places, closed, came: host.saysCame === true ? cameNext(host, book, nowMs) : null, againMs }
+}
+
+/** The next that this voter has to say of what came in among its group's topics: of this period, or of the one before if it had no time for that. */
+function cameNext({ self, histories, groupsAt }: Pick<PlaceVoterHost, 'self' | 'histories' | 'groupsAt'>, book: VoteBook, nowMs: number): CameIn | null {
+  const now = groupsAt(nowMs), before = now === null ? null : groupsAt(now.from - 1)
+  for (const groups of [before, now]) for (const stretch of groups?.all ?? []) {
+    const next = votesIn(stretch, self) ? histories.cameIn(stretch).find(c => c.span.throughMs <= nowMs && book.came.get(cameKey(c))?.has(self) !== true) : undefined
+    if (next !== undefined) return next
+  }
+  return null
 }
 
 /** Its part in the settlements of one stretch. */
@@ -283,8 +296,8 @@ export class PlaceVoter {
       this.#hear()
       const { clock } = this.#host, said = whatToSay(this.#host, this.#host.book(), clock.now())
       this.#dueMs = said.againMs
-      if (said.places.length === 0 && said.closed === null) break
-      if (await this.#host.vote({ places: said.places, ...said.closed === null ? {} : { closed: said.closed } }) === null) return
+      if (said.places.length === 0 && said.closed === null && said.came === null) break
+      if (await this.#host.vote({ places: said.places, ...said.closed === null ? {} : { closed: said.closed }, ...said.came === null ? {} : { came: said.came } }) === null) return
     }
     await this.#settle()
   }

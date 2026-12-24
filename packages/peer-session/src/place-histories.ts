@@ -18,15 +18,17 @@
  * **Where the voters are drawn into groups** (member-groups.ts) each group closes and settles its own topics, and no word of
  * anybody else counts there. A topic goes to another group only at the end of a period. That is a closing, and what stands for
  * the history up to it follows from the time alone, so the next group needs nothing of the former one but that it closed.
+ *
+ * **Whoever isn't in a group** needn't have its votes: its members say which entries came in with each closing (`CameIn`), and what more of them say than may lie is so.
  */
 import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canonical'
-import { HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, type Settles, type VoteQuestion } from '@chronolog/kernel'
+import { closingDigest, HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, type CameIn, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
 import { sameStretch, voteWeight, type Stretch } from './log-anchors.js'
 import type { Groups } from './member-groups.js'
 import { CLOSES, comesNext, inHistories, namedByMost, placeWeight, type TopicEntry } from './topic-histories.js'
 import { agreedBy, type AgreeingVote } from './vote-agreements.js'
-import { placeKey, type Vote, type VoteBook } from './vote-book.js'
-import { reachedBy } from './vote-decision.js'
+import { placeKey, type CameWord, type Vote, type VoteBook } from './vote-book.js'
+import { mayLie, reachedBy } from './vote-decision.js'
 import { closingFrom, closingUpTo, type PlaceTimes } from './voting-periods.js'
 
 
@@ -74,6 +76,10 @@ export interface PlaceHistoriesHost {
   groupsAt(ms: number): Groups | null
   /** An entry held and checked, by its id. */
   entryOf(id: string): TopicEntry | undefined
+  /** The entries held and checked that are dated in `span`: what a voter says came in is first compared with them. */
+  entriesIn?(span: ClosingSpan): Iterable<TopicEntry>
+  /** The ids that a digest of what came in stands for, where somebody sent them (`wantedLists`). */
+  listOf?(digest: string): readonly string[] | undefined
 }
 
 /** What the voters say of a place, counted along as their votes come: the first word of each stands. */
@@ -152,6 +158,14 @@ export class PlaceHistories {
   readonly #quiet = new Map<string, number>()
   /** By topic, the entry that is final there and missing here. */
   readonly #wanted = new Map<string, string>()
+  /** By group and by topic, what others said came in, oldest first, and through which time. */
+  readonly #given = new Map<string, { throughMs: number; readonly topics: Map<string, TopicEntry[]> }>()
+  /** The questions about what came in that nothing was made of yet. */
+  readonly #came = new Set<string>()
+  #cameRead = 0
+  readonly #wantedLists = new Map<string, readonly string[]>()
+  /** What came in where this device closed it, by group and closing. */
+  readonly #says = new Map<string, { readonly closedMs: number; readonly due: readonly CameIn[]; readonly lists: ReadonlyMap<string, readonly string[]> }>()
   /** What came in the places gone by after which somebody named something. */
   readonly #answers = new Map<string, string>()
 
@@ -167,6 +181,7 @@ export class PlaceHistories {
     const asked = this.#read < all.length
     for (; this.#read < all.length; this.#read++) this.#asked.push(all[this.#read]!)
     for (let first = asked || this.#missing || this.#owed; ; first = false) {
+      this.#takeCame(book)
       this.#closeQuiet()
       const settles = first || this.#allNew, topics = this.#allNew ? [...this.#named.keys()] : [...this.#news, ...this.#wanted.keys()]
       this.#allNew = false
@@ -189,6 +204,7 @@ export class PlaceHistories {
     for (const t of this.#topics.values()) t.tally = null
     // Whoever is somewhere in a history has something to close there
     for (const [topic, { place }] of this.#topics) if (place !== null && place.last.closes !== true) this.#named.set(topic, new Set())
+    this.#cameRead = 0
     this.#name(book)
     // What a settlement goes by counts there, also what a voter said that has shown another history since
     for (const s of this.#settlements) this.#name(s.book)
@@ -351,6 +367,110 @@ export class PlaceHistories {
     return ahead !== null && sameStretch(ahead.stretch, place.stretch) ? ahead : null
   }
 
+  /**
+   * What the members of `stretch` can say of what came in there, oldest first: once all its topics are closed here, so everybody who says it says the same. A device that started in
+   * the middle of a stretch begins after the first closing in which something came in, since it doesn't know the one before that.
+   */
+  cameIn(stretch: Stretch): readonly CameIn[] {
+    const { times } = this.#host, { from, untilMs, group = 0 } = stretch, part = partOf(stretch), known = this.#says.get(part), groups = this.#host.groupsAt(from), closedMs = groups === null ? from - 1 : Math.min(untilMs, this.#settledIn(stretch, groups))
+    if (known?.closedMs === closedMs) return known.due
+    const closings = new Map<number, Set<string>>(), due: CameIn[] = [], lists = new Map<string, readonly string[]>()
+    for (const [topic, { entries }] of this.#topics) {
+      if ((entries.at(-1)?.atMs ?? -1) < from || groups === null || !sameStretch(groups.of(topic), stretch)) continue
+      for (let i = entries.length - 1; i >= 0 && entries[i]!.atMs >= from; i--) {
+        const { id, atMs, writes } = entries[i]!, at = Math.min(untilMs, closingFrom(times, atMs))
+        if (at > closedMs || writes.some(other => other !== topic && sameStretch(groups.of(other), stretch) && !this.#topic(other).entries.some(e => e.id === id))) continue
+        closings.set(at, (closings.get(at) ?? new Set()).add(id))
+      }
+    }
+    let afterMs: number | null = from >= this.#host.startsMs ? from - 1 : null
+    const says = (throughMs: number, given: Iterable<string>) => {
+      if (afterMs === null) return
+      const span = { afterMs, throughMs }, ids = [...given].sort(), digest = closingDigest(span, ids.map(hexToBytes))
+      due.push({ from, group, span, digest })
+      lists.set(bytesToHex(digest), ids)
+    }
+    for (const [at, ids] of [...closings].sort((a, b) => a[0] - b[0])) { says(at, ids); afterMs = at }
+    const lastMs = closedMs === untilMs ? untilMs : closingUpTo(times, closedMs)
+    if (lastMs > (afterMs ?? Number.POSITIVE_INFINITY)) says(lastMs, [])
+    this.#says.set(part, { closedMs, due, lists })
+    return due
+  }
+  /** The ids behind a digest of what came in, for somebody who has another one: what this device can say itself, or went by. */
+  listOf(digest: string): readonly string[] | undefined {
+    for (const { lists } of this.#says.values()) { const ids = lists.get(digest); if (ids !== undefined) return ids }
+    return undefined
+  }
+  /** Through which time all is settled in the topics of `stretch`, also in those that haven't come so far as its period: they may still go on in the one before. */
+  #settledIn(stretch: Stretch, groups: Groups): number {
+    let ms = this.quietOf(stretch)
+    for (const topic of this.#named.keys()) if (sameStretch(groups.of(topic), stretch)) ms = Math.min(ms, this.#behind(topic) ?? ms)
+    return ms
+  }
+  /** Digests of what came in for which this device needs the ids, each with those who said it. */
+  get wantedLists(): ReadonlyMap<string, readonly string[]> { return this.#wantedLists }
+
+  /** Go by what more of a group say came in than may lie: at least one of them is honest, and has all of it settled. */
+  #takeCame(book: VoteBook): void {
+    for (; this.#cameRead < book.cameKeys.length; this.#cameRead++) this.#came.add(book.cameKeys[this.#cameRead]!)
+    this.#wantedLists.clear()
+    for (let more = this.#came.size > 0; more;) {
+      more = false
+      for (const key of this.#came) {
+        const [from, group, throughMs] = key.split('/').map(Number) as [number, number, number], groups = this.#host.groupsAt(from)
+        if (groups === null) continue
+        const stretch = groups.from === from ? groups.all.find(s => (s.group ?? 0) === group) : undefined
+        // It is about no group, or about what this device has behind it
+        if (stretch === undefined || this.#settledIn(stretch, groups) >= Math.min(throughMs, stretch.untilMs)) { this.#came.delete(key); continue }
+        const said = this.#agreedCame(stretch, book.came.get(key)!)
+        if (said === null || this.#settledIn(stretch, groups) < said.word.span.afterMs) continue
+        const ids = this.#idsOf(stretch, groups, said.word)
+        if (ids === null) { this.#wantedLists.set(said.word.digest, said.by); continue }
+        const entries = ids.map(id => this.#host.entryOf(id)), missing = ids.filter((_, i) => entries[i] === undefined)
+        if (missing.length > 0) { for (const id of missing) this.#wanted.set(`${key}/${id}`, id); continue }
+        const part = partOf(stretch), given = this.#given.get(part) ?? { throughMs, topics: new Map<string, TopicEntry[]>() }
+        given.throughMs = throughMs
+        for (const entry of (entries as TopicEntry[]).sort((a, b) => a.atMs - b.atMs || (a.id < b.id ? -1 : 1))) for (const topic of entry.writes) if (sameStretch(groups.of(topic), stretch)) given.topics.set(topic, [...given.topics.get(topic) ?? [], entry])
+        this.#given.set(part, given)
+        this.#quiet.set(part, Math.max(this.quietOf(stretch), throughMs))
+        this.#came.delete(key)
+        // Everything there goes on
+        for (const topic of given.topics.keys()) this.#advance(this.#topic(topic), topic)
+        // What was said of earlier voters' time is behind every topic by now
+        if (this.closedMs >= from - 1) for (const old of this.#given.keys()) if (Number(old.split('/')[0]) < from) this.#given.delete(old)
+        this.#allNew = this.#closedMoved = more = true
+      }
+    }
+  }
+  #agreedCame(stretch: Stretch, words: ReadonlyMap<string, CameWord | null>): { readonly word: CameWord; readonly by: readonly string[] } | null {
+    const weights = weightsOf(stretch), by = new Map<string, { readonly word: CameWord; readonly by: string[]; weight: number }>()
+    for (const [who, word] of words) {
+      const weight = weights.get(who)
+      if (weight === undefined || word === null) continue
+      const same = by.get(word.digest) ?? { word, by: [], weight: 0 }
+      same.by.push(who)
+      same.weight += weight
+      by.set(word.digest, same)
+    }
+    return [...by.values()].find(s => s.weight > mayLie(stretch.policy, stretch.voters)) ?? null
+  }
+  /** The ids behind what they said: what is held here if it comes to the same, or else what somebody sent. */
+  #idsOf(stretch: Stretch, groups: Groups, { span, digest }: CameWord): readonly string[] | null {
+    const same = (ids: readonly string[]) => bytesToHex(closingDigest(span, ids.map(hexToBytes))) === digest
+    if (same([])) return []
+    const held = [...this.#host.entriesIn?.(span) ?? []].filter(e => e.writes.some(topic => sameStretch(groups.of(topic), stretch))).map(e => e.id).sort()
+    if (same(held)) return held
+    const sent = this.#host.listOf?.(digest)
+    return sent !== undefined && sent.every((id, i) => /^[0-9a-f]{64}$/u.test(id) && (i === 0 || sent[i - 1]! < id)) && same(sent) ? sent : null
+  }
+  /** What others said comes next in a place: an entry, or its closing. */
+  #givenAt(topic: string, { stretch, last, closesMs }: Place): TopicEntry | typeof CLOSES | null {
+    const given = this.#given.get(partOf(stretch))
+    if (given === undefined || given.throughMs < closesMs) return null
+    const next = given.topics.get(topic)?.find(e => comesNext(e, topic, last))
+    return next !== undefined && next.atMs <= closesMs ? next : CLOSES
+  }
+
   #topic(topic: string): Topic {
     let t = this.#topics.get(topic)
     if (t === undefined) this.#topics.set(topic, t = { entries: [], place: this.#closedAt(topic, this.#host.startsMs - 1), tally: null })
@@ -378,17 +498,19 @@ export class PlaceHistories {
     if (t.place === null) { const last = t.entries.at(-1); if (last === undefined) t.place = this.#closedAt(topic, this.#host.startsMs - 1) }
     const named = this.#named.get(topic)
     for (let place = t.place; place !== null; t.place = place) {
-      const { question: { after }, closesMs } = place
-      if (named?.has(place.key) !== true) {
+      const { question: { after }, closesMs } = place, given = this.#givenAt(topic, place)
+      if (named?.has(place.key) !== true && (given === null || given === CLOSES)) {
         // Up to the next closing after which somebody named something, all is as in a topic where nobody did
         let through = Math.min(this.#quietIn(topic), place.stretch.untilMs)
         for (const other of named ?? []) { const at = this.#closings.get(afterOf(other)); if (at !== undefined && at >= closesMs) through = Math.min(through, at) }
+        const next = given === null ? undefined : this.#given.get(partOf(place.stretch))!.topics.get(topic)?.find(e => comesNext(e, topic, place!.last))
+        if (next !== undefined) through = Math.min(through, closingFrom(this.#host.times, next.atMs) - this.#host.times.everyMs)
         if (through < closesMs) return
         place = this.#closedAt(topic, through)
         if (place === null) return
         continue
       }
-      const answer = this.#answer(t, topic, place)
+      const answer = given === null ? this.#answer(t, topic, place) : given === CLOSES ? CLOSES : given.id
       if (answer === null) return
       if (answer !== CLOSES && this.#host.entryOf(answer) === undefined) { this.#wanted.set(topic, answer); return }
       this.#answers.set(place.key, answer)
@@ -450,18 +572,29 @@ export class PlaceHistories {
   }
 
   /**
-   * The question that the next settlement answers. Where this device starts in the middle of a stretch, the first one goes on from
-   * another that it may not have: all votes from after its closing are here, so one that says something of what comes then would be too.
+   * What the next settlement answers, and what it says, if the votes here show one. Where this device starts in the middle of a stretch, it goes on from one that names nothing later
+   * than the start, which it is given with all its votes (`shows`). Those may show as well that an earlier one was agreed, whose own votes nobody sends: it says nothing of what comes here.
    */
-  #goesOn(stretch: Stretch): { readonly question: VoteQuestion; readonly number: number | null } {
+  #next(stretch: Stretch): Settlement | null {
     const next = this.question(stretch)
-    if (next.number > 0 || stretch.from >= this.#host.startsMs) return next
-    const steps = this.#asked.filter(v => votesIn(stretch, bytesToHex(v.by))).flatMap(v => v.agreements.filter(s => s.topic === null && s.from === stretch.from)), answers = new Set(steps.flatMap(s => 'answer' in s && s.answer !== null ? [bytesToHex(s.answer)] : []))
-    for (const { after } of steps) {
-      const question = { ...next.question, after }
-      if (!answers.has(bytesToHex(after)) && agreedBy(question, { ...stretch.voters, from: stretch.from }, this.votesOn(question, stretch)) !== null) return { question, number: null }
+    if (next.number > 0 || stretch.from >= this.#host.startsMs) return this.#made(stretch, next.question, next.number)
+    const steps = this.#asked.filter(v => votesIn(stretch, bytesToHex(v.by))).flatMap(v => v.agreements.filter(s => s.topic === null && s.from === stretch.from))
+    for (const after of new Set(steps.map(s => bytesToHex(s.after)))) {
+      const made = this.#made(stretch, { ...next.question, after: hexToBytes(after) }, after === bytesToHex(HISTORY_START) ? 0 : null)
+      if (made !== null && (made.number === 0 || made.namedMs < this.#host.startsMs)) return made
     }
-    return next
+    return null
+  }
+  #made(stretch: Stretch, question: VoteQuestion, number: number | null): Settlement | null {
+    const votes = this.votesOn(question, stretch), agreed = agreedBy(question, { ...stretch.voters, from: stretch.from }, votes)
+    if (agreed === null) return null
+    this.#owed = true
+    for (const vote of votes) for (const step of vote.agreements) {
+      if (step.step !== 'propose' || step.settles === undefined || compareBytes(step.answer, agreed.answer) !== 0 || (number !== null && step.settles.number !== number)) continue
+      const says = settledBy(this.#book!, stretch, step.votes.map(bytesToHex), step.settles)
+      if (says !== null) return { question, answer: agreed.answer, number: step.settles.number, stretch, ...says, votes: [...new Set([...agreed.votes, vote.id, ...step.votes].map(bytesToHex))].sort() }
+    }
+    return null
   }
 
   /** Count the settlement that comes next, if the votes show one and those that it names are here. */
@@ -469,18 +602,12 @@ export class PlaceHistories {
     this.#owed = false
     const froms = new Set(this.#asked.flatMap(v => v.agreements.map(s => s.from)))
     for (const stretch of [...froms].flatMap(from => { const groups = this.#host.groupsAt(from); return groups?.from === from ? groups.all : [] })) {
-      const { from } = stretch, { question, number } = this.#goesOn(stretch), votes = this.votesOn(question, stretch), agreed = agreedBy(question, { ...stretch.voters, from }, votes)
-      if (agreed === null) continue
-      this.#owed = true
-      for (const vote of votes) for (const step of vote.agreements) {
-        if (step.step !== 'propose' || step.settles === undefined || compareBytes(step.answer, agreed.answer) !== 0) continue
-        const made = settledBy(this.#book!, stretch, step.votes.map(bytesToHex), step.settles)
-        if (made === null || number !== null && step.settles.number !== number) continue
-        this.#name(made.book)
-        this.#closedMoved = true
-        this.#settlements.push({ question, answer: agreed.answer, number: step.settles.number, stretch, ...made, votes: [...new Set([...agreed.votes, vote.id, ...step.votes].map(bytesToHex))].sort() })
-        return true
-      }
+      const made = this.#next(stretch)
+      if (made === null) continue
+      this.#name(made.book)
+      this.#closedMoved = true
+      this.#settlements.push(made)
+      return true
     }
     return false
   }

@@ -81,6 +81,19 @@ export interface RootAt { readonly through: number; readonly authority: number; 
  */
 export type VoteRoot = { readonly root: Uint8Array } & (RootAt | { readonly through: null; readonly authority: number | null })
 
+/**
+ * What came in among the topics of a group of voters: `digest` is the `closingDigest` of the ids of all entries dated in `span` that are in the histories of every topic of
+ * the group that they write. All of it is final where the voter says so. Whoever isn't in the group goes by as many equal ones as show that an honest voter is among them.
+ */
+export interface CameIn {
+  /** The start of the segment of voters, and the group's number among those of that segment, from 0. */
+  readonly from: number
+  readonly group: number
+  /** From the last closing before this one in which something came in, or the segment's start. So nothing did in between. */
+  readonly span: ClosingSpan
+  readonly digest: Uint8Array
+}
+
 export interface Vote {
   /** The step all of this vote is given under: its questions and its root. */
   readonly under: StepName
@@ -93,6 +106,7 @@ export interface Vote {
   readonly root: VoteRoot | null
   /** The last votes of others that the voter had, of those who voted since its vote before. It lists nothing. */
   readonly seen: readonly Uint8Array[]
+  readonly came: CameIn | null
   readonly places: readonly TopicPlace[]
   readonly agreements: readonly AgreementStep[]
 }
@@ -138,11 +152,11 @@ function ascending<T>(values: readonly T[], compare: (a: T, b: T) => number): bo
 const isDigests = (value: unknown): value is readonly Uint8Array[] => Array.isArray(value) && value.every(isDigest) && ascending(value, compareBytes)
 
 /** The parts only votes have, besides `under`, without which none of them says anything. */
-const SAYS = /^(?:(?:list|place|agree)\/|(?:also|closed|root|seen)$)/
+const SAYS = /^(?:(?:list|place|agree)\/|(?:also|closed|root|seen|came)$)/
 
 /** The parts of a vote, besides `request` and `after`. Questions under two steps take two votes. */
 export function voteParts(vote: Partial<Vote>): EntryPart[] {
-  const { list = [], also = [], closed = null, root = null, seen = [], places = [], agreements = [] } = vote, questions = [...places, ...agreements]
+  const { list = [], also = [], closed = null, root = null, seen = [], came = null, places = [], agreements = [] } = vote, questions = [...places, ...agreements]
   const under = vote.under ?? questions[0]?.under ?? NO_STEP
   if (questions.some(q => !sameStep(q.under, under))) throw new Error('VOTE_STEP: one vote is given under one step of the log')
   return [
@@ -152,6 +166,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
     ...closed === null ? [] : [['closed', closed] as EntryPart],
     ...root === null ? [] : [['root', root.through, root.authority, root.root, root.through === null ? null : root.picture ?? null] as EntryPart],
     ...seen.length === 0 ? [] : [['seen', [...seen].sort(compareBytes)] as EntryPart],
+    ...came === null ? [] : [['came', came.from, came.group, came.span.afterMs, came.span.throughMs, came.digest] as EntryPart],
     ...[...places].sort(compareQuestions).map((p, n): EntryPart => [`place/${n}`, p.topic, p.after, p.from, p.entry]),
     ...[...agreements].sort(compareSteps).map((a, n): EntryPart => [`agree/${n}`, a.topic, a.after, a.from, a.try, a.step, a.answer,
       ...a.step === 'propose' ? [a.backed, [...a.votes].sort(compareBytes), a.settles !== undefined ? settlesValue(a.settles) : a.span === null ? null : [a.span.afterMs, a.span.throughMs]] : []]),
@@ -220,7 +235,7 @@ export function readVoteRoot(parts: readonly EntryPart[]): { readonly under: Ste
  */
 export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly EntryPart[]): Vote | null {
   const list: VoteListing[] = [], places: TopicPlace[] = [], agreements: AgreementStep[] = [], copies = new Set<string>()
-  let also: readonly Uint8Array[] = [], closed: number | null = null, root: Vote['root'] = null, seen: readonly Uint8Array[] = []
+  let also: readonly Uint8Array[] = [], closed: number | null = null, root: Vote['root'] = null, seen: readonly Uint8Array[] = [], came: CameIn | null = null
   const ofAuthority = head.domain === 'votes/authority', under = readUnder(parts) ?? (parts.some(([name]) => name === 'under' || SAYS.test(name)) ? null : NO_STEP)
   if (under === null) return null
   for (const [name, ...values] of parts) {
@@ -250,7 +265,12 @@ export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly
     } else if (name === 'seen') {
       if (!has(1) || !isDigests(a) || a.length === 0 || a.length > MAX_SEEN) return null
       seen = a
+    } else if (name === 'came') {
+      const [from, group, afterMs, throughMs, digest] = values
+      // Nothing is final that is later than the voter's own clock
+      if (!has(5) || !isCount(from) || !isCount(group) || !isCount(afterMs) || !isCount(throughMs) || !isDigest(digest) || afterMs >= throughMs || throughMs < from || head.at === null || throughMs > head.at) return null
+      came = { from, group, span: { afterMs, throughMs }, digest }
     }
   }
-  return ascending(list, compareListings) && ascending(places, compareQuestions) && ascending(agreements, compareSteps) ? { under, list, also, closed, root, seen, places, agreements } : null
+  return ascending(list, compareListings) && ascending(places, compareQuestions) && ascending(agreements, compareSteps) ? { under, list, also, closed, root, seen, came, places, agreements } : null
 }

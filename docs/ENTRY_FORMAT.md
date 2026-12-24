@@ -43,7 +43,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
-| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
+| `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `came`, `place/0` …, `agree/0` … | section 11 | votes |
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
 `approved` is refused there with `ENTRY_NEEDS_APPROVAL:<topic>`, at its place, before the program runs and without a fee. The part comes from the app that holds the author's key, after
@@ -441,6 +441,7 @@ together with others, so that a shown one stays small.
 | `closed` = T | The voter has listed everything dated up to and including T that it ever will |
 | `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
+| `came` = `from`, group, after, through, digest | What came in among the topics of the voter's group, see below. `from` is the start of the segment of voters, and the groups of a segment count from 0 |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, and what it is about |
 
@@ -604,6 +605,17 @@ parts and nothing of their own kind. The topic is `null`, or `steps` in the auth
 earlier one of that voter by `after`. Only voters who voted since the author's vote before are named, and if there are none the part is left out. A vote may
 have it alone. It's for domains where voters can be removed while some are away: there a result is final only once enough voters had the votes for it. Domains
 with more than 16 voters leave it out, since that rule can't be set there.
+
+**`came`** says: of everything dated after `after` and up to `through`, these entries are in, and all others are out. The digest is the `closingDigest` of that span over their ids,
+ascending. An entry is among them if it is in the history of every topic of this group that it writes. One that writes in topics of several groups is in once each of them has it.
+
+- **It means "this is final here", not "this has arrived here".** A voter gives it only once all topics of its group are closed for it through that time. Honest voters then never give two
+  different ones. Whoever isn't in the group and hears the same one from more of its weight than may lie has the word of at least one honest voter, and that is enough only with this meaning.
+- **`after`** is the last closing before `through` in which something came in, or the time right before `from`. So nothing did in between. A device that started in the middle
+  of a segment doesn't know that closing at first, and says nothing until it does.
+- **It counts by itself,** as a root with a cut does, whatever is missing before its vote. Without the vote's own signature it counts as any vote does (section 3).
+- **Two different ones** of one voter for the same `from`, group and `through` prove that it lied, and neither counts.
+- `through` is no later than the vote's own date, not before `from`, and later than `after`. A vote has at most one of them.
 
 **Who may write votes** is up to the domain's record and not to the format. A `place/n`, a step or a listing counts only by who is a voter in that segment.
 

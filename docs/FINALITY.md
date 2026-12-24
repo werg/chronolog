@@ -357,7 +357,7 @@ but that it closed. What one of them left open is settled by it also after its p
 
 #### Votes by tag
 
-*Two parts are there and tested, and no session uses them yet.* Nearly all of a vote is its signature. Inside a group a tag of 16 bytes for each recipient can stand in its place, made
+*The parts are there and tested, and no session uses them yet.* Nearly all of a vote is its signature. Inside a group a tag of 16 bytes for each recipient can stand in its place, made
 with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown.
 
 - **The key of a pair** (`pair-keys.ts`) comes out of two boxes: each of the two makes one for the other's wrap key, which the authority names (ML-KEM-768). Only the holder of a wrap key learns what is
@@ -365,6 +365,10 @@ with a key that only the two share. A tag proves nothing to a third, so a signat
   and one that lost it makes a new box.
 - **On its way** (`vote-spread.ts`) a vote goes from link to link, each time with the tags for those whom that link is closest to on the ring of all ids. In a group of 500 with the 14 links that the
   mesh makes, it reaches everybody once, after 3.8 hops on average and 7 at most, with some 60 bytes of tags each.
+
+- **Whoever isn't in a group** doesn't need its votes. Its members say in their votes which entries came in with each closing (`came`, [ENTRY_FORMAT.md §11](ENTRY_FORMAT.md)), and what more of them say than
+  may lie is so. The device compares it with what it holds. If that comes to something else, it asks any of them for the list, which the digest checks. `PlaceVoter` says it with `saysCame`, and
+  `PlaceHistories` goes by it. In random networks with liars such a device found the same as the members for every entry, and was never behind them.
 
 ### Histories by topic
 
