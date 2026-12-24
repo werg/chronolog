@@ -5,7 +5,6 @@ import {
   copyBytes,
   decodeCanonicalCbor,
   DEFAULT_DECODE_LIMITS,
-  encodeCanonicalCbor,
   equalBytes,
   hashDomainMany,
   hashDomainSync,
@@ -187,13 +186,31 @@ function assertHashHex(hash: string): void {
 }
 
 function encodeSortedCasNode(bytes: Uint8Array, uniqueLinks: readonly string[]): Uint8Array {
-  const linkBytes: CborValue[] = new Array<CborValue>(uniqueLinks.length)
-  for (let i = 0; i < uniqueLinks.length; i++) {
-    const hash = uniqueLinks[i]!
+  // `encodeCanonicalCbor([bytes, links])`, written at once: every write and many reads make one
+  const count = uniqueLinks.length
+  const out = new Uint8Array(1 + headBytes(bytes.length) + bytes.length + headBytes(count) + count * 34)
+  let at = putHead(out, 0, 4, 2)
+  at = putHead(out, at, 2, bytes.length)
+  out.set(bytes, at)
+  at = putHead(out, at + bytes.length, 4, count)
+  for (const hash of uniqueLinks) {
     assertHashHex(hash)
-    linkBytes[i] = hexToBytes(hash)
+    at = putHead(out, at, 2, 32)
+    out.set(hexToBytes(hash), at)
+    at += 32
   }
-  return encodeCanonicalCbor([bytes, linkBytes])
+  return out
+}
+
+/** How many bytes canonical CBOR's head of `value` takes. */
+const headBytes = (value: number): number => value < 24 ? 1 : value < 0x100 ? 2 : value < 0x1_0000 ? 3 : value < 0x1_0000_0000 ? 5 : 9
+
+/** Writes that head at `at`. Returns where it ends. */
+function putHead(out: Uint8Array, at: number, major: number, value: number): number {
+  const size = headBytes(value) - 1
+  out[at] = major << 5 | (size === 0 ? value : 23 + 32 - Math.clz32(size))
+  for (let i = size, rest = value; i > 0; i--, rest = Math.floor(rest / 256)) out[at + i] = rest % 256
+  return at + size + 1
 }
 
 /**
@@ -212,6 +229,11 @@ function assertStrictlyAscendingLinks(links: readonly string[]): void {
 }
 
 export function decodeCasNode(encoded: Uint8Array): CasNode {
+  // The framing says all there is to check. What it refuses, the decoder below names.
+  try {
+    const { data, end, links } = casNodeFrame(encoded, true)
+    return { bytes: copyBytes(encoded.subarray(data, end)), links }
+  } catch { /* below */ }
   const decoded = assertCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS)
   if (!Array.isArray(decoded) || decoded.length !== 2) throw new Error('CAS_NODE_INVALID')
   const [bytes, rawLinks] = (decoded as unknown) as readonly [CborValue, CborValue]
@@ -243,8 +265,8 @@ function casNodeView(encoded: Uint8Array): CasNode {
   return { bytes: encoded.subarray(data, end), links }
 }
 
-/** Where a node encoding's data starts and ends, and its links, from its framing alone. */
-function casNodeFrame(encoded: Uint8Array): { readonly data: number; readonly end: number; readonly links: string[] } {
+/** Where a node encoding's data starts and ends, and its links, from its framing alone. `strict`: only as `encodeCanonicalCbor` writes it, within the decoder's limits. */
+function casNodeFrame(encoded: Uint8Array, strict = false): { readonly data: number; readonly end: number; readonly links: string[] } {
   let at = 0
   const head = (major: number): number => {
     const byte = encoded[at++]
@@ -255,6 +277,7 @@ function casNodeFrame(encoded: Uint8Array): { readonly data: number; readonly en
     if (size === 0 || at + size > encoded.length) throw new Error('CAS_NODE_INVALID')
     let value = 0
     for (let i = 0; i < size; i++) value = value * 256 + encoded[at++]!
+    if (strict && headBytes(value) !== size + 1) throw new Error('CAS_NODE_INVALID')
     return value
   }
   if (head(4) !== 2) throw new Error('CAS_NODE_INVALID')
@@ -271,7 +294,7 @@ function casNodeFrame(encoded: Uint8Array): { readonly data: number; readonly en
     links[i] = bytesToHex(encoded.subarray(at, at + 32))
     at += 32
   }
-  if (at !== encoded.length) throw new Error('CAS_NODE_INVALID')
+  if (at !== encoded.length || (strict && (at > DEFAULT_DECODE_LIMITS.maxBytes || count > DEFAULT_DECODE_LIMITS.maxArrayItems))) throw new Error('CAS_NODE_INVALID')
   return { data, end, links }
 }
 
