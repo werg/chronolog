@@ -152,6 +152,9 @@ asks. Each entry that comes lets somebody ask once (`AskBudget`), so whoever wri
 A busy domain then has at most as many votes as if each of its entries had come alone, and never more than two a second. Beyond that one person can ask eight times at once
 and then once more each `intervalMs`, so whoever only asks and writes nothing at most doubles how often the signers vote.
 
+Where somebody in a domain waits without a pause for minutes, the votes for that domain come further apart, up to two seconds after five minutes (`askedPause`), and as fast as before once nobody
+has asked for `intervalMs`. Other domains don't notice.
+
 #### Deadlines
 
 An offer is open until Friday 18:00. On Sunday somebody accepts it, with an entry dated Friday 17:59. If nobody wrote in between, no voter has closed Friday yet, and the

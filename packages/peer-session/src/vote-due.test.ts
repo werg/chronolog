@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AskBudget, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
+import { AskBudget, askedPause, closesThrough, type OpenDate, rushed, voteDueAt } from './vote-due.js'
 
 const PACE = { quietMs: 500, intervalMs: 10_000 }, NONE = Number.NEGATIVE_INFINITY
 const at = (t: number, more: Partial<OpenDate> = {}): OpenDate => ({ t, knownMs: t + 40, unlisted: true, ...more })
@@ -58,6 +58,15 @@ describe('when a voter votes, and how far it closes', () => {
     expect(voteDueAt(PACE, [at(5_600, { asked: true })], 5_900, 6_000)).toBe(6_400)
     // Whoever asks on and on doesn't put it off
     expect(voteDueAt(PACE, open.map(o => ({ ...o, asked: true })), 4_900, 7_200)).toBe(5_540)
+  })
+
+  it('where somebody waits in a domain all the time the pause between two votes grows over minutes, and is short again after one without', () => {
+    const paused = (ms: number) => voteDueAt(PACE, [at(1_000, { asked: true, pauseMs: askedPause(PACE, { fromMs: 0, lastMs: ms }) })], 1_400, 1_500)! - 1_400
+    expect([0, 60_000, 150_000, 300_000, 3_600_000].map(paused)).toEqual([500, 500, 1_000, 2_000, 2_000])
+    // Whoever waits elsewhere isn't held up by that
+    expect(voteDueAt(PACE, [at(1_000, { asked: true, pauseMs: 2_000 }), at(1_100, { asked: true, pauseMs: 500 })], 1_400, 1_500)).toBe(1_900)
+    const from = rushed(undefined, 1_000, PACE)
+    expect([from, rushed(from, 10_999, PACE), rushed(from, 11_000, PACE)]).toEqual([{ fromMs: 1_000, lastMs: 1_000 }, { fromMs: 1_000, lastMs: 10_999 }, { fromMs: 11_000, lastMs: 11_000 }])
   })
 
   it('each entry that comes lets somebody ask once', () => {

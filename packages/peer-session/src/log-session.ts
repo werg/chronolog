@@ -40,7 +40,7 @@ import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDe
 import { voteWeights } from './vote-decision.js'
 import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
 import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowing } from './log-late-writes.js'
-import { AskBudget, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, voteDueAt } from './vote-due.js'
+import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt } from './vote-due.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
@@ -9934,24 +9934,27 @@ export class LogSession {
     return (this.#asks.get(domain) ?? []).filter(a => a.heardMs + lastsMs >= this.#now())
   }
   readonly #askBudget = new AskBudget()
+  /** By domain, how long somebody has waited there without a pause. */
+  readonly #rushes = new Map<string, Rush>()
 
   /**
    * What this device hasn't closed of `domain` as its voter. The authority is closed past the entries of every domain, since no domain is final
    * further than it is. `until`: a voter that is none any more closes the time it was one for.
    */
-  #openDates({ domain, policy: { intervalMs }, until, here = false }: VotingDuty): OpenDate[] {
+  #openDates({ domain, policy, until, here = false }: VotingDuty): OpenDate[] {
     if (here) return [{ t: until, knownMs: until, unlisted: false, asked: true }]
+    const { intervalMs } = policy, pause = (d: string) => ({ pauseMs: askedPause(policy, this.#rushes.get(d)) })
     const asks = (d: string) => this.#asks.get(d) ?? [], asked = (d: string, t: number) => asks(d).some(a => a.throughMs === t)
     const closed = this.#closedHere(domain), open: OpenDate[] = [], since = (d: string, id: string): number => this.#knownSince.get(d)?.get(id) ?? Number.NEGATIVE_INFINITY
     for (const one of this.#votable(domain)) {
       const { copy, t, last, entry } = one
       if (last <= closed) continue
       const known = since(domain, copy), whole = this.#contentHere(domain, entry)
-      if (t > closed) open.push({ t, knownMs: Math.max(known, t), unlisted: this.#unlisted(domain, one), asked: asked(domain, t), ...(whole ? {} : { holdsMs: Math.max(known, t) + intervalMs }) })
+      if (t > closed) open.push({ t, knownMs: Math.max(known, t), unlisted: this.#unlisted(domain, one), asked: asked(domain, t), ...pause(domain), ...(whole ? {} : { holdsMs: Math.max(known, t) + intervalMs }) })
       if (last > t) open.push({ t: last, knownMs: Math.max(known, last), unlisted: this.#unlisted(domain, one) })
     }
     // Also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more
-    for (const { throughMs: t, heardMs } of asks(domain)) if (t > closed) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true })
+    for (const { throughMs: t, heardMs } of asks(domain)) if (t > closed) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true, ...pause(domain) })
     if (domain !== AUTHORITY_DOMAIN) open.push(...this.#deadlineDates(domain, closed))
     // Whoever had a right until then could still date something before that
     if (this.#authorityView !== null) for (const end of openEnds(authorityGenesisOf(this.#genesis!), this.#authorityView.latest().registers, domain, closed)) open.push({ ...end, unlisted: false })
@@ -9963,12 +9966,12 @@ export class LogSession {
       const from = Math.max(closed, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
       // Those of a calendar everybody has known for long
       const byTopic = this.#byTopic(d)
-      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t) })
-      for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true })
+      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
+      for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true, ...pause(d) })
       if (!byTopic && this.#sequencePolicy(d) === null) open.push(...this.#deadlineDates(d, from))
     }
     // Whoever lost the right to write could still date something before that
-    else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t) })
+    else for (const { id, t } of this.#pageTurns()) if (t > closed) open.push({ t, knownMs: Math.max(since(AUTHORITY_DOMAIN, id), t), unlisted: false, asked: asked(AUTHORITY_DOMAIN, t), ...pause(AUTHORITY_DOMAIN) })
     // None closes past this device's own write, dated and still being written: the vote after it lists it
     for (const { at, untilMs } of this.#writingNow(domain)) open.push({ t: at, knownMs: at, unlisted: false, holdsMs: untilMs })
     if (Number.isFinite(until)) open.push({ t: until, knownMs: until + 1, unlisted: false })
@@ -10099,7 +10102,7 @@ export class LogSession {
    * makes it faster. An ask that is lost, or one too many, leaves the entry to their next vote, `intervalMs` later at most.
    */
   askClosing(domain: string, factId: string): void {
-    const known = this.#entries.known.get(domain)?.get(factId)
+    const known = domain === AUTHORITY_DOMAIN ? this.#authorityView?.entries().get(factId) : this.#entries.known.get(domain)?.get(factId)
     if (known === undefined || this.factStatus(domain, factId) === 'final') return
     // A service that closed its date before it has it would shut it out
     const waits = this.host !== null && this.#pendingOutbox.some(item => item.factId === factId)
@@ -10221,6 +10224,7 @@ export class LogSession {
     }
     if (asks.length >= MAX_ASKED) asks.shift()
     asks.push({ throughMs, heardMs: now, own, sent: false })
+    this.#rushes.set(domain, rushed(this.#rushes.get(domain), now, policy))
     for (const listener of this.#askListeners) listener(domain, throughMs, own)
   }
 

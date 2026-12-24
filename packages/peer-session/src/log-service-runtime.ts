@@ -3,7 +3,7 @@ import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } fro
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
-import { AskBudget, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type ToldDeadlines, voteDueAt } from './vote-due.js'
+import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
@@ -157,6 +157,8 @@ interface VoteDuty {
    * of the keys before it, or entries this service lost, can bring them.
    */
   readonly sinceMs?: number
+  /** How long somebody has waited there without a pause. */
+  readonly rush?: Rush
 }
 /** From when a voter closes anything (`VoteDuty.sinceMs`). */
 const closesFrom = ({ sinceMs }: VoteDuty, { quietMs, intervalMs }: ResolvedSettlement): number => (sinceMs === undefined ? Number.NEGATIVE_INFINITY : sinceMs + Math.max(quietMs, intervalMs))
@@ -2070,6 +2072,7 @@ export class LogService {
     const boxes = await this.#checkLockboxes(log, registers, lockboxes, said.by)
     if (!boxes.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: boxes.reason }
     await this.#storeEntry(logId, { row, said, keys }, skew)
+    this.#askBudget(logId).came(AUTHORITY_DOMAIN)
     log.authority = registers
     log.authorityEval = evaluateAuthority(genesis, registers)
     log.authorityEvalFor = registers
@@ -3287,7 +3290,7 @@ export class LogService {
           if (duty !== null && come <= now && come > duty.closed && !duty.asked.includes(come) && duty.asked.length < MAX_ASKED) {
             // Where nothing here is dated at that time or later, it counts as the date of something that came now
             const open = duty.open.some(([t]) => t >= come && t <= now) ? duty.open : markDates(duty.open, [come], Math.max(policy.quietMs, policy.intervalMs), now, { fromMs: now, untilMs: now })
-            duty = { ...duty, open, asked: [...duty.asked, come] }
+            duty = { ...duty, open, asked: [...duty.asked, come], rush: rushed(duty.rush, now, policy) }
           }
           this.#appended.add(logId)
           this.#announce(logId).asked.push([domain, come])
@@ -3326,9 +3329,9 @@ export class LogService {
     const now = this.#now(), from = closesFrom(duty, policy), lastAt = async () => (await voter.journal.last(domain, 'entry'))?.n ?? null, unlisted = duty.cursor !== duty.seen || duty.deferred.some(c => c[1]! <= now)
     const openIn = (d: VoteDuty): OpenDate[] => [
       // Whoever had a right until then could still date something before that
-      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(o => o.deadlines.filter(({ t }) => t > d.closed)), ...over.flatMap(({ domain: of, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
+      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(o => o.deadlines.filter(({ t }) => t > d.closed)), ...over.flatMap(({ domain: of, topics, duty: { open, asked, rush } }) => open.flatMap(([t, , untilMs]) =>
       // The times of a calendar everybody has known for long
-      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
+      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t), pauseMs: askedPause(policy, rush) }] : []))]
     if (openIn(duty).length === 0) return { duty, nextAt: null }
     const last = await lastAt(), due = voteDueAt(policy, openIn(duty), last, now)
     if (due === null || due > now) return { duty, nextAt: due }

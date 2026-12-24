@@ -156,3 +156,21 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
   expect([page.owner.topic('notes'), a.topic('notes'), a.status.syncError]).toEqual([['early', 'late'], ['early', 'late'], null])
   expect(page.owner.sources()[0]!.heardMs!).toBeGreaterThan(came + 14 * DAY)
 }, 60_000)
+
+it('the other log hears of a change within two seconds also where the voters have just voted, at the pace pages have', async () => {
+  const host = service(), owner = createLogIdentity(), ann = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(host.info().voterId), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  const home = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  open.push(home)
+  await home.session.tellFollowed()
+  await says(home, { relation: 'admit', principalHex: ann.id })
+  const voted = vi.spyOn(home.session, 'voteRoot'), took: number[] = []
+  for (let i = 0; i < 6; i++) {
+    voted.mockClear()
+    const from = Date.now()
+    await says(home, i % 2 === 0 ? grant(`pid:${ann.id}`, 'writer') : { relation: 'revoke_grant', subject: `pid:${ann.id}`, role: 'writer', target: PAGE })
+    await until(async () => { await home.sync(); return voted.mock.calls.some(([domain, { through }]) => domain === 'authority' && through >= from) }, true)
+    took.push(Date.now() - from)
+  }
+  expect(Math.max(...took)).toBeLessThan(5_000)
+}, 60_000)
