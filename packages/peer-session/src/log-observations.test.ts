@@ -119,7 +119,7 @@ describe('verified observations between page logs', () => {
     const certificate = packet.certificate
     await expect(verifyPageObservation({ ...packet, certificate: { ...certificate, result: { present: true, value: { yes: 2 } } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
     await expect(verifyPageObservation({ ...packet, certificate: { ...certificate, coverage: { ...certificate.coverage, count: certificate.coverage.count - 1 } } })).rejects.toThrow('PAGE_OBSERVATION_STATEMENT_MISMATCH')
-    const factNode = packet.nodes.find(n => n.bytes.byteLength > 5000)!
+    const factNode = packet.nodes.find(n => n.bytes.byteLength > 3309)!
     const flipped = factNode.bytes.slice()
     flipped[flipped.length - 10]! ^= 1
     await expect(verifyPageObservation(replaceNode(packet, factNode.hash, flipped))).rejects.toThrow(/CAS_NODE_HASH_MISMATCH/u)
