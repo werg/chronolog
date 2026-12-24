@@ -1,4 +1,4 @@
-/** What voters measure time by. Beside the agreements, since every session has a clock and few agree on anything. */
+/** The clock that voters and committees wait by. */
 export interface CommitteeClock {
   now(): number
   /** Call `run` once in `ms`; the answer cancels it. */

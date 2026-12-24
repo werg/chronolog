@@ -87,7 +87,7 @@ import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materialize
 import type { SourceRecord } from '@chronolog/state-tree/shown'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
-import { afterOpening, type Draws } from './member-groups.js'
+import { afterOpening, type Draws } from './member-draw.js'
 import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
@@ -739,7 +739,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
   /**
    * Go by another log under this name, or no longer (needs `govern`): whoever is in one of its audiences is in the group `from:<name>/<audience>` here
-   * (docs/SHOWN.md §4). A name that is pointed at another log starts with nobody in it.
+   * (docs/SHOWN.md §1). A name that is pointed at another log starts with nobody in it.
    */
   | SourceAssertion
   /** Somebody shows that they are in an audience of a source. An unknown device comes in by its own; for one that is here, any reader or the host may show it. */
@@ -1937,7 +1937,7 @@ export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, pri
   return caps.includes('anchor') && roles.some(r => STANDARD_ROLES.find(d => d.name === r)?.caps.every(c => caps.includes(c)) ?? false)
 }
 
-/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. */
+/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. What works for somebody never holds it. */
 export function enrolledIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, at: number = regs.timeMs): Enrolled {
   return new Map([...authorityPrincipals(regs)].filter(key => capable(genesis, regs, key, 'anchor', PAGE, at)).map(key => [key, approverKey(regs, key)]))
 }
@@ -4713,7 +4713,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           }
           const made = check?.source({ name: a.name, ...a.rule })
           if (made === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
-          if (made === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
+          if (made === null || made.record === null) return reject('AUTHORITY_MALFORMED', 'this is no rule for a source')
           const old = next.sources.get(a.name), same = old !== undefined && logOf(old.record) === logOf(made.record)
           if (!same) {
             // Whoever the other log has in its audiences gets what is granted to them here already
@@ -4952,7 +4952,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   }
   /** Whoever came in or went by what this entry shows: another log decided it. */
   const bySource = new Set<string>()
-  /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §4). */
+  /** Who is in through other logs, after what this entry shows of them (docs/SHOWN.md §1). */
   const settleSources = ({ sources, rows, ended }: TakenSources): AuthorityRejected | null => {
     // Whoever reads the page tells it what is new there, and so does its host; everybody shows their own seat
     if (!(isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) && !regs.signers.by.includes(author) && issuerKey(genesis, author) === undefined && !shows.some(s => s.deviceHex === author)) {

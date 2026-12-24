@@ -10,7 +10,7 @@ import type { GuestStanding, LogEntry, ShownCheck } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
-import { can as canOn, capsOf, holdsWithin, PAGE, targetKind, topicTarget, type AuthorityState } from '@chronolog/authority'
+import { can as canOn, capsOf, holdsWithin, NOT_HELD, PAGE, targetKind, topicTarget, withinUntil, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey, factsNamedIn, signedInAs,
   AuthorityRegisters,
   applyAuthorityEntry,
@@ -38,7 +38,8 @@ import { domainFactKey, factsNamedIn, signedInAs,
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
-import { DRAW_MS, mayDraw, seedOf } from './member-groups.js'
+import { DRAW_MS } from './periods.js'
+import { mayDraw, seedOf } from './member-draw.js'
 import { holdsFromMs, VOTING_PERIODS } from './periods.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -494,6 +495,20 @@ export class LogAuthorityView {
     const at = this.latest()
     return holdsWithin(at.state, deviceSubjectOf(principalHex), 'write', at.timeMs, domain)
   }
+
+  /**
+   * Whether `principalHex` could write in `domain`, and that has ended by the clock before `atMs`: by a grant, a membership or a seat in another log. By
+   * the authority at `atMs`, or with `known` by the newest. No: they still may, never could, or somebody took it from them.
+   */
+  writeEnded(principalHex: string, domain: string, atMs: number, known = false): boolean {
+    const { registers, state } = known ? this.latest() : this.atTime(atMs), key = `${principalHex} ${domain}`
+    let until = this.#writeUntil.get(registers)
+    if (until === undefined) this.#writeUntil.set(registers, until = new Map<string, number>())
+    let end = until.get(key)
+    if (end === undefined) until.set(key, end = withinUntil(state, deviceSubjectOf(principalHex), 'write', domain))
+    return end !== NOT_HELD && end < atMs
+  }
+  readonly #writeUntil = new WeakMap<AuthorityRegisters, Map<string, number>>()
 
   readonly #declared = new WeakMap<AuthorityRegisters, readonly string[]>()
 

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
   ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, UNNAMED,
-  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, can, cohortUntil, cohortsOf, directCohort, jobCohort, } from '@chronolog/authority'
+  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, can, cohortUntil, cohortsOf, directCohort, jobCohort, passStands, secretCounts,
+} from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberLasting } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
@@ -259,6 +260,27 @@ describe('seats and audiences', () => {
     expect([p.seat('acct:ann')!.seat, p.regs().audiences.get('writer')!.lost]).toEqual([seat.seat, lost])
     expect(p.submit(ann, [{ relation: 'refresh', people: ['acct:ann'] }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     expectReplay(p)
+  })
+
+  it('whoever was let in stays in without being looked at again until anybody loses the right, counted from the closed cut they came in under', () => {
+    const p = page(), [ann, ben, cleo] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const stands = (closedMs: number | null) => passStands(p.regs().audiences.get('writer')!, closedMs)
+    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'writer', 'ann'), ...admitAs(ben.publicKeyHex, 'writer', 'ben')])
+    const closed = p.now()
+    p.ok(p.owner, admitAs(cleo.publicKeyHex, 'writer', 'cleo'))
+    p.ok(p.owner, only({ relation: 'ban', subject: 'acct:nobody', banned: true }))
+    expect(stands(closed)).toBe(true)
+    const out = p.ok(p.owner, only({ relation: 'remove_person', accountId: 'ben' }))
+    // Under a cut from before the removal, or of its very millisecond, all of them are looked at again
+    expect([closed, out, out + 1].map(stands)).toEqual([false, false, true])
+    // A root that names no closed cut lets nobody stay: a removal dated before it may still come
+    expect(stands(null)).toBe(false)
+    expect(byRows(p.regs(), 'writer', 'acct:ann', p.now())).not.toBe(NOT_HELD)
+  })
+
+  it('a secret counts in what was asked in a later minute than it is from', () => {
+    expect([9 * MIN, 10 * MIN, 11 * MIN - 1, 11 * MIN].map(asked => secretCounts({ secretSince: 10 }, asked))).toEqual([false, false, false, true])
+    expect(secretCounts({ secretSince: 0 }, 11 * MIN)).toBe(false)
   })
 
   it('a page asks for more than its roles only by who governs it, and never by a role\'s name', () => {

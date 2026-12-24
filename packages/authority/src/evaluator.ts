@@ -287,6 +287,12 @@ export function rightUntil(state: AuthorityState, principal: string, cap: string
   return lender(state, who) !== undefined ? lentUntil(state, who!, [cap], target) : throughCohorts(state, principal, cap, target)
 }
 
+/** Until when `principal` holds `cap` on `domain` or on something in it, or `NOT_HELD`: `holdsWithin` says yes exactly until then. */
+export function withinUntil(state: AuthorityState, principal: string, cap: string, domain: string): number {
+  const there = cohortsOf(state, principal).flatMap(([s]) => [...state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)].flatMap(([c, target]) => (c === cap && domainOf(state, target) === domain ? [target] : [])))
+  return latest([...new Set([domainTarget(domain), ...there])].map(target => rightUntil(state, principal, cap, target)))
+}
+
 function explainPath(state: AuthorityState, principal: string, cap: string, target: string, at: number): { readonly subject: string; readonly target: string } | null {
   const who = actsAs(state, principal), person = lender(state, who)
   // Nothing but its own list counts for a circle, and `read` on the page: whoever governs the page is not in it by that

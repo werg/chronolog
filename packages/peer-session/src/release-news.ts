@@ -1,5 +1,5 @@
 /**
- * What the lines that this log's bindings follow have out (docs/SHOWN.md §9), for a device that has both logs open. It loads with the first binding
+ * What the lines that this log's bindings follow have out (docs/SHOWN.md §3), for a device that has both logs open. It loads with the first binding
  * that follows one.
  */
 import { NO_STEP } from '@chronolog/canonical'

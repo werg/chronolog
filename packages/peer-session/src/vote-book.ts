@@ -19,16 +19,20 @@
  * (`latestRoot`). Steps of an agreement are for `VoteAgreements`.
  */
 import { bytesToHex, compareBytes, NO_STEP, perfCount, sameStep, type StepName } from '@chronolog/canonical'
-import { NEXT_CLOSING, readVote, readVoteRoot, type EntryHead, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
-import { CLOSES } from './topic-histories.js'
+import { NEXT_CLOSING, readVote, readVoteRoot, type CameIn, type ClosingSpan, type EntryHead, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
 import type { AgreeingVote } from './vote-agreements.js'
 import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
 /** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
 export interface VotedRoot { readonly through: number | null; readonly authority: number | null; readonly root: string }
 
+/** Stands for the closing that comes next in a place, where else an entry's id does. In the order it comes behind every entry of its date. */
+export const CLOSES = '~'
 /** A voter's word on what comes next in a topic: an entry's id, or `CLOSES`. */
 export interface PlaceWord { readonly key: string; readonly topic: string; readonly entry: string }
+/** A voter's word on what came in among the topics of a group (`CameIn`), and the name of that question in a book. */
+export interface CameWord { readonly key: string; readonly from: number; readonly group: number; readonly span: ClosingSpan; readonly digest: string }
+export const cameKey = ({ from, group, span }: Pick<CameIn, 'from' | 'group' | 'span'>): string => `${from}/${group}/${span.throughMs}`
 /** The name of a place in a book. */
 export const placeKey = ({ under, topic, after, from }: VoteQuestion): string => `${bytesToHex(after)}/${from}/${under.number}-${under.hash}/${topic}`
 
@@ -53,6 +57,7 @@ export interface Vote {
   readonly root: VotedRoot | null
   /** Where voters name what comes next in each topic. */
   readonly places?: readonly PlaceWord[]
+  readonly came?: CameWord
 }
 
 /**
@@ -68,6 +73,7 @@ export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly 
     id: bytesToHex(id), by: bytesToHex(head.by), after: after instanceof Uint8Array ? bytesToHex(after) : null, atMs: head.at, under: said?.under ?? alone?.under ?? NO_STEP,
     lists: [...said?.list ?? []].sort((a, b) => compareBytes(a.copy, b.copy)).map(l => [bytesToHex(l.copy), l.at] as const),
     also: (said?.also ?? []).map(bytesToHex), closed: said?.closed ?? null, root: root === null ? null : { ...root, root: bytesToHex(root.root) },
+    ...said?.came == null ? {} : { came: { ...said.came, key: cameKey(said.came), digest: bytesToHex(said.came.digest) } },
     ...said === null || said.places.length === 0 ? {} : { places: said.places.map(p => ({ key: placeKey(p), topic: p.topic, entry: compareBytes(p.entry, NEXT_CLOSING) === 0 ? CLOSES : bytesToHex(p.entry) })) },
   }
 }
@@ -176,11 +182,16 @@ export class VoteBook implements Votes {
   readonly #votes = new Map<string, Vote>()
   /** Votes that name one that is missing, by its id. */
   readonly #naming = new Map<string, Vote[]>()
+  /** Every vote that found its place in its voter's chain, in the order they did. */
+  readonly #linked: Vote[] = []
   /** Votes no signature stands for yet, oldest first. */
   readonly #unsigned = new Map<string, Vote>()
   /** The roots with a cut of each signer, by step, cut and authority. A lie in its history takes none of them away. */
   readonly #roots = new Map<string, Map<string, CutRoot>>()
   readonly #twoRoots: TwoRoots[] = []
+  /** What each voter said came in, by the question; null where it said two things. Like a root it counts by itself, whatever is missing before its vote. */
+  readonly #came = new Map<string, Map<string, CameWord | null>>()
+  readonly #cameKeys: string[] = []
   /** Called with each vote linked and each fork found, for a verifier that is fed as they come. */
   readonly #onEvidence: ((e: VoteEvidence) => void) | undefined
   /** Everything dated up to here is decided. A vote dated up to it has no place in a chain, and only shows what the first one after it follows. */
@@ -197,6 +208,12 @@ export class VoteBook implements Votes {
   /** For each voter that lied, the proof that ends its history. */
   get forks(): readonly VoteFork[] { return [...new Map(this.#forks.map(f => [f.by, f])).values()] }
   voters(): string[] { return [...this.#chains.keys()] }
+  /** Every vote that found its place in its voter's chain, in the order they did. It only grows, so whoever reads along goes on where it was, as long as nobody new is caught lying (`lies`). */
+  get linked(): readonly Vote[] { return this.#linked }
+  /** Grows with each lie that takes votes away that counted. */
+  get lies(): number { return this.#forks.length }
+  /** Whether `v`, which is linked, counts: its voter hasn't lied up to then. */
+  counts(v: Vote): boolean { return v.atMs < this.#chain(v.by).until }
   /** For each signer that gave one cut two roots, the first proof of it found here. */
   get twoRoots(): readonly TwoRoots[] { return this.#twoRoots }
 
@@ -238,6 +255,7 @@ export class VoteBook implements Votes {
     if (this.#votes.has(v.id)) return 'known'
     this.#votes.set(v.id, v)
     this.#takeRoot(v)
+    if (v.came !== undefined) this.#takeCame(v.by, v.came)
     for (const id of v.also) if (!this.#votes.has(id)) this.#naming.set(id, [...this.#naming.get(id) ?? [], v])
     const added = this.#place(this.#chain(v.by), v)
     const named = this.#naming.get(v.id) ?? []
@@ -252,6 +270,18 @@ export class VoteBook implements Votes {
     }
     return added
   }
+
+  #takeCame(by: string, came: CameWord): void {
+    const words = this.#came.get(came.key) ?? new Map<string, CameWord | null>(), held = words.get(by)
+    if (held === null || (held !== undefined && held.digest === came.digest)) return
+    this.#cameKeys.push(came.key)
+    this.#came.set(came.key, words.set(by, held === undefined ? came : null))
+    this.#version++
+  }
+  /** What voters said came in, by the question (`CameWord.key`), each voter once. Null for one that said two things. */
+  get came(): ReadonlyMap<string, ReadonlyMap<string, CameWord | null>> { return this.#came }
+  /** The question of each such word, in the order they came: whoever reads along goes on where it was. */
+  get cameKeys(): readonly string[] { return this.#cameKeys }
 
   /** A root with a cut says by itself all there is to say, so it counts at once, whatever is missing before its vote. */
   #takeRoot(v: Vote): void {
@@ -364,6 +394,7 @@ export class VoteBook implements Votes {
   #link(c: Chain, v: Vote): void {
     const place = c.votes.length
     this.#append(c, v)
+    this.#linked.push(v)
     this.#version++
     this.#onEvidence?.({ kind: 'vote', by: v.by, place, at: v.atMs, closed: c.closed[place]!, lists: c.lists[place]! })
   }
@@ -501,9 +532,10 @@ export class VoteBook implements Votes {
     return closed === null ? undefined : { entry: CLOSES, atMs: u.c.dates[closed]! }
   }
 
-  /** Every place that the votes that count named something for, by its key and topic. */
-  *named(): Iterable<{ readonly by: string; readonly key: string; readonly topic: string; readonly entry: string }> {
-    for (const [by, c] of this.#chains) {
+  /** Every place that the votes that count named something for, by its key and topic. `only`: those of this voter. */
+  *named(only?: string): Iterable<{ readonly by: string; readonly key: string; readonly topic: string; readonly entry: string }> {
+    const own = only === undefined ? undefined : this.#chains.get(only)
+    for (const [by, c] of only === undefined ? this.#chains : own === undefined ? [] : [[only, own] as const]) {
       const n = counting(c)
       for (const [key, words] of c.words) { const { place, topic, entry } = words[0]!; if (place < n) yield { by, key, topic, entry } }
     }

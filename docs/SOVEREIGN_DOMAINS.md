@@ -621,7 +621,7 @@ come from the authority domain's final cut:
 - Evidence about times in a segment is judged by that segment's verifier. A vote listing facts
   on both sides of `from` is split by fact time; each side is judged by its own verifier and state.
 - The per-domain decision record lists, for each segment, the verifier ref and its state root. That
-  record is what checkpoints, finality certificates and offline verifiers carry.
+  record is what checkpoints and offline verifiers carry.
 - The authority domain's own finality is self-determined (`selfDetermined`): a rotation of
   its verifier applies only after every earlier authority fact is final. So the signers it replaces
   accept or refuse the rotation itself, and the new ones decide nothing until that is done. A

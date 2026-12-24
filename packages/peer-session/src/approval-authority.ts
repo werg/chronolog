@@ -3,6 +3,7 @@ import type { SignerChange } from '@chronolog/authority'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement } from '@chronolog/kernel'
 import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
+import { readSourceRule } from '@chronolog/state-tree/shown'
 import type { EntryReader } from './approval-entry.js'
 import type { ShownChange, ShownWrite } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
@@ -86,13 +87,14 @@ function approval({ approval: rule }: Said<'approval'>): Write {
   }
 }
 
-/** What stands behind the name of another log, which bindings here can follow. */
-function source({ name, rule }: Said<'source'>): Write {
-  if (rule === null) return { title: `No longer go by ${name}?`, yes: 'Go by it no longer', facts: [['Name here', name]] }
+/** What stands behind the name of another log. Bindings here can follow it, or the programs of one domain here (`reader`) get rows of it. */
+function source({ name, rule }: Pick<Said<'source'>, 'name' | 'rule'>, reader?: string): Write {
+  const here = [['Name here', name], ...(reader === undefined ? [] : [['For the programs of', reader] as const])] as const
+  if (rule === null) return { title: `No longer go by ${name}?`, yes: 'Go by it no longer', facts: here }
   const { of, ...rest } = rule as { readonly of: readonly [Uint8Array, string] }
   return {
-    title: `Change which log ${name} is?`, yes: 'Change it', facts: [['Name here', name], ['Log', bytesToHex(of[0])], ['In', of[1]], ['Whose word counts', inWords(rest)]],
-    warnings: ['Programs here that follow this name run each release from there without asking you.'],
+    title: `Change which log ${name} is?`, yes: 'Change it', facts: [...here, ['Log', bytesToHex(of[0])], ['In', of[1]], ['Whose word counts', inWords(rest)]],
+    warnings: [reader === undefined ? 'Programs here that follow this name run each release from there without asking you.' : 'What that log says is true for those programs, without asking you.'],
   }
 }
 
@@ -129,7 +131,11 @@ async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: Obj
 const statementOf = ({ relation, value }: EntryStatement) => readStatement(relation, value)
 
 export const readAuthority: EntryReader = async ({ log, domain, entry, object }) => {
-  if (domain !== AUTHORITY_DOMAIN || entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
+  if (entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
+  if (domain !== AUTHORITY_DOMAIN) {
+    const [{ relation, value }] = entry.says as [EntryStatement], said = relation === 'source' ? readSourceRule(value) : null, { name: _, ...rule } = (value ?? {}) as Readonly<Record<string, unknown>>
+    return said === null ? null : source({ name: said.name, rule: said.rule === null ? null : rule }, domain)
+  }
   const a = statementOf(entry.says[0]!)
   if (a?.relation === 'propose' || a?.relation === 'endorse') {
     let of = a.relation === 'propose' ? a.assertions : null

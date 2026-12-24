@@ -169,7 +169,7 @@ const sqliteManifestBytes = await readFile(sqliteManifestPath);
 const sqliteManifest = JSON.parse(sqliteManifestBytes.toString('utf8'));
 assert.equal(hash(sqliteWasmBytes), sqliteManifest.wasmSha256, 'sqlite-cas.wasm digest mismatch against manifest.json');
 
-const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace', 'interpretation'].map(name => `examples/${name}.mjs`);
+const exampleFiles = ['local-log', 'seat-log', 'reducer', 'admission-trace', 'interpretation', 'logs', 'people-from-home', 'row-from-another-log'].map(name => `examples/${name}.mjs`);
 const declaration = declarations(Object.values(entries));
 const inputs = [...new Set([
   ...runtimeInputs, ...declaration.inputs, ...exampleFiles,

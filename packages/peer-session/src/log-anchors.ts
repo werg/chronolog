@@ -266,6 +266,8 @@ export interface HeldFact {
 export interface SignerSegment<Id extends string = PrincipalId> {
   readonly from: number
   readonly signers: readonly Id[]
+  /** Whose vote each of them gives, in `signers` order, where a person may come to vote with another key. What is drawn goes by these. */
+  readonly people?: readonly string[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
   /** The weight that may lie among these signers, where it follows from more than the policy (members who vote while they are there: a share of all enrolled, member-presence.ts). */

@@ -34,7 +34,7 @@ import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
-import type { CommitteeClock } from './committee-clock.js'
+import type { CommitteeClock } from './clock.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -822,6 +822,11 @@ export interface LogSessionOptions {
    * orderer in place of another (default: ten minutes). What it isn't shown by then falls away.
    */
   readonly gatherMs?: number
+  /**
+   * Whether this device votes where members vote while they are there (docs/FINALITY.md#members-who-validate-while-present), as far as it may. Default true. Say false on a
+   * battery or mobile data, say; `LogSession.validates` changes it at any time.
+   */
+  readonly validates?: boolean
   /**
    * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
    * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.

@@ -1866,7 +1866,8 @@ export class DomainFoldEngine {
           for (const [i, { relation, value }] of writing.says.entries()) {
             if (relation !== 'source') continue
             const said = this.#shown.source(value), topic = SOURCE_TOPICS + (said?.name ?? '')
-            const refused = said === null ? 'SOURCE_RULE_INVALID' : row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? null : `UNAUTHORIZED_SOURCE:${said.name}`
+            const refused = said === null ? 'SOURCE_RULE_INVALID' : !row.authority.can(authorHex, 'bind', topic, row.authorityPosition) ? `UNAUTHORIZED_SOURCE:${said.name}`
+              : row.authority.approved?.(writing, topic, row.authorityPosition) === false ? `APPROVAL_REQUIRED:${topic}` : null
             if (refused !== null) { refuseShown(i, topic, refused); return }
             note(topic)
             keepRecord(said!.name, said!.record)

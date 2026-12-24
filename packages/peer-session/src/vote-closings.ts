@@ -11,7 +11,7 @@ import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canoni
 import { HISTORY_START, type AgreementStep, type ClosingSpan, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { CommitteeClock } from './committee-clock.js'
+import type { CommitteeClock } from './clock.js'
 import { segmentWeight, type Stretch } from './log-anchors.js'
 import { agreedBy, VoteAgreements, type AgreeingVote } from './vote-agreements.js'
 import type { VoteBook } from './vote-book.js'
@@ -287,6 +287,11 @@ export class ClosingVoter {
     })
   }
 
+
+  /** Resolves when everything known so far is dealt with. */
+  async settled(): Promise<void> {
+    for (let last = null as Promise<void> | null; last !== this.#looking;) { last = this.#looking; await last; await this.#driver?.votes.settled() }
+  }
 
   /** What keeps this device from taking part, or null. */
   get error(): string | null { const d = this.#driver; return d === null ? null : d.votes.error ?? (d.question === null ? null : d.votes.status(d.question)?.error ?? null) }

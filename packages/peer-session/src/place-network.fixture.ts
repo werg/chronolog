@@ -102,6 +102,26 @@ export class Device {
     histories.read(book, agreeing)
     return histories
   }
+  /**
+   * What somebody finds who has no votes of these groups but what `said` voters say came in. Such a device has every entry, and asks for the ids where it can't tell what they stand for.
+   * `lists`: how often it had to.
+   */
+  listening(said: ReadonlySet<string>): { readonly histories: PlaceHistories; readonly lists: number } {
+    const book = new VoteBook(), honest = this.net.devices.filter(d => d.voter !== null)
+    let lists = 0
+    const histories = new PlaceHistories({
+      times: this.net.times, startsMs: GENESIS, groupsAt: ms => this.net.groupsAt(ms), entryOf: id => this.entries.get(id)?.entry,
+      entriesIn: ({ afterMs, throughMs }) => [...this.entries.values()].map(e => e.entry).filter(e => e.atMs > afterMs && e.atMs <= throughMs),
+      listOf: digest => { const ids = honest.map(d => d.histories.listOf(digest)).find(l => l !== undefined); if (ids !== undefined) lists++; return ids },
+    })
+    for (const [id, bytes] of this.votes) {
+      const { head, parts } = decodeEntry(bytes), vote = voteOf({ id: hexToBytes(id), head, parts })
+      if (vote?.came === undefined || !said.has(vote.by)) continue
+      book.add({ ...vote, lists: [], also: [], closed: null, places: [], root: null })
+      histories.read(book, [])
+    }
+    return { histories, lists }
+  }
   /** Runs, or runs again from what it stored. */
   start(): void {
     this.histories = this.#read()
@@ -111,7 +131,7 @@ export class Device {
     this.voter?.close()
     this.voter = new PlaceVoter({
       domain: DOMAIN, self: this.id, clock: { now: this.now, after: net.clock.after }, times: net.times, histories: this.histories, book: () => this.book,
-      held: () => [...this.entries.values()].filter(h => h.entry.atMs > this.histories.closedMs), entryOf: id => this.entries.get(id)?.entry,
+      saysCame: net.saysCame, held: () => [...this.entries.values()].filter(h => h.entry.atMs > this.histories.closedMs), entryOf: id => this.entries.get(id)?.entry,
       mayComeNext: (e, place) => net.mayComeNext(e, place, this), groupsAt: ms => net.groupsAt(ms),
       journal: () => journal ??= ProtocolStepJournal.open({ store: this.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(this.key), owner: `run ${net.runs++}`, ...this.#kept ? {} : { create: true } }).then(j => { this.#kept = true; return j }),
       engine: net.engine, vote: said => this.vote(said), handOn: () => undefined, want: () => undefined,
@@ -127,6 +147,7 @@ export class PlaceNetwork {
   cut = (_from: Device, _to: Device): boolean => false
   mayComeNext: (entry: TopicEntry, place: Place, by: Device) => ReturnType<MayComeNext> = () => ({ waitMs: 0 })
   runs = 0
+  saysCame = false
   readonly made = { votes: 0, bytes: 0, steps: 0, words: 0, closings: 0 }
   #groups: readonly Groups[]
   #entries = 0

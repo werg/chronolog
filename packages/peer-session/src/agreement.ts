@@ -12,9 +12,10 @@
 import type { ProtocolEffectKind, ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepController } from '@chronolog/materializer/protocol-step-controller'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { CommitteeClock } from './committee-clock.js'
 
 /** What a member makes of an answer. `wait`: not decidable yet (something is missing); it is asked again on `retry`. */
+import type { CommitteeClock } from './clock.js'
+
 export type AnswerVerdict = 'valid' | 'invalid' | 'wait'
 export type AgreementKind = 'proposal' | 'prevote' | 'precommit'
 export const AGREEMENT_KINDS: readonly AgreementKind[] = ['proposal', 'prevote', 'precommit']

@@ -52,7 +52,8 @@ export const BUDGET = {
     // small frame, 4,856 and 4,861 bytes in every run. Before, `linkBytes` of an unsettled window
     // measured 9.7k to 25k (echoed facts and votes, the last window's votes, presence),
     // gated at 16,500 and 11,700.
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
+    // Store reads (2026-12-24): 4 each, the entry's three rows and the pull of it. What a voting service owes it looks up once for all writes of `quietMs`.
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 6, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
     presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
@@ -76,16 +77,16 @@ export const BUDGET = {
   serverLoad: {
     '2': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 8 },
-      active: { requestsPerMemberMinute: 4.75, storeReadsPerMemberMinute: 17.8, wireBytesPerMemberMinute: 41_000, linkFramesPerMemberMinute: 15 },
+      active: { requestsPerMemberMinute: 4.75, storeReadsPerMemberMinute: 17.3, wireBytesPerMemberMinute: 41_000, linkFramesPerMemberMinute: 15 },
     },
     // Idle link frames were 150 a member-minute before frames stopped being forwarded inside a full mesh
     '6': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 40 },
-      active: { requestsPerMemberMinute: 1.75, storeReadsPerMemberMinute: 8.5, wireBytesPerMemberMinute: 30_500, linkFramesPerMemberMinute: 75 },
+      active: { requestsPerMemberMinute: 1.75, storeReadsPerMemberMinute: 8.1, wireBytesPerMemberMinute: 30_500, linkFramesPerMemberMinute: 75 },
     },
     '12': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 260 },
-      active: { requestsPerMemberMinute: 1.1, storeReadsPerMemberMinute: 5.8, wireBytesPerMemberMinute: 27_000, linkFramesPerMemberMinute: 340 },
+      active: { requestsPerMemberMinute: 1.1, storeReadsPerMemberMinute: 5.6, wireBytesPerMemberMinute: 27_000, linkFramesPerMemberMinute: 340 },
     },
   } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
   /**
@@ -106,5 +107,5 @@ export const BUDGET = {
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
    * loading it when it is used, not from a higher limit.
    */
-  pageSize: { tab: 39_700, worker: 679_500, open: 740_600 },
+  pageSize: { tab: 39_700, worker: 674_500, open: 734_000 },
 } as const
