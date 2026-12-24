@@ -1,22 +1,32 @@
 # Pausing, metering and page checks in one pass
 
-Status: design, with measurements. Not built. It is to replace Binaryen's Asyncify and the three
-separate instrumentation steps around it ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)) in the version
-after 0.4.0.
+Status: steps 1 to 4 of the order of work are built (`packages/materializer/src/wasm-pausing.ts`, the walk in
+`wasm-body-walk.ts`) and compared with the canonical module. Nothing uses the pass yet. It is to replace Binaryen's
+Asyncify and the three separate instrumentation steps around it ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md)) in the
+version after 0.4.0.
 
 ## Why
 
 A job's program goes through metering, Binaryen, the page checks, Asyncify and a cleanup. Each step sees
 only what the one before left, so the program pays for all of them everywhere:
 
-| | plain | checks today | checks today and Asyncify | this design |
-|---|---|---|---|---|
-| nested calls (`fib(32)`) | 8 | 28 | 44 | 15–17 |
-| loop of loads and stores | 31 | 70 | 120 | 38–48 |
-| tight loop | 54 | 68 | 102 | 62–68 |
+| ms, Node 24 (V8 13.6) | plain | metered only | today: page checks and Asyncify | the pass | the pass without page checks |
+|---|---|---|---|---|---|
+| nested calls (`fib(32)`) | 9 | 42–48 | 43 | 17–21 | 18–20 |
+| loop of loads and stores | 31 | 31 | 103–110 | 49 | 32 |
+| tight loop | 56–69 | 62–69 | 93–115 | 65–69 | 60–67 |
+| loop with a call through the table | 60–64 | 81–100 | 183–188 | 126–130 | 101–117 |
+| CPython: JSON, `re`, sorting, `fib(27)` | | 1,430 | 3,330–3,560 (without page checks) | 2,220–2,330 | 1,440–1,510 |
 
-Milliseconds, Node 24 (V8 13.6), hand-written variants. The third column comes from another run of
-similar programs, so compare it only roughly. Asyncify also makes the module 1.7 times as large.
+Emitted code, from `npx tsx bench/pausing/pass.ts`; ranges are the best of several runs each, on a machine that did other
+work. In the loop with a call through the table the pass is slower than metering alone, and it is not known why.
+
+| | source | metered | today | the pass | without page checks | all resumed forms |
+|---|---|---|---|---|---|---|
+| CPython (MB) | 9.5 | 13.5 | 21.6 (without page checks) | 17.0 | 15.0 | 18.4 |
+| SQLite (MB) | 1.5 | 2.2 | | 3.1 | 2.4 | 4.3 |
+
+The pass takes 1.4 s for CPython, metering included, and as long again for all its resumed forms.
 
 ## What stays as it is
 
@@ -33,43 +43,56 @@ similar programs, so compare it only roughly. Asyncify also makes the module 1.7
 
 A function reads the fuel global once, on entry and after each call, and counts in a local. It writes
 the global back before anything that can observe it: a call, a return, a stop, and an instruction that can
-trap (a load or store, a division, a truncation, `unreachable`). The store costs about a cycle; what
-it saves is the load that waits for the store before it.
+trap (a load or store, a division, a truncation, `unreachable`). That is needed once for each stretch of code that is
+charged as one. In the loop of loads and stores it costs about a quarter of the time.
 
-At the top of a loop one comparison covers both the end of the fuel and the end of the slice, since the slice
-mark is never below zero: `fuel <= slice` leads to a cold path that tells them apart.
+Whether the fuel has run out is asked only where it matters: at the top of a loop and at the entry of a function that can
+run long (there one comparison covers the end of the slice too: `fuel <= slice` leads to a cold path that tells them
+apart), before an imported function, `memory.grow` and a bulk operation, and when an export returns. Elsewhere the
+program goes on for a short stretch with less than nothing. It cannot be told: a program whose fuel is below zero at its
+end has run out, whatever else has happened to it since, and its instance is dropped. So of a program that has run out,
+the amount below zero is not the canonical one; `fuel.used` is the limit in both.
 
 ### 2. Depth as a parameter
 
 Each function of the program gets one more `i32` parameter, the depth its caller has reached. It compares
 on entry and passes the sum on. Nothing is written and nothing is taken back at a return. Functions in the
 table have the parameter too, and so do those of side modules, so an indirect call needs no wrapper.
-Exports and imported functions in a table get one.
+Exports and imported functions in a table get one. The global is written before an imported function is called, which
+may call back into the program.
 
 ### 3. A stop is an exception
 
-Where a function may be on the stack at a stop, its body lies in one `try`. A stop throws a tag of ours. The
-handler writes the frame and throws on. In ordinary running the engine does nothing for it: no state is
-tested after a call. A call that may stop is preceded by setting a local to its number (the site), which
-the engine keeps in no register across the call.
+Each call that may stop lies in a `try` of its own. The handler puts down the number of the place (the site) and goes to
+the end of the function, where the frame is written and the tag thrown on. In ordinary running the engine does nothing
+for it. One `try` around the body and a local with the number, as first planned, cost up to a fifth of a loop's time:
+the local takes a register around the loop. At a loop's head or an entry no exception is needed: the function that asks
+the host answers -1.
+
+A function may stop if it loops, calls through the table, is recursive or calls one that may stop, or if it and all it
+calls come to more than 2,048 instructions. The others run to their end.
 
 The operand stack does not outlive a throw, so what lies under a call that may stop goes to locals first.
 
-The legacy instructions (`try`, `catch`, `rethrow`) are in every engine we run on. The newer `try_table` is
+The legacy instructions (`try`, `catch`) are in every engine we run on. The newer `try_table` is
 not in Node 24. A trap is not caught by a tagged handler, so it ends the program as before.
 
-### 4. Resuming has a module of its own
+### 4. Resuming has modules of its own
 
 For each function that may be stopped there is a second form, which reads a frame and enters the body at
-the site. All of them lie in a second module, which imports the memories, globals, table and functions of
-the first and is compiled when a checkpoint is first resumed. A program that is never stopped does not load it.
+the site. A module with such forms imports what these functions use of the program and enters them in a table by the
+number of the function. A form resumes the frame inside its own through that table, then goes on after its call.
+
+`resumeModule` makes one for any set of functions. One for each function serves best: the engine keeps what it has made
+of it for every later stop. A form for one function of CPython takes 2 to 3 ms. A program that is never stopped loads none.
 
 Entering in the middle: each block that contains a site begins with a branch on the site to the part
-after the call. A loop does so only on its first round.
+after the call. A loop does so only on its first round. What such a place needs of the operand stack is in locals.
 
-Measured: a loop with an indirect call, a load and two stores takes 79 ms with these checks (63 ms plain).
-Stopped after a third and resumed in a fresh instance it takes 79 ms too, whether the resumed form lies in
-the same module or in its own. Result and fuel are the same.
+A stopped program can go on in its instance, or in a fresh one from its memory, its globals and its frames. CPython
+stopped 298 times in its instance spent 62 ms on stops, and 763 ms on the 367 functions that got a second form. The four
+programs above, stopped after a third and resumed in a fresh instance, take as long as those never stopped, or up to a
+tenth more.
 
 ### 5. A page checked once stays checked
 
@@ -79,19 +102,29 @@ and it has its own form of the function.
 
 The pass numbers the values of `i32` locals and keeps, for each, the range of offsets already checked. A check
 at `p + a` covers all of `[p + a, p + a + 4096)`, because the map marks a page also when the one after it is
-absent. So the fields of a struct, the slots of a stack frame and the second half of `x += y` need one check.
+absent. So the fields of a struct, the slots of a stack frame and the second half of `x += y` need one check. In a
+straight stretch of code a check moves down to the lowest address that needs it. An address may wrap round the end of
+the address space, so the host marks the last page while the first one is absent.
 At a join what holds on all ways in goes on holding; at a loop's head, what holds before it for locals that
 the loop does not set.
 
+Of the checks of CPython 57 in 100 are left out, of SQLite's 60. What remains costs CPython half as much time again.
+
 ## A frame
 
-`[function, site, live values…]`, innermost first, in the frame memory. Live means: read later on some way
-from the site, found by a backward pass over the body. Values lie in the order of their locals, `i64` and
-`f64` on 8 bytes, floats as bits.
+`live values…, site, function` for each call under way, innermost first. Live means: read later on some way
+from the site, found by a backward pass over the body. Values lie in the order of their locals, then the operands from the
+bottom of the stack; `i64` and `f64` on 8 bytes, the others on 4, floats as bits. The site is last, so that a reader starts
+at the end, with the outermost call.
 
 The numbers of functions and sites and the liveness are those of the canonical program, not of the emitted
-one. So a frame names a point in the canonical program and all it needs to go on, and does not change
-when the emitted code gets better. An interpreter could go on from it, a proof guest too.
+one. So a frame names a point in the canonical program and all it needs to go on, does not depend on where the
+program was stopped before, and does not change when the emitted code gets better. An interpreter could go on from it, a
+proof guest too.
+
+The code itself does not write that. It writes, at one place each, every value that any of its sites needs, and
+`packFrames` leaves what the site at hand needs. A handler for each set of live values came to 1.3 MB for SQLite, a third
+of its module. `unpackFrames` refuses frames whose functions, sites and sizes do not fit the calls between them.
 
 ## One pass
 
@@ -104,19 +137,21 @@ It is plain TypeScript without Binaryen, whose 10 MB no longer have to load wher
 
 ## Order of work
 
-1. The walk: operand types, sites, liveness. Checked against the engine's own validation.
-2. The ordinary form with changes 1 and 2. Compared with the canonical module on random programs: results,
-   memory, fuel and outcome, with every fuel limit from nothing to enough.
-3. Stops and the second module. Each program is stopped at every site it passes, resumed in a fresh instance,
-   and has to end as the one that was never stopped.
-4. Page checks with what is known. Each access is also checked the old way in the test build, which has to
-   find the page resident.
+1. Built. The walk: operand types, sites, liveness.
+2. Built. The ordinary form with changes 1 and 2. Compared with the canonical module on random programs: results,
+   memory, host calls, fuel and outcome, with fuel limits from nothing to enough.
+3. Built. Stops and the resumed forms. Programs are stopped at places they pass, once or everywhere, resumed in a fresh
+   instance, and have to end as the canonical one. Frames have to be the same whatever was stopped before.
+4. Built. Page checks with what is known. In the tests every page is absent and garbage until the program asks for it, and
+   a build that proves its checks tells the host of each access that it does not check.
 5. Deep calls (`ContinuationFrames`), side modules, signals, and `fork`, which use the same frames.
-6. CPython, the C compiler and the libraries of the OS image under both, then Asyncify goes.
+6. CPython, the C compiler and the libraries of the OS image under both, then Asyncify goes. CPython ran once by hand so
+   far: all pages absent, stopped 44 times, with the memory, output and fuel of the canonical module.
 
 ## Open
 
-- The size of the handler that writes frames: one per function that writes all that is live at any site, or one
-  per live set. To be measured on CPython.
 - Safari and Firefox: measured only in V8 so far.
-- A function of more than a few thousand sites: the branch table into the middle, and its locals.
+- The table call loop, where the pass is a fifth slower than metering alone.
+- The cost of the fuel store before a load or store. It is there only for the exact fuel of a program that traps.
+- A program whose pages are all there needs no page checks. Asyncify's programs have a stripped copy for that; here it
+  is the same pass without `pages`, with the same frames.

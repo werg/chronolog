@@ -2,7 +2,7 @@
 import { F32, F64 } from './wasm-body-walk.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
 import {
-  PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE, PAUSE_TAG,
+  PAUSE_ABSENT, PAUSE_CALLEES, PAUSE_FRAMES, PAUSE_FRAMES_BASE, PAUSE_FRAMES_END, PAUSE_FUNCTIONS, PAUSE_MEMORY, PAUSE_MODULE, PAUSE_SLICE, PAUSE_TAG,
   pauseGlobal, pauseGlobalBits, pauseResume, type PausingProgram,
 } from './wasm-pausing.js'
 
@@ -25,7 +25,59 @@ export type PausingOutcome =
   | { readonly status: 'stopped'; readonly state: PausedState }
   | { readonly status: 'trapped' | 'fuel_exhausted' | 'stack_exhausted' }
 
+const PAGE = 4096
+/** The pages of a program made with page checks: all absent at first, and garbage until the program asks for them. */
+class LazyPages {
+  misses = 0
+  readonly #absent: Uint8Array
+  readonly #memory: WebAssembly.Memory
+  readonly #map: Uint8Array
+  constructor(e: Record<string, WebAssembly.ExportValue>, readonly image: Uint8Array) {
+    this.#memory = e[PAUSE_MEMORY] as WebAssembly.Memory
+    this.#map = new Uint8Array((e[PAUSE_ABSENT] as WebAssembly.Memory).buffer)
+    this.#absent = new Uint8Array(this.#map.length).fill(1, 0, image.length / PAGE)
+    new Uint8Array(this.#memory.buffer).fill(0xa5, 0, image.length)
+    for (let page = -1; page < image.length / PAGE; page++) this.#mark(page)
+  }
+  #next(page: number): number { return page + 1 & this.#map.length - 1 }
+  #mark(page: number): void { const at = page & this.#map.length - 1; this.#map[at] = this.#absent[at]! | this.#absent[this.#next(at)]! }
+  #fill(page: number): boolean {
+    if (this.#absent[page] === 0) return false
+    this.#absent[page] = 0
+    new Uint8Array(this.#memory.buffer).set(this.image.subarray(page * PAGE, (page + 1) * PAGE), page * PAGE)
+    this.#mark(page)
+    this.#mark(page - 1)
+    return true
+  }
+  miss(address: number): void {
+    this.misses++
+    const page = address >>> 12, first = this.#fill(page), second = this.#fill(this.#next(page))
+    if (!first && !second) throw new Error('PAUSING_NOTHING_MISSED')
+  }
+  /** Runs a function of the host that reaches memory by itself: it finds every page, and the program then has those it has written. */
+  host<T>(call: () => T): T {
+    const bytes = new Uint8Array(this.#memory.buffer), pages = this.image.length / PAGE
+    const each = (f: (page: number, at: number) => void): void => { for (let page = 0; page < pages; page++) if (this.#absent[page] !== 0) f(page, page * PAGE) }
+    each((_, at) => { bytes.set(this.image.subarray(at, at + PAGE), at) })
+    try { return call() } finally {
+      each((page, at) => { if (Buffer.compare(bytes.subarray(at, at + PAGE), this.image.subarray(at, at + PAGE)) === 0) bytes.fill(0xa5, at, at + PAGE); else this.#absent[page] = 0 })
+      for (let page = -1; page < pages; page++) this.#mark(page)
+    }
+  }
+  /** An access of these bytes comes next, without a check. One that goes past the end of memory traps. */
+  prove(address: number, size: number): void {
+    if (size === 0 || address + size > this.#memory.buffer.byteLength) return
+    for (let page = address >>> 12; page * PAGE < address + size; page++) if (this.#absent[page] !== 0) throw new Error(`PAUSING_PAGE_NOT_CHECKED: ${address}`)
+  }
+  all(): void { for (let page = 0; page < this.image.length / PAGE; page++) this.#fill(page) }
+}
+
 export class PausingRunner {
+  /** Pages the program has asked for, in all runs. */
+  misses = 0
+  #pages: LazyPages | null = null
+  /** Whether a program made with page checks finds its pages absent at first, or all there. */
+  lazy = true
   readonly #module: WebAssembly.Module
   /** By the function, so that what the engine has made of one serves every stop. */
   readonly #resume = new Map<number, { readonly module: WebAssembly.Module; readonly callees: readonly number[] }>()
@@ -39,7 +91,7 @@ export class PausingRunner {
     return new WebAssembly.Instance(this.#module, { ...this.imports, [PAUSE_MODULE]: { poll: () => {
       this.#stopping = this.stopNow()
       return this.#stopping ? 1 : 0
-    } } }).exports
+    }, miss: (address: number) => { this.#pages!.miss(address) }, stale: (address: number, size: number) => { this.#pages!.prove(address >>> 0, size >>> 0) } } }).exports
   }
 
   /** `slice`: the program asks `stopNow` at its stops once no more fuel than this is left. */
@@ -47,6 +99,7 @@ export class PausingRunner {
     const e = this.#instance()
     ;(e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global).value = fuel
     ;(e[PAUSE_SLICE] as WebAssembly.Global).value = slice
+    if (this.lazy && PAUSE_ABSENT in e) this.#pages = new LazyPages(e, new Uint8Array((e[PAUSE_MEMORY] as WebAssembly.Memory).buffer).slice())
     prepare?.(e)
     return { ...this.#run(e, entry, () => (e[entry] as (...values: readonly (number | bigint)[]) => PausingValue)(...args)), exports: e }
   }
@@ -61,7 +114,8 @@ export class PausingRunner {
     if (memory !== undefined) {
       const missing = state.memory.length - memory.buffer.byteLength
       if (missing > 0) memory.grow(missing / 65_536)
-      new Uint8Array(memory.buffer).set(state.memory)
+      if (this.lazy && PAUSE_ABSENT in e) this.#pages = new LazyPages(e, state.memory)
+      else new Uint8Array(memory.buffer).set(state.memory)
     }
     this.program.globals.forEach(({ index, type }, i) => {
       if (type === F32 || type === F64) (e[pauseGlobalBits(index).set] as (bits: number | bigint) => void)(state.globals[i]!)
@@ -85,7 +139,21 @@ export class PausingRunner {
     return { ...this.#run(e, state.entry, e[pauseResume(results)] as () => PausingValue), exports: e }
   }
 
+  /** Around a function of the host that reads or writes the program's memory. */
+  host<T>(call: () => T): T { return this.#pages === null ? call() : this.#pages.host(call) }
+
   #run(e: Record<string, WebAssembly.ExportValue>, entry: string, call: () => PausingValue): PausingOutcome {
+    const pages = this.#pages
+    return this.#outcome(e, entry, pages === null ? call : () => {
+      try { return call() } finally {
+        pages.all()
+        this.misses += pages.misses
+        this.#pages = null
+      }
+    })
+  }
+
+  #outcome(e: Record<string, WebAssembly.ExportValue>, entry: string, call: () => PausingValue): PausingOutcome {
     const global = (name: string): WebAssembly.Global => e[name] as WebAssembly.Global
     this.#stopping = false
     try { return { status: 'returned', value: call() } } catch (error) {

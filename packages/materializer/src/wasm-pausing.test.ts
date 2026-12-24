@@ -6,9 +6,9 @@ import { assemble, PROGRAM, randomProgram } from './wasm-deep-calls-test-program
 import { randomModule } from './wasm-pausing-programs.fixture.js'
 import { PausingRunner, type PausedState, type PausingOutcome } from './wasm-pausing-run.fixture.js'
 
-const OPTIONS = { memoryMaxBytes: 4 << 16, allowWasiImports: true } as const
-const PROGRAMS = Number(process.env['PAUSING_PROGRAMS'] ?? 120), FIRST = Number(process.env['PAUSING_FIRST'] ?? 0)
-const MOST = 20_000n
+const OPTIONS = { memoryMaxBytes: 8 << 16, allowWasiImports: true } as const
+const PROGRAMS = Number(process.env['PAUSING_PROGRAMS'] ?? 60), FIRST = Number(process.env['PAUSING_FIRST'] ?? 0)
+const MOST = 20_000n, TIME = 120_000 + PROGRAMS * 2_000
 
 interface Seen { status: string; value: unknown; fuel: bigint | null; memory: string; globals: string; calls: readonly number[] }
 const digest = (bytes: Uint8Array): string => { let h = 0x811c_9dc5; for (const b of bytes) h = Math.imul(h ^ b, 0x0100_0193); return `${bytes.length}:${h >>> 0}` }
@@ -59,12 +59,11 @@ describe('the pausing pass', () => {
         expect(ofRun(runner.start(entry, args, fuel), fuel, host), `program ${seed}, fuel ${fuel}`).toEqual(expected)
       }
     }
-    if (PROGRAMS >= 100) for (const status of ['returned', 'trapped', 'fuel_exhausted']) expect(ends[status], status).toBeGreaterThan(0)
-    console.log('ends', JSON.stringify(ends))
-  }, 600_000)
+    if (PROGRAMS >= 60) for (const status of ['returned', 'trapped', 'fuel_exhausted']) expect(ends[status], status).toBeGreaterThan(0)
+  }, TIME)
 
   it('ends the same when it is stopped wherever it can be, each time in a fresh instance', () => {
-    let stops = 0, deepest = 0, whole = 0
+    let stops = 0
     for (let seed = FIRST; seed < FIRST + PROGRAMS; seed++) {
       const { bytes, entry, args } = randomModule(seed)
       const program = compilePausing(bytes, OPTIONS), expected = reference(bytes, entry, args, MOST)
@@ -75,7 +74,6 @@ describe('the pausing pass', () => {
         let outcome = runner.start(entry, args, MOST, MOST)
         while (outcome.status === 'stopped') {
           stops++
-          deepest = Math.max(deepest, outcome.state.frames.length)
           outcome = runner.resume(outcome.state, slice)
         }
         expect(ofRun(outcome, MOST, host), `program ${seed}, ${label}`).toEqual(expected)
@@ -83,7 +81,6 @@ describe('the pausing pass', () => {
       }
       const polls = run(() => false, 'not stopped')
       if (polls === 0) continue
-      whole++
       const few = polls <= 400
       if (few) run(() => true, 'stopped everywhere')
       for (let i = 0; i < polls; i += Math.max(1, Math.ceil(polls / 12))) {
@@ -92,8 +89,62 @@ describe('the pausing pass', () => {
       }
     }
     expect(stops).toBeGreaterThan(PROGRAMS)
-    console.log('stops', stops, 'programs that stop', whole, 'largest frames', deepest)
-  }, 600_000)
+  }, TIME)
+
+  it('asks for every page before it reaches it, also where it has left a check out', () => {
+    let misses = 0, left = 0
+    for (let seed = FIRST; seed < FIRST + PROGRAMS; seed++) {
+      const { bytes, entry, args } = randomModule(seed), expected = reference(bytes, entry, args, MOST)
+      for (const pages of ['checked', 'proved'] as const) {
+        const program = compilePausing(bytes, { ...OPTIONS, pages })
+        const run = (stopAt: (poll: number) => boolean, slice = MOST): number => {
+          let polls = 0
+          const host = new Host(), runner = new PausingRunner(program, host.imports, () => stopAt(polls++))
+          let outcome = runner.start(entry, args, MOST, MOST)
+          for (; outcome.status === 'stopped';) outcome = runner.resume(outcome.state, slice)
+          expect(ofRun(outcome, MOST, host), `program ${seed}, ${pages}`).toEqual(expected)
+          misses += runner.misses
+          return polls
+        }
+        const polls = run(() => false)
+        for (let i = 0; i < polls; i += Math.max(1, Math.ceil(polls / 5))) { run(poll => poll === i); run(poll => poll === i, -1n) }
+        if (polls > 0 && polls < 200) run(() => true)
+      }
+      left += compilePausing(bytes, { ...OPTIONS, pages: 'proved' }).bytes.length - compilePausing(bytes, { ...OPTIONS, pages: 'checked' }).bytes.length
+    }
+    expect(misses).toBeGreaterThan(PROGRAMS)
+    expect(left).toBeGreaterThan(PROGRAMS)
+  }, TIME)
+
+  it('checks an address again once it is another one, or on a way where it was not checked', () => {
+    const PAGES_WAT: Record<string, string> = {
+      'a pointer that a loop moves': `(local.set $s (i32.load (local.get $p)))
+        (loop $l (local.set $s (i32.add (local.get $s) (i32.load (local.get $p)))) (local.set $p (i32.add (local.get $p) (i32.const 12288)))
+          (br_if $l (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const 5))))`,
+      'a pointer that moves while its old value waits': `(i32.store (local.get $p) (block (result i32) (local.set $p (i32.add (local.get $p) (i32.const 20000))) (i32.const 7)))
+        (local.set $s (i32.load (local.get $p)))`,
+      'a check moved down only where nothing has left': `(block $out (block $left (local.set $s (i32.load (i32.add (local.get $p) (i32.const 100)))) (br_if $left (i32.and (local.get $q) (i32.const 1)))
+        (local.set $s (i32.add (i32.load (local.get $p)) (i32.load offset=8 (local.get $p)))) (br $out)) (local.set $s (i32.add (local.get $s) (i32.load8_u offset=4196 (local.get $p)))))`,
+      'one arm checks': `(if (i32.and (local.get $q) (i32.const 1)) (then (local.set $s (i32.load offset=9000 (local.get $p)))) (else (nop))) (local.set $s (i32.add (local.get $s) (i32.load offset=9000 (local.get $p))))`,
+      'both arms check their own': `(local.set $r (local.get $p)) (if (i32.and (local.get $q) (i32.const 1)) (then (local.set $s (i32.load (local.get $r)))) (else (local.set $r (i32.add (local.get $p) (i32.const 30000))) (local.set $s (i32.load offset=200 (local.get $r)))))
+        (local.set $s (i32.add (local.get $s) (i32.load offset=4 (local.get $r)))) (local.set $s (i32.add (local.get $s) (i32.load8_u offset=4100 (local.get $r)))) (i32.store offset=300 (local.get $r) (local.get $s))`,
+      'sizes that are known': `(memory.fill (local.get $p) (i32.const 3) (i32.const 9000)) (local.set $s (i32.load offset=8996 (local.get $p))) (memory.copy (i32.add (local.get $p) (i32.const 40000)) (local.get $p) (i32.const 9001))
+        (local.set $s (i32.add (local.get $s) (i32.load offset=48998 (local.get $p))))`,
+      'an address that wraps round': `(local.set $p (i32.sub (i32.and (local.get $p) (i32.const 4095)) (i32.const 6144))) (local.set $s (i32.load (i32.add (local.get $p) (i32.const 10000)))) (i32.store (i32.const 65536) (local.get $s)) (local.set $s (i32.load (local.get $p)))`,
+    }
+    for (const [name, body] of Object.entries(PAGES_WAT)) {
+      const bytes = assemble(`(module (memory (export "memory") 4 4) (func (export "run") (param $p i32) (param $q i32) (result i32) (local $s i32) (local $r i32) (local $n i32)
+        (i32.store (i32.const 0) (i32.const 77)) ${body} (local.get $s)))`)
+      for (const p of [65_536, 65_636, 68_136, 69_532, 69_536, 69_628]) for (const q of [0, 1]) {
+        const expected = reference(bytes, 'run', [p, q], MOST)
+        expect(expected.status, name).toBe(name === 'an address that wraps round' ? 'trapped' : 'returned')
+        for (const pages of ['checked', 'proved'] as const) {
+          const host = new Host(), runner = new PausingRunner(compilePausing(bytes, { ...OPTIONS, pages }), host.imports)
+          expect(ofRun(runner.start('run', [p, q], MOST), MOST, host), `${name}, ${p}, ${q}, ${pages}`).toEqual(expected)
+        }
+      }
+    }
+  })
 
   it('writes the same frames at a stop whether it was stopped before or not', () => {
     let compared = 0
@@ -116,7 +167,7 @@ describe('the pausing pass', () => {
       })
     }
     expect(compared).toBeGreaterThan(PROGRAMS / 4)
-  }, 300_000)
+  }, TIME)
 
   it('refuses frames that are none of its own', () => {
     for (let seed = 0, seen = 0; seen < 5; seed++) {

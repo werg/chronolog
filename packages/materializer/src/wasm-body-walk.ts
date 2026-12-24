@@ -126,8 +126,26 @@ export interface BodyWalk {
   /** Regions by the instruction they begin after. */
   readonly regions: ReadonlyMap<number, WalkRegion>
   readonly sites: readonly StopSite[]
+  /** Null when the program has no page checks. */
+  readonly pages: PageChecks | null
   /** The `else` of an `if` that has one. */
   readonly elseOf: ReadonlyMap<number, number>
+}
+
+/** What is known of the pages of memory: `ordinary`, or `resumed` for the form that begins at a frame, which knows nothing after a site. */
+export type PageKnowledge = 'ordinary' | 'resumed'
+
+/** Where the address of an access is at hand when it is checked. */
+export const PAGE_KNOWN = 1, PAGE_AT_LOCAL = 2, PAGE_ON_TOP = 3, PAGE_IN_SLOT = 4, PAGE_RANGE = 5, PAGE_PROVED = 8
+
+/** How each access to memory is checked (0 for other instructions). */
+export interface PageChecks {
+  /** One of the numbers above; `PAGE_KNOWN` when none is needed. A build that proves this has there where the address is, plus `PAGE_PROVED`. */
+  readonly how: Uint8Array
+  /** For `PAGE_AT_LOCAL` the local, for `PAGE_IN_SLOT` the height of the operand. */
+  readonly local: Int32Array
+  /** What to add to it, to the value on top or to the one in the slot. */
+  readonly offset: Int32Array
 }
 
 /** What a function has that decides where it may stop, read without its operand types. */
@@ -140,6 +158,12 @@ export interface BodySummary {
 }
 
 const POLICY = { native: false } as const
+
+function signed32(r: WasmReader): number {
+  let value = 0, shift = 0, byte: number
+  do { byte = r.byte(); value |= (byte & 0x7f) << shift; shift += 7 } while ((byte & 0x80) !== 0)
+  return shift < 32 && (byte & 0x40) !== 0 ? value | (-1 << shift) : value
+}
 
 export function summarizeBody(body: Uint8Array): BodySummary {
   const r = new WasmReader(body)
@@ -175,6 +199,7 @@ const numeric = (type: number): NumericType => type === I32 || type === I64 || t
 export function walkBody(
   module: WalkModule, type: FunctionType, body: Uint8Array,
   stops: (callee: number | null) => boolean, slices: { readonly entry: boolean; readonly loops: boolean },
+  checks: { readonly form: PageKnowledge; readonly prove: boolean } | null = null,
 ): BodyWalk {
   const r = new WasmReader(body)
   const locals: NumericType[] = [...type.params]
@@ -190,15 +215,18 @@ export function walkBody(
   const regions = new Map<number, WalkRegion>(), elseOf = new Map<number, number>()
   const sites: StopSite[] = []
 
+  const known = checks === null ? null : new KnownPages(body, locals, type.params.length, checks.form, checks.prove, most)
+
   // The operand stack: the type and the instruction each value comes from
   const types: NumericType[] = [], from: number[] = []
   /** Values below this height are marked as kept. */
   let marked = 0
-  const push = (t: NumericType, at: number): void => { types.push(t); from.push(at) }
+  const push = (t: NumericType, at: number): void => { types.push(t); from.push(at); known?.push() }
   const pop = (consumer: number): NumericType => {
     const producer = from.pop()!
     if (producer >= 0 && !takesAnyNan(consumer)) canonical[producer] = 1
     if (marked > from.length) marked = from.length
+    known?.pop()
     return types.pop()!
   }
   const popMany = (n: number, consumer: number): void => { for (let i = 0; i < n; i++) pop(consumer) }
@@ -222,6 +250,18 @@ export function walkBody(
     }
   }
 
+  /** The value at this height has to be in its slot, for a check made when others lie on it. */
+  const keepOne = (height: number): void => {
+    const at = from[height]!
+    if (at < 0) return void reject('operand_without_origin')
+    let flags = kept.get(at)
+    if (flags === undefined) {
+      kept.set(at, flags = Array.from({ length: resultsOf.get(at)?.length ?? 1 }, () => false))
+      if (!resultsOf.has(at)) resultsOf.set(at, [types[height]!])
+    }
+    flags[height - base[at]!] = true
+  }
+
   const root: WalkRegion = { at: -1, places: [], base: 0, params: NO_TYPES }
   regions.set(-1, root)
   const frames: Frame[] = [{ at: -1, op: 0x02, base: 0, params: NO_TYPES, results: type.results, region: root }]
@@ -240,6 +280,7 @@ export function walkBody(
     })
   }
   if (slices.entry) addSite(0, -1, NO_TYPES, 0)
+  known?.open(0x02)
 
   const blockType = (): FunctionType => {
     const b = r.peek()!
@@ -274,7 +315,7 @@ export function walkBody(
       const t = blockType()
       const number = op === 0x03 ? nextSite++ : -1
       if (op === 0x03) closeSegment(i)
-      if (isDead) { deadDepth++; continue }
+      if (isDead) { deadDepth++; known?.skipLoop(op); continue }
       if (op === 0x04) pop(op)
       const at = i, height = types.length - t.params.length
       if (op === 0x03) {
@@ -286,7 +327,8 @@ export function walkBody(
       const region: WalkRegion = { at, places: [], base: height, params: t.params }
       regions.set(at, region)
       frames.push({ at, op, base: height, params: t.params, results: t.results, region })
-      if (number >= 0 && slices.loops) addSite(number, at, NO_TYPES, types.length)
+      known?.open(op)
+      if (number >= 0 && slices.loops) { addSite(number, at, NO_TYPES, types.length); known?.site() }
       continue
     }
     if (op === 0x05) {
@@ -297,6 +339,7 @@ export function walkBody(
       dead[i] = 0
       types.length = from.length = frame.base
       if (marked > frame.base) marked = frame.base
+      known?.otherwise(isDead, frame.base)
       produce(frame.params, i)
       const region: WalkRegion = { at: i, places: [], base: frame.base, params: frame.params }
       regions.set(i, region)
@@ -313,6 +356,7 @@ export function walkBody(
       dead[i] = 0
       types.length = from.length = frame.base
       if (marked > frame.base) marked = frame.base
+      known?.close(isDead, frame.base)
       produce(frame.results, i)
       isDead = false
       continue
@@ -322,12 +366,15 @@ export function walkBody(
       immediate[i] = index
       if (op === 0x11 && r.u32() !== 0) reject('several_tables')
       const number = nextSite++
+      known?.control()
       if (isDead) continue
       const callee = module.types[op === 0x10 ? module.functions[index]! : index]!
       if (op === 0x11) pop(op)
       const height = types.length - callee.params.length
-      if (stops(op === 0x10 ? index : null)) addSite(number, i, callee.results, height)
+      const pauses = stops(op === 0x10 ? index : null)
+      if (pauses) addSite(number, i, callee.results, height)
       popMany(callee.params.length, op)
+      if (pauses) known?.site()
       produce(callee.results, i)
       continue
     }
@@ -337,14 +384,17 @@ export function walkBody(
       if (isDead) continue
       if (op === 0x0d) pop(op)
       branchValues(label)
+      known?.branch(label)
       if (op === 0x0c) isDead = true
       continue
     }
     if (op === 0x0e) {
       const n = r.u32()
       let label = 0
-      for (let j = 0; j <= n; j++) label = r.u32()
+      const targets = new Set<number>()
+      for (let j = 0; j <= n; j++) targets.add(label = r.u32())
       if (isDead) continue
+      if (known !== null) for (const target of targets) known.branch(target)
       pop(op)
       branchValues(label)
       isDead = true
@@ -354,9 +404,9 @@ export function walkBody(
       const index = r.u32()
       immediate[i] = index
       if (isDead) continue
-      if (op === 0x20) produce([locals[index]!], i)
-      else if (op === 0x21) pop(op)
-      else if (op === 0x22) { pop(op); produce([locals[index]!], i) }
+      if (op === 0x20) { produce([locals[index]!], i); known?.read(index) }
+      else if (op === 0x21) { known?.write(index); pop(op) }
+      else if (op === 0x22) { known?.write(index); pop(op); produce([locals[index]!], i); known?.read(index) }
       else if (op === 0x23) produce([module.globals[index]!], i)
       else pop(op)
       continue
@@ -372,24 +422,37 @@ export function walkBody(
     }
     if (op === 0x25 || op === 0x26) reject('mutable_table_state')
     if (op === 0xd0 || op === 0xd1 || op === 0xd2) reject('reference_or_vector_value')
-    const sub = skipImmediates(r, op, POLICY)
+    const constant = known !== null && op === 0x41 ? signed32(r) : null, access = known !== null && op >= 0x28 && op <= 0x3e
+    let offset = 0
+    if (access) { r.u32(); offset = r.u32() }
+    const sub = constant !== null || access ? -1 : skipImmediates(r, op, POLICY)
     if (sub >= 0) subs[i] = sub
     if (sub === 8 || sub === 9) reject('passive_segment_state')
     if (isDead) continue
     if (op >= 0x45 && op <= 0xc4) {
       const [n, , result] = SIGNATURES[op]!
+      if (known !== null && (op === 0x6a || op === 0x6b)) {
+        const sum = known.sum(op === 0x6b)
+        popMany(n, op)
+        produce([result], i)
+        known.is(sum)
+        continue
+      }
       popMany(n, op)
       produce([result], i)
-    } else if (op >= 0x28 && op <= 0x35) { pop(op); produce([loadType(op)], i) }
-    else if (op >= 0x36 && op <= 0x3e) popMany(2, op)
+    } else if (op >= 0x28 && op <= 0x35) { known?.access(i, 0, offset, ACCESS[op]!); pop(op); produce([loadType(op)], i) }
+    else if (op >= 0x36 && op <= 0x3e) {
+      if (known !== null && known.access(i, 1, offset, ACCESS[op]!)) keepOne(types.length - 2)
+      popMany(2, op)
+    }
     else if (op === 0x3f) produce([I32], i)
     else if (op === 0x40) { pop(op); produce([I32], i) }
-    else if (op === 0x41) produce([I32], i)
+    else if (op === 0x41) { produce([I32], i); if (constant !== null) known!.constant(constant) }
     else if (op === 0x42) produce([I64], i)
     else if (op === 0x43) produce([F32], i)
     else if (op === 0x44) produce([F64], i)
     else if (op === 0xfc) {
-      if (sub <= 7) { pop(op); produce([sub <= 3 ? I32 : I64], i) } else popMany(3, op)
+      if (sub <= 7) { pop(op); produce([sub <= 3 ? I32 : I64], i) } else { known?.range(i, sub === 10); popMany(3, op) }
     } else if (op === 0x1a) pop(op)
     else if (op === 0x1b) { pop(op); const t = pop(op); pop(op); produce([t], i) }
     else if (op === 0x0f) { popMany(type.results.length, op); isDead = true }
@@ -402,10 +465,241 @@ export function walkBody(
   sites.sort((a, b) => a.number - b.number)
   const walk: BodyWalk = {
     params: type.params.length, locals, count: i, ops, subs, start, immediate, dead, charge, entryCharge, canonical, base, kept,
-    results: resultsOf, regions, sites, elseOf,
+    results: resultsOf, regions, sites, elseOf, pages: known,
   }
   if (sites.length > 0) findLive(walk, body)
   return walk
+}
+
+/** Bytes each load and store reaches. */
+export const ACCESS: Readonly<Record<number, number>> = {
+  0x28: 4, 0x29: 8, 0x2a: 4, 0x2b: 8, 0x2c: 1, 0x2d: 1, 0x2e: 2, 0x2f: 2, 0x30: 1, 0x31: 1, 0x32: 2, 0x33: 2, 0x34: 4, 0x35: 4,
+  0x36: 4, 0x37: 8, 0x38: 4, 0x39: 8, 0x3a: 1, 0x3b: 2, 0x3c: 1, 0x3d: 2, 0x3e: 4,
+}
+/** A check of an address covers the rest of its page and the whole next one: at the least this many bytes from it. */
+const COVERED = 4097
+/** Beyond this the sums of offsets are not followed. */
+const FAR = 1 << 30
+/** Values something is known of, at one place in the code, and stretches known of each. */
+const MOST_FACTS = 64, MOST_STRETCHES = 4
+
+/** Bytes `lo` to `hi` from a value lie on pages that are resident. `at`: the one check it comes from, while that can still be moved. */
+interface Stretch { readonly lo: number; readonly hi: number; readonly at: number; readonly epoch: number; readonly end: number }
+type Facts = Map<number, readonly Stretch[]>
+interface KnownState { readonly value: Int32Array; readonly plus: Int32Array; facts: Facts }
+
+/**
+ * Follows which addresses have been checked. Every `i32` is a value (a number) plus an offset; what is known of a value
+ * stays true for as long as the instance lives, since no page goes away, so at a join what all ways in know is known.
+ * A sum may wrap round: its low 32 bits still lie as far from the checked address as the offsets say, and an access whose
+ * own address goes past the end of the address space traps. (The map has the first page as the one after the last.)
+ */
+class KnownPages implements PageChecks {
+  readonly how: Uint8Array
+  readonly local: Int32Array
+  readonly offset: Int32Array
+  /** The operands: value and offset, and the local it was read from while that has not been written since. */
+  readonly #value: number[] = []
+  readonly #plus: number[] = []
+  readonly #holder: number[] = []
+  readonly #version: number[] = []
+  readonly #versions: Uint32Array
+  readonly #isWord: Uint8Array
+  readonly #labels: { readonly op: number; state: KnownState | null; before: KnownState | null }[] = []
+  readonly #written: readonly (readonly number[])[]
+  #loop = 0
+  /** Value 0 is zero: a constant is an offset to it. */
+  #next = 1
+  #epoch = 0
+  #now: KnownState
+
+  constructor(body: Uint8Array, locals: readonly NumericType[], params: number, readonly form: PageKnowledge, readonly prove: boolean, most: number) {
+    this.how = new Uint8Array(most)
+    this.local = new Int32Array(most)
+    this.offset = new Int32Array(most)
+    this.#versions = new Uint32Array(locals.length)
+    this.#isWord = Uint8Array.from(locals, t => t === I32 ? 1 : 0)
+    this.#written = writtenInLoops(body)
+    const value = new Int32Array(locals.length)
+    for (let i = 0; i < params; i++) value[i] = this.#next++
+    this.#now = { value, plus: new Int32Array(locals.length), facts: new Map() }
+  }
+
+  // ---- operands
+  push(): void { this.#value.push(this.#next++); this.#plus.push(0); this.#holder.push(-1); this.#version.push(0) }
+  pop(): void { this.#value.pop(); this.#plus.pop(); this.#holder.pop(); this.#version.pop() }
+  #cut(height: number): void { this.#value.length = this.#plus.length = this.#holder.length = this.#version.length = height }
+  read(local: number): void {
+    if (this.#isWord[local] === 0) return
+    const top = this.#value.length - 1
+    this.#value[top] = this.#now.value[local]!
+    this.#plus[top] = this.#now.plus[local]!
+    this.#holder[top] = local
+    this.#version[top] = this.#versions[local]!
+  }
+  /** The top operand goes to this local. */
+  write(local: number): void {
+    this.#versions[local]!++
+    if (this.#isWord[local] === 0) return
+    this.#now.value[local] = this.#value.at(-1)!
+    this.#now.plus[local] = this.#plus.at(-1)!
+  }
+  constant(n: number): void { this.is({ value: 0, plus: n }) }
+  is(of: { readonly value: number; readonly plus: number } | null): void {
+    if (of === null) return
+    this.#value[this.#value.length - 1] = of.value
+    this.#plus[this.#plus.length - 1] = of.plus
+  }
+  /** What the two operands on top add up to, when one is a constant. */
+  sum(minus: boolean): { readonly value: number; readonly plus: number } | null {
+    const n = this.#value.length, [a, b] = [n - 2, n - 1]
+    const of = (value: number, plus: number): { value: number; plus: number } => ({ value, plus: plus | 0 })
+    if (this.#value[b] === 0) return of(this.#value[a]!, minus ? this.#plus[a]! - this.#plus[b]! : this.#plus[a]! + this.#plus[b]!)
+    return !minus && this.#value[a] === 0 ? of(this.#value[b]!, this.#plus[a]! + this.#plus[b]!) : null
+  }
+
+  // ---- checks
+  /** An access through the operand `under` the top. Returns whether that has to be in its slot. */
+  access(i: number, under: number, offset: number, size: number): boolean {
+    const at = this.#value.length - 1 - under, value = this.#value[at]!, from = this.#plus[at]! + offset
+    const covered = offset < FAR && this.#covers(i, value, from, from + size)
+    if (covered && !this.prove) { this.how[i] = PAGE_KNOWN; return false }
+    if (!covered && offset < FAR) this.#learn(value, { lo: from, hi: from + COVERED, at: i, epoch: this.#epoch, end: from + size })
+    const holder = this.#holder[at]!, held = holder >= 0 && this.#versions[holder] === this.#version[at]
+    // The holder has the operand itself, whatever is known of the two
+    this.how[i] = (held ? PAGE_AT_LOCAL : under === 0 ? PAGE_ON_TOP : PAGE_IN_SLOT) + (covered ? PAGE_PROVED : 0)
+    this.local[i] = held ? holder : at
+    this.offset[i] = offset | 0
+    return !held && under > 0
+  }
+  /** `memory.copy` or `memory.fill`: known when all of it is. */
+  range(i: number, copy: boolean): void {
+    const n = this.#value.length, size = this.#value[n - 1] === 0 ? this.#plus[n - 1]! : -1
+    this.how[i] = PAGE_RANGE
+    if (size <= 0 || size >= FAR) return
+    const starts = copy ? [n - 3, n - 2] : [n - 3]
+    if (starts.every(at => this.#covers(-1, this.#value[at]!, this.#plus[at]!, this.#plus[at]! + size))) { this.how[i] = this.prove ? PAGE_RANGE + PAGE_PROVED : PAGE_KNOWN; return }
+    for (const at of starts) this.#learn(this.#value[at]!, { lo: this.#plus[at]!, hi: this.#plus[at]! + size, at: -1, epoch: 0, end: 0 })
+  }
+  #covers(i: number, value: number, lo: number, hi: number): boolean {
+    const list = this.#now.facts.get(value)
+    if (list === undefined) return false
+    for (const [j, s] of list.entries()) {
+      if (lo >= s.lo && hi <= s.hi) {
+        if (hi > s.end && s.at >= 0) this.#now.facts.set(value, list.with(j, { ...s, end: hi }))
+        return true
+      }
+      // An earlier check in the same straight stretch of code can begin where this one would, if that still covers what it has to
+      if (i >= 0 && s.at >= 0 && s.epoch === this.#epoch && lo < s.lo && Math.max(s.end, hi) <= lo + COVERED) {
+        this.offset[s.at]! += lo - s.lo
+        this.#now.facts.set(value, list.with(j, { ...s, lo, hi: lo + COVERED, end: Math.max(s.end, hi) }))
+        return true
+      }
+    }
+    return false
+  }
+  #learn(value: number, stretch: Stretch): void {
+    const { facts } = this.#now, list = facts.get(value) ?? []
+    facts.delete(value)
+    facts.set(value, [stretch, ...list.filter(s => s.lo < stretch.lo || s.hi > stretch.hi)].slice(0, MOST_STRETCHES))
+    if (facts.size > MOST_FACTS) facts.delete(facts.keys().next().value!)
+  }
+
+  // ---- ways through the code
+  control(): void { this.#epoch++ }
+  /** After a place where a resumed function goes on: nothing has been checked, and a local that is not read again has lost its value. */
+  site(): void {
+    this.#epoch++
+    if (this.form !== 'resumed') return
+    this.#now.facts = new Map()
+    this.#holder.fill(-1)
+  }
+  #copy(): KnownState { const { value, plus, facts } = this.#now; return { value: value.slice(), plus: plus.slice(), facts: new Map(facts) } }
+  open(op: number): void {
+    this.#epoch++
+    if (op === 0x03) for (const local of this.#written[this.#loop++]!) { this.#now.value[local] = this.#next++; this.#now.plus[local] = 0 }
+    this.#labels.push({ op, state: null, before: op === 0x04 ? this.#copy() : null })
+  }
+  /** A block in code that no way leads to. */
+  skipLoop(op: number): void { if (op === 0x03) this.#loop++ }
+  branch(label: number): void {
+    this.#epoch++
+    const target = this.#labels[this.#labels.length - 1 - label]!
+    if (target.op !== 0x03) target.state = this.#join(target.state)
+  }
+  otherwise(isDead: boolean, height: number): void {
+    this.#epoch++
+    const label = this.#labels.at(-1)!
+    if (!isDead) label.state = this.#join(label.state)
+    this.#now = label.before!
+    label.before = null
+    this.#cut(height)
+  }
+  close(isDead: boolean, height: number): void {
+    this.#epoch++
+    const label = this.#labels.pop()!
+    if (label.before !== null) {
+      // An `if` without an `else` goes on from before it, too
+      const after = isDead ? null : this.#now
+      this.#now = label.before
+      label.state = this.#join(label.state)
+      if (after !== null) { this.#now = after; label.state = this.#join(label.state) }
+      this.#now = label.state
+    } else if (label.state !== null) { if (!isDead) label.state = this.#join(label.state); this.#now = label.state }
+    this.#cut(height)
+  }
+  /** `state` with the way that is here now as one more. */
+  #join(state: KnownState | null): KnownState {
+    if (state === null) return this.#copy()
+    const now = this.#now, facts: Facts = new Map()
+    for (const [value, list] of state.facts) {
+      const both = overlap(list, 0, now.facts.get(value), 0)
+      if (both.length > 0) facts.set(value, both)
+    }
+    for (let i = 0; i < state.value.length; i++) {
+      const a = state.value[i]!, b = now.value[i]!, p = state.plus[i]!, q = now.plus[i]!
+      if ((a === b && p === q) || this.#isWord[i] === 0) continue
+      const value = this.#next++, both = overlap(state.facts.get(a), p, now.facts.get(b), q)
+      if (both.length > 0) facts.set(value, both)
+      state.value[i] = value
+      state.plus[i] = 0
+    }
+    state.facts = facts
+    return state
+  }
+}
+
+/** What both lists cover, from `p` and from `q` on. */
+function overlap(a: readonly Stretch[] | undefined, p: number, b: readonly Stretch[] | undefined, q: number): readonly Stretch[] {
+  if (a === undefined || b === undefined) return []
+  const out: Stretch[] = []
+  for (const s of a) for (const t of b) {
+    const lo = Math.max(s.lo - p, t.lo - q), hi = Math.min(s.hi - p, t.hi - q)
+    if (lo < hi && out.length < MOST_STRETCHES) out.push({ lo, hi, at: -1, epoch: 0, end: 0 })
+  }
+  return out
+}
+
+/** For each loop of a body, in the order of the code, the locals that something in it writes. */
+function writtenInLoops(body: Uint8Array): readonly (readonly number[])[] {
+  const r = new WasmReader(body), loops: number[][] = [], open: (Set<number> | null)[] = [], order: number[] = []
+  for (let groups = r.u32(); groups > 0; groups--) { r.u32(); r.byte() }
+  while (!r.done) {
+    const op = r.byte()
+    if (op === 0x21 || op === 0x22) { const local = r.u32(); open.findLast(s => s !== null)?.add(local); continue }
+    if (op === 0x02 || op === 0x04) open.push(null)
+    else if (op === 0x03) { order.push(loops.push([]) - 1); open.push(new Set()) }
+    else if (op === 0x0b) {
+      const written = open.pop()
+      if (written instanceof Set) {
+        loops[order.pop()!] = [...written]
+        const around = open.findLast(s => s !== null)
+        if (around instanceof Set) for (const local of written) around.add(local)
+      }
+    }
+    skipImmediates(r, op, POLICY)
+  }
+  return loops
 }
 
 /** Sets which locals are read again after each site: a backward pass, again until the loops' heads stay the same. */

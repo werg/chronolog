@@ -32,7 +32,7 @@ function sizes(file: string): void {
   const bytes = new Uint8Array(readFileSync(file)), main = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(i => i.name === 'dlopen')
   const options = { memoryMaxBytes: 1 << 30, allowWasiImports: true, allowProcImports: true, allowHttpWait: true, ...(main ? { linking: 'main' as const } : {}) }
   let program!: ReturnType<typeof compilePausing>, resume!: ReturnType<typeof program.resumeModule>
-  const all = time(() => { program = compilePausing(bytes, options) }), second = time(() => { resume = program.resumeModule() })
+  const all = time(() => { program = compilePausing(bytes, { ...options, pages: 'checked' }) }), second = time(() => { resume = program.resumeModule() })
   const engine = time(() => { new WebAssembly.Module(program.bytes) }), engineResume = time(() => { new WebAssembly.Module(resume.bytes) }), enginePlain = time(() => { new WebAssembly.Module(bytes) })
   console.log(`${file.split('/').at(-1)}: ${program.functions} functions, ${kib(bytes.length)}; metered ${kib(program.canonical.length)}; pausing ${kib(program.bytes.length)}, both in ${all.toFixed(0)} ms; resume module ${kib(resume.bytes.length)} in ${second.toFixed(0)} ms; engine: plain ${enginePlain.toFixed(0)}, pausing ${engine.toFixed(0)}, resume ${engineResume.toFixed(0)} ms`)
 }
@@ -43,8 +43,8 @@ async function measure(name: string, text: string): Promise<void> {
     const fuel = e[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global | undefined
     rows.set(form, { ms: Math.min(ms, rows.get(form)?.ms ?? Infinity), result: new Uint32Array((e['memory'] as WebAssembly.Memory).buffer)[0]!, used: fuel === undefined ? 0n : FUEL - (fuel.value as bigint), size })
   }
-  const program = compilePausing(bytes, OPTIONS), whole = program.bytes.length, both = whole + program.resumeModule().bytes.length
-  const asyncified = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGES << 16, stackMemoryBytes: 65_536, polls: 'io+fuel' })
+  const program = compilePausing(bytes, { ...OPTIONS, pages: 'checked' }), unchecked = compilePausing(bytes, OPTIONS), whole = program.bytes.length, both = whole + program.resumeModule().bytes.length
+  const asyncified = await compileWasmContinuation(bytes, { maxMemoryBytes: PAGES << 16, stackMemoryBytes: 65_536, polls: 'io+fuel', residency: true })
   const modules = Object.entries({ plain: bytes, 'metered now': program.canonical, 'with page checks and Asyncify now': asyncified.bytes })
     .map(([form, b]) => ({ form, size: b.length, module: new WebAssembly.Module(b as BufferSource) }))
   const imports = (module: WebAssembly.Module): WebAssembly.Imports => {
@@ -65,6 +65,8 @@ async function measure(name: string, text: string): Promise<void> {
     const ms = time(() => { outcome = runner.start('run', [], FUEL) })
     put('the pass', ms, outcome.exports, whole)
     used = rows.get('the pass')!.used
+    const without = new PausingRunner(unchecked, {}, () => true)
+    put('the pass without page checks', time(() => { outcome = without.start('run', [], FUEL) }), outcome.exports, unchecked.bytes.length)
     const resuming = time(() => {
       outcome = runner.start('run', [], FUEL, FUEL - used / 3n)
       if (outcome.status === 'stopped') outcome = runner.resume(outcome.state)

@@ -75,7 +75,7 @@ export function randomModule(seed: number): RandomModule {
     /** Instructions on a stack whose part above `floor` is this block's; returns whether its end is reached. */
     const sequence = (stack: NumericType[], floor: number, nesting: number, steps: number): boolean => {
       for (let step = 0; step < steps && size < 400; step++) {
-        const kind = next(24)
+        const kind = next(27)
         if (kind < 3) { const t = pick(TYPES); value(t); stack.push(t) }
         else if (kind < 9) {
           const [from, to, operands, result] = pick(NUMERIC), op = from + next(to - from + 1)
@@ -148,6 +148,46 @@ export function randomModule(seed: number): RandomModule {
           need(stack, floor, target.takes)
           if (target.loop) countdown(); else value(I32)
           emit(0x0d, label)
+        } else if (kind >= 24) {
+          // Fields around one address, some a page away, as the code moves on from it
+          const words = locals.flatMap((t, i) => t === I32 ? [i] : [])
+          if (words.length === 0) continue
+          const p = pick(words)
+          if (next(2) === 0) { value(I32); emit(0x41, ...encodeS64(BigInt(next(wild) === 0 ? 0x4ffff : 0x3cff8)), 0x71); emit(0x21, p) }
+          const move = (q: number): void => { emit(0x20, q); emit(0x41, ...encodeS64(BigInt(pick([4, 8, 64, -8, 4096, 12_288, 40_000, -20_000])))); emit(0x6a); if (next(3) !== 0) emit(0x41, ...encodeS64(0x3cff8n), 0x71); emit(0x21, q) }
+          const touch = (keeps = false): void => {
+            const q = next(4) === 0 ? pick(words) : p
+            const offset = pick([0, 4, 8, 12, 100, 4088, 4093, 4096, 4097, 8000, next(9000)])
+            const address = (): void => {
+              emit(0x20, q)
+              if (next(3) === 0) emit(0x41, ...encodeS64(BigInt(pick([4, 16, 4096, next(5000), -4, -16]))), next(4) === 0 ? 0x6b : 0x6a)
+              if (next(12) === 0 && wild > 60) emit(0x41, ...encodeS64(0xcff8n), 0x71)
+            }
+            if (next(2) === 0) {
+              const op = 0x28 + next(14)
+              address()
+              emit(op, 0, ...encodeU32(offset))
+              const t = op === 0x28 || (op >= 0x2c && op <= 0x2f) ? I32 : op === 0x2a ? F32 : op === 0x2b ? F64 : I64
+              if (keeps && t === I32 && next(4) === 0) stack.push(I32)
+              else emit(0x1a)
+            } else {
+              const op = 0x36 + next(9), t = op === 0x36 || op === 0x3a || op === 0x3b ? I32 : op === 0x38 ? F32 : op === 0x39 ? F64 : I64
+              address()
+              // `x += y`, or a value that is made while the address waits
+              if (t === I32 && next(2) === 0) { emit(0x20, q); emit(0x28, 0, ...encodeU32(offset)); value(I32); emit(0x6a) }
+              else if (next(4) === 0) { value(I32); emit(0x10, 0); emit(0x1a); value(t) }
+              else value(t)
+              emit(op, 0, ...encodeU32(offset))
+            }
+          }
+          for (let n = 1 + next(5); n > 0; n--) {
+            const way = next(12)
+            if (way === 0) move(p)
+            else if (way === 1) { value(I32); emit(0x04, 0x40); if (next(2) === 0) move(p); else touch(); if (next(2) === 0) { emit(0x05); if (next(2) === 0) move(p); else touch() } emit(0x0b) }
+            else if (way === 2) { emit(0x03, 0x40); touch(); move(p); if (next(2) === 0) touch(); countdown(); emit(0x0d, 0, 0x0b) }
+            else if (way === 3) { emit(0x02, 0x40); touch(); value(I32); emit(0x0d, 0); if (next(2) === 0) move(p); touch(); emit(0x0b) }
+            else touch(true)
+          }
         } else if (kind === 23 && nesting > 0 && next(3) === 0) {
           const outer = labels.map((l, i) => ({ l, label: labels.length - 1 - i })).filter(({ l }) => !l.loop)
           const { l, label } = pick(outer)
@@ -204,7 +244,7 @@ export function randomModule(seed: number): RandomModule {
       ...section(2, list([[...text('wasi_snapshot_preview1'), ...text('host'), 0, 0]])),
       ...section(3, list(functionTypes.map(t => encodeU32(t)))),
       ...section(4, list([[0x70, 1, table.length + 1, table.length + 1]])),
-      ...section(5, list([[1, 1, 4]])),
+      ...section(5, list([[1, 4, 8]])),
       ...section(6, list(globals.map((t, i) => [t, 1, ...(i === 0 ? [0x41, ...encodeS64(BigInt(5 + next(60)))] : init(t)), 0x0b]))),
       ...section(7, list([[...text('memory'), 2, 0], ...functions.map((_, i) => [...text(`f${i}`), 0, ...encodeU32(i + 1)])])),
       ...section(9, list([[0, 0x41, 0, 0x0b, ...list(table.map(f => encodeU32(f)))]])),
