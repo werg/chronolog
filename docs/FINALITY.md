@@ -429,6 +429,12 @@ thousand million years, and with one in ten it is far rarer still (calculated).
 A topic passes to another group only at the end of a period. That is a closing, and what stands for the history up to it is made of the time alone, so the next group needs nothing from the one before
 but that it closed. What one of them left open is settled by it also after its period has ended, beside what comes next. An entry in topics of several groups is decided by each for its own, in turns, as always.
 
+#### One signature for several domains
+
+A device that has to vote on several domains at once signs the vote on the authority alone, and names the others in it by their copies (`signs`, [ENTRY_FORMAT.md §11](ENTRY_FORMAT.md)). Whoever gets one of
+those counts it once that vote is there, and keeps it waiting until then. A device sends the vote on the authority along over a link with what it signs, and the service does at a start. Where the device stops in between, it signs what it had said when it starts again. A vote on one domain alone, and one with a root, has its
+own signature. Everybody who reads the authority sees by this how many other domains the device voted on and when, but not which.
+
 #### Votes by tag
 
 Nearly all of a vote is its signature. Where at least 16 vote together, a tag of 16 bytes for each recipient stands in its place, made

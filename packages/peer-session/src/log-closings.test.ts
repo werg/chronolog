@@ -110,7 +110,9 @@ describe('closings in sessions', () => {
     clock.t += 10
     const id = await write(a, 'a')
     await gossip(...here)
-    for (let heard = 0, wrong = 0; turns < 200 && a.factStatus('notes', id) !== 'final'; turns += said('prevote') ? 1 : 0) {
+    // Who is away may be the first to propose, and the others wait for it by the time of day (`proposeMs`): so the turns say nothing about that
+    const giveUp = Date.now() + 60_000
+    for (let heard = 0, wrong = 0; a.factStatus('notes', id) !== 'final'; turns += said('prevote') ? 1 : 0) {
       const votes = third.votesOn('notes').length + third.votesOn('authority').length, news = votes !== heard
       heard = votes
       await vote(clock, 1_000, one!, two!)
@@ -118,7 +120,7 @@ describe('closings in sessions', () => {
       if (news || (third.nextVoteDueAt() ?? Number.POSITIVE_INFINITY) <= clock.t - behind()) await vote(clock, 0, third)
       if (behind() > 0) { wrong++; expect(said('precommit')).toBe(false) }
       await gossip(...here)
-      if (turns === 199) throw new Error(`waits after ${wrong} turns with a wrong clock`)
+      if (Date.now() > giveUp) throw new Error(`waits after ${wrong} turns with a wrong clock`)
     }
     await gossip(...here)
     expect([turns >= 20, here.map(s => s.factStatus('notes', id))]).toEqual([true, ['final', 'final', 'final', 'final']])

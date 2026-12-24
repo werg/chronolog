@@ -10111,20 +10111,36 @@ export class LogSession {
     await this.#lookAgain()
     const given: (OwnVote & { readonly domain: string })[] = []
     try {
-      if (this.#votesRead) for (const duty of this.#duties()) {
-        const { domain, policy } = duty
+      const duties = this.#votesRead ? this.#duties() : [], due: VotingDuty[] = []
+      for (const duty of duties) {
         // Declared content that lies here already counts at once
         this.#openDates(duty)
         await this.#declaredContent.looked()
-        const due = this.#voteDueOn(duty)
-        if (due === null || due > this.#now()) continue
+        const at = this.#voteDueOn(duty)
+        if (at !== null && at <= this.#now()) due.push(duty)
+      }
+      // One signature for all of them: the vote on the authority names the others (`Vote.signs`)
+      const others = due.filter(({ domain }) => domain !== AUTHORITY_DOMAIN), together = due.length > 1 && duties[0]?.domain === AUTHORITY_DOMAIN
+      const say = (duty: VotingDuty) => (atMs: number) => this.#say(duty.domain, duty, closesThrough(duty.policy, this.#openDates(duty), atMs), atMs)
+      const all = async (domain: string, say: (atMs: number) => Partial<Vote> | null, bare: boolean) => {
         for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
-          const vote = await this.#votes.vote(domain, atMs => this.#say(domain, duty, closesThrough(policy, this.#openDates(duty), atMs), atMs))
+          const vote = await this.#votes.vote(domain, say, bare)
           if (vote === null) break
           given.push({ ...vote, domain })
           last = vote.atMs
         }
       }
+      for (const duty of others) await all(duty.domain, say(duty), together)
+      if (together) {
+        const { copies, signed } = await this.#votes.unsigned(others.map(({ domain }) => domain)), first = due[0]!.domain === AUTHORITY_DOMAIN ? say(due[0]!) : () => null
+        if (copies.length > 0) {
+          const vote = await this.#votes.vote(AUTHORITY_DOMAIN, atMs => ({ ...first(atMs), signs: copies }))
+          if (vote !== null) { given.push({ ...vote, domain: AUTHORITY_DOMAIN }); signed() }
+        }
+      }
+      if (due[0]?.domain === AUTHORITY_DOMAIN) await all(AUTHORITY_DOMAIN, say(due[0]), false)
+      // Where that came to nothing, now or before this device stopped, each has its own
+      for (const { domain } of duties) if (this.#votes.isBare(domain)) await this.#votes.show(domain)
     } finally {
       // Those of all domains in one request
       if (given.length > 0) this.#votesGoOut()
@@ -12854,6 +12870,8 @@ export class LogSession {
     const held = new Set(this.votesOn(domain).map(v => v.copy))
     return (this.#checkpointBases.get(domain)?.before ?? []).flatMap(([, copy]) => (held.has(copy) ? [] : [copy]))
   }
+  /** The votes on the authority that somebody needs to go by these on `domain` (`Vote.signs`). */
+  peerVotesSigning(domain: string, copies: readonly string[]): string[] { return domain === AUTHORITY_DOMAIN ? [] : this.#entries.signing(votesDomain(domain), copies) }
   peerVotes(domain: string, copies: readonly string[]): Uint8Array[] { return this.#entries.bytes(votesDomain(domain), copies) }
 
   /** Take votes a peer sent, each checked as from anybody. */

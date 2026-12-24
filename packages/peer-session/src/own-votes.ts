@@ -7,7 +7,7 @@
  * and its signature.
  */
 import { principalIdSync, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
-import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
+import { decodeAnyEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type Vote } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './clock.js'
 import { votesDomain } from './entry-log.js'
@@ -64,7 +64,7 @@ export interface OwnVotesOptions {
  */
 export type SayVote = (atMs: number) => Partial<Vote> | null
 
-interface Asked { readonly say: SayVote; readonly done: (vote: OwnVote | null) => void; readonly failed: (err: unknown) => void }
+interface Asked { readonly say: SayVote; readonly bare: boolean; readonly done: (vote: OwnVote | null) => void; readonly failed: (err: unknown) => void }
 
 /** Codes after which this key signs nothing here any more: its journal can't answer for it. */
 const OVER = /^CONSENSUS_(FENCED|JOURNAL|SAFETY|SIGNED_ELSEWHERE)/u
@@ -89,8 +89,8 @@ export class OwnVotes {
   #closed = false
   #wait: (() => void) | null = null
   #trouble: string | null = null
-  /** The last vote, while it has no signature. */
-  #bare: { readonly vote: OwnVote; readonly entry: Uint8Array } | null = null
+  /** Its votes that no signature stands for yet, the oldest first. Of open ones the last is enough, since it names those before it. */
+  #bare: readonly BareVote[] = []
   #showing: Promise<void> = Promise.resolve()
 
   private constructor(options: OwnVotesOptions) {
@@ -111,24 +111,32 @@ export class OwnVotes {
   /** The last vote signed here; why no other ever will be (`error`); and why that one isn't stored yet (`trouble`). */
   status(): { readonly last: OwnVote | null; readonly error: string | null; readonly trouble: string | null } { return { last: this.#last, error: this.#error, trouble: this.#trouble } }
 
-  /** One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say, or the clock is behind the last one. */
-  vote(say: SayVote): Promise<OwnVote | null> {
+  /**
+   * One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say, or the clock is behind the last one.
+   * `bare`: it may go without a signature for now, since the caller sees to one (`unsigned`, `show`).
+   */
+  vote(say: SayVote, bare = false): Promise<OwnVote | null> {
     return new Promise((done, failed) => {
       if (this.#closed || this.#error !== null) { failed(new Error(this.#error ?? 'OWN_VOTES_CLOSED')); return }
-      this.#asked.push({ say, done, failed })
+      this.#asked.push({ say, bare, done, failed })
       this.#writing ??= this.#write()
     })
   }
 
-  /** Sign the last vote now, if it has no signature yet: it stands for all before it. The vote is the same, and goes out again. */
+  /** The votes that no signature stands for yet. */
+  get unsigned(): readonly BareVote[] { return this.#bare }
+  /** A signature stands for these now (`Vote.signs`). */
+  signed(votes: readonly BareVote[]): void { this.#bare = this.#bare.filter(vote => !votes.includes(vote)) }
+
+  /** Sign now what has no signature yet. The votes are the same, and go out again. */
   show(): Promise<void> {
     const run = this.#showing.then(async () => {
       await this.#writing
       const bare = this.#bare
-      if (bare === null || this.#error !== null) return
-      const entry = signBare(bare.entry, hexToBytes(bare.vote.id), this.#options.key.signingSeed)
-      await this.#options.host.give({ ...bare.vote, entry })
-      if (this.#bare === bare) this.#bare = null
+      if (bare.length === 0 || this.#error !== null) return
+      const seals = sealEntries(bare.map(({ copy }) => copy), this.#options.key.signingSeed)
+      for (const [i, vote] of bare.entries()) await this.#options.host.give({ id: vote.id, atMs: vote.atMs, entry: withSeal(vote.entry, seals[i]!) })
+      this.signed(bare)
     })
     this.#showing = run.catch(() => undefined)
     return run
@@ -148,9 +156,8 @@ export class OwnVotes {
       if (host.forked()) { await journal.lose(); throw new Error('CONSENSUS_SIGNED_ELSEWHERE: two votes of this key follow the same one') }
       const signed = await journal.last(domain, 'entry'), held = [...host.heldFrom(signed?.n ?? 0)].sort((a, b) => a.atMs - b.atMs)
       let last = signed === null ? null : { id: signed.id, atMs: signed.n }
-      const bare = signed !== null && first && decodeAnyEntry(signed.bytes).seal === null
       // Whether it was shown since isn't in the journal, and showing it twice does no harm
-      if (bare) this.#bare = { vote: { id: signed.id, atMs: signed.n }, entry: signed.bytes }
+      if (signed !== null && first && decodeAnyEntry(signed.bytes).seal === null) this.#bare = [bareVote({ id: signed.id, atMs: signed.n }, signed.bytes)]
       // Signed here, and not among the votes held: maybe nobody has it
       if (signed !== null && !held.some(v => v.id === signed.id)) {
         await host.give({ id: signed.id, atMs: signed.n, entry: signed.bytes })
@@ -246,7 +253,7 @@ export class OwnVotes {
       this.#asked.shift()
       asked.push(next)
     }
-    return { asked, parts, signed: !namesOnly(vote) || this.#options.host.tags?.() !== true }
+    return { asked, parts, signed: !asked.every(one => one.bare) && (!namesOnly(vote) || this.#options.host.tags?.() !== true) }
   }
 
   async #sign(at: number, parts: readonly EntryPart[], signed: boolean): Promise<OwnVote> {
@@ -258,7 +265,7 @@ export class OwnVotes {
       return { id: bytesToHex(id), bytes: entry }
     })
     const vote = this.#last = { id, atMs: at }
-    this.#bare = signed ? null : { vote, entry }
+    this.#bare = signed ? this.#bare.filter(({ open }) => !open) : [...this.#bare.filter(({ open }) => !open), bareVote(vote, entry)]
     // It stands in the journal: until it is stored, nothing else follows it, and nobody is told that it failed
     for (let wait = 1_000; ; wait = Math.min(2 * wait, 60_000)) {
       try { await host.give({ ...vote, entry }); break } catch (err) { this.#trouble = err instanceof Error ? err.message : String(err) }
@@ -271,13 +278,18 @@ export class OwnVotes {
 }
 
 /** Whether a vote does nothing but name what comes next in some topics. */
-const namesOnly = ({ places = [], list = [], also = [], agreements = [], closed = null, root = null, came = null, seen = [] }: Partial<Vote>): boolean =>
-  places.length > 0 && list.length + also.length + agreements.length + seen.length === 0 && closed === null && root === null && came === null
+const namesOnly = ({ places = [], list = [], also = [], agreements = [], closed = null, root = null, came = null, signs = [], seen = [] }: Partial<Vote>): boolean =>
+  places.length > 0 && signs.length + list.length + also.length + agreements.length + seen.length === 0 && closed === null && root === null && came === null
 
-/** An entry that went out without its signature, with it. */
-function signBare(bytes: Uint8Array, id: Uint8Array, signingSeed: Uint8Array): Uint8Array {
-  const entry = decodeAnyEntry(bytes), copy = entryCopy(id, 'sealing' in entry ? entry.sealing : null), [seal] = sealEntries([copy], signingSeed)
-  return 'sealing' in entry ? encodeSentEntry({ ...entry, seal: seal! }) : encodeEntry({ ...entry, seal: seal! })
+/** A vote that went out without its signature. `open`: anybody can read which vote it names by `after`. */
+export interface BareVote extends OwnVote { readonly entry: Uint8Array; readonly copy: Uint8Array; readonly open: boolean }
+function bareVote(vote: OwnVote, entry: Uint8Array): BareVote {
+  const sent = decodeAnyEntry(entry), sealed = 'sealing' in sent
+  return { ...vote, entry, copy: entryCopy(hexToBytes(vote.id), sealed ? sent.sealing : null), open: !sealed }
+}
+function withSeal(bytes: Uint8Array, seal: EntrySeal): Uint8Array {
+  const entry = decodeAnyEntry(bytes)
+  return 'sealing' in entry ? encodeSentEntry({ ...entry, seal }) : encodeEntry({ ...entry, seal })
 }
 
 /** The step a vote has to be given under, or null where any will do. */
@@ -291,6 +303,6 @@ function together(a: Partial<Vote>, b: Partial<Vote>): Partial<Vote> | null {
   return {
     list: once([...a.list ?? [], ...b.list ?? []], l => l.copy), also: once([...a.also ?? [], ...b.also ?? []], id => id),
     places: [...a.places ?? [], ...b.places ?? []], agreements: [...a.agreements ?? [], ...b.agreements ?? []],
-    closed: closed ?? b.closed ?? null, root: root ?? b.root ?? null, came: a.came ?? b.came ?? null, seen, ...under === null ? {} : { under },
+    closed: closed ?? b.closed ?? null, root: root ?? b.root ?? null, came: a.came ?? b.came ?? null, seen, signs: once([...a.signs ?? [], ...b.signs ?? []], copy => copy), ...under === null ? {} : { under },
   }
 }

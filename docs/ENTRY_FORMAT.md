@@ -171,6 +171,9 @@ log, in a link, to whoever takes it over). An answer leaves out a vote's signatu
 (`votesTogether`). A vote with a `root` keeps its own, since a checkpoint shows it alone. Whoever needs the signature of one vote, to prove a lie to
 somebody who has nothing else, asks the service for that vote by name (`entriesNamed`) and gets it whole.
 
+- **A vote on the authority can stand for votes on other domains** (`signs`), sealed ones too, whose `after` only their readers see. A device that votes on several domains at once
+  so makes one signature, and everybody checks one. Such a vote comes from the service without one of its own, and with it at a start the vote on the authority that names it. A
+  vote with a `root` is always signed itself.
 - **One without either isn't none, it is not there yet.** It counts as soon as such a later one arrives, or a right signature of its own. So the rule is
   the same for everybody, whatever came first.
 - **The later entry only has to be signed.** It may be refused, late or withdrawn itself, or what counts would depend on its outcome.
@@ -447,7 +450,7 @@ two. Hashing the parts takes about 15 short hashes for an entry with one part.
 ## 11. Votes
 
 A vote is an entry in the reserved domain `votes/<domain>`, which is chained. Its record follows from the decided domain's, with the same readers and the
-same group. The vote before it is in `after`, and its clock is its date (section 6). A vote is only ever about its own domain. It is signed alone and not
+same group. The vote before it is in `after`, and its clock is its date (section 6). A vote is only ever about its own domain, besides that one on the authority can lend others its signature (`signs`). It is signed alone and not
 together with others, so that a shown one stays small.
 
 | Part | Says |
@@ -459,6 +462,7 @@ together with others, so that a shown one stays small.
 | `root` = F, A, R, P | The domain's root R at the cut F, under the authority as of A. P is the hash of what the signer made of that state for who waits for it (a picture of the page, as it is stored), or `null`. With F = `null` an early one, see below; it has no P |
 | `seen` = [vote, …] | The last votes of others that the voter had: by their ids, ascending, each once, 1 to 16 |
 | `came` = `from`, group, after, through, digest | What came in among the topics of the voter's group, see below. `from` is the start of the segment of voters, and the groups of a segment count from 0 |
+| `signs` = [copy, …] | Other votes of this voter that this one's signature stands for too, by their copies: ascending, each once, 1 to 256. Only in a vote on the authority, whose votes everybody reads |
 | `place/n` = topic, `after`, `from`, entry | What comes next in one topic's history |
 | `agree/n` = topic, `after`, `from`, try, step, answer | A step of an agreement on what the first votes left open. For a proposal three more values: `backed`, votes, and what it is about |
 
@@ -467,7 +471,7 @@ with none of them.
 Otherwise everything after it would wait for good. (`packages/kernel/src/vote.ts`)
 
 **One signature stands for a voter's whole chain,** as for all entries (section 3): a vote counts if it is signed, or if a later signed one of the same
-voter names it by `after`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
+voter names it by `after`, or one on the authority by `signs`. Two votes after the same one prove a lie once each branch has a signed vote. Somebody else's vote never stands for one, also not
 by `also`. Whoever passes on votes without their signatures sends the signed one along (section 3).
 
 **`under`, the step a vote is given under.** A step changes who decides in the log or orders it. Steps count from 1, and each names the one before it.

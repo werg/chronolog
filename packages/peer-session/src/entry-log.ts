@@ -11,7 +11,7 @@ import { concatBytes, utf8, bytesToHex, equalBytes, hexToBytes, throwHostFault, 
 import { epochKeyCommitment, decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
   copyBySealing, decodeAnyEntry, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, EntryError, entryFromPart, entryId, entryRoot, readContents, readEntry, sealChecks, sealEntries, sealingDigest, shownSigners,
-  signatureHolds, withoutSeal, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type MaybeSealed, type SentEntry, type SignatureCheck,
+  signatureHolds, signsOf, withoutSeal, type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type FactLabel, type LogEntry, type MaybeSealed, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
@@ -23,6 +23,7 @@ import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryR
 const VOTES = 'votes/'
 /** The domain that holds the votes on `domain`. No domain of a genesis can have such a name. */
 export const votesDomain = (domain: string): string => VOTES + domain
+const VOTES_ON_AUTHORITY = votesDomain('authority')
 /** The domain whose votes `domain` holds, or null for any other. Nobody votes on votes. */
 export const votedOn = (domain: string): string | null => domain.startsWith(VOTES) && !domain.startsWith(VOTES + VOTES) ? domain.slice(VOTES.length) : null
 /** The record of the votes on `record`'s domain: the same people read them. Who votes and when is always shown, since every reader counts them. */
@@ -127,11 +128,13 @@ export const entryHolds = (outer: OuterEntry, keyOf: KeyOf): boolean => hold(out
 
 /** A vote as those after it name it. */
 export const voteName = (by: Uint8Array, id: Uint8Array): string => `${bytesToHex(by)}/${bytesToHex(id)}`
-/** The vote that this one stands for too, where anybody can read which: the one before it by the same voter. */
-export function voteBefore(vote: Pick<Entry, 'head' | 'parts'>): string | null {
+/** The votes that this one stands for too, where anybody can read which: the one before it by the same voter, by its id, and those on other domains that it names, by their copies (`signsOf`). */
+export function votesBehind(vote: Pick<Entry, 'head' | 'parts'>): readonly string[] {
   const after = idBefore(vote)
-  return after === null ? null : voteName(vote.head.by, after)
+  return [...after === null ? [] : [after], ...signsOf(vote)].map(id => voteName(vote.head.by, id))
 }
+/** Both names a vote can stand under there. */
+export const votesNames = ({ entry, id, copy }: OuterEntry): readonly string[] => [voteName(entry.head.by, id), ...'sealing' in entry ? [voteName(entry.head.by, copy)] : []]
 /** Its id, which is its copy as well where votes are open. */
 export function idBefore({ parts }: Pick<Entry, 'parts'>): Uint8Array | null {
   const after = parts.find(([name]) => name === 'after')?.[1]
@@ -140,16 +143,16 @@ export function idBefore({ parts }: Pick<Entry, 'parts'>): Uint8Array | null {
 
 /**
  * Those of `votes` that a signature stands for: their own, or without one that of a later vote of the same voter that names
- * them, directly or through others. `named`: what votes name that were taken before (`voteBefore`).
+ * them, directly or through others. `named`: what votes name that were taken before (`votesBehind`).
  */
-export function votesStanding(votes: readonly OuterEntry[], keyOf: KeyOf, named: ReadonlySet<string> = new Set()): ReadonlySet<OuterEntry> {
-  const out = new Set<OuterEntry>(), here = new Set(named)
-  for (const vote of [...votes].sort((a, b) => b.entry.head.at! - a.entry.head.at!)) {
-    const { entry, id } = vote
-    if (entry.seal === null ? !here.has(voteName(entry.head.by, id)) : !entryHolds(vote, keyOf)) continue
+export function votesStanding(votes: readonly OuterEntry[], keyOf: KeyOf, named: (name: string) => boolean = () => false): ReadonlySet<OuterEntry> {
+  const out = new Set<OuterEntry>(), here = new Set<string>(), onAuthority = ({ entry }: OuterEntry) => Number(entry.head.domain === VOTES_ON_AUTHORITY)
+  // Those on the authority stand for some on other domains, and a later one for those before it
+  for (const vote of [...votes].sort((a, b) => onAuthority(b) - onAuthority(a) || b.entry.head.at! - a.entry.head.at!)) {
+    const { entry } = vote
+    if (entry.seal === null ? !votesNames(vote).some(name => here.has(name) || named(name)) : !entryHolds(vote, keyOf)) continue
     out.add(vote)
-    const before = 'parts' in entry ? voteBefore(entry) : null
-    if (before !== null) here.add(before)
+    if ('parts' in entry) for (const name of votesBehind(entry)) here.add(name)
   }
   return out
 }
@@ -158,11 +161,15 @@ export function votesStanding(votes: readonly OuterEntry[], keyOf: KeyOf, named:
  * Rows of votes as they go out in one answer: without the signature where a later one in it stands for them. It is most of a vote's bytes, and
  * whoever gets them checks one for each voter. One with a root keeps its own, since a checkpoint shows it alone. So does one whose follower is
  * sealed: nobody here can tell. Whoever needs one all the same asks for it by name (`entriesNamed`). `signed`: those that keep theirs, which
- * are by all the voters there are in `rows`.
+ * are by all the voters there are in `rows`. `bare`: those that came without one.
  */
-export function votesTogether<T extends Pick<StoredLogEntry, 'entry' | 'copy'>>(rows: readonly T[]): { readonly rows: T[]; readonly signed: T[] } {
-  const read = rows.map(({ entry }) => { const vote = entry === undefined ? null : decodeAnyEntry(entry); return vote === null || 'sealing' in vote ? null : vote })
-  const named = new Set(read.flatMap(vote => (vote === null ? null : voteBefore(vote)) ?? []))
+export function votesTogether<T extends Pick<StoredLogEntry, 'entry' | 'copy'>>(rows: readonly T[]): { readonly rows: T[]; readonly signed: T[]; readonly bare: (readonly [by: Uint8Array, copy: string])[] } {
+  const bare: (readonly [Uint8Array, string])[] = [], read = rows.map(({ entry, copy }) => {
+    const vote = entry === undefined ? null : decodeAnyEntry(entry)
+    if (vote?.seal === null) bare.push([vote.head.by, copy])
+    return vote === null || 'sealing' in vote ? null : vote
+  })
+  const named = new Set(read.flatMap(vote => (vote === null ? [] : votesBehind(vote))))
   const signed: T[] = []
   const all = rows.map((row, i) => {
     const vote = read[i]
@@ -170,7 +177,7 @@ export function votesTogether<T extends Pick<StoredLogEntry, 'entry' | 'copy'>>(
     if (vote == null || vote.parts.some(([name]) => name === 'root') || !named.has(`${bytesToHex(vote.head.by)}/${row.copy}`)) { signed.push(row); return row }
     return { ...row, entry: withoutSeal(row.entry!, vote.seal) }
   })
-  return { rows: all, signed }
+  return { rows: all, signed, bare }
 }
 
 /** What an entry of a private domain says, opened. */
@@ -209,7 +216,8 @@ const withKeys = (opened: InnerEntry | NotOpened, keys: readonly WholeKey[]): In
 
 /** Whether what nobody but the group could check holds too: who signs along, and an entry taken over. */
 function signedAlong(entry: LogEntry, seal: EntrySeal | null, ids: { readonly id: Uint8Array; readonly copy: Uint8Array }, keyOf: KeyOf): NotOpened | null {
-  if (entry.along.length === 0 && entry.takes === null) return seal?.signatures.length === 1 ? null : 'unsigned'
+  // Of a vote without one another stands for it, or a tag: that was checked with this copy too
+  if (entry.along.length === 0 && entry.takes === null) return seal === null || seal.signatures.length === 1 ? null : 'unsigned'
   const checks = sealsOf(entry, seal, ids, keyOf)
   // Those inside are always here with it. Its author's was, when this copy was checked
   return checks !== null && 'missing' in checks ? 'locked' : hold(checks) ? null : 'unsigned'
@@ -430,8 +438,10 @@ export class EntryLogs {
   readonly #mine = new Map<string, Map<string, KeptEntry>>()
   /** Held for others, by copy: this device lacks the group's key to read it. */
   readonly #unread = new Map<string, { readonly domain: string; head?: SealedCopy }>()
-  /** By domain, the votes that a signature held here stands for through a later one (`voteBefore`): read once one without a signature comes. */
+  /** By domain, the votes that a signature held here stands for through a later one (`votesBehind`): read once one without a signature comes. */
   readonly #stoodFor = new Map<string, Set<string>>()
+  /** The vote on the authority that each of these on another domain is signed by (`Vote.signs`): both by their copies. */
+  readonly #signedBy = new Map<string, string>()
   #sending: Promise<unknown> = Promise.resolve()
   readonly #listeners = new Set<(domain: string, entries: readonly LogEntry[]) => void>()
 
@@ -460,12 +470,13 @@ export class EntryLogs {
   }
 
   #standsFor(domain: string, vote: LogEntry): void {
-    const of = this.#stoodFor.get(domain), before = of === undefined ? null : voteBefore(vote)
-    if (before !== null) of!.add(before)
+    for (const copy of signsOf(vote)) this.#signedBy.set(bytesToHex(copy), vote.copy)
+    const of = this.#stoodFor.get(domain)
+    if (of !== undefined) for (const name of votesBehind(vote)) of.add(name)
   }
   #stoodForIn(domain: string): ReadonlySet<string> {
     let of = this.#stoodFor.get(domain)
-    if (of === undefined) this.#stoodFor.set(domain, of = new Set([...this.#held.get(domain)?.values() ?? []].flatMap(({ row, entry }) => (entry === null || row.tagged === true ? [] : voteBefore(entry) ?? []))))
+    if (of === undefined) this.#stoodFor.set(domain, of = new Set([...this.#held.get(domain)?.values() ?? []].flatMap(({ row, entry }) => (entry === null || row.tagged === true ? [] : votesBehind(entry)))))
     return of
   }
   /** A signature stands for the vote `copy`, and so for all before it in its chain. Those of them that only this device could tell until now. */
@@ -582,6 +593,13 @@ export class EntryLogs {
   items(domain: string): { readonly timestamp: number; readonly id: string }[] {
     return [...this.#held.get(domain) ?? []].flatMap(([id, { row }]) => (row.tagged === true ? [] : [{ timestamp: row.at, id }]))
   }
+  /** The votes on the authority that those of `copies` are signed by which have no signature of their own: whoever gets these needs those too. */
+  signing(domain: string, copies: readonly string[]): string[] {
+    return [...new Set(copies.flatMap(copy => {
+      const entry = this.row(domain, copy)?.entry, by = entry === undefined || decodeAnyEntry(entry).seal !== null ? undefined : this.#signedBy.get(copy)
+      return by !== undefined && this.row(VOTES_ON_AUTHORITY, by) !== undefined ? [by] : []
+    }))]
+  }
   bytes(domain: string, copies: readonly string[]): Uint8Array[] {
     return copies.flatMap(copy => { const row = this.#held.get(domain)?.get(copy)?.row; return row?.entry === undefined || row.tagged === true ? [] : [row.entry] })
   }
@@ -616,7 +634,7 @@ export class EntryLogs {
     }
     // Votes stand for those before them, also for some that came earlier and wait
     const votes = votedOn(domain) === null || coming.length === 0 ? null : coming.filter(({ checks }) => checks !== 'stored').map(({ outer }) => outer)
-    const standing = votes === null ? null : votesStanding(votes, keyOf, votes.every(({ entry }) => entry.seal !== null) ? undefined : this.#stoodForIn(domain))
+    const standing = votes === null ? null : votesStanding(votes, keyOf, votes.every(({ entry }) => entry.seal !== null) ? undefined : name => this.#stoodForIn(domain).has(name) || this.#stoodForIn(VOTES_ON_AUTHORITY).has(name))
     try {
       for (const { one, row, outer, checks } of coming) {
         const { copy } = row, stored = checks === 'stored', waited = this.#waiting.has(copy) || one.unchecked === true
@@ -666,7 +684,24 @@ export class EntryLogs {
       this.#tell(domain, stood.length === 0 ? readable : [...readable, ...stood])
     }
     if (standing !== null && added.length > 0 && [...this.#waiting.values()].some(({ row }) => row.domain === domain && decodeAnyEntry(row.entry!).seal === null)) await this.takeWaiting(domain)
+    if (domain === VOTES_ON_AUTHORITY) await this.#signedElsewhere([...added.flatMap(copy => (held.get(copy)?.row.tagged === true ? [] : held.get(copy)?.entry ?? [])), ...stood], source)
     return { accepted, added, rejected, broken }
+  }
+
+  /** Votes on other domains that these on the authority are signed for too: those here that only this device could tell until now, and those that waited. */
+  async #signedElsewhere(signed: readonly LogEntry[], source: EntrySource): Promise<void> {
+    const copies = signed.flatMap(vote => signsOf(vote).map(bytesToHex))
+    if (copies.length === 0) return
+    const wait = new Set<string>()
+    for (const copy of copies) { const waits = this.#waiting.get(copy); if (waits !== undefined) wait.add(waits.row.domain) }
+    for (const [domain, held] of this.#held) {
+      if (votedOn(domain) === null) continue
+      const stood = copies.flatMap(copy => (held.get(copy)?.row.tagged === true ? this.#stand(domain, copy) : []))
+      if (stood.length === 0) continue
+      await this.#host.taken(domain, stood.map(({ copy }) => copy), source, {})
+      this.#tell(domain, stood)
+    }
+    for (const domain of wait) await this.takeWaiting(domain)
   }
 
   /** Holds copies of the store that nobody could read here yet. */
@@ -827,7 +862,9 @@ export class EntryLogs {
       const keys = signerKeys([row.entry!], this.#host.keyOf)
       if (keys.length > 0) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], { row, keys }])
     }
-    // Whoever takes one that came here without its signature has to have the one after it first
+    // Whoever takes one that came here without its signature has to have the one that is signed for it first: a later one, or one on the authority
+    const onAuthority = byDomain.get(VOTES_ON_AUTHORITY)
+    if (onAuthority !== undefined) { const others = [...byDomain].filter(([domain]) => domain !== VOTES_ON_AUTHORITY); byDomain.clear(); for (const [domain, items] of [[VOTES_ON_AUTHORITY, onAuthority] as const, ...others]) byDomain.set(domain, items) }
     for (const [domain, items] of byDomain) {
       const bare = new Set(items.filter(({ row }) => decodeAnyEntry(row.entry!).seal === null))
       if (bare.size > 0) byDomain.set(domain, [...items.filter(item => !bare.has(item)), ...[...bare].sort((a, b) => b.row.at - a.row.at)])
