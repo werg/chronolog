@@ -15,6 +15,8 @@ export interface TriedRow extends FoldItem { readonly entry: LogEntry }
 export interface EntryTrialsHost {
   /** The engine of all that is held of the domain; none while nothing of it is folded. */
   live(domain: string): DomainFoldEngine | undefined
+  /** Fold what is held of the domain. */
+  begin(domain: string): Promise<unknown>
   /** Another number whenever that fold went on. */
   moves(domain: string): number
   /** When the fold going on has ended. */
@@ -151,6 +153,7 @@ export class EntryTrials {
 
   /** The engine to try the next ones on: with all that is folded here, and what passed since. */
   async #trial(domain: string, turns: number = TURNS): Promise<Trial | null> {
+    if (this.#host.live(domain) === undefined) await this.#host.begin(domain)
     const live = this.#host.live(domain), moves = this.#host.moves(domain), before = this.#trials.get(domain)
     if (before !== undefined && before.live === live && before.moves === moves) return before
     this.#trials.delete(domain)

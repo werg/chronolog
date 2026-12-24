@@ -67,7 +67,8 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 
 - **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
-  the log has never seen too, and a program that doesn't look at the author lets everybody do everything. In a private domain it takes the group's key.
+  the log has never seen too, and a program that doesn't look at the author lets everybody do everything. In a private domain nobody gets that far
+  without `write` there. How a device keeps junk out: [Keys without a right](#keys-without-a-right).
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
 - **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
 - **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
@@ -77,6 +78,28 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 - **A final state can be written down** (`state` of `finalState`) and used later, as long as its parts are there. The device keeps those of the last ones only.
 - **`prove` reads trees of our kind** (`rust/core/tree`). A program that keeps another kind gets `BATCH_PROOF_FORMAT` below its topics.
 - **Opening reads the top of the state.** A payment then reads the parts on its way: with 3,000 rows, 4 parts and 7.
+
+## Keys without a right
+
+Anybody makes keys without end, so a good signature is no reason to keep what one of them sent. **Whoever judges such an entry is a voter or another
+device that runs the program, never the service.** The service holds and passes on. It runs no program, and nothing rests on its word.
+
+- **A device tries the entry first,** behind all that it holds and that isn't ordered yet, one after the other, as it shows its own writes. If the
+  program accepts it, or takes something for it, the device keeps it and passes it on. Of any other nothing stays, and nobody hears of it from there. Of
+  two payments with the same money the first one comes in.
+- **What comes to nothing counts against who sent it:** the link, or the caller of a service. Counted is the fuel that `bound` announces, not the number
+  of entries. One sender may have 16 of the costliest entries of the domain (`factFuel`) tried in vain in a minute, all together 64 (`TRIED`). What is
+  covered costs nothing.
+- **An entry that a certificate or a counting vote names is taken always,** whatever comes of it here. One that a member only proposes in a batch is taken on that
+  member's account: it may cost as much as one sender's, and no other member's proposals suffer from it.
+- **The service hands such an entry on** to the voters and orderers that are connected, stores nothing, and answers `VOTERS_JUDGE` with their number. With `voters: 0`
+  nobody there can check it now. It hands on up to `HANDED_ON` for each caller (`caller` of `createLogServiceHandler`) and in all, and a voter can ask it to hand on
+  nothing more from one caller for a while. Once a batch or a vote names the entry the service takes it, from whoever brings it: whoever gives it that batch
+  gives it the entry too. Where the log has the service itself vote on the domain, the service stores it at once, because that is what it votes for.
+- **The payer's device keeps the entry** until it is in. It goes to the service again when a voter comes, when a batch names it, when something it reads changed here, or
+  after batches that came without it, twice as many each time. Never by the clock.
+- **A service that lies stops nothing.** It may say that nobody is there, or say that it handed the entry on and drop it. Over any link to a voter the entry still
+  comes in, and no refusal is ever taken from the service's word: why a payment isn't covered, the payer's own device says.
 
 ## Topics
 

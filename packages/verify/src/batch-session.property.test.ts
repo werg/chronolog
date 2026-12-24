@@ -137,9 +137,10 @@ it('a key that the log has never seen enters a payment, and so does one that it 
     const paid = await send(s, pay('p1', 'p2', 30)), note = await s.authorCommand({ domain: 'notes', topic: 'note', command: 'add', input: 1 })
     await s.syncWithHost()
     expect([s.refusalOf(paid.factId), s.refusalOf(note.factId)?.code]).toEqual([undefined, 'UNAUTHORIZED'])
-    // At once: nobody has to ask first whose key it is
-    expect(submitted.mock.calls.filter(([, { domain }]) => domain === DOMAIN)).toHaveLength(1)
-    await mine.syncWithHost()
+    // At once: nobody has to ask first whose key it is. The service can't judge it, and nobody listens there who could
+    const given = submitted.mock.calls.flatMap(([, { domain }], i) => (domain === DOMAIN ? [submitted.mock.results[i]!.value as ReturnType<typeof host.submitEntries>] : []))
+    expect(await Promise.all(given)).toEqual([[expect.objectContaining({ code: 'VOTERS_JUDGE', voters: 0 })]])
+    await reconcilePeerSessions(s, mine)
     expect([await balance(mine, 'p1'), await balance(mine, 'p2')]).toEqual([1_000 - 30 * (i + 1), 1_000 + 30 * (i + 1)])
     expect(mine.knownFact('notes', note.factId)).toBeUndefined()
   }

@@ -10,7 +10,7 @@ import { journalIn } from './committee-network.fixture.js'
 import { admitAs } from './datalog-authority.js'
 import { TRIED } from './entry-trials.js'
 import { LogApplicationSession } from './log-application.js'
-import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis, reconcilePeerSessions, sequencerPolicy, type LogPrincipalIdentity } from './log-session.js'
+import { batchConfig, createLog, createLogIdentity, LogService, LogSession, putGenesis, reconcilePeerSessions, sequencerPolicy, type LogPrincipalIdentity } from './index.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 
 const DOMAIN = 'bank', TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1', PEOPLE = Array.from({ length: 12 }, (_, i) => `p${i}`)
@@ -28,17 +28,17 @@ const send = async (s: LogSession, input: Uint8Array) => {
 }
 
 /** A log whose payments the owner's device orders. The service has no part in that. Everybody has 1,000. */
-async function setUp() {
+async function setUp(factFuel = 10_000_000) {
   const clock = { ahead: 0 }, now = () => Date.now() + clock.ahead, owner = createLogIdentity(), orderer = orderingKeyOf(owner), store = new MemoryBytesStore()
   const host = new LogService({ identity: createLogIdentity(), store, now })
   const genesis = await createLog(host, {
     creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 100, intervalMs: 0, roundMs: 1 },
-    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000, finality: sequencerPolicy(orderer.publicKeyHex, { windowMs: 1_000, intervalMs: 0 }) }],
+    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel, finality: sequencerPolicy(orderer.publicKeyHex, { windowMs: 1_000, intervalMs: 0 }) }],
     initialAuthority: admitAs(createLogIdentity().id, 'writer'),
   })
   const app = async (identity: LogPrincipalIdentity, service: LogService = host) => {
     const own = identity === owner ? { orderingKey: orderer, signing: await journalIn(new MemoryBytesStore(), orderer.publicKeyHex, true, genesis.logId) } : {}
-    const a = await LogApplicationSession.open({ genesis, identity, checkpoints: { publishEvery: 0 }, cas, sandbox, host: service, now, ...own })
+    const a = await LogApplicationSession.open({ genesis, identity, store: new MemoryBytesStore(), checkpoints: { publishEvery: 0 }, cas, sandbox, host: service, now, ...own })
     onTestFinished(() => a.close())
     await a.caughtUp()
     return a
@@ -55,7 +55,7 @@ async function setUp() {
   })).toMatchObject({ ok: true })
   clock.ahead += 200
   await first.syncWithHost()
-  return { clock, host, owner, genesis, app, session, first, stored: async () => (await host.pullAfter(genesis.logId, DOMAIN, undefined)).entries.map(e => e.id) }
+  return { clock, host, owner, genesis, app, session, first, stored: async () => (await host.pullAfter(genesis.logId, DOMAIN, '')).entries.map(e => e.id) }
 }
 
 it('a service with no voter there keeps nothing and says so; once one comes, it hands the payment on and takes it when a batch names it', async () => {
@@ -80,12 +80,12 @@ it('a service with no voter there keeps nothing and says so; once one comes, it 
 
 it('a voter lets go what comes to nothing: neither it nor the service has it, and the payer keeps it', async () => {
   const { owner, app, stored } = await setUp(), judge = await app(owner), payer = await app(createLogIdentity()), offered = vi.spyOn(judge.session, 'ingestOffer')
-  // It says that it has more than it has: its own device would see that as well
-  const bad = await payer.session.authorCommand({ domain: DOMAIN, topic: 't0', command: 'entry', input: pay('p1', 'p2', 3_000) })
+  // Nobody has anything under that name, so there is nothing to take for it either
+  const bad = await send(payer.session, pay('nobody', 'p2', 3_000))
   await payer.sync()
   await vi.waitFor(() => { expect(offered).toHaveBeenCalled() }, { timeout: 30_000 })
   await Promise.all(offered.mock.results.map(r => r.value as Promise<void>))
-  expect([judge.session.knownFact(DOMAIN, bad.factId), await stored(), await balance(judge.session, 'p1')]).toEqual([undefined, [], 1_000])
+  expect([judge.session.knownFact(DOMAIN, bad.factId), await stored(), await balance(judge.session, 'p2')]).toEqual([undefined, [], 1_000])
 }, 120_000)
 
 it.each([
@@ -113,17 +113,18 @@ it.each([
 }, 120_000)
 
 it('of two payments with the same money a link brings one in, junk counts against the link, and what a batch names is taken anyway', async () => {
-  const { owner, session, clock } = await setUp(), judge = await session(owner), payer = await session(createLogIdentity(), undefined)
+  const { owner, session, clock } = await setUp(20_000), judge = await session(owner), payer = await session(createLogIdentity(), undefined)
   await reconcilePeerSessions(judge, payer)
-  const raw = (input: Uint8Array) => payer.authorCommand({ domain: DOMAIN, topic: 't0', command: 'entry', input })
-  const one = await raw(pay('p1', 'p2', 900)), two = await raw(pay('p1', 'p3', 900))
+  const one = await send(payer, pay('p1', 'p2', 1_000))
+  clock.ahead += 5
+  const two = await send(payer, pay('p1', 'p3', 1_000))
   await reconcilePeerSessions(payer, judge)
   expect([one, two].map(({ factId }) => judge.knownFact(DOMAIN, factId) !== undefined)).toEqual([true, false])
-  expect([await balance(judge, 'p1'), await balance(judge, 'p2'), await balance(judge, 'p3')]).toEqual([100, 1_900, 1_000])
+  expect([await balance(judge, 'p1'), await balance(judge, 'p2'), await balance(judge, 'p3')]).toEqual([0, 2_000, 1_000])
 
   const spammer = await session(createLogIdentity(), undefined)
   await reconcilePeerSessions(judge, spammer)
-  for (let i = 0; i < TRIED.all * 2; i++) await spammer.authorCommand({ domain: DOMAIN, topic: 't0', command: 'entry', input: pay('p4', 'p5', 2_000 + i) })
+  for (let i = 0; i < 6 * TRIED.each; i++) await send(spammer, pay('nobody', 'p5', 2_000 + i))
   const good = await send(spammer, pay('p6', 'p7', 1))
   await reconcilePeerSessions(spammer, judge)
   expect(judge.knownFact(DOMAIN, good.factId)).toBeUndefined()
@@ -131,5 +132,4 @@ it('of two payments with the same money a link brings one in, junk counts agains
   const third = await send(payer, pay('p8', 'p9', 1))
   await reconcilePeerSessions(payer, judge)
   expect(judge.knownFact(DOMAIN, third.factId)).toBeDefined()
-  clock.ahead += 1
 }, 120_000)

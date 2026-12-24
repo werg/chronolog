@@ -11968,6 +11968,8 @@ export class LogSession {
 
   /** Who asked the service for what (`#judged`), and the callers it was asked to hold back. */
   #offersAsked = ''
+  /** The domains that the service knows of on this signal stream. */
+  readonly #offersOpen = new Set<string>()
   readonly #callers = new Map<string, { readonly payer: object; heldBackUntilMs: number }>()
 
   /**
@@ -11979,13 +11981,15 @@ export class LogSession {
     const notFrom = [...this.#callers].flatMap(([from, { heldBackUntilMs }]) => (heldBackUntilMs > now ? [[from, heldBackUntilMs] as const] : [])), asked = JSON.stringify([domains, notFrom])
     if (host === null || !this.#online || (!opened && asked === this.#offersAsked)) return
     this.#offersAsked = asked
+    if (opened) this.#offersOpen.clear()
     try {
       for (const domain of domains) {
         const key = this.#certifies(domain) ? this.orderingKey! : this.identity
         await this.#withHostClock(() => host.takeOffers(this.logId, signHostRequest({
-          action: 'take_offers', to: host.address, logId: this.logId, body: { domain, listener: this.identity.id, opened, notFrom }, issuedAtMs: this.#hostNow(),
+          action: 'take_offers', to: host.address, logId: this.logId, body: { domain, listener: this.identity.id, opened: !this.#offersOpen.has(domain), notFrom }, issuedAtMs: this.#hostNow(),
           signer: { publicKey: hexToBytes(key.publicKeyHex), signingSeed: key.signingSeed },
         })))
+        this.#offersOpen.add(domain)
       }
     } catch (err) {
       this.#offersAsked = ''
@@ -12070,6 +12074,7 @@ export class LogSession {
     const { EntryTrials } = await import(/*! @chronolog-lazy */ './entry-trials.js')
     return new EntryTrials({
       live: domain => this.#engines.get(domain),
+      begin: domain => this.#rebuildDomainEngine(domain),
       moves: domain => this.#foldMoves.get(domain)?.count ?? 0,
       rest: async domain => { await this.#runs.get(domain)?.over },
       ordered: domain => this.#laneRecord(domain) !== undefined,

@@ -2653,7 +2653,8 @@ export class LogService {
     const from = caller === undefined ? null : bytesToHex(sha256Sync(concatBytes(this.#callerSalt, utf8(caller)))).slice(0, 32), offer: EntryOffer = { domain, entry, keys, from }
     let voters = 0
     for (const { key, value } of await this.#scan(EntryKeys.takers(logId, domain))) {
-      const { listener, notFrom } = decodeRecord<EntryTaker>(value)
+      const { listener, notFrom } = decodeRecord<EntryTaker>(value), taker = key.slice(EntryKeys.takers(logId, domain).length) as PrincipalId
+      if (!await this.#votesNow(log, domain, taker)) { this.#del(key); continue }
       if (notFrom.some(([name, untilMs]) => name === from && untilMs > now)) continue
       if (this.#emitSignal(logId, { seq: this.#ring(logId).seq, from: this.identity.id, to: listener, topic: ENTRY_OFFER_SIGNAL, payload: offer, sentAtMs: now })) voters++
       else this.#del(key)
