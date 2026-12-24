@@ -86,6 +86,10 @@ it('a service with no voter there keeps nothing and says so; once one comes, it 
   const other = await session(createLogIdentity())
   for (const s of [judge.session, payer.session, other]) await vi.waitFor(async () => { expect([s.factStatus(DOMAIN, paid.factId), await balance(s, 'p2')]).toEqual(['final', 1_030]) }, { timeout: 30_000, interval: 100 })
   await vi.waitFor(() => { expect(payer.session.pendingCount).toBe(0) }, { timeout: 30_000 })
+  // Then it is quiet: no sync brings on the next
+  const pulled = vi.spyOn(host, 'pullAfter')
+  await new Promise(resolve => setTimeout(resolve, 2_000))
+  expect(pulled.mock.calls.length).toBeLessThan(20)
 }, 120_000)
 
 it('a voter lets go what comes to nothing: neither it nor the service has it, and the payer keeps it', async () => {

@@ -1747,7 +1747,7 @@ export class LogApplicationSession {
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
       if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
-      if (app.session.offersDue && !app.#closed) app.#moved()
+      if (!app.#closed && app.session.offersDue()) app.#moved()
     })
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
     if (app.session.canWatchSignals && app.#intervalMs > 0) {

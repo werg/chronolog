@@ -12786,7 +12786,7 @@ export class LogSession {
    * them judged otherwise: a batch or a vote names it, somebody judges again where nobody did, what it reads changed here, or
    * batches came without it, twice as many each time.
    */
-  readonly #offered = new Map<string, { readonly domain: string; readonly batches: number; left: number }>()
+  readonly #offered = new Map<string, { readonly domain: string; readonly batches: number; left: number; told?: true }>()
 
   #noteOffered(domain: string, id: string): void {
     const batches = Math.min(64, 2 * (this.#offered.get(id)?.batches ?? 0.5))
@@ -12815,8 +12815,16 @@ export class LogSession {
     this.#offered.clear()
     return waited
   }
-  /** Whether a write of this device that went to voters goes again with the next sync. */
-  get offersDue(): boolean { return [...this.#offered.values()].some(o => o.left === 0) }
+  /** Whether a write of this device that went to voters goes again with the next sync: said once for each time it goes, so a sync that can't send it asks for no other. */
+  offersDue(): boolean {
+    let due = false
+    for (const [id, offered] of this.#offered) {
+      if (offered.left > 0 || offered.told === true) continue
+      if (this.#pendingOutbox.some(item => item.factId === id)) due = offered.told = true
+      else this.#offered.delete(id)
+    }
+    return due
+  }
 
   #trials: Promise<EntryTrials> | null = null
 
