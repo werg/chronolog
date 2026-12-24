@@ -1061,13 +1061,16 @@ it('a quantum that spawns a large /pkg child stops to compile it asynchronously,
 })
 
 it('goes on in a next step once it changed as many drive paths as one fold call takes, and leaves none out', async () => {
-  // Writes a file at /mnt/note/0000 up to `count`, then waits
-  const writer = (count: number) => wat(`(module
+  // Writes a file at /mnt/note/0000 up to `count`, then waits. With `renames`, after each 350 it moves a file away and back
+  const writer = (count: number, renames: boolean) => wat(`(module
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
     (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
     (memory (export "memory") 1)
     (data (i32.const 100) "mnt/note/0000")
+    (data (i32.const 200) "mnt/note/a")
+    (data (i32.const 220) "mnt/note/b")
     (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
     (func (export "_start") (local $n i32) (local $at i32) (local $rest i32)
       (loop $next
@@ -1078,12 +1081,16 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
           (br_if $digit (i32.gt_u (local.tee $at (i32.sub (local.get $at) (i32.const 1))) (i32.const 108))))
         (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 13) (i32.const 1) (i64.const 64) (i64.const 0) (i32.const 0) (i32.const 0)))
         (call $ok (call $close (i32.load (i32.const 0))))
-        (br_if $next (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.const ${count}))))
+        (local.set $n (i32.add (local.get $n) (i32.const 1)))
+        ${renames ? `(if (i32.eqz (i32.rem_u (local.get $n) (i32.const 350))) (then
+          (call $ok (call $rename (i32.const 3) (i32.const 200) (i32.const 10) (i32.const 3) (i32.const 220) (i32.const 10)))
+          (call $ok (call $rename (i32.const 3) (i32.const 220) (i32.const 10) (i32.const 3) (i32.const 200) (i32.const 10)))))` : ''}
+        (br_if $next (i32.lt_u (local.get $n) (i32.const ${count}))))
       (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0))))))
   )`)
-  const run = async (count: number) => {
+  const run = async (count: number, renames = false) => {
     const { cas, drive } = await fixture('')
-    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(writer(count), { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65536, allowWasi: true, polls: 'io+fuel' }), 'public')
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(writer(count, renames), { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65536, allowWasi: true, polls: 'io+fuel' }), 'public')
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 } as const
     const steps: [string, unknown][] = []
     let from: string | undefined
@@ -1102,4 +1109,11 @@ it('goes on in a next step once it changed as many drive paths as one fold call 
   expect(await run(2000)).toEqual([['quantum', files(0, 800)], ['quantum', files(800, 1600)], ['input', files(1600, 2000)]])
   // One path short of the limit stays one step
   expect(await run(799)).toEqual([['input', files(0, 799)]])
+  // A rename seals what the step wrote before it into a command: its files count all the same
+  const awayAndBack = [['a', 'b'], ['b', 'a']].map(([from, to]) => ({ command: 'move', arguments: { from: `/note/${from}`, to: `/note/${to}` } }))
+  expect(await run(1900, true)).toEqual([
+    ['quantum', [...files(0, 350), ...awayAndBack, ...files(350, 700), ...awayAndBack, ...files(700, 796)]],
+    ['quantum', [...files(796, 1050), ...awayAndBack, ...files(1050, 1400), ...awayAndBack, ...files(1400, 1592)]],
+    ['input', [...files(1592, 1750), ...awayAndBack, ...files(1750, 1900)]],
+  ])
 })

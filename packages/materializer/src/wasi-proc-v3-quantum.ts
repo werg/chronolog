@@ -2252,11 +2252,13 @@ function buildQuantumWasiHost(init: {
   const sealedPresent = new Set<string>()
   const sealedGone = new Set<string>()
   let phaseLinks = 0
+  /** The paths the sealed commands change: one command may name many files. */
+  let sealedPaths = 0
   const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
   /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
   const pathChanged = (): void => {
-    if (changedEnough || sealed.length + quantumWritten.size + quantumDeleted.size + quantumDirs.size < STEP_PATHS_ENOUGH) return
+    if (changedEnough || sealedPaths + quantumWritten.size + quantumDeleted.size + quantumDirs.size < STEP_PATHS_ENOUGH) return
     changedEnough = true
     stopNext()
   }
@@ -2309,6 +2311,7 @@ function buildQuantumWasiHost(init: {
     for (const p of quantumDeleted) { sealedGone.add(p); sealedPresent.delete(p) }
     const phaseLinked = [...linked].filter(([p, link]) => link.group >= phaseLinks && !quantumWritten.has(p)).map(([p]) => p)
     for (const p of [...quantumDirs, ...linkedDirs, ...phaseLinked, ...quantumWritten.keys()]) { sealedPresent.add(p); sealedGone.delete(p) }
+    sealedPaths += quantumWritten.size + quantumDeleted.size + quantumDirs.size
     quantumWritten.clear()
     quantumDeleted.clear()
     quantumDirs.clear()
@@ -3232,6 +3235,7 @@ function buildQuantumWasiHost(init: {
       if (src.kind === 'dir' || (treeRoot !== null && !phaseOwns && atPhaseStart(fromSub))) {
         seal()
         sealed.push({ command: 'move', arguments: { from: fromSub, to: toSub, ...(dst !== null ? { overwrite: true } : {}) } })
+        sealedPaths++
         moves.push({ from: fromSub, to: toSub })
         for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
         detachFds(to)

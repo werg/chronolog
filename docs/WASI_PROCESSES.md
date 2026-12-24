@@ -604,7 +604,8 @@ room for says so: `NOSPC` for a control file, which keeps the commands for its n
 process sends as it ends is not refused, though the step is, as any whose output does not fit.
 
 A process that changed 800 paths of the drive (files written or removed, directories made, renames)
-goes on in a next step the same way, so unpacking a large archive is several steps. The fold applies a
+goes on in a next step the same way, so unpacking a large archive is several steps. Files count one by
+one, also those a rename sealed into one command. The fold applies a
 step's changes in one call, whose fuel (the domain's `factFuel`) takes some 1,300 files by default.
 
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
