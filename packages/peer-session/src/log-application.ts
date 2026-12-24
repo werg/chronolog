@@ -2818,11 +2818,13 @@ export class LogApplicationSession {
     },
     /**
      * A stored write is retried by every sync until the service settles or refuses it: retrying syncs now.
+     * One refused for good is signed again on the current state, under the same operation id.
      * Where it waits for a step this device lets rest after several faults (`pending.resting`), that step runs again.
      */
     retry: async (operationId: string): Promise<LogOperation | null> => {
       const op = await this.operations.get(operationId)
       if (op === null) return null
+      if (await this.#own.signAgain(operationId)) return this.operations.get(operationId)
       this.#asked()
       const { domain } = this.#operations.get(operationId)!
       if (this.session.interruptedFolds.has(domain)) void this.session.retryFold(domain).catch(() => undefined)

@@ -52,14 +52,13 @@ export const BUDGET = {
     // small frame, 4,856 and 4,861 bytes in every run. Before, `linkBytes` of an unsettled window
     // measured 9.7k to 25k (echoed facts and votes, the last window's votes, presence),
     // gated at 16,500 and 11,700.
-    // Store reads (2026-12-24, 5 and 16): after each write a service that votes looks at once what it owes, ten small rows however long the log is. Before, it
-    // looked when a window had passed. Over an hour it reads less than before (`serverLoad`).
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 21, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
+    // Store reads (2026-12-24): 4 each, the entry's three rows and the pull of it. What a voting service owes it looks up once for all writes of `quietMs`.
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 6, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
     presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
     signalFrameViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 135, noticeTags: 0 },
-    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 21, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, dataLaneBytes: 4861, noticeTags: 3 },
+    receivePublicViaPeerOnly: { signs: 3.5, verifiesDeployed: 5.06, verifyRequests: 8.5, requests: 7.25, serviceStoreReads: 6, signedBytes: 5300, wireSent: 18200, wireReceived: 18400, dataLaneBytes: 4861, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
   /**
    * A device the service does not answer joining from a linked peer's checkpoint
@@ -78,16 +77,16 @@ export const BUDGET = {
   serverLoad: {
     '2': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 8 },
-      active: { requestsPerMemberMinute: 4.75, storeReadsPerMemberMinute: 17.8, wireBytesPerMemberMinute: 41_000, linkFramesPerMemberMinute: 15 },
+      active: { requestsPerMemberMinute: 4.75, storeReadsPerMemberMinute: 17.3, wireBytesPerMemberMinute: 41_000, linkFramesPerMemberMinute: 15 },
     },
     // Idle link frames were 150 a member-minute before frames stopped being forwarded inside a full mesh
     '6': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 40 },
-      active: { requestsPerMemberMinute: 1.75, storeReadsPerMemberMinute: 8.5, wireBytesPerMemberMinute: 30_500, linkFramesPerMemberMinute: 75 },
+      active: { requestsPerMemberMinute: 1.75, storeReadsPerMemberMinute: 8.1, wireBytesPerMemberMinute: 30_500, linkFramesPerMemberMinute: 75 },
     },
     '12': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 260 },
-      active: { requestsPerMemberMinute: 1.1, storeReadsPerMemberMinute: 5.8, wireBytesPerMemberMinute: 27_000, linkFramesPerMemberMinute: 340 },
+      active: { requestsPerMemberMinute: 1.1, storeReadsPerMemberMinute: 5.6, wireBytesPerMemberMinute: 27_000, linkFramesPerMemberMinute: 340 },
     },
   } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
   /**

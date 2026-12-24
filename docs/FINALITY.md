@@ -792,8 +792,9 @@ A service that votes gives at most one vote per domain and `intervalMs`, only wh
 fact, and more only where somebody waits ([asking for it](#asking-for-it)). One vote lists and closes. The authority domain is closed past the writes of all others, so it gets as many
 votes as the busiest of them. A domain without writes of its own gets none.
 Entries that come too late cost no vote on their domain, however many there are.
-A host with its own alarm (`autoVote: false`) runs `vote(logId)` after a write and an `askClosing`, and again at
-`await nextVoteAt(logId)`. That time is stored, so a service with timers of its own goes on where
+However many writes come within `quietMs`, the service looks once what it owes for them, when that is due.
+A host with its own alarm (`autoVote: false`) runs `vote(logId)` at
+`await nextVoteAt(logId)`, which a write or an `askClosing` can bring forward. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
 
 ## The authority domain
