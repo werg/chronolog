@@ -177,10 +177,10 @@ describe('a write that counts once', () => {
   it.each(['before', 'after'] as const)('counts once, and sets off one thing, when the write signed again and the first one both turn out right, %s that is final', async when => {
     const done: (() => unknown)[] = []
     try {
-      const { clock, desk, device, settle } = await page(d => { done.push(d) }), phone = await device('acct:ann'), once = { name: 'fee', ends: START + DAY }
+      const { clock, desk, device, settle } = await page(d => { done.push(d) }), phone = await device('acct:ann'), named = when === 'before' ? { operationId: 'fee' } : { once: { name: 'fee', ends: START + DAY } }
       const at = clock.ms + 10
       clock.ms += 20
-      const first = await phone.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], once, onLateRefusal: 'rebase', rebaseOn: ['taken'] })
+      const first = await phone.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], ...named, onLateRefusal: 'rebase', rebaseOn: ['taken'] })
       expect(await first.materialized()).toMatchObject({ outcome: 'accepted' })
       // Somebody was there before, and gave it back since
       const taken = await desk.submit({ updates: [{ topic: 'paid', command: 'take', input: {} }], authorTimeMs: at })
@@ -190,7 +190,7 @@ describe('a write that counts once', () => {
       clock.ms += 20
       await phone.caughtUp()
       await phone.recheckOwnWrites()
-      const again = (await (await phone.operations.get(phone.session.requestNamed(once.name, once.ends).id))!.inspect()).opId
+      const again = (await (await phone.operations.get(named.operationId ?? phone.session.requestNamed(named.once!.name, named.once!.ends).id))!.inspect()).opId
       expect(again).not.toBe(first.id)
       const effect = (entry: string) => bytesToHex(effectId(hexToBytes(entry), 0, 'go'))
       expect(await phone.query('paid', null)).toEqual([effect(again)])

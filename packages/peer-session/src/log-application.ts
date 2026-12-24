@@ -24,7 +24,7 @@ import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeer
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
-import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf } from '@chronolog/kernel'
+import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -384,7 +384,7 @@ export interface LogSubmission {
    * earlier-authored write arrived and moved a topic it assumed, its signers or the service refused
    * it). `report` (the default): the refusal is recorded on the device (`refusals()`, `onRefusal`)
    * until the app acknowledges it. `rebase`: when the code is one of `rebaseOn`, the session signs
-   * the same updates again on the current state, as the same request (`once`, required: both may turn out accepted, and then one counts), each
+   * the same updates again on the current state, as the same request, which the log counts once (for 32 days, or as `once` says), each
    * assumed topic assumed at its last write then; at most `MAX_REBASES` times, then reported. Only
    * for a write whose effect is right on any state its assumptions allow (append-only input). A
    * write refused at once in the fold is never rebased (the app saw that refusal), only reported.
@@ -2201,8 +2201,6 @@ export class LogApplicationSession {
     if (onLateRefusal !== 'report' && onLateRefusal !== 'rebase') throw Object.assign(new Error('ON_LATE_REFUSAL_INVALID'), { code: 'ON_LATE_REFUSAL_INVALID' })
     const approver = typeof submission.approved === 'object' ? submission.approved : undefined
     if (approver !== undefined && onLateRefusal === 'rebase') throw Object.assign(new Error('REBASE_OF_APPROVED'), { code: 'REBASE_OF_APPROVED' })
-    // The write it was refused for may fall away later, and then both would count
-    if (onLateRefusal === 'rebase' && submission.once === undefined) throw Object.assign(new Error("REBASE_NEEDS_ONCE: name it, for example once: { name: 'coffee-bill', ends: Date.now() + 86_400_000 }"), { code: 'REBASE_NEEDS_ONCE' })
     if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
       throw Object.assign(new Error('REBASE_ON_INVALID'), { code: 'REBASE_ON_INVALID' })
     }
@@ -2230,6 +2228,8 @@ export class LogApplicationSession {
     const commandOf = commandOfUpdate
     // This device's clock, kept above all that votes have closed (no service clock is trusted)
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
+    // What a write is refused for may fall away again once it was written anew, and then both would count: so the log counts them once
+    if (onLateRefusal === 'rebase' && request?.ends === undefined) request = { id: request?.id ?? bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), ends: authorTimeMs + MAX_REQUEST_MS }
     const publicDomain = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
     if (submission.target === 'family' && !publicDomain) {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })

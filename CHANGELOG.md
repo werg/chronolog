@@ -45,7 +45,6 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `assumes: [{ topic, factId }]` in a submission and in `snapshot.picture`; the type `LogTopicAssumption` | `expects: [{ topic, entry }]`; `EntryExpectation` from `@chronolog/kernel`. The codes `ASSUMPTION_FAILED:<topic>` and `ASSUMPTION_CROSS_DOMAIN` stay |
 | `gasLimit` of a command | `fuel` |
 | `ctx.effectId(slot, generation)`; `applicationEffectId` and `commandRequestKey`, also in `chronolog:crypto` | `ctx.effectId(slot)`, and `effectId(entry, command, slot)` of `@chronolog/peer-session/effects`. For another effect of the same command, another slot |
-| `onLateRefusal: 'rebase'` with `operationId` | With `once: { name, ends }`: what the write was refused for can fall away again, and then both tries would count |
 | `request` of a fact that a batch program gets; `LogSession.requestOf` | Its `id`: that is what the ids of its effects are made from |
 | `slackMs` of the authority set low for the sake of an ordered domain | Nothing to set: such a domain doesn't wait for the authority |
 | `QuickJsSandbox` from `@chronolog/peer-session/log-service` | The same from `@chronolog/peer-session/kernel`. A session loads the interpreter as it opens |
@@ -392,6 +391,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), or a new key (`journal-lost`).
 
 - **An effect's id comes from its entry.** Breaking. `ctx.effectId(slot)` is a hash of the entry's id, the command's place in it and the slot, and no longer of the operation id. So nobody who doesn't know the entry can test guesses at what it asks for. The argument `generation` is gone. A write signed anew has other ids, and what may happen only once needs `once`. A query can't ask for an effect's id any more.
+- **A write signed again after a late refusal counts once.** With `onLateRefusal: 'rebase'` the domain counts the request once, for 32 days from the write's date or as `once` says. Before, both tries counted if what the first was refused for fell away again. `operationId` is no longer required with it.
   - *Gone:* `applicationEffectId` and `commandRequestKey` of `chronolog:crypto`, now `crypto@6`, and of `@chronolog/peer-session/effects`. `effectId(entry, command, slot)` of `@chronolog/kernel` gives the same id outside a program.
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.

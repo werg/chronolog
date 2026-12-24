@@ -212,7 +212,8 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
 - **Signed anew,** a late entry keeps id and end. If the new date is past the end, it is refused with `operation:over`, and the person is told so.
-- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name.
+- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name. A write that the device may sign again
+  while the first entry isn't out for good (`onLateRefusal: 'rebase'`) has an end by itself, 32 days after its date.
 - **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
   that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
   are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
