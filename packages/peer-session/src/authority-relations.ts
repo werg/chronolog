@@ -14,7 +14,7 @@ import type { AudienceQuestion } from './authority-seats.js'
 import {
   canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, GuestLimits, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare } from './datalog-authority.js'
+import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare } from './datalog-authority.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
@@ -263,7 +263,6 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }),
   open_join: record({}),
-  guest_limits: record({ limits: orNull('limits', own<GuestLimits>(parseGuestLimits, parseGuestLimits)) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
   remove_person: record({ accountId: must('account', account) }),
@@ -322,6 +321,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   display_name: record({ displayName: orNull('name', matching(validDisplayName)) }),
   domain_finality: record({ domain: must('domain', domainOf), verifier: must('verifier', of((v): v is VerifierBinding => verifierBindingProblem(v) === null)) }),
   domain_privacy: record({ domain: must('domain', domainOf), privacy: must('privacy', of((v): v is DomainPrivacy => domainPrivacyProblem(v) === null)) }),
+  domain_guest_limits: record({ domain: must('domain', domainOf), limits: orNull('limits', own<Partial<GuestLimits>>(parseGuestLimits, parseGuestLimits)) }),
   domain_uses: record({ domain: must('domain', domainOf), uses: must('uses', of((v): v is readonly string[] => usesProblem(v) === null)) }),
   registry_entry: record({
     registry: must('registry', one('interpreter', 'proof', 'finality', 'rules', 'hook')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),

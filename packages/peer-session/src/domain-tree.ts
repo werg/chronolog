@@ -10,7 +10,8 @@
  * | `results` | by topic: the results it keeps, by their numbers |
  * | `last` | by author (principal id): id and time of the last accepted write |
  * | `imported` | ids of the family facts folded as imports |
- * | `log` | what the log goes by to judge the next entry beside all that (log-rows.ts): `count`, `guests` and `settled` by id, how many were `withdrawn`, and `chain` where the domain ever had an orderer. Not there in a state that is still going on: it is nobody's to sign |
+ * | `guests` | what guests have spent of their limits (`spendGuest`): `all`, `key:<id>` and `account:<name>` |
+ * | `log` | what the log goes by to judge the next entry beside all that (log-rows.ts): `count`, `settled` by id, how many were `withdrawn`, and `chain` where the domain ever had an orderer. Not there in a state that is still going on: it is nobody's to sign |
  *
  * A device opens it from the root alone. It loads the rows for judging the next fact, and of the topics only their names: a state is loaded when somebody
  * asks for it (`TopicPage`). After that a new root costs what changed. The parts of a batch program's topic are never looked into here: only its module knows
@@ -20,8 +21,8 @@ import { bytesToHex, concatBytes, equalBytes, hexToBytes, isTemplate, sha256Sync
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
-import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
-import type { ChainRow, GuestRow, LogRows } from './log-rows.js'
+import { ALLOWANCE_BYTES, noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
+import type { ChainRow, LogRows } from './log-rows.js'
 import { changes, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 import { TopicNodes, type StateNode } from './topic-nodes.js'
 
@@ -57,7 +58,7 @@ const NONCE = new Uint8Array(12)
 /** A key for each part and the places of the content it leads to: they say all that is sealed, so none ever seals two things. */
 const partKey = (key: StateKey, digest: Uint8Array, places: readonly string[]): Uint8Array => hkdfSha256(key.seal, digest, concatBytes(utf8('part'), ...places.map(hexToBytes)), 32)
 
-const EMPTY = { topic: {}, tree: {}, waiting: {}, program: {}, write: {}, results: {}, last: {}, imported: {} }
+const EMPTY = { topic: {}, tree: {}, waiting: {}, program: {}, write: {}, results: {}, last: {}, imported: {}, guests: {} }
 const NOTHING = noRows()
 
 const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
@@ -82,16 +83,14 @@ function topicEdits(topic: string, before: TopicState, after: TopicState, isPriv
   else for (const edit of changes(waited, waits, at('waiting'))) out.push(edit)
 }
 
-const LIMITS = ['windowMs', 'perKey', 'perAccount', 'perLog', 'maxFactBytes', 'perNewKey', 'newKeyMs'] as const
-/** `log` as a value. The limits stand in the order of `LIMITS`. */
-const logValue = ({ count, guests, settled, withdrawn, chain }: LogRows): unknown => ({
-  count, guests: new Map([...guests].map(([id, g]) => [hexToBytes(id), [g.t, hexToBytes(g.key), g.account, g.bytes, LIMITS.map(name => g.limits[name])]])),
-  settled: new Map([...settled].map(([id, t]) => [hexToBytes(id), t])), withdrawn,
+/** `log` as a value. */
+const logValue = ({ count, settled, withdrawn, chain }: LogRows): unknown => ({
+  count, settled: new Map([...settled].map(([id, t]) => [hexToBytes(id), t])), withdrawn,
   ...(chain === null ? {} : { chain: { ...chain, head: hexToBytes(chain.head), binding: hexToBytes(chain.binding) } }),
 })
 
 function readLog(value: unknown): LogRows {
-  const { count, guests, settled, withdrawn, chain, ...more } = value as Record<string, unknown>, isTime = (t: unknown): t is number => Number.isSafeInteger(t), isCount = (n: unknown): n is number => isTime(n) && n >= 0
+  const { count, settled, withdrawn, chain, ...more } = value as Record<string, unknown>, isTime = (t: unknown): t is number => Number.isSafeInteger(t), isCount = (n: unknown): n is number => isTime(n) && n >= 0
   if (!isCount(count) || !isCount(withdrawn) || Object.keys(more).length > 0) throw damaged('what the log goes by')
   const readChain = (): ChainRow => {
     const { height, head, atMs, authorityMs, floorMs, stateKey, binding, throughMs, ...rest } = chain as Record<string, unknown>
@@ -100,11 +99,6 @@ function readLog(value: unknown): LogRows {
   }
   return {
     count, withdrawn, chain: chain === undefined ? null : readChain(),
-    guests: new Map(entriesOf(guests).map(([id, row]): [string, GuestRow] => {
-      const [t, key, account, bytes, limits] = Array.isArray(row) ? row as unknown[] : []
-      if (!isTime(t) || !(key instanceof Uint8Array) || (account !== null && typeof account !== 'string') || !isTime(bytes) || !Array.isArray(limits) || limits.length !== LIMITS.length || !limits.every(isTime)) throw damaged('a guest\'s write')
-      return [hexOf(id), { t, key: bytesToHex(key), account, bytes, limits: Object.fromEntries(LIMITS.map((name, i) => [name, limits[i] as number])) as GuestRow['limits'] }]
-    })),
     settled: new Map(entriesOf(settled).map(([id, t]): [string, number] => { if (!isTime(t)) throw damaged('a settled entry'); return [hexOf(id), t] })),
   }
 }
@@ -140,6 +134,10 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
     out.push(head === undefined ? { path, gone: true } : { path, value: [hexToBytes(head.opId), head.authorTimestampMs] })
   }
   for (const id of after.imported.changedSince(before.imported)) out.push(after.imported.has(id) ? { path: ['imported', hexToBytes(id)], value: true } : { path: ['imported', hexToBytes(id)], gone: true })
+  for (const who of after.guests.changedSince(before.guests)) {
+    const row = after.guests.get(who)
+    out.push(row === undefined ? { path: ['guests', who], gone: true } : { path: ['guests', who], value: row })
+  }
   return out
 }
 
@@ -248,8 +246,8 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, log] = await Promise.all([
-        this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']),
+      const [names, trees, waiting, programs, writes, results, last, imported, guests, log] = await Promise.all([
+        this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']),
         this.#at(tree, ['log'], 'whole', null),
       ])
       const states = new TopicState()
@@ -270,6 +268,10 @@ export class DomainTree {
           return [hexOf(author), { opId: hexOf(id), authorTimestampMs: time }]
         })),
         imported: new SharedSet(entriesOf(imported).map(([id]) => hexOf(id))),
+        guests: new SharedMap(entriesOf(guests).map(([who, row]): [string, Uint8Array] => {
+          if (typeof who !== 'string' || !(row instanceof Uint8Array) || (row.length !== ALLOWANCE_BYTES && row.length !== 2 * ALLOWANCE_BYTES)) throw damaged('what a guest has spent')
+          return [who, row]
+        })),
       }
       return this.#keep({ rows, log: log === null ? null : readLog(log), tree })
     })

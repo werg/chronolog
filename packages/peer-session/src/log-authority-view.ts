@@ -439,14 +439,14 @@ export class LogAuthorityView {
    * The standing of a key that has not joined writing `topic` at `cutTimeMs` (`guestStanding`), from
    * the entry itself: a guest's, or, on a page open to it, a joining member's with its role's words.
    */
-  guest(entry: GuestEntry, topic: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
+  guest(entry: GuestEntry, topic: string, domain: string, cutTimeMs: number, timeMs: number): GuestStanding | undefined {
     const at = this.atTime(cutTimeMs)
     // A joined device writes as itself: the common case answers from one lookup
     if (isJoined(at.registers, entry.by)) return undefined
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, entry, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
+    return joins === undefined ? { ...guest, limits: guestLimitsOf(at.registers, domain) } : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its entry carries). */

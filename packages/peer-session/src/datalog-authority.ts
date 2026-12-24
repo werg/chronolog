@@ -246,33 +246,6 @@ export interface JoinAttestationBody {
 }
 
 /**
- * How much guests may write per window of `windowMs` of author time. Every replica and the service
- * count a guest's facts in authored order and refuse one past a limit as `quota` (log-guest-quota.ts,
- * docs/FINALITY.md#guest-limits). The service also counts a guest's `putContent` batches, each as
- * one write, with the guest facts of its current window (`INGRESS_RATE_LIMITED`); uploads never
- * count against facts.
- */
-export interface GuestLimits {
-  readonly windowMs?: number
-  /** Facts per guest key. */
-  readonly perKey?: number
-  /** Facts per signed-in account, over all its keys. */
-  readonly perAccount?: number
-  /** Facts by all guests of the log together. */
-  readonly perLog?: number
-  /** Largest guest fact, in encoded bytes (a larger one is refused as `quota`). */
-  readonly maxFactBytes?: number
-  /**
-   * Facts per window for a key new to the log: one with no counted guest fact dated between
-   * `2 * newKeyMs` and `newKeyMs` before the fact (at most `perKey`). A banned guest that comes
-   * back under a fresh key starts here. Off while `newKeyMs` is 0 (the default).
-   */
-  readonly perNewKey?: number
-  /** How long a key counts as new (at most ten windows; 0, the default: no newcomer limit). */
-  readonly newKeyMs?: number
-}
-
-/**
  * How much settled history the log's service keeps (`history_retention`). `all`: every fact's body,
  * forever. `auto` (the default, also when the register is absent): the service may drop the bodies
  * of facts a checkpoint covers once they are old and the domain is large, never eagerly: only
@@ -693,10 +666,10 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'open_join' }
   /**
-   * Intake limits for keys that write without joining (needs `govern`; null: the defaults). Who may
-   * write is a grant to `@anyone` or `@signed-in`; these are host-enforced rate limits, not authority.
+   * How much whoever has not joined may write in this domain (needs `govern`; null: the defaults, which also stand for what is left out). Who may
+   * write is a grant to `@anyone` or `@signed-in`. Each domain counts its own guests (`spendGuest`).
    */
-  | { readonly relation: 'guest_limits'; readonly limits: GuestLimits | null }
+  | { readonly relation: 'domain_guest_limits'; readonly domain: string; readonly limits: Partial<GuestLimits> | null }
   | { readonly relation: 'history_retention'; readonly retention: HistoryRetention | null }
   /**
    * Stop a key (`pid:<key id>`) or an account (`acct:<id>`) from acting on the page at all (needs `moderate` on the
@@ -1258,9 +1231,9 @@ export function canDecideDerivation(
   return canOn(state, device, 'decide', PAGE, timeMs)
 }
 
-/** A guest's limits with the defaults filled in. */
-export function guestLimitsOf(limits: GuestLimits | null | undefined): Required<GuestLimits> {
-  return { ...DEFAULT_GUEST_LIMITS, ...(limits ?? {}) }
+/** How much guests may write in `domain`, with the defaults filled in. */
+export function guestLimitsOf(regs: Pick<AuthorityRegistersRecord, 'guestLimits'>, domain: string): GuestLimits {
+  return { ...DEFAULT_GUEST_LIMITS, ...regs.guestLimits.get(domain) }
 }
 
 /** How many listed guardians have answered `request`: a recovery needs the threshold. */
@@ -1690,8 +1663,8 @@ export interface AuthorityRegistersRecord {
   readonly cuts: ReadonlySet<string>
   /** The role an approval grants when it names none (`default_role`). */
   readonly defaultRole: string | null
-  /** Intake limits for keys that write without joining (`guest_limits`). */
-  readonly guestLimits: GuestLimits | null
+  /** By domain, how much whoever has not joined may write there (`domain_guest_limits`). */
+  readonly guestLimits: ReadonlyMap<string, Partial<GuestLimits>>
   /** The authority time of the last fact applied. */
   readonly timeMs: number
   /** Every fact applied, one after the other, as one digest (`historyAfter`, hex). */
@@ -2314,8 +2287,8 @@ export class AuthorityRegisters {
   readonly cuts: Set<string>
   /** The role an approval grants when it names none (`default_role`); null: an approval must name one. */
   defaultRole: string | null = null
-  /** Intake limits for keys that write without joining (`guest_limits`); null: the defaults. */
-  guestLimits: GuestLimits | null = null
+  /** By domain, how much whoever has not joined may write there (`domain_guest_limits`): what differs from the defaults. */
+  readonly guestLimits: Map<string, Partial<GuestLimits>>
   /** The authority time of the last fact applied (expiry is judged against it). */
   timeMs = 0
   /**
@@ -2450,6 +2423,7 @@ export class AuthorityRegisters {
       this.hidden = new LayeredMap()
       this.displayNames = new LayeredMap()
       this.domainFinality = new LayeredMap()
+      this.guestLimits = new LayeredMap()
       this.domainPrivacy = new LayeredMap()
       this.domainUses = new LayeredMap()
       this.registry = new LayeredMap()
@@ -2475,7 +2449,7 @@ export class AuthorityRegisters {
     this.groupMembers = cloneMap(src.groupMembers)
     this.cuts = cloneSet(src.cuts)
     this.defaultRole = src.defaultRole
-    this.guestLimits = src.guestLimits
+    this.guestLimits = cloneMap(src.guestLimits)
     this.timeMs = src.timeMs
     this.history = src.history
     this.groups = new LayeredMap()
@@ -2690,7 +2664,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.groupMembers) r.groupMembers.set(k, v)
     for (const v of record.cuts) r.cuts.add(v)
     r.defaultRole = record.defaultRole
-    r.guestLimits = record.guestLimits
+    for (const [k, v] of record.guestLimits) r.guestLimits.set(k, v)
     r.timeMs = record.timeMs
     r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
@@ -4582,10 +4556,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           giveInvited(a.inviteId, who, inv.role)
           break
         }
-        case 'guest_limits': {
+        case 'domain_guest_limits': {
           const refused = governs('setting guest limits')
           if (refused !== null) return refused
-          next.guestLimits = a.limits
+          if (!next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          if (a.limits === null) next.guestLimits.delete(a.domain)
+          else next.guestLimits.set(a.domain, a.limits)
           break
         }
         case 'history_retention': {
