@@ -21,6 +21,7 @@
     "bench/**/*.mjs",
     "tools/**/*.mjs",
     "examples/**/*.mjs",
+    "spikes/**/*.mjs",
     "packages/materializer/reducer-env.d.ts"
   ]
 }
