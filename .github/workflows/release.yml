@@ -67,7 +67,7 @@ jobs:
           if [[ "$status" == 404 ]]; then changed=true; fi
           if [[ "$changed" == true ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
 
-  # Fast 45s gate before launching the 3-OS sharded test & package matrix: catches
+  # Fast 45s gate before launching the sharded test & package matrix: catches
   # CHRONOLOG_VERSION drift, lint, typecheck, or compiled std-program drift immediately.
   preflight:
     needs: release-plan
@@ -87,6 +87,7 @@ jobs:
       - run: pnpm check:commit
       - run: npx vitest run packages/protocol/src/version.test.ts
 
+  # macOS runs the same tests every night (macos.yml): GitHub at times has no macOS machine for hours.
   # Sharded cross-platform portable suite: 4 parallel shards per OS keep --no-file-parallelism
   # determinism while cutting wall-clock time from ~37 min to ~9–10 min.
   portable-tests:
@@ -104,7 +105,7 @@ jobs:
     name: portable-tests (${{ matrix.os.id }}, ${{ matrix.shard }}/4)
     runs-on: ${{ matrix.os.runner }}
     timeout-minutes: 40
-    steps: &portable-steps
+    steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -116,25 +117,6 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
       - run: pnpm test:fast --shard=${{ matrix.shard }}/4
-
-  # The same tests on macOS. A failure fails the run and is fixed forward: publishing does not wait
-  # for them, as GitHub at times has no macOS machine for hours.
-  macos-tests:
-    needs: [release-plan, preflight]
-    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      # GitHub drops macOS jobs it finds no machine for; four at once were too many
-      max-parallel: 2
-      matrix:
-        os:
-          - id: darwin-arm64
-            runner: macos-15
-        shard: [1, 2, 3, 4]
-    name: portable-tests (${{ matrix.os.id }}, ${{ matrix.shard }}/4)
-    runs-on: ${{ matrix.os.runner }}
-    timeout-minutes: 40
-    steps: *portable-steps
 
   # Runs in parallel with portable-tests: builds the npm archives that are published,
   # verifies standard peer-session & external DX consumers, and attests provenance.
