@@ -696,6 +696,8 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A folder can take a file's name in the run that removed the file, and a file a folder's.** The run deletes the old one first. Before, `rm f && mkdir f` in one run was refused with `vfs:path_is_file`, and `rm -r d && echo > d` with `vfs:path_is_dir`.
 ### On-log modules
 
+- **`chronolog/vfs` 8: `delete` takes a list,** `delete { path, paths }` with `paths` the blob of a `chronolog-path-list/v1`. A run that removes thousands of files and leaves their folder (`find -name '*.pyc' -delete`, `make clean`) names it and is no longer refused (`wasi:output_too_large`). What reads a run's drive commands has to take a `delete` with `paths` for the files listed, not for `path`.
+
 ## [0.3.13] - 2026-12-24
 
 ### Outer shell

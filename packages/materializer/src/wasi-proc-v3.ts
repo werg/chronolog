@@ -32,7 +32,7 @@ import { HostFaultError, MissingContentNodesError, MissingDependencyError, Pendi
 import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1782,7 +1782,7 @@ export class DemandVfs {
     // A writeTree makes the directories above its files: a mkdir of one of them, of its mode, is not staged.
     const made = driveTreeDirs(trees)
     const kept = cmds.filter(c => c.command !== 'mkdir' || c.arguments.mode !== 0o755 || !made.has(c.arguments.path as string))
-    return [...(byReference ? outermostDeletes(kept) : kept), ...driveTreeCommands(trees, blobs), ...writes]
+    return [...(byReference ? listedDeletes(outermostDeletes(kept), undefined, blobs, true) : kept), ...driveTreeCommands(trees, blobs), ...writes]
   }
 
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
@@ -1853,7 +1853,7 @@ export function isInlineWasiProcV3Output(output: JsonValue): boolean {
   let inline = 0, files = 0
   for (const c of output.commands) {
     if (!isRecord(c) || !isRecord(c.arguments)) continue
-    if (c.command === 'writeTree') return false
+    if (c.command === 'writeTree' || c.command === 'delete' && c.arguments.paths !== undefined) return false
     if (c.command !== 'writeFile') continue
     if (typeof c.arguments.base64 !== 'string') return false
     inline += base64ToBytes(c.arguments.base64).byteLength

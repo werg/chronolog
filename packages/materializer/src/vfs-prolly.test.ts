@@ -561,6 +561,51 @@ it('takes as many scattered changes as a step may send, on a large drive, within
   expect(await spent(scattered.slice(0, most / 2).map(path => ({ command: 'move', arguments: { from: '/' + path, to: `/${path}.moved` } })))).toBeLessThan(1_000_000)
 }, 60_000)
 
+it('deletes what a list names below a path, all of it or nothing', async () => {
+  const h = await vfsHarness()
+  try {
+    for (const path of ['/a/one', '/a/two', '/a/dir/x', '/a/dir/y/z', '/a/dir.kept', '/b', '/system/f']) expect(await h.run('writeFile', { path, text: 'x' })).toMatchObject({ ok: true })
+    const blob = async (text: string) => casRef((await putBlobDag(h.cas, utf8(text), 'public')).hash)
+    const list = async (paths: readonly unknown[], more: object = {}) => blob(JSON.stringify({ format: 'chronolog-path-list/v1', paths, ...more }))
+    const before = h.state()
+    for (const paths of [['two', 'one'], ['one', 'one'], [], ['/one'], ['../b'], ['./one'], ['dir/'], [1]]) {
+      expect(await h.run('delete', { path: '/a', paths: await list(paths) }), JSON.stringify(paths)).toMatchObject({ ok: false, code: 'vfs:invalid_list' })
+    }
+    for (const paths of [await blob('no list'), await blob('null'), await blob('{"format":"other","paths":["one"]}'), 'one', null]) {
+      expect(await h.run('delete', { path: '/a', paths }), String(paths)).toMatchObject({ ok: false, code: 'vfs:invalid_list' })
+    }
+    expect(await h.run('delete', { path: '/a', paths: await list(['none', 'one']) })).toMatchObject({ ok: false, code: 'vfs:not_found' })
+    expect(await h.run('delete', { path: '/' })).toMatchObject({ ok: false, code: 'vfs:invalid_path' })
+    expect(h.state()).toEqual(before)
+    expect(await h.run('delete', { path: '/a', paths: await list(['dir', 'dir/x', 'one']) })).toMatchObject({ ok: true })
+    for (const path of ['/a/one', '/a/dir', '/a/dir/x', '/a/dir/y/z']) expect(await h.query('stat', { path }), path).toBeNull()
+    for (const path of ['/a', '/a/two', '/a/dir.kept', '/b']) expect(await h.query('stat', { path }), path).not.toBeNull()
+    expect(await h.run('delete', { path: '/', paths: await list(['a/two', 'b']) })).toMatchObject({ ok: true })
+    expect(await h.query('stat', { path: '/b' })).toBeNull()
+    // Each path has to pass the drive's rules, not only the one they are below
+    const member = await vfsHarness({ cas: h.cas, state: h.state(), policy: { adminPaths: ['/system'] } })
+    try {
+      expect(await member.run('delete', { path: '/', paths: await list(['a/dir.kept', 'system/f']) })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
+      expect(await member.run('delete', { path: '/', paths: await list(['a/dir.kept']) })).toMatchObject({ ok: true })
+    } finally { member.sandbox.dispose() }
+  } finally { h.sandbox.dispose() }
+})
+
+it('deletes 5,000 files a list names within the default fuel', async () => {
+  const h = await vfsHarness({ maxFuel: 1_000_000 })
+  try {
+    const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
+    const names = Array.from({ length: 5000 }, (_, i) => `f${String(i).padStart(4, '0')}`)
+    expect(await h.run('writeTree', { path: '/many', tree: await putFileList(h.cas, [...names.map(name => [name, blob, 7] as const), ['kept', blob, 7]]) })).toMatchObject({ ok: true })
+    const paths = casRef((await putBlobDag(h.cas, utf8(JSON.stringify({ format: 'chronolog-path-list/v1', paths: names })), 'public')).hash)
+    const out = await h.run('applyFrom', { commands: [{ command: 'delete', arguments: { path: '/many', paths } }] })
+    expect(out).toMatchObject({ ok: true })
+    expect(computeTotalFuel(out.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(1_000_000)
+    expect(await h.query('stat', { path: '/many/f4999' })).toBeNull()
+    expect(await h.query('stat', { path: '/many/kept' })).not.toBeNull()
+  } finally { h.sandbox.dispose() }
+})
+
 it('writes 10,000 files of different content within the default fuel', async () => {
   const h = await vfsHarness({ maxFuel: 1_000_000 })
   try {

@@ -233,3 +233,21 @@ it('a step that writes five hundred small files, which is less than ends it, nam
   }
   expect(files).toBeGreaterThanOrEqual(499)
 })
+
+it('a step that removes more files than its output can name names their list', async () => {
+  const d = await device(), dir = `/a/${'long-name-'.repeat(20)}`, count = 500
+  const name = (i: number) => String.fromCharCode(97 + i % 26) + String.fromCharCode(97 + Math.floor(i / 26) % 26)
+  const names = Array.from({ length: count }, (_, i) => name(i))
+  const context = await d.drive({ '/a': null, [dir]: null, ...Object.fromEntries(names.map(n => [`${dir}/${n}`, utf8('x')])), '/kept': utf8('k') })
+  const out = await (await start(d, wat(`(module ${IMPORTS} (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+    (memory (export "memory") 1 64) (data (i32.const 2048) "/mnt${dir}/aa")
+    (func (export "_start") (local $i i32)
+      (loop $l
+        (i32.store8 (i32.const ${2048 + 5 + dir.length}) (i32.add (i32.const 97) (i32.rem_u (local.get $i) (i32.const 26))))
+        (i32.store8 (i32.const ${2048 + 6 + dir.length}) (i32.add (i32.const 97) (i32.div_u (local.get $i) (i32.const 26))))
+        (if (call $unlink (i32.const 3) (i32.const 2048) (i32.const ${dir.length + 7})) (then (unreachable)))
+        (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))))`), 'public', context))()
+  expect(out).toMatchObject({ status: 'exited', commands: [{ command: 'delete', arguments: { path: dir, paths: expect.any(String) } }] })
+  const list = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(out.commands![0]!.arguments.paths as string), 'public'))!)) as { paths: string[] }
+  expect(list.paths).toEqual([...names].sort())
+})

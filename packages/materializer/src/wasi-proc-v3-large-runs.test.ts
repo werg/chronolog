@@ -1,9 +1,9 @@
 // A run that reads more drive paths than a read set holds names the drive instead, and is recorded
 // like any other: `grep -r` over a project of a thousand files is everyday use. Listings, output and writes past a limit have an outcome too.
 import { describe, expect, it } from 'vitest'
-import { HostFaultError, utf8 } from '@chronolog/canonical'
+import { decodeUtf8, HostFaultError, utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore } from '@chronolog/records'
+import { ContentAddressedStore, parseCasRef, readBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import type { DeriveView } from './derive-bridge.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -187,4 +187,19 @@ it('a run that removes a tree of two thousand files is recorded, as one command'
   expect((await commands(3)).commands!.map(c => (c.arguments as { path: string }).path)).toEqual(['/a/b/c/aaa', '/a/b/c/baa', '/a/b/c/caa', '/a/b/c'])
   // And made anew
   expect((await commands(2000, at('$mkdir', 10))).commands).toEqual([{ command: 'delete', arguments: { path: '/a/b/c' } }, { command: 'mkdir', arguments: { path: '/a/b/c', mode: 0o755 } }])
+})
+
+it('a run that removes two thousand files and leaves their folder is recorded, as one command that names their list', async () => {
+  const d = await device()
+  const remove = async (n: number) => {
+    const table = d.table(await d.describeProgram(program(times(n, at('$unlink', 14)), REMOVE)))
+    const { known } = await table(await d.drive({ '/a': null, '/a/b': null, '/a/b/c': null, ...files(n), '/a/b/c/kept': utf8('k') }))
+    return (known.output as { commands: { command: string; arguments: { path: string; paths?: string } }[] }).commands
+  }
+  const commands = await remove(2000)
+  expect(commands).toEqual([{ command: 'delete', arguments: { path: '/a/b/c', paths: expect.stringMatching(/^cas:sha256-/u) } }])
+  const list = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(commands[0]!.arguments.paths!), 'public'))!)) as { format: string; paths: string[] }
+  expect(list.format).toBe('chronolog-path-list/v1')
+  expect(list.paths).toEqual(Object.keys(files(2000)).map(path => path.slice('/a/b/c/'.length)).sort())
+  expect((await remove(3)).map(c => c.arguments)).toEqual(Object.keys(files(3)).map(path => ({ path })))
 })

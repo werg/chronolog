@@ -37,8 +37,11 @@ export const DRIVE_FILE_LIST_MAX_FILES = 65_536
 
 /** A `chronolog-file-list/v1` blob: `files` sorted by path (as JS compares strings), as ASCII JSON. */
 export function driveFileList(files: readonly (readonly [string, string, number])[]): Uint8Array {
-  const json = JSON.stringify({ format: DRIVE_FILE_LIST_FORMAT, files })
-  return utf8(json.replace(/[\u0080-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
+  return asciiJson({ format: DRIVE_FILE_LIST_FORMAT, files })
+}
+
+function asciiJson(value: JsonValue): Uint8Array {
+  return utf8(JSON.stringify(value).replace(/[\u0080-\uffff]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`))
 }
 
 /** A drive command a run stages. */
@@ -188,6 +191,44 @@ export function outermostDeletes(commands: readonly DriveCommand[]): DriveComman
     return false
   }
   return commands.filter(c => c.command !== 'delete' || !below(c.arguments.path as string))
+}
+
+/** The text of the list a drive `delete` names in `paths`: ASCII JSON `{ format, paths }`, relative to its `path` and sorted (as JS compares strings). */
+export const DRIVE_PATH_LIST_FORMAT = 'chronolog-path-list/v1'
+
+/**
+ * `commands` of one phase with their `delete`s, where they are more than DRIVE_INLINE_WRITE_FILES, as
+ * one `delete { path, paths }` for each of `scopes` (drive paths; without any, one in all): `path` is
+ * the deepest directory above them, `paths` the list of them, pushed to `blobs`. No `delete` may be
+ * below another. A command of a process may not name the drive's root, so what would need it stays.
+ */
+export function listedDeletes(commands: readonly DriveCommand[], scopes: readonly string[] | undefined, blobs: StagedContent[], root = false): DriveCommand[] {
+  const deletes = commands.filter(c => c.command === 'delete')
+  if (deletes.length <= DRIVE_INLINE_WRITE_FILES) return [...commands]
+  const groups = new Map<string, string[]>()
+  const found: DriveCommand[] = []
+  for (const command of deletes) {
+    const path = command.arguments.path as string
+    const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
+    // Without a scope, and where the root may not be named, those below one of its directories go together
+    const key = scope ?? (root ? '/' : path.slice(0, path.indexOf('/', 1) + 1))
+    const group = groups.get(key)
+    if (key === '') found.push(command)
+    else if (group === undefined) groups.set(key, [path])
+    else group.push(path)
+  }
+  for (const paths of groups.values()) {
+    if (paths.length === 1) {
+      found.push({ command: 'delete', arguments: { path: paths[0]! } })
+      continue
+    }
+    let dir = paths[0]!.slice(0, paths[0]!.lastIndexOf('/'))
+    for (const p of paths) while (dir !== '' && !p.startsWith(dir + '/')) dir = dir.slice(0, dir.lastIndexOf('/'))
+    const list = asciiJson({ format: DRIVE_PATH_LIST_FORMAT, paths: paths.map(p => p.slice(dir.length + 1)).sort() })
+    blobs.push(list)
+    found.push({ command: 'delete', arguments: { path: dir || '/', paths: casRef(computeBlobDagHash(list)) } })
+  }
+  return [...found, ...commands.filter(c => c.command !== 'delete')]
 }
 
 /** The directories a `writeTree` of `trees` makes: every directory above one of their files. */

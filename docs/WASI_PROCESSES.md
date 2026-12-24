@@ -543,6 +543,13 @@ would, makes the directories they need, and replaces what stands at their paths:
 directory goes, a directory and everything below it where a file goes. Each path must pass the
 drive's policy, and under a size bound each blob is checked against it. A list that is none, or that
 does not link a file it names, answers `vfs:invalid_tree`; nothing is written unless every file is.
+
+What a run removes is a `delete { path }` for each file and directory. Where the output does not fit so,
+only the outermost are named, and more than 64 of them go as one `delete { path, paths }`: `path` is
+the deepest directory above them, which stays, and `paths` a `chronolog-blob/v1` blob, ASCII JSON
+`{"format": "chronolog-path-list/v1", "paths": [path, …]}`, relative, normalized and strictly increasing,
+at most 4 MiB. Each path must pass the drive's policy. A blob that is no such list answers
+`vfs:invalid_list`, a path that is not there `vfs:not_found`; nothing is removed unless all of it is.
 `path` may be `/`, the drive's root. The rules for admins, locks and homes then hold for each file, as
 for a single write, and the first one refused gives the command its code. A process may stage it only
 where all of the drive is allowed: without `vfsAllow`, or with `/mnt` itself in it.

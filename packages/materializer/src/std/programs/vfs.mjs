@@ -17,6 +17,8 @@ const VALID_CONCURRENCY = new Set(['conflict-fork', 'strict-cas', 'append-only',
 const TREE_ROOT_REF = /^cas:sha256-[0-9a-f]{64}$/;
 /** Bytes copied per read when a file stored by reference moves into pages. */
 const REF_COPY_BYTES = 1024 * 1024;
+/** The most bytes a list of paths to delete has. */
+const PATH_LIST_BYTES = 4 * 1024 * 1024;
 /** Where `applyFrom` holds back the entries it writes: path → `{ value, changed }`. No stored state can carry it. */
 const STAGED = Symbol('staged');
 
@@ -84,6 +86,30 @@ function pathDenial(policy, path, tx, ctx, action) {
         !beneath(path, policy.home + '/' + user)) return 'vfs:home_denied';
   }
   return null;
+}
+
+/**
+ * The paths below `path` that the blob `ref` lists for a `delete`: ASCII JSON `{ format, paths }`,
+ * relative, normalized and strictly increasing. Null for any other content.
+ */
+function listedPaths(ref, path) {
+  if (typeof ref !== 'string' || !TREE_ROOT_REF.test(ref)) return null;
+  const size = blobSize(ref);
+  if (size === null || size > PATH_LIST_BYTES) return null;
+  const bytes = blobRead(ref, 0, size);
+  let text = '';
+  for (let at = 0; at < bytes.length; at += 8192) text += String.fromCharCode.apply(null, bytes.subarray(at, at + 8192));
+  let list;
+  try { list = JSON.parse(text); } catch { return null; }
+  if (list === null || typeof list !== 'object' || list.format !== 'chronolog-path-list/v1' || !Array.isArray(list.paths) || list.paths.length === 0) return null;
+  const base = path === '/' ? '/' : path + '/', found = [];
+  let previous = '';
+  for (const relative of list.paths) {
+    if (typeof relative !== 'string' || !(previous < relative) || normalizePath(base + relative) !== base + relative) return null;
+    previous = relative;
+    found.push(base + relative);
+  }
+  return found;
 }
 
 function parentPath(p) {
@@ -683,19 +709,23 @@ export const vfsComponent = {
 
     if (action === 'delete') {
       const path = normalizePath(input.path);
-      if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
-      const refusal = denied(path);
-      if (refusal) return refusal;
-      const entry = getEntry(cur, path);
-      if (!entry) return { ok: false, code: 'vfs:not_found' };
-      ops.push({ type: 'delete', key: path });
-      if (entry.kind === 'dir') {
-        for (const item of prollyRange(settle(cur), { prefix: path + '/' })) {
-          ops.push({ type: 'delete', key: item.key });
-        }
+      // `paths` names the list of what goes below `path`, which itself stays
+      const listed = input.paths !== undefined;
+      if (!path || (path === '/' && !listed)) return { ok: false, code: 'vfs:invalid_path' };
+      const gone = listed ? listedPaths(input.paths, path) : [path];
+      if (gone === null) return { ok: false, code: 'vfs:invalid_list' };
+      const keys = new Set();
+      for (const at of gone) {
+        const refusal = denied(at);
+        if (refusal) return refusal;
+        const entry = getEntry(cur, at);
+        if (!entry) return { ok: false, code: 'vfs:not_found', ...(listed ? { detail: at } : {}) };
+        keys.add(at);
+        if (entry.kind === 'dir') for (const item of prollyRange(settle(cur), { prefix: at + '/' })) keys.add(item.key);
       }
+      for (const key of keys) ops.push({ type: 'delete', key });
       mutate(cur, ops);
-      return { ok: true, state: cur, events: [{ type: 'vfs.delete', payload: { path } }] };
+      return { ok: true, state: cur, events: [{ type: 'vfs.delete', payload: { path, ...(listed ? { paths: input.paths, count: gone.length } : {}) } }] };
     }
 
     if (action === 'resolveConflict') {
@@ -817,7 +847,7 @@ export const vfsComponent = {
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
         { name: 'utimes', description: 'Set modification times: { times: { path: nanoseconds as a decimal string } }', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },
-        { name: 'delete', description: 'Remove a file or directory subtree', input: anyObj },
+        { name: 'delete', description: 'Remove a file or directory subtree; with `paths`, a blob (chronolog-path-list/v1), what it lists below path', input: anyObj },
         { name: 'resolveConflict', description: 'Resolve an auto-forked conflict file', input: anyObj },
         { name: 'applyFrom', description: 'What another topic of this domain sends (`applies`): only the fold hands it over', input: anyObj },
       ],

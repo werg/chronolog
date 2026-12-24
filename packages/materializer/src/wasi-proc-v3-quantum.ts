@@ -30,7 +30,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, countCommittedVfsBelow, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, DRIVE_INLINE_WRITE_FILES, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, countCommittedVfsBelow, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -2330,9 +2330,11 @@ function buildQuantumWasiHost(init: {
     for (const p of [...quantumDirs].sort()) if (!made.has(p)) cmds.push({ command: 'mkdir', arguments: { path: p } })
     pushAll(cmds, driveTreeCommands([...linkTrees, ...trees], blobs))
     pushAll(cmds, writes)
-    return cmds
+    return inlineBytes === 0 ? listedDeletes(outermostDeletes(cmds), scopes, blobs) : cmds
   }
-  const holdsInline = (commands: readonly DriveCommand[]): boolean => commands.some(c => c.arguments.base64 !== undefined)
+  /** Whether `commands` take less room with everything by reference: files inline, or many deletes. */
+  const holdsInline = (commands: readonly DriveCommand[]): boolean =>
+    commands.some(c => c.arguments.base64 !== undefined) || commands.filter(c => c.command === 'delete').length > DRIVE_INLINE_WRITE_FILES
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
   const seal = (): void => {
     const blobs: StagedContent[] = [], commands = phaseCommands(blobs)
