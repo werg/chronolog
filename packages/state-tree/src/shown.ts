@@ -167,10 +167,11 @@ function shownOf(v: unknown): ShownEntry {
   if (read.seal.signatures.length !== 1) throw no('an entry in parts has its author\'s signature alone')
   return { ...read, parts: parts.map(partOf), ...(sealing === null ? {} : { sealing }) }
 }
-/** A vote shows the step it stands under and its root, and nothing else that would have to be judged. */
-function voteOf(v: unknown): ShownEntry {
+/** A vote shows the step it stands under and its root, an early one also whom it puts out, and nothing else that would have to be judged. */
+function voteOf(v: unknown, early = false): ShownEntry {
   const vote = shownOf(v)
-  if (vote.parts.length !== 2 || !['under', 'root'].every(name => vote.parts.some(p => p.part[0] === name))) throw no('a vote shows its step and its root')
+  const names = early && vote.parts.some(p => p.part[0] === 'out') ? ['under', 'root', 'out'] : ['under', 'root']
+  if (vote.parts.length !== names.length || !names.every(name => vote.parts.some(p => p.part[0] === name))) throw no('a vote shows its step and its root')
   return vote
 }
 function stepOf(v: unknown): ShownStep {
@@ -196,11 +197,12 @@ function earlyOf({ log, signers }: LogSigners, domain: string, values: readonly 
   const [, shown, opens] = listOf(values, 3, 'an early word has its vote and seats')
   if (domain !== 'authority' || signers.devices === NOBODY.devices) throw no('only of an authority, and with those who sign there')
   if (!Array.isArray(opens) || opens.length > MAX_OPENS) throw no('an early word has its vote and seats')
-  const vote = voteOf(shown), said = readVote(vote.head, opened(vote, log, key).parts), of = said?.root ?? null
+  const vote = voteOf(shown, true), said = readVote(vote.head, opened(vote, log, key).parts), of = said?.root ?? null
   if (vote.head.domain !== `votes/${domain}` || said === null || of === null || of.through === null || of.authority !== of.through) throw no('it says no state of the authority')
   if (!sameStep(said.under, signers.step)) throw no('it stands under another step')
   if (!equalBytes(of.root, root)) throw no('it is for another root')
-  return { root: bytesToHex(root), throughMs: of.through, authorityMs: of.authority, early: { by: bytesToHex(vote.head.by), devices: Object.keys(signers.devices).sort(), proofs: Object.keys(signers.proofs).sort(), opens: opens.map(openOf) } }
+  const out = said.out === undefined ? {} : { out: { devices: said.out.devices.map(bytesToHex), place: said.out.place === null ? null : bytesToHex(said.out.place) } }
+  return { root: bytesToHex(root), throughMs: of.through, authorityMs: of.authority, early: { ...out, by: bytesToHex(vote.head.by), devices: Object.keys(signers.devices).sort(), proofs: Object.keys(signers.proofs).sort(), opens: opens.map(openOf) } }
 }
 
 /** A list as it is shown, with only those signers that are, and its hash. */
@@ -287,7 +289,7 @@ export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknow
       madeBy.push(before.need !== null || Object.values(keys).filter(Boolean).length > 1 ? null : yesOf(read))
     }
     if (votes[0] === 'early') return { through, madeBy, by: [], weight: 0, need: 0, total: 0, ...earlyOf(last, domain, votes, root, key) }
-    const { root: signed, signedBy, asOf } = checkRoot(last, domain, votes.slice(1).map(voteOf), key)
+    const { root: signed, signedBy, asOf } = checkRoot(last, domain, votes.slice(1).map(v => voteOf(v)), key)
     if (!equalBytes(signed, root)) throw no('its votes are for another root')
     return { through, madeBy, root: bytesToHex(root), ...asOf, by: Object.keys(signedBy.keys), weight: signedBy.weight, need: signedBy.need, total: signedBy.all }
   } catch (error) {

@@ -77,7 +77,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, MAX_SHOWN_ROWS, shownPart, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -3188,16 +3188,16 @@ export class LogSession {
 
   /**
    * Say at once what the authority is now, where other logs go by it and this device took somebody's right away: until enough signers
-   * sign that, they put out whom this word may put out (docs/SHOWN.md §1). `proof`: one of the owner's proofs says it instead, and may put out
+   * sign that, they put out whom this word may put out (docs/SHOWN.md §1). `proof`: one of the owner's proofs says it instead, and puts out `gone`,
    * also a device that signs. Whether it is said.
    */
-  async signEarly(proof?: LogPrincipalIdentity): Promise<boolean> {
+  async signEarly(proof?: LogPrincipalIdentity, gone: readonly PrincipalId[] = []): Promise<boolean> {
     const registers = this.#authorityView?.latest().registers
     if (registers === undefined || registers.askedMs === 0 || !this.#votesRead) return false
     // Everybody says it of what they took themselves. Mostly there is nothing, and this comes with every sync
     const lost = new Set([...registers.audiences.values()].map(a => a.lost)), took = this.#entries.of(AUTHORITY_DOMAIN).filter(({ head }) => head.at !== null && lost.has(head.at) && bytesToHex(head.by) === this.identity.id)
     if (proof === undefined && took.length === 0) return false
-    return (await import('./early-word.js')).signEarly(() => this.#earlyAccess, Math.max(0, ...took.map(({ head }) => head.at!)), proof)
+    return (await import('./early-word.js')).signEarly(() => this.#earlyAccess, Math.max(0, ...took.map(({ head }) => head.at!)), proof && { key: proof, gone })
   }
 
   /**
@@ -3206,10 +3206,9 @@ export class LogSession {
    */
   async askForRemoval(approver: Approver, gone: readonly PrincipalId[], says: readonly AuthorityAssertion[], by: PrincipalId | null): Promise<{ readonly vote: () => Promise<void>; readonly fact: () => Promise<AuthorityFactResult | null> }> {
     this.#assertOpen()
-    const [{ askForRemoval, withDevice }, { earlyVote, earlyVoteAt }, { creator }] = await Promise.all([import(/*! @chronolog-lazy */ './session-approvals.js'), import('./early-word.js'), this.#logGenesis()])
+    const [{ askForRemoval, withDevice }, { earlyVote, earlyVoteAt, putsOut }, { creator }] = await Promise.all([import(/*! @chronolog-lazy */ './session-approvals.js'), import('./early-word.js'), this.#logGenesis()])
     const registers = this.#authorityView?.latest().registers, tells = by !== null && registers !== undefined && registers.askedMs !== 0 && this.#votesRead
-    const vote = tells ? await earlyVote(() => this.#earlyAccess, by) : null, word = vote === null || vote === 'said' ? null : { says: vote, by: by! }
-    this.#removing = word === null ? null : { root: bytesToHex(word.says.root.root), throughMs: word.says.root.through, gone }
+    const vote = tells ? await earlyVote(() => this.#earlyAccess, by, putsOut(registers, gone, this.identity.id)) : null, word = vote === null || vote === 'said' ? null : { says: vote, by: by! }
     const made = word === null && says.length === 0 ? {} : await askForRemoval({ logId: this.logId, creator, approver: withDevice(approver, registers, this.identity) }, word, says)
     return {
       vote: async () => {
@@ -3221,16 +3220,6 @@ export class LogSession {
       },
       fact: async () => (made.fact === undefined ? null : this.#change(await made.fact(this.#authorNow(AUTHORITY_DOMAIN)))),
     }
-  }
-
-  /** What the approval window is asked to vote for (`askForRemoval`), and whom that puts out. */
-  #removing: { readonly root: string; readonly throughMs: number; readonly gone: readonly PrincipalId[] } | null = null
-  /** Whom the vote for `root` puts out, for the window that is asked for it (`ApprovalObject.row`). */
-  async removalShown(root: string): Promise<Uint8Array | null> {
-    const asked = this.#removing, view = this.#authorityView
-    if (asked?.root !== root || view === null || asked.gone.length > MAX_SHOWN_ROWS) return null
-    const [{ authorityRows }, { removedPath }] = await Promise.all([import('./show-rows.js'), import('./source-rules.js')])
-    return encodeKernelCbor(shownPart(0, await authorityRows(this.#showAccess, view.atTime(asked.throughMs).registers, asked.gone.map(id => ({ path: removedPath(id), taker: null })))))
   }
 
   /** How far the removal of these devices goes: whether the logs that go by this one hear of it (`RemovalStands`). */

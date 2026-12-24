@@ -5082,6 +5082,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const refused = check!.rules.settleSources({
       regs, next, author, nowMs, given, bySource, saysMore: assertions.some(a => a.relation !== 'seated'), seatReads, holderOf, welcome, enrol, narrows: () => { narrowed = true },
       tells: () => (isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) || issuerKey(genesis, author) !== undefined,
+      keysOf: member => (subjectKind(member) === 'device' ? [principalOfSubject(member)] : devicesOf(member)),
       letsIn: group => direct('admit') && undominated(before, me, group, at) === null,
       queue: (device, request) => { queueJoinRequest(next.joinRequests, device, request) },
     }, taken, shows)

@@ -114,6 +114,8 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
   { name: 'one with a root and what its signer made of that state', says: true, parts: voteParts({ root: { through: at - 5, authority: at - 7, root: fill(0x99), picture: fill(0x9b) } }) },
   { name: 'one that says what came in among the topics of its group', says: true, parts: voteParts({ came: { from: at - 1_000, group: 3, span: { afterMs: at - 1_001, throughMs: at - 5 }, digest: closingDigest({ afterMs: at - 1_001, throughMs: at - 5 }, [e1, e2]) } }) },
+  { name: 'one by which a proof puts out two devices, and a third takes the place of one of them', says: true, parts: voteParts({ root: { through: at - 4, authority: at - 4, root: fill(0x9c) }, out: { devices: [fill(0xd2), fill(0xd1)], place: fill(0xd3) } }) },
+  { name: 'one that puts out a device and has no root: it says nothing', says: false, parts: voteParts({ out: { devices: [fill(0xd1)], place: null } }) },
 ]
 const chain: ({ readonly says: boolean } & Awaited<ReturnType<typeof entry>>)[] = []
 let before: Uint8Array | null = null

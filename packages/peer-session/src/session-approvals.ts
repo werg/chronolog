@@ -79,7 +79,6 @@ export function ruleChanges(regs: AuthorityRegisters | undefined, rule: Approval
 
 /** What the approval window wants to look at, as far as the log has it (`LogApplicationSession.approvalObject`). */
 export async function approvalObjectOf(session: LogSession, what: ApprovalObject): Promise<Uint8Array | null> {
-  if ('row' in what) return session.removalShown(what.row)
   if ('module' in what) return session.readContentRange(what.module, 0, Number.MAX_SAFE_INTEGER)
   if ('entry' in what) return session.heldEntries(AUTHORITY_DOMAIN)?.find(e => e.said.id === what.entry)?.entry ?? null
   const registers = session.authority?.latest().registers

@@ -47,7 +47,7 @@ import { keysChanged } from './layered-map.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
-import { checkpointBeside, rootNamed, rootsList, showRoot, signersOf } from './signed-root.js'
+import { checkpointBeside, rootNamed, rootsList, showEarly, showRoot, signersOf } from './signed-root.js'
 import { checkRoot, type ShownEntry } from '@chronolog/state-tree/signers'
 import { MAX_SIGNERS } from '@chronolog/authority'
 import { isSeatGroup } from './authority-seats.js'
@@ -884,11 +884,11 @@ export class LogService {
     const signedOf = ({ through, root }: SignedRights): AuthorityRegisters | null => { const registers = this.#registersBeforeInFold(log, fold, through + 1); return trees.rootOf(registers) === root ? registers : null }
     const registers = last === undefined ? null : signedOf(last[0]!)
     const open = async (domain: string, ids: Iterable<string>) => (await Promise.all([...ids].map(id => this.#storedCopy(logId, domain, id)))).flatMap(row => row?.entry === undefined ? [] : [{ entry: row.entry, sealing: null }])
-    const shown = async (copies: readonly string[]) => (await open(votesDomain(AUTHORITY_DOMAIN), copies)).map(showRoot)
-    const votes = registers === null ? [] : await shown(last!.map(v => v.copy)), early: EarlyAuthority[] = []
+    const votesOf = (copies: readonly string[]) => open(votesDomain(AUTHORITY_DOMAIN), copies)
+    const votes = registers === null ? [] : (await votesOf(last!.map(v => v.copy))).map(showRoot), early: EarlyAuthority[] = []
     for (const { by, at } of later) {
-      const state = signedOf(at), [vote] = state === null ? [] : await shown([at.copy])
-      if (state !== null && vote !== undefined) early.push({ throughMs: at.through, by, vote, registers: state })
+      const state = signedOf(at), [vote] = state === null ? [] : await votesOf([at.copy]), shown = vote === undefined ? null : showEarly(vote, proofs)
+      if (state !== null && shown !== null) early.push({ throughMs: at.through, by, ...shown, registers: state })
     }
     const made = await open(AUTHORITY_DOMAIN, [...log.authority.signerSteps.values()].flatMap(s => [s.ask, ...s.words]))
     const by = [...votes.map(v => v.head.by), ...early.map(e => e.vote.head.by), ...made.flatMap(({ entry }) => signersIn(readEntry(decodeEntry(entry))))], known = await this.#keysOf(logId, [...new Set(by.map(id => bytesToHex(id) as PrincipalId))])
@@ -2452,7 +2452,7 @@ export class LogService {
     const { authority } = log, { logId } = log.genesis
     if (authority.askedMs === 0 || 'sealing' in entry || !(by in authority.signers.proofs || (isJoined(authority, by) && !authority.revoked.has(by)))) return false
     const said = readVoteRoot(entry.parts.filter(([name]) => name !== 'after')), of = said?.root ?? null
-    if (said === null || of === null || of.through === null || of.authority !== of.through || entry.parts.some(([name]) => !['request', 'after', 'under', 'root', 'approved', 'with'].includes(name))) return false
+    if (said === null || of === null || of.through === null || of.authority !== of.through || entry.parts.some(([name]) => !['request', 'after', 'under', 'root', 'out', 'approved', 'with'].includes(name))) return false
     const had = await this.#get<SignedRights>(EntryKeys.signedRights(logId) + by)
     if (had !== null && had.through >= of.through) return false
     return this.#registersBeforeInFold(log, await this.#authorityFold(log), of.through + 1).timeMs === of.through

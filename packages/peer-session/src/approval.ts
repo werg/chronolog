@@ -25,11 +25,6 @@ export type ApprovalObject =
   | { readonly program: string }
   /** An entry of the log's authority, by its id. */
   | { readonly entry: string }
-  /**
-   * Whom a vote for this root of the authority (hex) puts out: the rows `registers`/`m/revoked/<device>`, as the part of an entry that shows rows under nobody's
-   * word (`readShown`). The window holds them against the root that it signs.
-   */
-  | { readonly row: string }
 
 /** Why nothing was signed. */
 export type ApprovalRefusal =

@@ -53,12 +53,6 @@ async function stepShown(session: ShowRowsAccess, registers: AuthorityRegisters,
   return { ask: ask!, words, kinds }
 }
 
-/** Rows of the authority as `registers` have it, for somebody who holds its root already. */
-export async function authorityRows(session: ShowRowsAccess, registers: AuthorityRegisters, rows: readonly ShownRow[]): Promise<ShownRows> {
-  const { root } = session.treeOf(registers).tree
-  return { of: null, root, word: null, rows, proof: await proofOf(session, AUTHORITY_DOMAIN, bytesToHex(root), { registers }, rows, false) }
-}
-
 /** Rows of `domain` for others. `checkpoint` is one of this log with the word of enough signers, `hints` what came beside it or what this device made it of. */
 export async function showRows(session: ShowRowsAccess, { domain, votes }: { readonly domain: string; readonly votes: BootCheckpoint['votes'] | EarlyVote }, hints: SignedState, rows: readonly ShownRow[], { as, from = NO_STEP, neighbours = false }: ShowRowsOptions = {}): Promise<ShownWithKeys> {
   const named = rootNamed('vote' in votes ? [votes.vote] : votes), genesis = await session.logGenesis(), registers = session.registers(), last = registers.signers.step

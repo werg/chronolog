@@ -4715,7 +4715,7 @@ export class LogApplicationSession {
     // First: the step may have to wait for days, and whoever goes by this log hears of it now
     const held = proofs.filter((p): p is LogPrincipalIdentity => 'id' in p), theirs = this.#signersDesk.regs().signers.proofs, proof = held.find(p => p.id in theirs)
     const [asked, ...others] = [...approved === undefined ? [] : [approved], ...proofs.filter((p): p is Approver => 'ask' in p)]
-    if (proof !== undefined) await this.session.signEarly(proof)
+    if (proof !== undefined) await this.session.signEarly(proof, ids)
     if (asked !== undefined) return this.#removedBy(asked, ids, held, others, proof === undefined ? this.#passkeyOf(passkey) : null)
     if (proof === undefined) await this.#signRights()
     return { stands: await this.session.removalStands(ids), ...await this.#signsNoMore(ids, held) }

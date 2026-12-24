@@ -2,7 +2,7 @@ import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type
 import { decodeKernelCbor, encodeKernelCbor } from './cbor-helper.js'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { headValues, onceRefusal, readHead, shownPartRoot, showParts, alongMessage, approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest, commandId, commandsBase } from './entry.js'
-import { readVoteRoot, voteParts, type RootAt } from './vote.js'
+import { readVoteRoot, voteParts, type RootAt, type VoteOut } from './vote.js'
 import { readShown, shownFits, shownPart, type ShownRows } from './shown.js'
 
 /** One command of an entry (`do/n`). */
@@ -19,7 +19,7 @@ export interface EntryStatement { readonly relation: string; readonly value: unk
 export interface EntryExpectation { readonly topic: string; readonly entry: string | null }
 
 /** A vote for one root and nothing else, as somebody can approve it. `after`: the vote of the same key before it, null for its first. */
-export interface RootVote { readonly after: Uint8Array | null; readonly under: StepName; readonly root: Omit<RootAt, 'picture'> & { readonly root: Uint8Array } }
+export interface RootVote { readonly after: Uint8Array | null; readonly under: StepName; readonly root: Omit<RootAt, 'picture'> & { readonly root: Uint8Array }; readonly out?: VoteOut }
 
 /** An entry as a log holds it once it is open, with what its parts say. */
 export interface LogEntry {
@@ -112,7 +112,7 @@ function takenOf(part: EntryPart, parts: readonly EntryPart[]): NonNullable<LogE
   return { entry, signed }
 }
 
-const ROOT_VOTE: ReadonlySet<string> = new Set(['request', 'after', 'under', 'root', 'approved', 'with'])
+const ROOT_VOTE: ReadonlySet<string> = new Set(['request', 'after', 'under', 'root', 'out', 'approved', 'with'])
 function rootVoteOf(parts: readonly EntryPart[]): RootVote | null {
   const said = parts.every(([name]) => ROOT_VOTE.has(name)) ? readVoteRoot(parts) : null, after = parts.find(([name]) => name === 'after')?.[1]
   return said === null || said.root.picture !== undefined || after === undefined ? null : { after: after as Uint8Array | null, ...said }
@@ -262,7 +262,7 @@ export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
     ...(draft.takes !== undefined ? [entryPart(draft.takes)] : []),
     ...(typeof draft.family === 'string' ? [['family', hexToBytes(draft.family)] as const] : []),
     ...(draft.after !== undefined ? [['after', draft.after] as const] : []),
-    ...(draft.vote !== undefined ? [['after', draft.vote.after] as const, ...voteParts({ under: draft.vote.under, root: draft.vote.root })] : []),
+    ...(draft.vote !== undefined ? [['after', draft.vote.after] as const, ...voteParts({ under: draft.vote.under, root: draft.vote.root, ...(draft.vote.out === undefined ? {} : { out: draft.vote.out }) })] : []),
   ]
   // What the entry of another log asks for was agreed to there, if at all
   const { approved } = draft

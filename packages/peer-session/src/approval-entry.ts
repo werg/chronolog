@@ -1,8 +1,7 @@
 /** Entries in the approval window (docs/APPROVALS.md): what one says is read here, dated and signed here, and nothing else is signed. */
 import { bytesToHex, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, copyBySealing, decodeEntry, decodeKernelCbor, draftOf, draftParts, entryId, entryRoot, readEntry, readShown, sealEntries, type EntryPart, type LogEntry } from '@chronolog/kernel'
-import { readRows } from '@chronolog/state-tree/shown'
+import { alongMessage, copyBySealing, decodeEntry, decodeKernelCbor, draftOf, draftParts, entryId, entryRoot, readEntry, sealEntries, type EntryPart, type LogEntry } from '@chronolog/kernel'
 import { sha1Hex } from '@chronolog/records'
 import { NO_SEED, type ApprovalObject } from './approval.js'
 import type { ShownWrite } from './approval-view.js'
@@ -34,12 +33,6 @@ export function objectHolds(what: ApprovalObject, bytes: Uint8Array): boolean {
   if ('sha256' in what) return bytesToHex(sha256Sync(bytes)) === what.sha256
   if ('module' in what) return programRef(bytes) === what.module
   if ('entry' in what) return readEntry(decodeEntry(bytes)).id === what.entry
-  if ('row' in what) {
-    const shown = readShown(decodeKernelCbor(bytes) as EntryPart)
-    if (shown === null || shown.of !== null || bytesToHex(shown.root) !== what.row) return false
-    readRows(shown, null)
-    return true
-  }
   return bytesToHex(sha256Sync(bytes)) === what.program
 }
 

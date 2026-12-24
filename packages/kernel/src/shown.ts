@@ -74,6 +74,8 @@ export interface EarlyWord {
   readonly proofs: readonly string[]
   /** Seats under the last root that enough signers signed. */
   readonly opens: readonly SeatOpened[]
+  /** Whom it names, and who takes the place of the one that signs: one of the owner's proofs puts out nobody else. */
+  readonly out?: { readonly devices: readonly string[]; readonly place: string | null }
 }
 /** A root whose word was checked. */
 export interface HeldRoot {

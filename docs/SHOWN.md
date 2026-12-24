@@ -73,10 +73,14 @@ state of its log's authority is now, and the pages act on it at once. Its vote s
 - It puts people out and shortens their time. It lets nobody in and gives nobody longer.
 - The page checks by the newest root of enough signers that it knows what this device may do there. Somebody who may let people in there puts out anybody, except whoever signs for that log. Anybody else puts
   out devices of their own person alone. So no administrator puts out the owner, whatever they sign.
-- **One of the owner's proofs** (a passkey, a recovery code) puts out anybody, also a device that signs. From then on nothing that this device signs counts on the
+- **One of the owner's proofs** (a passkey, a recovery code) puts out anybody whom it names, also a device that signs. From then on nothing that this device signs counts on the
   page, until the other log makes a step with two of the owner's keys. A step of one key that waited its days doesn't do it. So whoever lost their phone locks it out everywhere with a new one and the passkey,
   at once and with nobody else there: `removeDevice(phone, { proofs: [passkey] })`. Where the passkey is in the approval window it is `removeDevice(phone, { approved })`: the window is asked once, for the
-  word and for the step that takes the phone off the lists, and it checks itself whom that puts out ([approvals](APPROVALS.md)).
+  word and for the step that takes the phone off the lists ([approvals](APPROVALS.md)).
+- **Such a word names whom it puts out,** and which device takes the place of the one that signs (`out`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) section 11). Whoever gives it sees those names and can't look through a
+  whole state. So somebody goes only if all their devices on this page are named, a device is barred only if it is named, and only the named one takes its place, whatever the state says. Whoever else
+  isn't on the log by that state goes with the next root of enough signers, or by the word of a device that lets people in there. Somebody whom a
+  stolen phone let in here by a root that its log never had stays until they are named, or somebody takes them off this page.
 - **The new device takes the place of the one it locked out.** By the same word it comes in here, once and for this one alone: with the audiences that the other had on this page, for no longer than that one
   had them. It isn't among the signers by that, and a page that approves every device (`approvalScope: 'every'`) approves it first. `members()` names the device it replaced (`replaces`), so nobody takes it for somebody new. The other log's next root looks at it like at everybody else.
 - The next root of enough signers that is newer goes over all of it again. Whom an early word put out wrongly comes in by their own device then.
@@ -335,7 +339,7 @@ the state with a proof like any other topic:
 
 - **At most** 16 parts, 64 rows in each, and 384 KiB together. An entry with more is refused before anybody checks a signature.
 - **If one part is wrong the whole entry is refused** with a code (§7), and changes nothing.
-- **Only a root with a cut counts.** An early root ([FINALITY.md](FINALITY.md)) may be shown to people as not closed yet. No log acts on one.
+- **Only a root with a cut counts.** An early root ([FINALITY.md](FINALITY.md)) may be shown to people as not closed yet. No log acts on one. (An early *word*, §1, is something else: it has a cut, and one key says it.)
 - **The signers' whole keys travel beside the entry,** each once, as for whoever signed the entry itself. In a private domain they are sealed in it
   ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §5). So a device never has to judge an entry without them.
 
@@ -352,7 +356,7 @@ belonged to.
 | `now` | Who changes who signs, whole or as its hash |
 | `lists` | `[[purpose, list or its hash], …]`, all of them |
 | `steps` | The steps since, each with the entries that made it |
-| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root. Or `["early", entry, opens]`: one key's vote (§1) |
+| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root. Or `["early", entry, opens]`: one key's vote (§1), with its part `out` if it has one |
 
 - **The reader takes no list from what it is shown.** All the hashes in `start` have to make the hash of a step it has seen, or the genesis' own.
 - **A list's hash** is SHA-256 over CBOR `["chronolog/signer-list/v1", { rules, settings, need, least, liars, total, count, root }]`. `root` is that of a tree
