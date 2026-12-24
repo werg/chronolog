@@ -3,12 +3,12 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { finalityBinding } from './domain-records.js'
 import { handIn, give } from './entries.fixture.js'
-import { saidBy } from './checkpoint-state-fixture.js'
+import { handedOver, saidBy } from './checkpoint-state-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
-import { createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession, type LogServiceApi } from './log-session.js'
+import { createLog, createLogIdentity, LogService, LogSession, type LogServiceApi } from './log-session.js'
 import { giveVotes } from './votes.fixture.js'
 import type { LogSessionOptions } from './log-session-types.js'
 import { finalTexts, LIST, orderedLog, TIMES } from './ordered-log.fixture.js'
@@ -109,7 +109,7 @@ describe('a log that goes on from before what was final here', () => {
       const s = open(createLogIdentity())
       await give(s, AUTHORITY_DOMAIN, facts)
       await giveVotes(a, s)
-      expect(await s.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
+      expect(await s.installCheckpoints([handedOver(s, checkpoint, bundle)])).toEqual({ installed: ['notes'], refused: [] })
       return s
     }
     const [fresh, old] = [await start(), await start()]
@@ -122,7 +122,7 @@ describe('a log that goes on from before what was final here', () => {
     expect(finalTexts(fresh)).toEqual(['before', 'after', 'stolen'])
     expect(fresh.finality('notes').sequence!.head).toBe(n.finality('notes').sequence!.head)
     // The same checkpoint again would take it back there
-    expect((await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual([])
+    expect((await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).installed).toEqual([])
     // One that stood on it for longer than the waiting time asks
     await gossip(a, old, n)
     await gossip(a, old, n)
@@ -176,7 +176,7 @@ describe('a log that goes on from before what was final here', () => {
     const fresh = open(createLogIdentity())
     await give(fresh, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await giveVotes(a, fresh)
-    expect((await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
+    expect((await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).installed).toEqual(['notes'])
     await sync(fresh)
     // One that the service answers no more by then, and that hears of the change from a peer
     let gone = false
@@ -186,7 +186,7 @@ describe('a log that goes on from before what was final here', () => {
     } }))
     await give(alone, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await giveVotes(a, alone)
-    expect((await alone.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
+    expect((await alone.installCheckpoints([handedOver(alone, checkpoint, bundle)])).installed).toEqual(['notes'])
     await sync(alone)
     gone = true
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)

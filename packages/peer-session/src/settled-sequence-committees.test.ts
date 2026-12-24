@@ -1,6 +1,7 @@
 import { give, held } from './entries.fixture.js'
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
+import { handedOver } from './checkpoint-state-fixture.js'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
@@ -13,7 +14,7 @@ import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { domainLabel, finalityBinding } from './domain-records.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
-import { buildLogGenesis, createLogIdentity, encodeCheckpointBundle, groupEpoch, LogSession } from './log-session.js'
+import { buildLogGenesis, createLogIdentity, groupEpoch, LogSession } from './log-session.js'
 import { generateEpochKey } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
@@ -415,7 +416,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches na
     const fresh = await open(genesis, ids[last]!, clock)
     await give(fresh, AUTHORITY_DOMAIN, facts)
     await giveVotes(owner, fresh)
-    expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
+    expect(await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).toEqual({ installed: ['pay'], refused: [] })
     expect(finalTexts(fresh, 'pay')).toEqual([])
     for (const s of sessions) if (s !== sessions[last]) mesh.link(s, fresh)
     // One of the others stops: the new device's vote is needed
@@ -696,7 +697,7 @@ describe('different orderings in one log', () => {
     for (const domain of ['notes', 'seq']) {
       const bundle = (await owner!.exportCheckpoint(domain))!
       expect(bundle.base.height === undefined).toBe(domain === 'notes')
-      bundles.push({ checkpoint: (await owner!.signCheckpoint(bundle.base))!, bundle: encodeCheckpointBundle(bundle) })
+      bundles.push(handedOver(quick, (await owner!.signCheckpoint(bundle.base))!, bundle))
     }
     expect(await quick.installCheckpoints(bundles)).toEqual({ installed: ['notes', 'seq'], refused: [] })
     await reconcilePeerSessions(owner!, quick)

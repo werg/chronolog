@@ -1,5 +1,6 @@
 import { give, held } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { handedOver } from './checkpoint-state-fixture.js'
 import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -7,7 +8,7 @@ import { authorityRoot, programsRoot } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry } from './datalog-authority.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
-import { buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
@@ -318,7 +319,7 @@ describe('a domain its sequencer orders', () => {
     const fresh = open(genesis, createLogIdentity(), clock)
     await give(fresh, AUTHORITY_DOMAIN, facts)
     await giveVotes(a, fresh)
-    expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
+    expect(await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).toEqual({ installed: ['notes'], refused: [] })
     expect(live(fresh)).toEqual(['late', 'x'])
     expect(fresh.finality('notes').sequence).toMatchObject({ height, head })
     await write(w, 'after')

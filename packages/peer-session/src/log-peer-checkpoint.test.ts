@@ -1,7 +1,7 @@
 import { bytesToHex, concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
-import { MemoryBytesStore } from '@chronolog/records'
+import { hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { lyingAbout, rowsIn, saidBy } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
@@ -130,14 +130,15 @@ describe('checkpoints from peers', () => {
     // content, one entry of the state changed
     const parts: Uint8Array[] = []
     for (const ref of real.checkpoint.bundle!.refs) parts.push((await owner.content.get(ref as BlobReference))!)
-    const { state, first, programs } = decodeCheckpointBundle(concatBytes(...parts)), signed = { base: { state } as LogCheckpointBundle['base'], first, programs }, entries = (await rowsIn(signed)).states.get('feed')
+    const { state } = decodeCheckpointBundle(concatBytes(...parts)), first = real.checkpoint.bundle!.first!.map(hash => real.nodes.find(node => node.hash === hash)!.encoded), signed = { base: { state } as LogCheckpointBundle['base'], first }, entries = (await rowsIn(signed)).states.get('feed')
     expect(JSON.stringify(entries)).toContain('"one 3"')
-    const forged = encodeCheckpointBundle(await lyingAbout(signed, 'feed', JSON.parse(JSON.stringify(entries).replace('"one 3"', '"one X"'))))
+    const lie = await lyingAbout(signed, 'feed', JSON.parse(JSON.stringify(entries).replace('"one 3"', '"one X"'))), forged = encodeCheckpointBundle(lie)
     const ref = await owner.content.put(forged, { visibility: 'public', mediaType: 'application/vnd.chronolog.checkpoint+cbor' })
     const root = (ref as { hash: string }).hash
     const forgedNodes: { hash: string; encoded: Uint8Array; partition: 'public' }[] = []
     for (const hash of await owner.cas.reachableExcept([root], new Set())) forgedNodes.push({ hash, encoded: (await owner.cas.getTransferBody(hash, 'none'))!.body, partition: 'public' })
-    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, keys: real.keys, nodes: forgedNodes } : null
+    const lies = lie.first.map(encoded => ({ hash: hashCasNode(encoded), encoded, partition: 'public' as const }))
+    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref], first: lies.map(({ hash }) => hash) } }, keys: real.keys, nodes: [...forgedNodes, ...lies] } : null
 
     const joiner = await coldJoin(page, { serviceWaitMs: 1_500 })
     await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_STATE_INVALID'), { timeout: 30_000, interval: 100 })

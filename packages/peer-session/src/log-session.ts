@@ -16,6 +16,7 @@ import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
 import { takePictures, type PictureQuestion } from './picture.js'
+import { STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
 import type { FirstReads, LogBase } from './log-session-checkpoint-format.js'
 import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log-rows.js'
 import { certificateProblem, isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type SequenceCertificate, type SequencePolicy } from './settled-sequence.js'
@@ -259,6 +260,7 @@ import type {
   LogChangeSource,
   DomainLogGenesis,
   BootCheckpoint,
+  CheckpointParts,
   BootResponse,
   PullAfterResponse,
   TransferredCasNode,
@@ -575,6 +577,7 @@ export {
   type CheckpointHints,
   type LogCheckpointBase,
   encodeCheckpointBundle,
+  checkpointPartsOf,
   decodeCheckpointBundle,
 } from './log-session-checkpoint-format.js'
 export { type LogSigners, type NamedRoot, rootNamed, type ShownEntry, type ShownStep, showRoot, type WrongRoot } from './signed-root.js'
@@ -7068,9 +7071,9 @@ export class LogSession {
   }
 
   /**
-   * The checkpoint of `domain` for a peer that asked: its votes, and every CAS node the bundle's
-   * parts reach (as stored: ciphertext of a private domain's bundle), or null when this device
-   * offers none or no longer holds all of its content, or it is larger than `maxBytes`. The peer
+   * The checkpoint of `domain` for a peer that asked: its votes, every CAS node its hints reach (as
+   * stored: ciphertext of a private domain's), and of what goes along with them what is here; or null
+   * when this device offers none or no longer holds its hints, or it is larger than `maxBytes`. The peer
    * checks everything (`installCheckpoints`); the link sends it only to a peer that may read the
    * domain.
    */
@@ -7089,11 +7092,32 @@ export class LogSession {
       if (bytes > maxBytes) return null
       nodes.push({ hash, encoded: got.body, partition: 'public' })
     }
+    for (const hash of [...checkpoint.bundle.first ?? [], ...checkpoint.bundle.programs ?? []]) {
+      const encoded = await this.peerContentNode(hash)
+      if (encoded === null) continue
+      bytes += encoded.byteLength
+      if (bytes > maxBytes) return null
+      nodes.push({ hash, encoded, partition: 'public' })
+    }
     return { checkpoint, keys: wholeKeys(checkpoint.votes.map(vote => vote.head.by), this.keyOf), nodes }
   }
 
   /** Keys that came along with something not checked yet, such as a root: at hand for a while (`LogKeys.pass`). */
   passKeys(keys: readonly WholeKey[]): void { for (const [, key] of keys) this.keys.pass(key) }
+
+  /** Fetch what goes along with a checkpoint of the service and isn't here, all in one go: the service named it. What can't be had now is loaded when it is needed. */
+  async fetchCheckpointParts({ first = [], programs = [] }: CheckpointParts): Promise<void> {
+    const hashes = [...first, ...programs]
+    if (hashes.length > 0) await this.fetchContent(hashes, undefined, { links: false, isPublic: true }).catch(() => { perfCount('session.checkpoint.parts-missing') })
+  }
+
+  /** The standard programs in this device's store: from its release, or from another log. */
+  async #standardHere(): Promise<string[]> {
+    const cas = this.#modulePrograms?.options.cas, hashes = Object.values(STANDARD_MODULE_IMPORTS).map(ref => ref.slice('cas:sha256-'.length))
+    if (cas === undefined) return []
+    const here = await cas.getRawMany(hashes.map(hash => ({ hash, partition: 'public' })))
+    return hashes.filter((_, i) => here[i] !== null)
+  }
 
   /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
   async takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void> {
@@ -11016,7 +11040,7 @@ export class LogSession {
   /** The states of the checkpoints a domain stands on or keeps, of the one it offers its peers, and of the one it made that waits for votes or the service: their parts stay. */
   #checkpointParts(domain: string): string[] {
     const base = this.#checkpointBases.get(domain), made = this.#madeCheckpoints.get(domain)?.state
-    return [...(base === undefined ? [] : [base]), ...(this.#pastCheckpoints.get(domain) ?? [])].flatMap(c => c.state?.hash ?? []).concat(this.#peerCheckpoints.get(domain)?.bundle?.roots ?? [], made ?? [])
+    return [...(base === undefined ? [] : [base]), ...(this.#pastCheckpoints.get(domain) ?? [])].flatMap(c => c.state?.hash ?? []).concat(this.#peerCheckpoints.get(domain)?.bundle?.first ?? [], made ?? [])
   }
 
   #foldAuthority(): FoldAuthority | null {
@@ -13408,6 +13432,7 @@ export class LogSession {
       get lastBootResponse() { return session.#at.lastBoot },
       set lastBootResponse(value) { session.#at.lastBoot = value },
       takeCheckpointContent: nodes => this.takeCheckpointContent(nodes),
+      standardHere: () => this.#standardHere(),
       get skewMs() { return session.#at.skewMs },
       set skewMs(value) { session.#at.skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),

@@ -81,6 +81,7 @@ export {
   buildLogGenesis,
   // Checkpoints: a domain's settled state, so readers start from it instead of the genesis
   encodeCheckpointBundle,
+  checkpointPartsOf,
   decodeCheckpointBundle,
   LOG_CHECKPOINT_FORMAT,
   type CheckpointHints,

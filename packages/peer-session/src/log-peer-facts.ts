@@ -71,6 +71,7 @@ import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { reportFault } from './report-fault.js'
 import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
+import { NAMED_PARTS } from './log-session-checkpoint-format.js'
 import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
 
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
@@ -397,8 +398,8 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
 /** The shape of a checkpoint a peer sent (its content is checked on install). */
 function isLogCheckpoint(cp: unknown): cp is LogCheckpoint {
   if (!isRecord(cp) || !Array.isArray(cp.votes) || cp.votes.length === 0 || cp.votes.length > MAX_SIGNERS || !cp.votes.every(isRecord) || !isRecord(cp.bundle) || !Number.isSafeInteger(cp.throughMs) || typeof cp.domain !== 'string') return false
-  const { roots, refs } = cp.bundle
-  return Array.isArray(roots) && Array.isArray(refs) && roots.length >= 1 && roots.length <= MAX_CHECKPOINT_PARTS && refs.length === roots.length &&
+  const { roots, refs, first = [], programs = [] } = cp.bundle
+  return [first, programs].every(names => Array.isArray(names) && names.length <= NAMED_PARTS && names.every(name => typeof name === 'string' && FACT_ID.test(name))) && Array.isArray(roots) && Array.isArray(refs) && roots.length >= 1 && roots.length <= MAX_CHECKPOINT_PARTS && refs.length === roots.length &&
     roots.every(r => typeof r === 'string' && FACT_ID.test(r))
 }
 

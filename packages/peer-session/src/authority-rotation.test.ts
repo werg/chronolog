@@ -1,5 +1,6 @@
 import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
+import { handedOver } from './checkpoint-state-fixture.js'
 import { bytesToHex, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -233,12 +234,11 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   for (let i = 0; i < 3; i++) await round([own, ...olds, ...youngs])
   await own.authorCommand({ domain: 'd', topic: 'list', command: 'add', input: 'x' })
   for (let i = 0; i < 2; i++) await round([own, ...youngs])
-  const candidates = []
+  const candidates = [], joiner = open(createLogIdentity())
   for (const domain of ['authority', 'd']) {
     const bundle = (await own.exportCheckpoint(domain))!
-    candidates.push({ checkpoint: (await own.signCheckpoint(bundle.base))!, bundle: encodeCheckpointBundle(bundle) })
+    candidates.push(handedOver(joiner, (await own.signCheckpoint(bundle.base))!, bundle))
   }
-  const joiner = open(createLogIdentity())
   expect(await joiner.installCheckpoints(candidates)).toEqual({ installed: ['authority', 'd'], refused: [] })
   expect(joiner.heldEntries('authority')).toHaveLength(0)
   const cut = through(joiner)

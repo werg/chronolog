@@ -1112,8 +1112,8 @@ The service is storage, not the only way in. While the service does not answer (
 the device is offline or has no service, or none answered within `checkpoints.serviceWaitMs`,
 default 10 s), a device asks each linked peer for the checkpoint it offers of each held domain it
 reads (`ckpt-want` on the fact lane, `log-peer-facts.ts`). A peer offers the newest checkpoint it
-installed or published: the claim with the signers' votes for its root, where the bundle is, and every content node the bundle's
-parts reach, as stored (a private domain's bundle stays the ciphertext the service holds). It
+installed or published: the claim with the signers' votes for its root, where its header is, and the content nodes the header
+reaches, with the parts of the state and the programs that go along, as stored (a private domain's header and state stay the ciphertext the service holds). It
 serves a domain only to a peer the log lets read it, within a byte budget per link.
 
 What is trusted, and what is still checked: the peer is not trusted at all. Each node is stored

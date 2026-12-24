@@ -104,6 +104,7 @@ import {
   type LogSessionOptions,
   decodeCheckpointBundle,
   encodeCheckpointBundle,
+  checkpointPartsOf,
   withApproval,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
@@ -4563,9 +4564,10 @@ export class LogApplicationSession {
   }
 
   /**
-   * A checkpoint's bundle: its parts in order, read as content of the log (a private domain's
-   * opened with the group's key). `localOnly`: from this device's store alone (a peer's offer, whose
-   * nodes came with it); else fetched from the service where missing. Null when a part is missing.
+   * A checkpoint's bundle: its hints in order, read as content of the log (a private domain's
+   * opened with the group's key), while what goes along and isn't here yet is fetched in one go.
+   * `localOnly`: from this device's store alone (a peer's offer, whose nodes came with it); else
+   * fetched from the service where missing. Null when one of the hints is missing.
    */
   async #readBundle(checkpoint: BootCheckpoint, localOnly: boolean): Promise<Uint8Array | null> {
     if (checkpoint.bundle === undefined) return null
@@ -4573,6 +4575,7 @@ export class LogApplicationSession {
     const parts: Uint8Array[] = []
     const { refs } = checkpoint.bundle
     this.#readingCheckpoints += 1
+    const along = localOnly ? null : this.session.fetchCheckpointParts(checkpoint.bundle)
     try {
       for (let i = 0; i < refs.length; i += partConcurrency) {
         // Drain the wave before leaving checkpoint read scope, even on failure. Inspect in the order
@@ -4589,6 +4592,7 @@ export class LogApplicationSession {
     } finally {
       this.#readingCheckpoints -= 1
     }
+    await along
     return concatParts(parts)
   }
 
@@ -6559,7 +6563,7 @@ export class LogApplicationSession {
         refs.push(ref)
         if (bytes.byteLength === 0) break
       }
-      const published = await this.session.publishCheckpoint(bundle, { roots, refs }, picture)
+      const published = await this.session.publishCheckpoint(bundle, { roots, refs, ...(isAuthority ? {} : checkpointPartsOf(bundle)) }, picture)
       this.#checkpointedAt.set(d, bundle.count)
       this.#checkpointCovers.set(d, bundle.count)
       this.#checkpointedWithdrawn.set(d, bundle.base.withdrawn)

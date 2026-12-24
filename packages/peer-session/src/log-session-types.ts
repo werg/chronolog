@@ -267,6 +267,8 @@ export interface BootRequest {
   readonly checkpoints?: boolean
   /** `true`: the page draws from pictures, so the answer brings those beside its checkpoints, before what the checkpoints consist of. */
   readonly pictures?: boolean
+  /** Programs this device has already, though it is new to the log: they don't come along with a checkpoint. */
+  readonly has?: readonly string[]
 }
 
 /**
@@ -283,10 +285,22 @@ export interface LogCheckpoint {
   readonly before: EarlierVotes
   /** The authority's comes with the log's steps, from the genesis to the one these votes stand under. */
   readonly steps?: readonly ShownStep[]
-  /** Where its hints are (`encodeCheckpointBundle`). */
-  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** Where its hints are (`encodeCheckpointBundle`), and what goes along with them. */
+  readonly bundle?: CheckpointParts
   /** Where readers get the answers a page draws from before it has the state (`Picture`). Gone once one of the domain's entries is withdrawn or hidden: it may show it. */
   readonly picture?: BlobReference
+}
+/**
+ * `roots`, `refs`: the hints, as content. The rest is content the log has anyway, under its own names, so a checkpoint sends only what is new and a reader
+ * fetches only what it lacks. Nobody relies on these names: what doesn't come along is loaded when it is needed.
+ */
+export interface CheckpointParts {
+  readonly roots: readonly string[]
+  readonly refs: readonly unknown[]
+  /** The parts of the state to have first (`LogCheckpointBundle.first`). */
+  readonly first?: readonly string[]
+  /** What the domain's programs are made of. */
+  readonly programs?: readonly string[]
 }
 /** A checkpoint as a signer hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
