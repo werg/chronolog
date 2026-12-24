@@ -202,8 +202,8 @@ it('a payment counts at the time of its batch: one dated before those of the bat
   onTestFinished(() => cold.close())
   for (const s of [a, cold]) {
     expect([x, y].map(({ factId }) => s.factStatus(DOMAIN, factId))).toEqual(['final', 'final'])
-    // What was ordered first has the money, whatever its date
-    expect([await balance(s, 'p1'), await balance(s, 'p2'), await balance(s, 'p3')]).toEqual([400, 1_000, 1_600])
+    // What was ordered first has the money, whatever its date. The other one costs its payer a unit
+    expect([await balance(s, 'p1'), await balance(s, 'p2'), await balance(s, 'p3')]).toEqual([399, 1_000, 1_600])
   }
 }, 60_000)
 
