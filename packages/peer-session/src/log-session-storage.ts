@@ -65,6 +65,8 @@ export const LogStoreKeys = {
 export const contentNamer = {
   genesis: 'g',
   entry: (factId: string) => `e/${factId}`,
+  /** What an entry's claims name, which may come after it. */
+  results: (copy: string) => `r/${copy}`,
   state: (domain: string) => `s/${seg(domain)}`,
   checkpoints: (domain: string) => `cp/${seg(domain)}/`,
   checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,

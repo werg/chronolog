@@ -8,7 +8,7 @@ import type { Path } from '@chronolog/state-tree'
 import type { BatchBinding } from './batch-binding.js'
 import { isBatch, type BatchQuery } from './batch-config.js'
 import { bindingProgramHash, earlierBindings, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
-import type { StateKey, StateNode, StateRef } from './domain-tree.js'
+import type { StateKey, StateRef } from './domain-tree.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
 import type { LogProgram, ModulePrograms } from './log-programs.js'
 import type { LogRows } from './log-rows.js'
@@ -34,7 +34,6 @@ export interface BatchCallsAccess {
   bindings(): readonly BindRegister[]
   interpreterRef(name: string): string
   programFor(binding: BindRegister): Promise<LogProgram>
-  placeContent(key: StateKey, hashes: readonly string[]): Promise<{ readonly places: ReadonlyMap<string, string>; readonly nodes: readonly StateNode[] }>
   fetchContent(hashes: readonly string[]): Promise<unknown>
 }
 
@@ -117,19 +116,19 @@ export class BatchCalls {
 
   /** What a fact declares, the service sees. So in a private domain a batch program's content goes sealed for the readers, unless it lies open for anyone anyway. */
   async sealDeclared(domain: string, hashes: readonly string[]): Promise<readonly string[]> {
-    const { places, nodes } = await this.access.placeContent(this.access.states.key(domain, this.access.states.epochOf(domain, Number.MAX_SAFE_INTEGER)!), hashes)
+    const { places, nodes } = await this.access.states.sealContent(domain, this.access.states.key(domain, this.access.states.epochOf(domain, Number.MAX_SAFE_INTEGER)!), hashes)
     for (const { bytes, links } of nodes) await this.access.programs.options.cas.put(bytes, links, 'public')
-    this.access.states.topics(domain).tell(places)
+    this.access.states.places(domain).tell(places)
     return hashes.map(hash => places.get(hash)!)
   }
 
   /** What each fact of a private domain declares came sealed: this opens it into `cas`, and says what it is. */
   async openDeclared(cas: ContentAddressedStore, domain: string, ids: readonly string[], atMs: number): Promise<readonly string[]> {
-    const last = this.access.states.epochOf(domain, atMs)!, epochs = this.access.states.epochs(domain)!
+    const last = this.access.states.epochOf(domain, atMs)!
     await this.access.fetchContent(ids)
     return Promise.all(ids.map(async id => {
-      const hash = await openDeclared(cas, epoch => epoch <= last && epochs.includes(epoch) ? this.access.states.key(domain, epoch) : null, id)
-      if (hash !== id) this.access.states.topics(domain).tell([[hash, id]])
+      const hash = await openDeclared(cas, epoch => (this.access.states.numberOf(domain, epoch) ?? Infinity) <= last ? this.access.states.keyNamed(domain, epoch) : null, id)
+      if (hash !== id) this.access.states.places(domain).tell([[hash, id]])
       return hash
     }))
   }
@@ -177,12 +176,14 @@ export class BatchCalls {
  * copy for the readers, or something in it isn't what it says. That follows from what `id` leads to alone, which `cas` holds already, so all readers find the same.
  * `keyOf`: null for an epoch that wasn't yet.
  */
-export async function openDeclared(cas: ContentAddressedStore, keyOf: (epoch: number) => StateKey | null, id: string): Promise<string> {
+export async function openDeclared(cas: ContentAddressedStore, keyOf: (epoch: string) => StateKey | null, id: string): Promise<string> {
   const nodes: { hash: string; bytes: Uint8Array; partition: CasPartition }[] = [], seen = new Set<string>()
   let own: string | null = null
   for (const way: { readonly at: string; readonly name: string | null }[] = [{ at: id, name: null }]; way.length > 0;) {
     const { at, name } = way.pop()!, copy = await cas.get(at, 'public')
     if (copy === null) throw new CasMissingNodeError(at, 'public')
+    // It lies in the clear, as all below it does
+    if (at === name) continue
     const key = keyOf(sealedEpoch(copy.bytes))
     if (key === null) return id
     try {

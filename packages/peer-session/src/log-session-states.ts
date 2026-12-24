@@ -1,27 +1,36 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
-import { FoldInterruptedError, type DomainRows, type SharedMap } from '@chronolog/kernel'
+import { FoldInterruptedError, TopicPage, type DomainRows, type SharedMap } from '@chronolog/kernel'
 import type { BatchKey } from '@chronolog/materializer/batch-program'
-import { MemoryBytesStore, type CasNode } from '@chronolog/records'
+import { contentResourceHashes, MemoryBytesStore, sealedContentIds, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
-import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
+import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
 import type { LogRows } from './log-rows.js'
 import { KeptParts } from './kept-parts.js'
-import { TopicNodes } from './topic-nodes.js'
+import { ContentPlaces } from './log-sealed-content.js'
+import type { Copies, PrivateContent } from './private-content.js'
+import type { TopicNodes } from './topic-nodes.js'
 
-export interface DomainStatesAccess {
+/** Where the content is that states name. */
+export interface ContentAccess {
+  /** This device's store, if it has one. */
+  cas(): ContentAddressedStore | undefined
+  /** Whether the service gives this to anyone, as far as this device knows. */
+  hostHolds(hash: string): boolean
+  fetchContent(hashes: readonly string[]): Promise<unknown>
+}
+
+export interface DomainStatesAccess extends ContentAccess {
   logId(): string
   /** Where the device keeps this domain's parts; none for a session without a store. */
   keptParts(domain: string): KeptParts | undefined
   /** The number of the epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
   epochAt(domain: string, atMs: number): number | null
-  /** The numbers of all epochs of the group that reads `domain`, rising; null for a public one. */
-  epochs(domain: string): readonly number[] | null
+  /** All epochs of the group that reads `domain`, by name, with their numbers, rising; null for a public one. */
+  epochs(domain: string): ReadonlyMap<string, number> | null
   /** The group's key of this epoch, if it is here. */
   epochKey(domain: string, epoch: number): Uint8Array | undefined
   /** Parts from the service or a linked device, checked against their hashes. It throws when one is not to be had. */
   fetchNodes(hashes: readonly string[]): Promise<readonly CasNode[]>
-  /** Where the readers of a private domain find this content: each hash with its place, and the sealed copies made for it. `known`: where others are already. */
-  placeContent(key: StateKey, hashes: readonly string[], known: (hash: string) => string | undefined): Promise<{ readonly places: ReadonlyMap<string, string>; readonly nodes: readonly StateNode[] }>
 }
 
 const PUBLIC = -1
@@ -43,7 +52,8 @@ export class DomainStates {
   readonly #memory = new Map<string, KeptParts>()
   /** Each domain's last two states made for others (`saveWithContent`): who asked for one gives it out in a moment, and nobody else names it yet. */
   readonly #forOthers = new Map<string, readonly string[]>()
-  readonly #topics = new Map<string, TopicNodes>()
+  readonly #topics = new Map<string, TopicStore>()
+  #topicNodes: typeof TopicNodes | null = null
   readonly #keys = new Map<string, { readonly of: Uint8Array; readonly key: StateKey }>()
   readonly #topicKeys = new Map<string, { readonly all: readonly StateKey[]; readonly keys: TopicKeys; readonly tree: Tree }>()
 
@@ -68,11 +78,30 @@ export class DomainStates {
     return hashes.map((hash, i) => here[i] ?? fetched.get(hash)!)
   }
 
-  /** The nodes of batch programs' topics in `domain`. One for all its trees: a fold's states outlive a tree that is forgotten. */
+  /** What all trees of `domain` share: a fold's states outlive a tree that is forgotten. */
+  #shared(domain: string): TopicStore {
+    let shared = this.#topics.get(domain)
+    if (shared === undefined) {
+      const isPublic = this.#at.epochs(domain) === null, places = new ContentPlaces(), made = () => this.#topicNodes
+      let nodes: TopicNodes | null = null
+      this.#topics.set(domain, shared = {
+        places, ready: () => this.topicsReady(),
+        get nodes() { const Nodes = made(); return nodes ??= Nodes && new Nodes(keys, places) },
+      })
+      const keys = isPublic ? undefined : { of: (epoch: number) => this.key(domain, epoch), named: (epoch: string) => this.keyNamed(domain, epoch) }
+      // Whatever comes next needs it
+      if (!isPublic) this.#content().catch(() => { /* Whoever needs it asks again */ })
+    }
+    return shared
+  }
+
+  /** Loads what `topics` needs. Whoever runs batch programs waits for it first. */
+  async topicsReady(): Promise<void> { this.#topicNodes ??= (await import('./topic-nodes.js')).TopicNodes }
+  /** The nodes of batch programs' topics in `domain`. */
   topics(domain: string): TopicNodes {
-    let topics = this.#topics.get(domain)
-    if (topics === undefined) this.#topics.set(domain, topics = new TopicNodes(this.#at.epochs(domain) === null ? undefined : epoch => this.key(domain, epoch)))
-    return topics
+    const { nodes } = this.#shared(domain)
+    if (nodes === null) throw new Error('TOPIC_NODES_NOT_LOADED')
+    return nodes
   }
 
   /** The keys of a private domain's state of one epoch. */
@@ -86,17 +115,25 @@ export class DomainStates {
     return made
   }
 
+  /** The number of an epoch of the group that reads `domain`, if the log has started one of this name. */
+  numberOf(domain: string, name: string): number | undefined { return this.#at.epochs(domain)?.get(name) }
+  keyNamed(domain: string, name: string): StateKey {
+    const epoch = this.numberOf(domain, name)
+    if (epoch === undefined) throw new FoldInterruptedError({ reason: 'key-missing', detail: `STATE_KEY_MISSING: ${domain} has no epoch ${name}` })
+    return this.key(domain, epoch)
+  }
+
   /** The keys of a private domain's epochs until `epoch` that this device has. */
   #until(domain: string, epoch: number): readonly StateKey[] {
-    return this.#at.epochs(domain)!.filter(e => e <= epoch && this.#at.epochKey(domain, e) !== undefined).map(e => this.key(domain, e))
+    return this.epochs(domain)!.filter(e => e <= epoch && this.#at.epochKey(domain, e) !== undefined).map(e => this.key(domain, e))
   }
 
   /** The epochs of a private domain, rising; null for a public one. */
-  epochs(domain: string): readonly number[] | null { return this.#at.epochs(domain) }
+  epochs(domain: string): readonly number[] | null { const epochs = this.#at.epochs(domain); return epochs && [...epochs.values()] }
 
   /** The epoch at this place of the log, or the first one if there was none yet; null for a public domain. It throws while a private one has none. */
   epochOf(domain: string, atMs: number): number | null {
-    const epochs = this.#at.epochs(domain)
+    const epochs = this.epochs(domain)
     if (epochs === null) return null
     const epoch = this.#at.epochAt(domain, atMs) ?? epochs[0]
     if (epoch === undefined) throw new FoldInterruptedError({ reason: 'key-missing', detail: `STATE_KEY_MISSING: ${domain} has none yet` })
@@ -105,7 +142,7 @@ export class DomainStates {
 
   /** The keys for the topics of a domain's batch program (`BatchAccess.keys`). */
   topicKeys(domain: string, writes?: number): TopicKeys | null {
-    const epochs = this.#at.epochs(domain)
+    const epochs = this.epochs(domain)
     if (epochs === null) return null
     const epoch = writes ?? epochs.findLast(e => this.#at.epochKey(domain, e) !== undefined) ?? 0
     this.key(domain, epoch)
@@ -132,7 +169,7 @@ export class DomainStates {
     // An epoch that came to be known later may stand before this one, and take its number
     if (tree !== undefined && tree.key !== key) { tree.close(); tree = undefined }
     if (tree === undefined) {
-      tree = new DomainTree(key, { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
+      tree = new DomainTree(key, { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.#shared(domain))
       trees.set(epoch, tree)
       // The final state may still stand under the key before, and the one shown under this
       for (const old of [...trees.keys()].filter(e => e !== epoch).sort((a, b) => a - b).slice(0, -1)) { trees.get(old)!.close(); trees.delete(old) }
@@ -169,7 +206,7 @@ export class DomainStates {
   /** The state `ref` in a tree of its own, which tells of every part it reads. Whoever asked closes it. */
   alone(domain: string, ref: StateRef, read: (hash: string) => void, proofs = false): DomainTree {
     const nodes = (hashes: readonly string[]) => { hashes.forEach(read); return this.nodes(domain, hashes) }
-    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain), proofs && (ref.epoch === undefined ? [] : this.#until(domain, ref.epoch)))
+    return new DomainTree(ref.epoch === undefined ? undefined : this.key(domain, ref.epoch), { all: nodes, here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.#shared(domain), proofs && (ref.epoch === undefined ? [] : this.#until(domain, ref.epoch)))
   }
 
   /** Runs `read` on the state `ref`, in a tree that goes again after it. `proofs`: for `proveTopics`. */
@@ -181,14 +218,69 @@ export class DomainStates {
   /** Whether the state as of `atMs` is still to be written under a new key. */
   anew(domain: string, atMs: number): boolean { return this.#trees.get(domain)?.has(this.#epoch(domain, atMs)) === false }
 
-  /** Where the content `hash` lies sealed that a private state names. Undefined for what is open for anyone, and for what no state here names. */
-  sealedAt(hash: string): { readonly domain: string; readonly at: string } | undefined {
-    for (const [domain, trees] of this.#trees) for (const from of [...[...trees.values()].reverse(), this.topics(domain)]) {
-      const at = from.placeOf(hash)
-      if (at !== undefined && at !== hash) return { domain, at }
-    }
-    return undefined
+  /** By private domain, the last epoch that a fold came to. */
+  readonly #reached = new Map<string, number>()
+  /** Content that stood in a private domain's state when a new key came, and that this device never sealed. */
+  readonly #older = new Map<string, { readonly epoch: number; readonly names: readonly string[] }[]>()
+
+  /**
+   * Before `rows` get what comes at `atMs`. What stands there when a new key comes gets its copies with the key before, as those have it who sealed it in time:
+   * nobody sends it again because the key changed. What comes after is sealed with the new one alone.
+   */
+  comesTo(domain: string, atMs: number, rows: () => DomainRows): void {
+    const epoch = this.#at.epochAt(domain, atMs), last = this.#reached.get(domain)
+    if (epoch === null || last !== undefined && epoch <= last) return
+    this.#reached.set(domain, epoch)
+    if (last === undefined) return
+    const { states } = rows()
+    // What was loaded says where its content lies
+    const values = [...states.keys()].map(topic => states.raw(topic)).filter(value => !(value instanceof TopicPage)), sealed = new Set(sealedContentIds(values)), places = this.places(domain)
+    const names = contentResourceHashes(values).filter(name => !sealed.has(name) && places.sure(name) === undefined)
+    if (names.length > 0) this.#older.set(domain, [...this.#older.get(domain) ?? [], { epoch: last, names }])
   }
+
+  /** Seals what `comesTo` found, one caller after the other. */
+  sealOlder(domain: string): Promise<void> {
+    const run = (this.#sealing.get(domain) ?? Promise.resolve()).catch(() => undefined).then(() => this.#sealOlder(domain))
+    this.#sealing.set(domain, run)
+    return run
+  }
+  readonly #sealing = new Map<string, Promise<void>>()
+  async #sealOlder(domain: string): Promise<void> {
+    for (const older = this.#older.get(domain); older !== undefined && older.length > 0; older.shift()) {
+      const { epoch, names } = older[0]!, cas = this.#at.cas(), own = await Promise.all(names.map(async hash => await cas?.getRaw(hash, 'private') ?? null))
+      if (this.#at.epochKey(domain, epoch) === undefined) continue
+      const { places, nodes } = await this.sealContent(domain, this.key(domain, epoch), names.filter((_, i) => own[i] !== null))
+      this.parts(domain).put(nodes)
+      this.places(domain).tell(places)
+    }
+    this.#older.delete(domain)
+  }
+
+  /** Where the content of `domain` lies that its private states name, and all that lies below. */
+  places(domain: string): ContentPlaces { return this.#shared(domain).places }
+
+  /** Loaded with the first private domain. */
+  #content(): Promise<PrivateContent> {
+    this.#contentLoaded ??= import('./private-content.js').then(({ PrivateContent }) => new PrivateContent(this, this.#at))
+    this.#contentLoaded.catch(() => { this.#contentLoaded = null })
+    return this.#contentLoaded
+  }
+  #contentLoaded: Promise<PrivateContent> | null = null
+  privateDomains(): readonly string[] { return [...this.#topics.keys()].filter(domain => this.#at.epochs(domain) !== null) }
+
+  async sealContent(domain: string, key: StateKey, hashes: readonly string[]): Promise<Copies>
+  /** Null if that takes copies of more than `most` bytes. */
+  async sealContent(domain: string, key: StateKey, hashes: readonly string[], most: number): Promise<Copies | null>
+  async sealContent(domain: string, key: StateKey, hashes: readonly string[], most = Infinity): Promise<Copies | null> { return (await this.#content()).seal(domain, key, hashes, most) }
+  async openClaimed(...asked: Parameters<PrivateContent['openClaimed']>): Promise<void> { return (await this.#content()).openClaimed(...asked) }
+  /** Opens into `cas` what of `hashes` lies sealed, with `links` also all that is below. The answer is what lies in the clear (`PrivateContent.open`). */
+  async openInto(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
+    return this.privateDomains().length === 0 ? hashes : (await this.#content()).open(cas, hashes, links)
+  }
+
+  /** Whether a private state, or what it leads to, says where this lies. */
+  knows(hash: string): boolean { return [...this.#topics.values()].some(({ places }) => places.find(hash) !== undefined) }
 
   /** Like `save`, and seals before that what new content a private state names. */
   async saveWithContent(domain: string, rows: DomainRows, atMs: number, log: LogRows | null): Promise<StateRef> {
@@ -204,16 +296,16 @@ export class DomainStates {
 
   /** Seals the content that kept `save` from keeping a state of `domain`. */
   async placeContent(domain: string): Promise<void> {
+    await this.sealOlder(domain)
     for (const tree of this.#trees.get(domain)?.values() ?? []) while (tree.owes) {
       try { tree.encodeOwed(); break } catch (error) {
         if (!(error instanceof ContentPlaceMissing)) throw error
-        const { places, nodes } = await this.#at.placeContent(tree.key!, error.hashes, hash => tree.placeOf(hash))
+        const { places, nodes } = await this.sealContent(domain, tree.key!, error.hashes)
         const lacking = error.hashes.find(hash => !places.has(hash))
         if (lacking !== undefined) throw new Error(`CONTENT_MISSING:${lacking}`, { cause: error })
         // With nothing in between: a copy that no part names yet is one to throw away (`sweep`)
         this.parts(domain).put(nodes)
-        tree.tell(places)
-        this.topics(domain).tell(places)
+        this.places(domain).tell(places)
       }
     }
   }
@@ -237,8 +329,8 @@ export class DomainStates {
     if ([...trees?.values() ?? []].some(tree => tree.owes)) return
     if (trees?.has(epoch) === true) for (const old of [...trees.keys()]) if (old < epoch) { trees.get(old)!.close(); trees.delete(old) }
     const all = [...tops, ...this.#forOthers.get(domain) ?? []]
-    const stayed = [...[...trees?.values() ?? []].map(tree => tree.onlyKept(all)), this.topics(domain).onlyKept()]
-    parts.keep(all, async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
+    const stayed = [...[...trees?.values() ?? []].map(tree => tree.onlyKept(all)), this.places(domain).onlyKept()]
+    parts.keep(all, async () => [...await more(), ...this.#shared(domain).nodes?.needed() ?? []], kept => { for (const told of stayed) told(kept) })
   }
 
   forget(domain: string): void { this.renew(domain)() }

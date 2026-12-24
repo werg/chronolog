@@ -13,6 +13,9 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
 /** New nodes from which a publication first asks the host what it holds: below it, no round trip is added. */
 export const CONTENT_PROBE_MIN_NODES = 64
+/** The same in bytes: a few large files of another device's may be there already. */
+const CONTENT_PROBE_MIN_BYTES = 128 * 1024
+const LARGE_LEAF_BYTES = 16 * 1024
 
 // Bound outstanding CAS reads and the memory held by a batch of transfer bodies.
 export const PUBLICATION_READS = 16
@@ -31,19 +34,20 @@ export type HeldContentProbe = (hashes: readonly string[]) => Promise<readonly s
 interface Walk {
   /** The nodes this device has, breadth first, each after one that links it. */
   readonly here: readonly string[]
-  /** Those of them that link nothing: they are never worth asking about. */
+  /** Those of them that link nothing and are small: they are never worth asking about. */
   readonly leaves: ReadonlySet<string>
   /** Nodes it only knows by a link. It can't send them, so whether the host has them is for the host to say. */
   readonly elsewhere: readonly string[]
-  /** Whether there were more than `cap` nodes here. */
+  /** Whether there were more than `cap` nodes here, or `most` bytes. */
   readonly capped: boolean
 }
 
-/** Breadth first under `roots`, never into `except`, up to `cap` nodes that are here. */
-export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity, partition: CasPartition | 'any' = 'any'): Promise<Walk> {
+/** Breadth first under `roots`, never into `except`, up to `cap` nodes and `most` bytes that are here. */
+export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity, partition: CasPartition | 'any' = 'any', most = Infinity): Promise<Walk> {
   const todo: string[] = [], here: string[] = [], elsewhere: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>()
+  let bytes = 0
   for (const hash of roots) if (HEX32.test(hash) && !except.has(hash) && !seen.has(hash)) { seen.add(hash); todo.push(hash) }
   for (let at = 0; at < todo.length;) {
     // Read a known frontier together. Append links in traversal order even when reads
@@ -55,9 +59,9 @@ export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readon
       const hash = todo[at++]!
       const node = result.value
       if (node === null) { elsewhere.push(hash); continue }
-      if (here.length >= cap) return { here, leaves, elsewhere, capped: true }
+      if (here.length >= cap || (bytes += node.bytes.length) > most) return { here, leaves, elsewhere, capped: true }
       here.push(hash)
-      if (node.links.length === 0) leaves.add(hash)
+      if (node.links.length === 0 && node.bytes.length < LARGE_LEAF_BYTES) leaves.add(hash)
       for (const link of node.links) if (!except.has(link) && !seen.has(link)) { seen.add(link); todo.push(link) }
     }
   }
@@ -102,9 +106,9 @@ export async function contentToPublish(
   probe: HeldContentProbe | null,
 ): Promise<Pick<Walk, 'here' | 'elsewhere'>> {
   if (probe === null) return walkContent(cas, roots, held)
-  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES)
+  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, 'any', CONTENT_PROBE_MIN_BYTES)
   if (!top.capped) return top
-  // The nodes read that link others: the frontier is unknown, leaves never pay
+  // The nodes read that link others, or are large: the frontier is unknown, small leaves never pay
   const first = top.here.filter(hash => !top.leaves.has(hash))
   const firstHeld = await ask(cas, probe, first, held)
   const all = await walkContent(cas, roots, held)
@@ -119,75 +123,4 @@ export async function contentToPublish(
 export function namedMissing(error: unknown): readonly string[] | null {
   const said = /CONTENT_UNAVAILABLE:([0-9a-f]{64}(?:,[0-9a-f]{64})*)/u.exec(error instanceof Error ? error.message : '')?.[1]
   return said?.split(',') ?? null
-}
-
-/**
- * What a host named as missing of one publication, or of one entry's content. Its word on that beats everything else it said: they are sent, with what
- * this device has under them, until it is content. It ends when the host names a node a second time, one that doesn't lie under
- * `roots`, or one that is nowhere. So a host that lies gets no more out of a device than the content it was offered, and each node once more.
- */
-export class NamedContent {
-  /** What was sent since. */
-  readonly #given = new Set<string>()
-  /** What lies under the roots as far as it was looked at, and what of it is still to be opened. */
-  readonly #under: Set<string>
-  #open: string[]
-
-  /** `fetch` brings the nodes it is given alone, never what they link: a host may serve what it doesn't hold for the log, or a peer has it. */
-  constructor(readonly cas: ContentToSend, roots: readonly string[], readonly fetch: (hashes: readonly string[]) => Promise<unknown>) {
-    this.#under = new Set(roots)
-    this.#open = [...this.#under]
-  }
-
-  /** The nodes to send now that the host named these, or why it is over. */
-  async take(hashes: readonly string[], probe: HeldContentProbe): Promise<readonly string[] | { readonly why: string }> {
-    if (hashes.length === 0) return { why: 'the service names no node' }
-    const again = hashes.find(hash => this.#given.has(hash))
-    if (again !== undefined) return { why: `this device sent ${again} and it is named again` }
-    const strange = await this.#outside(hashes)
-    if (strange !== undefined) return { why: `${strange} does not lie under what was declared` }
-    const lacking: string[] = []
-    for (const hash of hashes) {
-      if (await this.cas.get(hash, 'public', { cache: false }) !== null) continue
-      if (await this.cas.get(hash, 'any', { cache: false }) !== null) return { why: `this device keeps ${hash} as private content, which never goes out openly` }
-      lacking.push(hash)
-    }
-    if (lacking.length > 0) {
-      const { here, failed } = await this.#bring(lacking), gone = lacking.find(hash => !here.includes(hash))
-      if (gone !== undefined) return { why: `this device lacks ${gone} too, and found it nowhere${failed}` }
-    }
-    // Asked once what it holds of a large graph below them, as always. A host that then names something else gave a wrong answer
-    const { here } = await contentToPublish(this.cas, hashes, new Set(this.#given), this.#given.size > 0 ? null : probe)
-    for (const hash of here) this.#given.add(hash)
-    return here
-  }
-
-  /** The first of `hashes` that no root leads to. Goes only as far down as it takes to find them all, and fetches a node on the way only when those here lead to nothing more. */
-  async #outside(hashes: readonly string[]): Promise<string | undefined> {
-    let away: string[] = []
-    for (;;) {
-      const strange = hashes.find(hash => !this.#under.has(hash))
-      if (strange === undefined) { this.#open.push(...away); return undefined }
-      if (this.#open.length === 0) {
-        const got = away.length === 0 ? [] : (await this.#bring(away.slice(0, PUBLICATION_READS))).here
-        // Those that are nowhere lead nowhere
-        away = away.slice(PUBLICATION_READS)
-        if (got.length === 0 && away.length === 0) return strange
-        this.#open.push(...got)
-      }
-      const some = this.#open.splice(0, PUBLICATION_READS)
-      for (const [i, node] of (await Promise.all(some.map(hash => this.cas.get(hash, 'any', { cache: false })))).entries()) {
-        if (node === null) away.push(some[i]!)
-        for (const link of node?.links ?? []) if (!this.#under.has(link)) { this.#under.add(link); this.#open.push(link) }
-      }
-    }
-  }
-
-  /** Fetch these nodes alone. Which of them are here now, and why not all. */
-  async #bring(hashes: readonly string[]): Promise<{ readonly here: readonly string[]; readonly failed: string }> {
-    let failed = ''
-    try { await this.fetch(hashes) } catch (error) { failed = ` (${error instanceof Error ? error.message : String(error)})` }
-    const nodes = await Promise.all(hashes.map(hash => this.cas.get(hash, 'any', { cache: false })))
-    return { here: hashes.filter((_, i) => nodes[i] !== null), failed }
-  }
 }

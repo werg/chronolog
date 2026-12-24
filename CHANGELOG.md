@@ -84,6 +84,10 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | A stopped fold went on with the next sync | It goes on by itself, also with no sync: at once when what it lacks is written to the store (`cas.whenWritten`). A step that ended in a fault of the runtime runs three times, only while the page is visible, and then rests (`pending.resting`) until something changed, `operations.retry` or a long wait |
 | `LogSession` in a log whose policy reckons with voters that lie | Give a session that votes there `engine: loadCommitteeEngine` (`/native`) or `createCommitteeEngine` |
 | An entry for a batch program alone was refused where its author had no `write`, and counted against the guests' limits | The program looks at the author itself. The log keeps nobody out any more |
+| A table of `chronolog/sql`, or of a program made with `defineSqlReducer`, that holds content references | Name its columns once: `migrate { content: { photos: ['image'] } }`, `defineSqlReducer({ content: { photos: ['image'] }, … })`. Only then does the log keep that content for the rows |
+| A write to a private domain that stores a `cas:` reference in `chronolog/registry` or in such a column | Also name it in `submit({ updates, content: [id] })`, otherwise `content:undeclared` |
+| `modules.derive.attest` in a log with claims-only devices | Also set `claimAnySize: true`: a write now claims only what is cheaper to bring than to run |
+| `createGuardians`, `sealRecoveryShare`, `openRecoveryShare`, `rebuildRecoveryKeyring`, `deriveRecoveryKeyring` or `openLogSqlBranch` from the package | Go through the session: `setGuardians`, `entrance`, `forkSql`. The package names only their types, so a page loads the code when it needs it |
 | `applies: ['drive']` from a program, with the commands in its state (`staged`, `driveOutput`) and `applyFrom { topic }` | `applies: [{ topic: 'drive', commands: [{ command, arguments }] }]`. Keep nothing in the state |
 | An `applyFrom` beside the write that staged something | Leave it out. An entry that names it is refused with `APPLY_ONLY_BY_FOLD:<topic>` |
 | Any topic can be the target of `applyFrom` | The target's binding names who sends: `config: { takesFrom: ['procs'] }`, or a template such as `procs/*`. Otherwise `APPLY_NOT_TAKEN:<topic>` |
@@ -177,6 +181,21 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   - `session.lasts(domain, id)`, and `lasts` of an operation: its effect stays. Show a payment as paid from there on, mostly one exchange after it was written.
   - In such a domain another program in place of the first holds from the next period on (`sinceMs`), so one that a voter hasn't heard of changes nothing that is in.
 - **A device that starts from a checkpoint over links alone asks for the earlier votes that the checkpoint names.** Only a service gave them before, so without one the domain never became final there.
+- **What a program writes in a private domain is the same on every device and under every key.** Breaking. A run that wrote files to `/src` sealed them itself, with the key of the moment. So a
+  run kept across a new key gave another state than one made again, a run tried first couldn't be claimed by the write after it, and a trial in a branch or a write that arrived late failed or ran
+  once more. Runs now name plain files and lists, as for `/mnt`, and copies are sealed only for what a write or a state names. Whoever ran a step can claim it, in private domains too.
+- **A new key seals and sends nothing again.** Every new key of a group had all content of a private state sealed and uploaded once more.
+- **The service doesn't learn which files a private domain holds.** Until now a device asked it for some of them by the hash of their plain content, so the service could recognise a known file by it.
+- **A state leads to all content that rows name.** `chronolog/source`, `chronolog/registry` and `chronolog/sql` kept references in tables alone, where neither a device that starts from a
+  checkpoint nor a service that drops old content could see them. See docs/STATE_TREE.md, and docs/CRDT_CONTRACT.md for tables of your own.
+- **A write claims what its runs came to only where that saves the others something,** and larger results go out after the write instead of before it. See docs/DERIVATIONS.md, `claimAnySize`.
+- **Reading or writing single keys of a map (`chronolog:prolly`) brings no more than the map's own nodes.** Until now the content that its values name came along.
+- **A query that goes through a large table loads it in fewer requests.** From the fifth on, each brings twice as many nodes. The first look at a repository with 3,000 commits took 17
+  requests instead of 41 (0.9 s instead of 3 s with 80 ms for each).
+- **A device that began at an older checkpoint no longer waits for ever for content that the service let go since.** It goes on from the newer one.
+- **An upload asks first for few but large files too.** A copy that somebody else's device had sent already went out again.
+- **A sealed copy says under which epoch by its name,** no longer by its number, which can change while the order of two new keys is open.
+- **What a withdrawn entry named goes from the service also where the state names it further down,** in a list or in a table's content, and not only once the next state comes.
 - **A batch program alone says who may write.** An entry whose commands are all for batch programs was refused when its author had no `write` in the log, and counted against the guest limits. Neither judges it any more, at the service or in a fold, so nobody can freeze through the page what somebody has in a ledger. A program that doesn't look at the author now lets everybody do everything.
 - **An entry names everybody whose key it takes.** Breaking. If a program checks signatures of others inside a command, their ids stand in the new part `signers`, and their keys travel beside the entry like its author's (docs/ENTRY_FORMAT.md §4). Until now the program carried whole keys in each command, 1,952 bytes for each signature.
   - *In a private domain* the keys of all who signed inside always stand under the seal, and a copy without exactly those is none. Before, one with an invented signer could be put in order by a voter who can't open it, and whoever could waited for a key that didn't exist. An entry of a hidden author is 1,952 bytes larger in return.

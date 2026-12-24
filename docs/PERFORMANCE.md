@@ -245,8 +245,8 @@ all three to a limit and fails when something meant for later is in the first tw
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
 - **The server's side of a log** is no part of a page.
 - **What few pages do**: the check of P-256 signatures in a program, direct
-  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, and the
-  runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
+  connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, content of
+  private domains, recovery through guardians, and the runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.

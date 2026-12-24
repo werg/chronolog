@@ -2,20 +2,24 @@ import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { applyRls } from 'chronolog/rls';
 
+import { contentColumns, withContent } from './shared/content-map.mjs';
 import { rowsToObjects, withDb } from './shared/sqlite-db.mjs';
 import { getOwn } from '../../../../canonical/src/own-key.ts';
 
-export { rowsToObjects, withDb };
+export { rowsToObjects, withContent, withDb };
 
 /**
  * Build a concise, self-describing chronolog:sqlite ES Module reducer with automatic
  * schema/tables/read-only SQL query introspection, permission checks, and write RLS.
+ * `content`: by table, the columns whose values name content (`{ photos: ['image'] }`). It is kept as long as a row names it.
  */
 export function defineSqlComponent(spec) {
   const commands = (spec && spec.commands) || {};
   const queries = (spec && spec.queries) || {};
   const setup = typeof (spec && spec.setup) === 'function' ? spec.setup : null;
   const policies = (spec && spec.policies) || null;
+  const content = contentColumns((spec && spec.content) || {});
+  if (content === null) throw new Error('SQL_CONTENT_COLUMNS_INVALID');
   const allowPublicWrite = Boolean(spec && spec.allowPublicWrite);
 
   function checkCap(ctx, cap, actor) {
@@ -47,10 +51,10 @@ export function defineSqlComponent(spec) {
         const run = typeof handler === 'function' ? handler : handler.run;
         const out = run(db, input, tx, ctx);
         if (out && out.ok === false) return out;
-        const dbRoot = db.commit();
+        const next = withContent(db, cur, content, input);
         return {
           ok: true,
-          state: { ...cur, dbRoot, initialized: true },
+          state: { ...next, dbRoot: db.commit(), initialized: true },
           ...(out && Array.isArray(out.events) ? { events: out.events } : {}),
         };
       } catch (err) {

@@ -480,6 +480,8 @@ export interface TransferredCasNode {
 export interface PutContentBody {
   readonly nodes: readonly TransferredCasNode[]
   readonly roots: readonly string[]
+  /** Roots that the claims of a stored entry name (`claimedContent`), by its domain and copy: they are kept as long as its contents are. */
+  readonly results?: readonly (readonly [domain: string, copy: string, roots: readonly string[]])[]
   readonly credential?: { readonly accountId: string } & JoinAttestation
 }
 
@@ -936,6 +938,11 @@ export interface LogSessionOptions {
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number
+      /**
+       * Claim every run this device executes. Otherwise it leaves out one whose content is new to the others and larger than the run was long: fetching it would take
+       * them longer than running it. For a log where some never run anything (`claims-only`): until somebody claims such a run, or a checkpoint has it, they wait.
+       */
+      readonly claimAnySize?: boolean
       /**
        * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
        * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes

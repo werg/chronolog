@@ -103,7 +103,8 @@ The existing execute, trust and claims-only policies apply unchanged. Before a
 final read (`queryFinal`, so an effect) leaves a trusting replica, it runs the
 claimed answers itself by default; a checkpoint takes them as claimed unless
 `modules.derive.verify` says otherwise ([lazy replicas](#lazy-replicas)).
-Private-domain derivations are refused until their outputs can be sealed.
+In a private domain a run works in the same way and comes to the same. What it writes is sealed
+for the readers of the domain when a write or a state names it ([copies of content](STATE_TREE.md)).
 
 ## Lazy replicas
 
@@ -682,6 +683,8 @@ the node links, at any depth.
   many pieces there are and which ids belong together, and no names. The root node holds the sealed
   text's reference, so the size, media type, group and epoch of the text are in clear too. A sealed
   write declares the root node of its commit by name (`submit({ updates, content: [root] })`).
+  That is for what a person's device pushes. Files and lists that a program writes to `/src` are plain
+  nodes there, as those in `/mnt` are, and the service gets sealed copies of them.
 
 Store the files, the texts and the nodes first, then submit. What is refused:
 
@@ -694,7 +697,7 @@ Store the files, the texts and the nodes first, then submit. What is refused:
 | Reading a directory whose node is no list, or that names content its list does not link | `IO` (29) in `/src` |
 | A `writeTree` with such a list | `vfs:invalid_tree` |
 
-A `chronolog/source` topic whose state has another format than `chronolog-source/v3` is an empty
+A `chronolog/source` topic whose state has another format than `chronolog-source/v4` is an empty
 repository, without branches, protection of `main` or a mirror.
 
 The last two answers are the same on every device: a reader compares all names with all links at once, and

@@ -1,4 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
+import { nameContent } from './shared/content-map.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 import { verifyMLDSA65, canonicalJson, sha256 } from 'chronolog:crypto';
 
@@ -77,6 +78,11 @@ export const packageRegistryComponent = {
       return { ok: true, state: next };
     }
     const curRoot = state && typeof state === 'object' && typeof state.dbRoot === 'string' ? state.dbRoot : null;
+    // The state names what packages and attestations refer to (`content`): nobody looks for it in tables
+    const next = (db, table, refs = []) => {
+      const content = nameContent(state?.content ?? null, refs.map(ref => [table, 1, ref]), input);
+      return { dbRoot: db.commit(), ...(content === null ? {} : { content }) };
+    };
 
     return withDb(curRoot, db => {
       ensureSchema(db);
@@ -114,10 +120,9 @@ export const packageRegistryComponent = {
         );
         db.exec('DELETE FROM packages_fts WHERE name = ?', [name], { mode: 'admin' });
         db.exec('INSERT INTO packages_fts(name, description) VALUES(?, ?)', [name, description], { mode: 'admin' });
-        const dbRoot = db.commit();
         return {
           ok: true,
-          state: { dbRoot },
+          state: next(db, 'versions', [pkgRef, drvRef]),
           events: [{ topic: 'registry.published', payload: { name, version, pkgRef, drvRef } }],
         };
       }
@@ -155,15 +160,15 @@ export const packageRegistryComponent = {
         }
         if (!CAS_REF.test(targetRef)) return { ok: false, code: 'invalid_attestation_target' };
         const id = sha256(att.signer + ':' + msg);
+        const isNew = db.query('SELECT 1 FROM attestations WHERE id = ?', [id]).rows.length === 0;
         db.exec(
           'INSERT OR IGNORE INTO attestations(id, kind, target_ref, drv_ref, verdict, runtime, signer, signature, notes, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [id, kind, targetRef, drvRef, verdict, runtime, att.signer, att.signature, notes, tx.authorTimestampMs],
           { mode: 'admin' },
         );
-        const dbRoot = db.commit();
         return {
           ok: true,
-          state: { dbRoot },
+          state: next(db, 'attestations', isNew ? [targetRef, drvRef] : []),
           events: [{ topic: 'registry.attested', payload: { kind, targetRef, signer: att.signer } }],
         };
       }
@@ -175,8 +180,7 @@ export const packageRegistryComponent = {
         if (existing.rows.length === 0) return { ok: false, code: 'version_not_found' };
         if (existing.rows[0][0] !== tx.author && !isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_or_owner_required' };
         db.exec('UPDATE versions SET revoked = 1 WHERE name = ? AND version = ?', [name, version], { mode: 'admin' });
-        const dbRoot = db.commit();
-        return { ok: true, state: { dbRoot }, events: [{ topic: 'registry.revoked', payload: { name, version } }] };
+        return { ok: true, state: next(db), events: [{ topic: 'registry.revoked', payload: { name, version } }] };
       }
 
       return { ok: false, code: 'unknown_registry_action' };

@@ -8,7 +8,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -268,6 +268,8 @@ const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): bool
   state >= (lost.size === 0 ? ContentState.WHOLE : ContentState.LEAF) && !lost.has(hash)
 /** Nodes read together while content is dropped. */
 const CONTENT_DROP_PARALLEL = 32
+/** So many nodes of content below a state's parts are looked at for what was withdrawn (`#stateWithout`). */
+const STATE_CONTENT_LOOKED_AT = 2_000
 /** Nodes looked up together while a declared graph is gone through. */
 const CONTENT_WALK_PARALLEL = 128
 /** Missing nodes named in one refusal. */
@@ -1620,18 +1622,19 @@ export class LogService {
     let forgot = false
     for (const { key, row: entry } of (await Promise.all(ids.map(id => this.#stored(logId, domain, id)))).flat()) {
       const namer = contentNamer.entry(entry.copy), body = entry.entry !== undefined
-      const named = await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer))
-      if (options.again === true && !body && named === null) continue
-      for (const root of named ?? []) roots.add(root)
+      const results = contentNamer.results(entry.copy), named = await this.#getMany<readonly string[]>([namer, results].map(by => LogStoreKeys.contentNames(logId, by)))
+      if (options.again === true && !body && named.every(names => names === null)) continue
+      for (const root of named.flatMap(names => names ?? [])) roots.add(root)
       if (body) this.#stripBody(key, entry)
       await this.#nameContent(logId, namer, [])
+      await this.#nameContent(logId, results, [])
       forgot = true
     }
     if (!forgot) return
     if (options.withdrawn === true && roots.size > 0) {
       const marks = await this.#getMany<ContentMark>([...roots].map(root => LogStoreKeys.content(logId, root))), namer = contentNamer.state(domain)
       const state = marks.some(mark => mark !== null && mark[1] > 0) ? await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer)) : null
-      if (state !== null) await this.#nameContent(logId, namer, await this.#stateWithout(state, roots))
+      if (state !== null) await this.#nameContent(logId, namer, await this.#stateWithout(state, new Map([...roots].map((root, i) => [root, marks[i]?.[1] ?? 0]))))
     }
     const current = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
     if (current === null) return
@@ -1647,29 +1650,40 @@ export class LogService {
 
   /**
    * What is still to be kept of a state under `names` once nobody may have the content `gone` that its parts lead to: all but the parts that name it and those
-   * above them. Other content of the state may have lost its entries already, so the state alone still keeps it. The next state takes over what is left.
+   * above them. That may be some way down, in a list or a map of content (`content-map.mjs`), and there it looks until it has everybody who names it (`gone`: how
+   * many still do), at `most` nodes: what it finds nothing of goes when the next state comes. Other content of the state may have lost its entries already, so the state alone still keeps it. The next state takes over what is left.
    */
-  async #stateWithout(names: readonly string[], gone: ReadonlySet<string>): Promise<readonly string[]> {
-    const parts = new Map<string, NonNullable<ReturnType<typeof decodeStateNode>> | null>()
-    for (const next = [...names]; next.length > 0;) {
-      const batch = next.splice(0, CONTENT_DROP_PARALLEL).filter(hash => !parts.has(hash) && parts.set(hash, null) !== undefined)
+  async #stateWithout(names: readonly string[], gone: ReadonlyMap<string, number>, most = STATE_CONTENT_LOOKED_AT): Promise<readonly string[]> {
+    // Each with those it names. The parts come first, then the content from the top down
+    const parts = new Map<string, readonly string[]>(), content: string[] = []
+    let left = [...gone.values()].reduce((sum, uses) => sum + uses, 0) - names.filter(name => gone.has(name)).length
+    for (let next = [...names]; next.length > 0 || content.length > 0;) {
+      if (next.length === 0) {
+        if (most <= 0 || left <= 0) break
+        next = content.splice(0, Math.min(CONTENT_DROP_PARALLEL, most))
+        most -= next.length
+      }
+      const batch = [...new Set(next.splice(0, CONTENT_DROP_PARALLEL))].filter(hash => !parts.has(hash) && !gone.has(hash))
       const read = await Promise.all(batch.map(hash => this.#cas.getRaw(hash, 'public')))
       for (const [i, hash] of batch.entries()) {
-        const encoded = read[i] ?? null, part = encoded === null ? null : decodeStateNode(decodeCasNode(encoded))
-        parts.set(hash, part)
-        for (const link of part?.links ?? []) next.push(link.hash)
+        const encoded = read[i] ?? null, node = encoded === null ? null : decodeCasNode(encoded), part = node === null ? null : decodeStateNode(node)
+        const below = part === null ? [] : part.links.map(link => link.hash), named = part === null ? node?.links ?? [] : part.content
+        parts.set(hash, [...below, ...named])
+        for (const name of [...below, ...named]) if (gone.has(name)) left--
+        next.push(...below)
+        content.push(...named)
       }
     }
     // From the content up to the top, by who names whom
     const above = new Map<string, string[]>()
-    for (const [hash, part] of parts) for (const { hash: below } of part?.links ?? []) above.set(below, [...above.get(below) ?? [], hash])
-    const lost = new Set([...parts].flatMap(([hash, part]) => gone.has(hash) || part?.content.some(name => gone.has(name)) === true ? [hash] : []))
+    for (const [hash, below] of parts) for (const name of below) { const by = above.get(name); if (by === undefined) above.set(name, [hash]); else by.push(hash) }
+    const lost = new Set(gone.keys())
     for (const hash of lost) for (const parent of above.get(hash) ?? []) lost.add(parent)
     const kept = new Set<string>(), way = new Set(names)
     for (const hash of way) {
       if (gone.has(hash)) continue
       if (!lost.has(hash)) kept.add(hash)
-      else for (const name of [...parts.get(hash)!.links.map(link => link.hash), ...parts.get(hash)!.content]) way.add(name)
+      else for (const name of parts.get(hash) ?? []) way.add(name)
     }
     return [...kept]
   }
@@ -2257,7 +2271,9 @@ export class LogService {
       return this.#run(async () => {
         // Where a root lacks a node, the entries that declare it say so, each for itself
         const { plainNodes } = await this.#ingestContent(content)
-        return this.#submitEntries(logId, params.domain, params.items, plainNodes)
+        const stored = await this.#submitEntries(logId, params.domain, params.items, plainNodes)
+        await this.#nameResults(content)
+        return stored
       })
     }
     // Coalesce durable writes; each entry still gets its own result.
@@ -2301,6 +2317,7 @@ export class LogService {
       if (!result.ok) return refuse(result)
       stored.push(result.entry)
     }
+    if (content !== undefined) await this.#nameResults(content)
     return stored
   }
 
@@ -3818,10 +3835,31 @@ export class LogService {
    * content never comes here in plaintext; it travels sealed.
    */
   putContent(request: PutContentRequest): Promise<{ readonly stored: number }> {
-    return this.#run(() => this.#ingestContent(request)).then(({ stored, refused }) => {
+    return this.#run(async () => {
+      const { stored, refused } = await this.#ingestContent(request)
+      return { stored, refused: refused ?? await this.#nameResults(request) }
+    }).then(({ stored, refused }) => {
       if (refused !== null) throw new Error(refused)
       return { stored }
     })
+  }
+
+  /**
+   * Roots that go with the claims of stored entries (`PutContentBody.results`): each is kept as long as the contents of its entry are. The answer is why not,
+   * where one lacks a node. Of an entry that isn't here, or whose contents are gone, nothing is kept.
+   */
+  async #nameResults({ logId, body: { results = [] } }: PutContentRequest): Promise<string | null> {
+    if (!Array.isArray(results) || results.length > SUBMIT_BATCH_ENTRIES) throw new Error('CONTENT_INVALID')
+    for (const result of results as readonly unknown[]) {
+      const [domain, copy, roots] = Array.isArray(result) ? result as unknown[] : []
+      if (typeof domain !== 'string' || typeof copy !== 'string' || !Array.isArray(roots) || roots.length > MAX_ENTRY_CONTENT || ![copy, ...roots as unknown[]].every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash))) throw new Error('CONTENT_INVALID')
+      if ((await this.#storedCopy(logId, domain, copy))?.entry === undefined) continue
+      const absent = await this.#absentContent(logId, roots as string[])
+      if (absent !== null) return `CONTENT_UNAVAILABLE:${absent.map(({ hash }) => hash).join(',')}: ${await this.#tellAbsent(absent)}`
+      const namer = contentNamer.results(copy), all = [...new Set([...await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, namer)) ?? [], ...roots as string[]])]
+      if (all.length <= MAX_ENTRY_CONTENT) await this.#nameContent(logId, namer, all)
+    }
+    return null
   }
 
   /**
