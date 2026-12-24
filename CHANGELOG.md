@@ -212,6 +212,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   checkpoint nor a service that drops old content could see them. See docs/STATE_TREE.md, and docs/CRDT_CONTRACT.md for tables of your own.
 - **A write claims what its runs came to only where that saves the others something,** and larger results go out after the write instead of before it. See docs/DERIVATIONS.md, `claimAnySize`.
 - **Reading or writing single keys of a map (`chronolog:prolly`) brings no more than the map's own nodes.** Until now the content that its values name came along.
+- **Changing a map (`chronolog:prolly`) again and again takes less time.** What a change just wrote isn't read back from its bytes by the next one, and unchanged entries aren't hashed again.
 - **A query that goes through a large table loads it in fewer requests.** From the fifth on, each brings twice as many nodes. The first look at a repository with 3,000 commits took 17
   requests instead of 41 (0.9 s instead of 3 s with 80 ms for each).
 - **A device that began at an older checkpoint no longer waits for ever for content that the service let go since.** It goes on from the newer one.

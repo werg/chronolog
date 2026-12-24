@@ -108,7 +108,7 @@ describe('an ordered domain before its first batch', () => {
     const boundMs = clock.t
     await a.bindTopic({ domain: 'pay', topic: 'pay', module, initialState: [] })
     await anchor(w, q)
-    const host = w.sequenceHost('pay'), chain = host.chain()
+    const host = await w.sequenceHost('pay'), chain = host.chain()
     const batch = (authorityMs: number) => ({ height: 1, prev: chain.head, step: NO_STEP, atMs: clock.t, authorityMs, programs: programsRoot(w.authority!.bindings(authorityMs), 'pay'), ids: [] })
     expect([boundMs - 1, boundMs].map(at => host.validate(batch(at), chain, false))).toEqual(['invalid', 'valid'])
   }, 120_000)
