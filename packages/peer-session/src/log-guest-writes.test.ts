@@ -780,7 +780,7 @@ describe('guest limits in the fold', () => {
     await guest.sync()
     // Refused, or written again and waiting for its window: the log does not have it yet
     expect(guest.status.pendingOperations).toBe(1)
-    await guest.session.requeueQuotaWrites()
+    await guest.session.writeLateAgain()
     expect(guest.status.pendingOperations).toBe(1)
     // The service refused the third for good; the session wrote it again at the next window's start
     const third = await ops[2]!.inspect()
@@ -834,13 +834,13 @@ describe('guest limits in the fold', () => {
     await give(guest.session, AUTHORITY_DOMAIN, [withdraw])
     await guest.sync()
     expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
-    expect([await guest.session.requeueQuotaWrites(), guest.session.requeuePending(third), guest.session.rewritesDue]).toEqual([0, true, 1])
+    expect([await guest.session.writeLateAgain(), guest.session.requeuePending(third), guest.session.rewritesDue]).toEqual([0, true, 1])
     if (outcome === 'taken') await give(owned.session, AUTHORITY_DOMAIN, [withdraw])
     for (let i = 0; i < 2; i++) { await owned.session.publishVotes(); await owned.sync(); clock.t += 1_500 }
     await owned.session.publishVotes()
     await owned.sync()
     await guest.sync()
-    await guest.session.requeueQuotaWrites()
+    await guest.session.writeLateAgain()
     expect(guest.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', third))).toBe(outcome === 'taken')
     expect(guest.session.revisedWrite(third) !== undefined).toBe(outcome === 'refused')
     expect(guest.session.requeuePending(third)).toBe(false)
@@ -870,7 +870,7 @@ describe('guest limits in the fold', () => {
     // Reopened from that store, without signing in again: the refusal is read back and written again
     const back = await LogApplicationSession.open({ genesis, identity: visitor, host, store: crashed!, now, syncIntervalMs: 0 })
     await back.sync()
-    await back.session.requeueQuotaWrites()
+    await back.session.writeLateAgain()
     const op = (await back.operations.get(third.operationId))!
     expect(op.id).toBe(third.opId)
     const revised = await op.inspect()
@@ -882,7 +882,7 @@ describe('guest limits in the fold', () => {
     // Due: it lands once, everywhere
     clock.t = Number(revised.authorTimestampMs) + 10
     await back.sync()
-    expect(await back.session.requeueQuotaWrites()).toBe(0)
+    expect(await back.session.writeLateAgain()).toBe(0)
     await host.vote()
     clock.t += 1_500
     await host.vote()
@@ -894,7 +894,7 @@ describe('guest limits in the fold', () => {
     await back.close()
     const again = await LogApplicationSession.open({ genesis, identity: visitor, host, store: crashed!, now, syncIntervalMs: 0 })
     await again.sync()
-    expect(await again.session.requeueQuotaWrites()).toBe(0)
+    expect(await again.session.writeLateAgain()).toBe(0)
     await Promise.all([again.close(), owned.close()])
   }, 60_000)
 
@@ -1036,7 +1036,7 @@ describe('guest limits in the fold', () => {
       const third = ops[2]!.id
       // Its own device counts the third write past the key's limit at once, before any service
       expect(guest.session.refusalOf(third)).toMatchObject({ code: 'quota' })
-      await guest.session.requeueQuotaWrites()
+      await guest.session.writeLateAgain()
       const revised = (await ops[2]!.inspect()).opId
       expect(revised).not.toBe(third)
       const ids = [...await factsOf(host, genesis.logId), third, revised]
@@ -1052,7 +1052,7 @@ describe('guest limits in the fold', () => {
       const restored = await openGuest(disk)
       expect(counter('fold-snapshot.restored')).toBeGreaterThan(restoredBefore)
       expect(await foldOf(restored, ids)).toEqual(incremental)
-      expect(await restored.session.requeueQuotaWrites()).toBe(0)
+      expect(await restored.session.writeLateAgain()).toBe(0)
       await Promise.all([restored.close(), owned.close()])
     }, 120_000)
 
@@ -1181,7 +1181,7 @@ describe('guest limits in the fold', () => {
     expect(await finalTexts(owned)).toEqual(['d2-1', 'd2-2'])
     // Every refused write is written again in a later window, until all have landed
     for (let round = 0; round < 6 && (await texts(owned)).length < 6; round++) {
-      await Promise.all([d1.session.requeueQuotaWrites(), d2.session.requeueQuotaWrites()])
+      await Promise.all([d1.session.writeLateAgain(), d2.session.writeLateAgain()])
       clock.t = (Math.floor(clock.t / WINDOW) + 1) * WINDOW + 50
       await d1.sync()
       await d2.sync()

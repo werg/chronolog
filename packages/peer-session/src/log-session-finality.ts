@@ -48,7 +48,7 @@ export interface DecideFinalityInput {
   /** The registry, at a position: each binding's verifier name resolves where its segment starts. */
   readonly resolve: ResolveRegistry
   readonly commit?: boolean
-  /** Held facts refused before the verifier (as `quota`): never proposed, decided elsewhere. */
+  /** Held facts the log withdrew: never proposed, decided elsewhere. */
   readonly excluded?: ReadonlySet<string>
 }
 

@@ -79,7 +79,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type LogEntry } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type GuestLimits, type LogEntry } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   GENESIS_POSITION,
@@ -1715,8 +1715,6 @@ export interface AuthorityRegistersRecord {
   readonly recoveryRequests: ReadonlyMap<PrincipalId, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); absent: the default. */
   readonly historyRetention: HistoryRetention | null
-  /** Whether a grant ever opened a topic to non-members, one revoked since included. */
-  readonly tookGuests: boolean
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -1992,17 +1990,6 @@ export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boo
   return setGrants(regs).some(([subject, role, target]) =>
     (target !== PAGE || regs.admissionMode !== 'approval') &&
     (only === undefined ? isUnboundedSubject(subject) : subject === only) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
-}
-
-/**
- * Whether the log takes guest writes: some grant gives `write` to `@anyone`, `@signed-in` or an
- * organization group on a target below the page (a topic or a domain). Only those make a key that
- * has not joined a guest, counted against the guest limits (`guestStanding`); `write` on the page
- * itself opens the page instead, and a visitor's write there joins it, as a member's.
- */
-export function opensGuestWrites(regs: AuthorityRegisters): boolean {
-  return setGrants(regs).some(([subject, role, target]) =>
-    target !== PAGE && isUnboundedSubject(subject) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
 }
 
 /**
@@ -2353,8 +2340,6 @@ export class AuthorityRegisters {
   readonly recoveryRequests: Map<PrincipalId, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); null: the default (`historyRetentionOf`). */
   historyRetention: HistoryRetention | null = null
-  /** Whether a grant ever opened a topic to non-members (`opensGuestWrites`), one revoked since included. */
-  tookGuests = false
   /** Banned guest keys and accounts (`ban`: `pid:<key id>` or `acct:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -2497,7 +2482,6 @@ export class AuthorityRegisters {
     this.guardians = src.guardians
     this.recoveryRequests = cloneMap(src.recoveryRequests)
     this.historyRetention = src.historyRetention
-    this.tookGuests = src.tookGuests
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneMap(src.withdrawn)
     this.hidden = cloneMap(src.hidden)
@@ -2561,7 +2545,6 @@ export class AuthorityRegisters {
     }
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
     seedSigners(r, genesis)
-    r.tookGuests = opensGuestWrites(r)
     let first = FIRST_SEATS.get(genesis)
     if (first === undefined) {
       for (const [name, cohort] of firstCohorts()) r.cohorts.set(name, cohort)
@@ -2635,7 +2618,6 @@ export class AuthorityRegisters {
       guardians: this.guardians,
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
-      tookGuests: this.tookGuests,
       banned: this.banned,
       withdrawn: this.withdrawn,
       hidden: this.hidden,
@@ -2710,7 +2692,6 @@ export class AuthorityRegisters {
     r.guardians = record.guardians
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
-    r.tookGuests = record.tookGuests
     for (const v of record.banned) r.banned.add(v)
     for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
@@ -5074,7 +5055,6 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     }
   }
 
-  if (!next.tookGuests) next.tookGuests = opensGuestWrites(next)
   const fresh = numberCohorts(next.cohorts, memberIndex(next).changes.named)
 
   let evaluation: ReferenceResult

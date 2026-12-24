@@ -43,7 +43,6 @@ export interface LogSessionSyncAccess {
   readonly online: boolean
   readonly pendingOutbox: PendingOutboxItem[]
   readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string; readonly commandId?: string }>
-  /** A write of this device the service refused as past the guest limits: written again in a later window. */
   /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */

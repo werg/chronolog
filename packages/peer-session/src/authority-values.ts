@@ -6,6 +6,7 @@ import { REGISTRY_NAME } from './program-registry.js'
 import { validTrackId } from './release-track.js'
 import { accountSubject, capabilityProblem, isUnboundedSubject, PAGE, subjectKind, targetKind } from '@chronolog/authority'
 import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
+import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 import type { AuthorityAssertion, BranchPolicy, DelegationGrant, DelegationRegister, DelegationViewChanges, HistoryRetention, QuorumConfig } from './datalog-authority.js'
 
 export const AUTHORITY_DOMAIN = 'authority' as const

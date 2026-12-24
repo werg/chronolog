@@ -393,11 +393,6 @@ export type SubmitEntryResult =
    * again under the new key.
    */
   | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: number; readonly reason: string }
-  /**
-   * Past the log's guest limits in the window of its author time (log-guest-quota.ts), as every
-   * replica counts them: refused for good. The author's session writes it again in a later window.
-   */
-  | { readonly ok: false; readonly code: 'quota'; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
@@ -599,7 +594,7 @@ export interface DomainReadEvidence {
     readonly final: number
     /** Facts it folds on top of them that are not final yet: each `accepted` or `provisional` in `factStatus`. */
     readonly provisional: number
-    /** Facts refused (late, before the genesis or by the guest limits): out of the state (`DomainFinality.refused`). */
+    /** Facts refused (late or before the genesis): out of the state (`DomainFinality.refused`). */
     readonly refused: number
     /** On the `settled-sequence` lane: the settled height the final facts end at. */
     readonly sequence?: SequenceCut

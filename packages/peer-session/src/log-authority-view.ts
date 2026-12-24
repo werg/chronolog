@@ -22,6 +22,7 @@ import { domainFactKey, factsNamedIn,
   domainPrivacyAt,
   evaluationOf,
   expiriesBefore,
+  guestLimitsOf,
   guestStanding,
   isJoined,
   assertionOf,
@@ -363,11 +364,6 @@ export class LogAuthorityView {
       registers = snapshot
     }
     return registers
-  }
-
-  /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
-  everTookGuests(): boolean {
-    return this.#latestRegisters().tookGuests
   }
 
   atTime(timeMs: number): AuthorityAt {

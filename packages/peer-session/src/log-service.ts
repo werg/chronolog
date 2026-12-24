@@ -123,7 +123,7 @@ export {
   type SettledCommand,
 } from './log-session.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
-export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
+export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
@@ -152,7 +152,6 @@ export {
   guestLimitsOf,
   guestStanding,
   parseGuestLimits,
-  type GuestLimits,
   // How much settled history the service keeps
   DEFAULT_HISTORY_RETENTION,
   historyRetentionOf,

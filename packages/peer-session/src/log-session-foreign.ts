@@ -270,7 +270,7 @@ export type FamilyImportResult =
  * its original author time, so a command final in its own log (and so at least a window old) is
  * never refused here as late. Every replica folds an import alike: as the command's author writing
  * here at that place, under this log's rules (an author it does not let write is refused; a guest's
- * command counts toward the guest limits in the import's window), once, however many imports carry
+ * command counts toward the domain's limits for guests, by the import's date), once, however many imports carry
  * it (`DomainFoldState.imported`). A command written in this log (its home) is its own: held, or
  * delivered as itself. Only public entries with commands that name this family qualify.
  *
@@ -343,8 +343,8 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
   }
   if (own.length > 0 || foreign.length > 0) {
     await session.syncWithHost()
-    // Report what this log decided: an import its fold refused, or one refused as late or past
-    // the guest limits, is no import
+    // Report what this log decided: an import its fold refused, or one refused as late,
+    // is no import
     for (const { index } of [...own, ...foreign]) {
       const r = results[index]!
       if (!r.ok) continue

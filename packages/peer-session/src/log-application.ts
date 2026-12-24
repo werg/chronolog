@@ -24,7 +24,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -42,7 +42,7 @@ import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, DEFAULT_GUEST_LIMITS, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -388,7 +388,7 @@ export interface LogOperationInspection {
   readonly excluded: boolean
   /**
    * The facts this write was signed as before, oldest first, each refused for good with its code
-   * (`quota`: past the log's guest limits; the session wrote it again in a later window, as `opId`).
+   * (`late`: its window had closed; the session wrote it again in the open one, as `opId`).
    * Empty for a write never written again.
    */
   readonly revisions: readonly { readonly factId: string; readonly code: string }[]
@@ -2293,7 +2293,7 @@ export class LogApplicationSession {
    */
   #ownState(own: OwnWriteRecord): { readonly state: OwnWriteState; readonly attempts: readonly string[] } {
     const attempts = [...own.attempts]
-    // Written again by the session (past the guest limits, late and dated by the clock): only a
+    // Written again by the session (late and dated by the clock): only a
     // write the session refused is (`revisedWrite` scans the domain's facts, so only then)
     while (this.session.refusalOf(attempts.at(-1)!) !== undefined) {
       const next = this.session.revisedWrite(attempts.at(-1)!)
@@ -2715,7 +2715,7 @@ export class LogApplicationSession {
   }
 
   /**
-   * Where write `first` stands now: a write the guest limits refused (`quota`) is written again as a
+   * Where write `first` stands now: a write refused as late is written again as a
    * new fact by the session (`LogSession.revisedWrite`); the record follows it (and is kept so), and
    * the facts it replaced are its revisions.
    */
@@ -2724,8 +2724,8 @@ export class LogApplicationSession {
     const revisions = [...(known.revisions ?? [])]
     let record = known
     for (let next = this.session.revisedWrite(record.factId); next !== undefined && next !== record.factId; next = this.session.revisedWrite(record.factId)) {
-      // Refused by the service or as late (`quota`, `late`), or rebased after a refusal in the fold
-      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'quota' })
+      // Refused as late (`late`), or rebased after a refusal in the fold
+      revisions.push({ factId: record.factId, code: this.session.refusalOf(record.factId)?.code ?? this.#outcomes(record)?.rejectionCode ?? 'late' })
       const entry = this.session.knownFact(record.domain, next)
       record = { ...record, factId: next, authorTimeMs: entry?.head.at ?? record.authorTimeMs, revisions }
     }
@@ -2753,8 +2753,8 @@ export class LogApplicationSession {
   /**
    * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
    * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
-   * way, a fold interrupted before it) answers on the change that brings it. A write refused past
-   * the guest limits and written again in a later window (`quota`) answers for its current revision.
+   * way, a fold interrupted before it) answers on the change that brings it. A write refused as
+   * late and written again answers for its current revision.
    */
   #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record), signal)
@@ -2774,14 +2774,14 @@ export class LogApplicationSession {
     signal?: AbortSignal,
   ): Promise<LogMaterialized> {
     // A write the service refused for good is final too: it never reaches the log (unless it was
-    // written again in a later window: past the guest limits, `quota`)
+    // written again)
     const read = (): LogMaterialized | null => {
       const { record } = this.#current(operationId, first)
       // Withdrawn: the local outcome says so at once, the final one when no signer can refuse the withdrawal any more
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       if (withdrawal !== 'none') return withdrawal === 'final' || waiters === this.#foldWaiters ? this.#withdrawnOutcome(record) : null
       const refused = this.session.refusalOf(record.factId)
-      // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
+      // Written again (late and dated by the clock): its next revision answers
       if (refused !== undefined && this.session.requeuePending(record.factId)) return null
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
       return outcome(record)
@@ -3338,17 +3338,26 @@ export class LogApplicationSession {
   }
 
   /**
-   * How much guests may send, enforced by the page's service at intake (`guest_limits`), defaults
-   * filled in. Who writes as a guest is a grant: `write` to `@signed-in` or `@anyone`, on the page
+   * How much guests may write in `domain` (`domain_guest_limits`), defaults filled in. Each domain counts its own guests, and every device counts alike
+   * (`spendGuest`). Who writes as a guest is a grant: `write` to `@signed-in` or `@anyone`, on the page
    * or a `topic:` (`grant`); a device that holds no write of its own then writes as a guest.
    */
-  guestLimits(): Required<GuestLimits> {
-    return guestLimitsOf(this.session.authority?.latest().registers.guestLimits ?? null)
+  guestLimits(domain?: string): GuestLimits {
+    const registers = this.session.authority?.latest().registers
+    return registers === undefined ? DEFAULT_GUEST_LIMITS : guestLimitsOf(registers, domain ?? this.#defaultDomain())
   }
 
-  /** Set the guest limits (needs `govern`); `null` restores the defaults. */
-  async setGuestLimits(limits: GuestLimits | null): Promise<void> {
-    await this.#authority([{ relation: 'guest_limits', limits }])
+  /** Set `domain`'s limits for guests (needs `govern`); `null` restores the defaults. */
+  async setGuestLimits(limits: Partial<GuestLimits> | null, domain?: string): Promise<void> {
+    await this.#authority([{ relation: 'domain_guest_limits', domain: domain ?? this.#defaultDomain(), limits }])
+  }
+
+  /**
+   * How many entries this device can still write as a guest in `domain` now, and when the next window begins (`again`); null where it doesn't write as a
+   * guest. A write past that is refused with `GUEST_LIMIT:<the same time>`.
+   */
+  guestAllowance(domain?: string): { readonly left: number; readonly again: number } | null {
+    return this.session.guestAllowance(domain ?? this.#defaultDomain())
   }
 
   /**
