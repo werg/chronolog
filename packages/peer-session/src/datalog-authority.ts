@@ -199,7 +199,7 @@ export interface GenesisGrant {
 /** The parts of a log's genesis that its authority rules read. */
 export interface AuthorityGenesis {
   readonly logId: string
-  readonly creatorPublicKeyHex: string
+  readonly creator: PrincipalId
   readonly creatorAccountId?: string
   /** The rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
   readonly authorityRules: string
@@ -793,7 +793,7 @@ export type AuthorityAssertion =
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      /** The source log's genesis (`{ logId, creatorPublicKeyHex, ... }`); required to declare. */
+      /** The source log's genesis (`{ logId, creator, ... }`); required to declare. */
       readonly sourceGenesis?: DomainLogGenesis
       readonly cut: ExportedViewCut
       /**
@@ -1997,7 +1997,7 @@ export function capable(
 export function mayRestore(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: PrincipalId, at: number = regs.timeMs): boolean {
   const state = authorityStateOf(genesis, regs), governs = (subject: string): boolean => canOn(state, subject, 'govern', PAGE, at)
   if (governs(deviceSubjectOf(principalHex))) return true
-  if (principalHex !== principalOf(genesis.creatorPublicKeyHex) || regs.revoked.has(principalHex) || actsAs(state, deviceSubjectOf(principalHex)) === null) return false
+  if (principalHex !== genesis.creator || regs.revoked.has(principalHex) || actsAs(state, deviceSubjectOf(principalHex)) === null) return false
   return [...regs.devices].every(device => {
     const account = regs.accounts.get(device)
     return device === principalHex || regs.keyringScopes.has(device) || !(governs(deviceSubjectOf(device)) || (account !== undefined && governs(accountSubject(account))))
@@ -2591,7 +2591,7 @@ export class AuthorityRegisters {
   /** The registers a genesis seeds: its creator's key, role definitions and grants. */
   static initial(genesis: AuthorityGenesis): AuthorityRegisters {
     const r = new AuthorityRegisters()
-    const creator = deviceSubjectOf(genesis.creatorPublicKeyHex)
+    const creator = deviceSubjectOf(genesis.creator)
     r.devices.add(principalOfSubject(creator))
     if (genesis.creatorAccountId !== undefined) r.accounts.set(principalOfSubject(creator), genesis.creatorAccountId)
     for (const role of genesisRoles(genesis)) r.roleDefs.set(role.name, role)
@@ -3541,7 +3541,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const next = regs.clone()
   next.timeMs = nowMs
   next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(entry.id)))
-  const creatorKey = principalOf(genesis.creatorPublicKeyHex), creator = deviceSubjectOf(creatorKey)
+  const creatorKey = genesis.creator, creator = deviceSubjectOf(creatorKey)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
   /** The groups that get a new key, and who had left each as far as its author knew (`GroupEpochRegister.left`). */

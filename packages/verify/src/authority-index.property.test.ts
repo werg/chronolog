@@ -97,7 +97,7 @@ describe('page-log authority: its root and its stored rows change by what a fact
       fc.asyncProperty(fc.array(arbStep, { minLength: 1, maxLength: 16 }), async steps => {
         const genesis: AuthorityGenesis = {
           logId: sha(`authority-index:${run++}`),
-          creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
+          creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
           creatorAccountId: 'acct:owner',
           authorityRules: STANDARD_AUTHORITY_RULES_REF,
           roles: STANDARD_ROLES_REF,

@@ -1,3 +1,4 @@
+import { checkpointWhole } from './signed-root.js'
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import { genesisRecordOf } from './log-session-genesis.js'
@@ -14,6 +15,7 @@ import type { ServiceCursor } from './log-session-store.js'
 import { isGenesisOf } from './genesis-parts.js'
 
 export interface LogSessionAuthorityAccess {
+  passKeys(keys: readonly WholeKey[]): void
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
@@ -154,7 +156,9 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     })
   }
   // What came along is kept in the store and not with the answer
-  const { content, ...answer } = await session.withHostClock(bootOnce), response: BootResponse = { ...answer, content: [] }
+  const { content, ...answer } = await session.withHostClock(bootOnce)
+  const bestCheckpoints = Object.fromEntries(Object.entries(answer.bestCheckpoints).map(([domain, cp]) => [domain, cp === null ? null : checkpointWhole(cp, answer.votes[domain] ?? [])]))
+  const response: BootResponse = { ...answer, bestCheckpoints, content: [] }
   session.lastBootResponse = response
   // Anonymous boot answers can spend minutes in an edge cache. Keep the
   // current clock estimate until a fresh signed boot or clock sync updates it.
@@ -162,6 +166,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
 
     if (!isGenesisOf(response.genesis, session.logId)) throw new Error('SESSION_GENESIS_MISMATCH')
     repairServiceVotes(session, response)
+    session.passKeys(response.keys)
     // What is missing or wrong is fetched when it is read
     await session.takeCheckpointContent(content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical

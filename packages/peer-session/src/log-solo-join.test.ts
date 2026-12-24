@@ -13,7 +13,7 @@ import { notaryPolicy } from './log-anchors.js'
  */
 
 const SLACK_MS = 2_500
-const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * Host requests a fresh device makes from opening the page until its first write is accepted: each

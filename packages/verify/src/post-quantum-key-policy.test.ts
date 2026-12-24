@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import type { KeyHex } from '@chronolog/canonical'
+import type { KeyHex, PrincipalId } from '@chronolog/canonical'
 import { epochKeyCommitment, KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -54,7 +54,7 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
       }), { seed: 20261203, numRuns: 12 })
   })
 
-  it('refuses a classical creator key when the log is created and when a service opens it, and admits a post-quantum one', async () => {
+  it('refuses a classical creator key when the log is created, a genesis that names the creator by anything but an id, and admits a post-quantum one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const domains = [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }]
     const real = createLogIdentity()
@@ -63,9 +63,9 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
     await expect(createLog(host, { creator: classical, domains })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // A genesis built by hand around the check is refused by the service that would open it
     const built = buildLogGenesis({ creator: real, domains })
-    const { logId: _logId, ...body } = { ...built.genesis, creatorPublicKeyHex: classical.publicKeyHex }
+    const { logId: _logId, ...body } = { ...built.genesis, creator: real.publicKeyHex as string as PrincipalId }
     const forged = { ...body, logId: genesisLogId(body) }
-    await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
+    await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real, domains })
     const sandbox = new QuickJsSandbox()

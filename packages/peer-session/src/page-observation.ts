@@ -7,6 +7,7 @@ import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './relea
  * positions come from what the authors signed (the date, then the id).
  */
 import { decodeWholeEntry, encodeWholeEntry, type WholeEntry } from './entry-log.js'
+import { idOfKey, keyInNode, keysBeside, putKeys } from './log-keys.js'
 import { factFuelOf, foldEngineOptionsOf } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { DomainFoldEngine, type AuthorityOracle } from '@chronolog/kernel'
@@ -160,6 +161,8 @@ interface FactSetManifest {
   readonly source: string
   /** Each section's facts by content hash, in authored order. The authority domain comes first. */
   readonly domains: readonly { readonly domain: string; readonly facts: readonly string[] }[]
+  /** The whole keys of those who signed them, one node each (`putKeys`). */
+  readonly keys: readonly string[]
   /** Content of the observed domain's programs (modules and imports), so the closure replays. */
   readonly programs: readonly string[]
 }
@@ -362,10 +365,11 @@ export async function createPageObservation(input: {
   const manifest: FactSetManifest = {
     format: 'chronolog-page-facts/v1', source: input.genesis.logId,
     domains: [await section(AUTHORITY_DOMAIN, input.authority), await section(input.domain, input.facts)],
+    keys: await putKeys(cas, [...input.authority, ...input.facts].flatMap(f => f.keys)),
     programs,
   }
   const count = manifest.domains.reduce((n, d) => n + d.facts.length, 0)
-  const links = [...new Set([...manifest.domains.flatMap(d => d.facts), ...programs])].sort()
+  const links = [...new Set([...manifest.domains.flatMap(d => d.facts), ...manifest.keys, ...programs])].sort()
   const factsHash = await cas.put(utf8(canonicalJson(manifest as unknown as JsonValue)), links, 'public')
   const consent = await addPacket(cas, input.consent)
   return packetOf(cas, normalizePageCertificate({
@@ -386,9 +390,9 @@ async function copyClosure(from: ContentAddressedStore, to: ContentAddressedStor
 async function readManifest(cas: ContentAddressedStore, c: PageObservationCertificate) {
   const node = await readNode(cas, parseCasRef(c.page.factsRef))
   const m = record(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(node.bytes)), 'PAGE_OBSERVATION_FACTS_INVALID')
-  exactKeys(m, ['format', 'source', 'domains', 'programs'], 'PAGE_OBSERVATION_FACTS_INVALID')
+  exactKeys(m, ['format', 'source', 'domains', 'keys', 'programs'], 'PAGE_OBSERVATION_FACTS_INVALID')
   if (m.format !== 'chronolog-page-facts/v1' || m.source !== c.source || !Array.isArray(m.domains) || m.domains.length !== 2 ||
-      !Array.isArray(m.programs) || m.programs.some(h => typeof h !== 'string' || !HASH.test(h))) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
+      [m.keys, m.programs].some(list => !Array.isArray(list) || list.some(h => typeof h !== 'string' || !HASH.test(h)))) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
   const sections = (m.domains as unknown[]).map(raw => {
     const s = record(raw, 'PAGE_OBSERVATION_FACTS_INVALID')
     exactKeys(s, ['domain', 'facts'], 'PAGE_OBSERVATION_FACTS_INVALID')
@@ -396,12 +400,14 @@ async function readManifest(cas: ContentAddressedStore, c: PageObservationCertif
     return { domain: s.domain, facts: s.facts as string[] }
   })
   if (sections[0]!.domain !== AUTHORITY_DOMAIN || sections[1]!.domain !== c.page.domain) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
-  const links = [...new Set([...sections.flatMap(s => s.facts), ...(m.programs as string[])])].sort()
+  const links = [...new Set([...sections.flatMap(s => s.facts), ...(m.keys as string[]), ...(m.programs as string[])])].sort()
   if (canonicalJson(links) !== canonicalJson([...node.links])) throw new Error('PAGE_OBSERVATION_FACTS_INVALID')
+  const keys = await Promise.all((m.keys as string[]).map(async h => keyInNode((await readNode(cas, h)).bytes) ?? (() => { throw new Error('PAGE_OBSERVATION_FACTS_INVALID') })()))
+  const keyOf = keysBeside(keys)
   const read = async (domain: string, hashes: readonly string[]) => {
     const out: WholeEntry[] = []
     for (const h of hashes) {
-      const whole = await decodeWholeEntry((await readNode(cas, h)).bytes, c.source, domain)
+      const whole = await decodeWholeEntry((await readNode(cas, h)).bytes, c.source, domain, keyOf)
       if (whole === null) throw new Error('PAGE_OBSERVATION_FACT_SIGNATURE')
       out.push(whole)
     }
@@ -410,7 +416,11 @@ async function readManifest(cas: ContentAddressedStore, c: PageObservationCertif
     if (ordered.length !== out.length || ordered.some((f, i) => f !== out[i])) throw new Error('PAGE_OBSERVATION_FACTS_NOT_CANONICAL')
     return out
   }
-  return { authority: await read(AUTHORITY_DOMAIN, sections[0]!.facts), facts: await read(c.page.domain, sections[1]!.facts), programs: m.programs as string[] }
+  const authority = await read(AUTHORITY_DOMAIN, sections[0]!.facts), facts = await read(c.page.domain, sections[1]!.facts)
+  // Those who signed them, each once and nobody else, in the order of their nodes
+  const signed = new Set([...authority, ...facts].flatMap(f => f.keys).map(idOfKey))
+  if (signed.size !== keys.length || keys.some(key => !signed.has(idOfKey(key))) || (m.keys as string[]).some((h, i, all) => i > 0 && h <= all[i - 1]!)) throw new Error('PAGE_OBSERVATION_FACTS_NOT_CANONICAL')
+  return { authority, facts, programs: m.programs as string[] }
 }
 
 const isList = (value: unknown): boolean => Array.isArray(value)

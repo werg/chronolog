@@ -154,7 +154,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const m3 = createLogIdentity()
     const channelGenesis = await createLog(host, {
       creator: m1,
-      finality: { signers: { keys: [m1.publicKeyHex, m2.publicKeyHex, m3.publicKeyHex] }, quorum: 2, slackMs: 5_000, intervalMs: 0 },
+      finality: { signers: { keys: [m1.id, m2.id, m3.id] }, quorum: 2, slackMs: 5_000, intervalMs: 0 },
       domains: [{ domain: 'release', isDefaultDomain: true, topics: ['source', 'builders', 'packages', 'releases'] }],
     })
 
@@ -205,7 +205,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const reader = createLogIdentity()
     const pageGenesis = await createLog(host, {
       creator: owner,
-      finality: { signers: { keys: [owner.publicKeyHex] }, quorum: 1, slackMs: 50, intervalMs: 0 },
+      finality: { signers: { keys: [owner.id] }, quorum: 1, slackMs: 50, intervalMs: 0 },
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, pageGenesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
@@ -427,8 +427,8 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
 
   it('derives a channel quorum by count from a key committee only: a weighted committee goes to the creator, as a roles-only policy does', () => {
     const [owner, m1, m2, m3] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const genesis = (keys: readonly unknown[]) => ({ creatorPublicKeyHex: owner.publicKeyHex, settlement: { signers: { keys }, quorum: 2 } })
-    const keys = [m1, m2, m3].map(m => m.publicKeyHex)
+    const genesis = (keys: readonly unknown[]) => ({ creator: owner.id, settlement: { signers: { keys }, quorum: 2 } })
+    const keys = [m1, m2, m3].map(m => m.id)
     expect(deriveInitialQuorumFromGenesis(genesis(keys), 'channel/main')).toEqual({ authoritySeq: 0, signers: [m1.id, m2.id, m3.id].sort(), threshold: 2 })
     // One key weighs 3: two of three by count is not this committee's quorum
     expect(deriveInitialQuorumFromGenesis(genesis([{ key: keys[0], weight: 3 }, keys[1], keys[2]]), 'channel/main'))
@@ -502,7 +502,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner, finality: { signers: { keys: [owner.publicKeyHex] }, quorum: 1, slackMs: 50, intervalMs: 0 },
+      creator: owner, finality: { signers: { keys: [owner.id] }, quorum: 1, slackMs: 50, intervalMs: 0 },
       domains: [{ domain: 'release', isDefaultDomain: true, topics: ['releases'] }],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, now: () => clock, store: new MemoryBytesStore(), syncIntervalMs: 0 })

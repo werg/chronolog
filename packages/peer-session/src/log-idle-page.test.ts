@@ -7,6 +7,7 @@
  * upgrades included) and no read or write of the service's store. One write afterwards does reach
  * the service, so the meters count. Simulated time (fake timers).
  */
+import type { WholeKey } from './log-keys.js'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -47,9 +48,9 @@ function meteredHost(service: LogService, watchers: Watchers, calls: Map<string,
     return (service[name as keyof LogService] as (...a: unknown[]) => unknown).apply(service, args)
   }]))
   // Frames go up the member's signal stream: counted too (an idle mesh relays none)
-  methods.relaySignalFrame = (logId: string, frame: Uint8Array, to: string | null = null) => {
+  methods.relaySignalFrame = (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
     bump(calls, 'relaySignalFrame')
-    return service.relaySignalFrame(logId, frame, to)
+    return service.relaySignalFrame(logId, frame, ...rest)
   }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     bump(calls, 'watchSignals')

@@ -23,7 +23,7 @@ import { votesFor } from './votes.fixture.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /** A few settlement windows: a write here is final well within it, or the cut is held. */
 const FINAL_WITHIN_MS = 4 * SLACK_MS
@@ -618,7 +618,7 @@ describe('guest limits in the fold', () => {
     const host = new LogService({ identity: sequencer, store, now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
       creator: owner,
       // Closed to anyone who has not joined: a guest writes only the topic `openGuests` opens
       grants: [],

@@ -266,7 +266,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
   const logId = bytesToHex(sha256Sync(utf8(`bench:authority-admission:${members}`)))
   const genesis: AuthorityGenesis = {
     logId,
-    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
+    creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
@@ -358,7 +358,7 @@ async function measureDelegationImport(size: number): Promise<{
   const owner = createLogIdentity()
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
-    logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
+    logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -438,7 +438,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   // (log-application.ts #recipients): delivery never waits for finality. The log uses the
   // service's debounced notary with its default window, as a hosted page does
   const genesis = await createLog(service, {
-    creator: owner, finality: notaryPolicy(service.info().voterKeyHex),
+    creator: owner, finality: notaryPolicy(service.info().voterId),
     domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -566,7 +566,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }

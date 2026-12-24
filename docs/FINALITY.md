@@ -44,7 +44,7 @@ of them, but doesn't have to be.
 Authored order is `(authorTime, factId)` for every domain, including the authority domain. A fact's
 author time is part of what its author signs. Envelopes of a private domain carry the inner fact's
 author time in clear unless the domain's privacy seals it (`privacy.authorTime: 'sealed'`). Then a
-replica learns it only by decrypting the envelope, and a blind signer doesn't learn it.
+replica learns it only by opening the entry, and a blind signer doesn't learn it.
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
 time any signer has closed there + 1, newest fact time it holds in the domain or the authority
@@ -146,7 +146,7 @@ late write on a copy of the state, then its own newer writes to those topics on 
 - One would change something (a second entry of a list, a newer edit of the same record): the late
   write and the newer ones are written again now, in their old order. "Newer" is followed from write
   to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
-  another that moves (`assumes`) names the new one. Nothing limits how many move. With more than 256
+  another that moves (`expects`) names the new one. Nothing limits how many move. With more than 256
   newer ones the device doesn't try first whether the late one disturbs them: they all move.
 - One would change something and has to keep its place: it is in the log, or its date was asked for.
   Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
@@ -643,7 +643,7 @@ and any two others accept, `a` and one other refuse (`v = 5`), and the three lig
 Counted in members, the three light signers (three of four) could refuse a fact that `a` and a
 lying light signer accepted on another replica.
 
-- A weight is a positive integer. A weight of 1 is written as the bare key, so each policy has one
+- A key is named by its id, and a weight is a positive integer. A weight of 1 is written as the bare id, so each policy has one
   encoding (`committeePolicy` writes it so). A role holder whom `keys` doesn't name weighs `roleWeight`, or 1.
 - Keys are distinct and weigh at most `MAX_SETTLEMENT_WEIGHT` (2^52) together: weights are JSON
   numbers in the genesis and the authority registers, and the sums stay exact. The verifier's byte
@@ -651,8 +651,8 @@ lying light signer accepted on another replica.
 - `committeePolicy` tolerates `floor((W - 1) / 3)` of lying weight unless told otherwise.
 
 A key listed in the policy needs no membership. It only votes. The genesis names no
-service's key by itself. A service that votes publishes its key (`LogService.info().voterKeyHex`),
-and a log creator who wants it puts that key in the policy.
+service by itself. A service that votes says who it is (`LogService.info().voterId`), and a log's
+creator who wants it puts that id in the policy. The whole key comes with its first vote.
 
 ### A service that is silent
 
@@ -775,7 +775,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 
 A service is an untrusted peer with storage. It:
 
-- stores facts, envelopes, votes, content, lockboxes and checkpoints;
+- stores entries, votes, content, lockboxes and checkpoints;
 - serves them over plain HTTP: immutable `GET`s for content, cursor pages for facts and votes;
 - refuses writes it can show are unauthorized under its own provisional authority fold, to protect
   its storage, and rate-limits ingress by its own clock (a local decision);
@@ -985,7 +985,7 @@ need the hold rule, and the rest is local.
 | `refusalOf(factId)` | Why a fact was refused, including `{ code: 'late' }` |
 | `unfinalFacts(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether any is held |
 | `readEvidence(domain)` | What a read of the domain rests on now ([read evidence](#read-evidence)) |
-| `peerItems`, `peerFacts`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (facts and votes) |
+| `peerItems`, `peerEntries`, `ingestPeerEntries`, `peerVoteItems`, `peerVotes`, `ingestPeerVotes`, `onVotes`, `onEvidence` | What the peer fabric reconciles and pushes (entries and votes) |
 
 ### LogApplicationSession
 
@@ -1008,7 +1008,7 @@ stands and still uses `op.finalized()`, `whenFinal` or `queryFinal` for what nee
 | Part | Values | Source |
 | --- | --- | --- |
 | `ordering` | `state`: `final` when the state folds final facts only, else `provisional`; `finalThroughMs`; counts `final` (a checkpoint's facts included), `provisional` (folded on top, not final) and `refused` | The fold's final prefix and the domain's decisions: `final` is `finality(domain).finalCount`, `refused` its `refused`, and each provisional fact is `accepted` or `provisional` in `factStatus` |
-| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose claim a principal entitled to anchor it signed (`checkpoints.trust`) |
+| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose root enough of the log's signers voted for (`checkpoints.trust`) |
 | `availability` | `history-complete`, `checkpoint` (nothing held at or before its cut) or `pruned` (the service dropped history this device had not read) | The checkpoint base and `prunedBehind` |
 
 The authority domain is not a domain a view shows (`undefined`); `finality('authority')` reports
@@ -1021,8 +1021,8 @@ was never folded), and a live view takes a revision with new evidence as new, at
 A trusting reader and a replica of the whole history count the same final facts.
 
 A session opens without a service: `LogSession.open({ genesis, identity, store, … })` takes the
-genesis directly (`buildLogGenesis` makes one), and `host` is optional. Facts and votes come from `ingestPeerFacts`,
-`ingestPeerEnvelopes` and `ingestPeerVotes`, which is what the peer fabric calls.
+genesis directly (`buildLogGenesis` makes one), and `host` is optional. Entries and votes come from `ingestPeerEntries`
+and `ingestPeerVotes`, which is what the peer fabric calls.
 
 ## Observation coverage and votes
 
@@ -1098,13 +1098,12 @@ frontier digest.
   from it (a silent source asked alongside holds nothing up), kept and served on, and one nobody
   holds is unavailable at once while its domain's writes still fold; facts dated before the genesis
   are refused (`before_genesis`) at once on every replica and after a reopen, and a service refuses
-  to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  to store one. Then a notary policy with a relay that reverses entries, drops votes and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
-  `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
-  in more than `e` signers), one equivocator of four, cuts with late and hidden listings, and facts
-  before the genesis. Each decision there is checked against the same call over the verifier's state
-  (`AnchorChains`). `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
-  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in
+  `log-anchors.test.ts` checks the quorums of a policy (an accepting and a refusing quorum overlap
+  in more than `e` signers); `vote-book.test.ts`, `vote-decision.test.ts` and `vote-closing.test.ts`
+  check chains, decisions and closings. `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
+  `log-peer-facts.test.ts` rejects a forged fact and a forged vote from a peer. The `guest limits in
   the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
   a third write is re-authored and lands in the next window, also when the device restarts between

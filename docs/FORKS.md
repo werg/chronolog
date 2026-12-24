@@ -66,20 +66,18 @@ the returned engine.
 ## Fork families: following and merging
 
 A fork that became a log belongs to its parent's fork family: `familyRootOf(genesis)` is the root
-log a copy descends from (the log itself when it is no copy). A command fact authored with a
-`family` target (`submission.target: 'family'`, or `writeTarget: 'family'` on the
-`LogApplicationSession`) is valid in every log of the family; private domains never take family
-writes (`FAMILY_WRITE_PRIVATE`), and authority facts are always targeted at their own log.
+log a copy descends from (the log itself when it is no copy). A command entry offered to the family
+(`submission.target: 'family'`, or `writeTarget: 'family'` on the `LogApplicationSession`) names
+that root in its part `family` and may be taken over by every log of the family; private domains
+never take family writes (`FAMILY_WRITE_PRIVATE`), and authority entries are never offered.
 
-A family command has a home: the log it was written in. A copy names itself in the target
-(`{ kind: 'family', rootLogId, logId }`, `familyTarget(genesis)`); a root write names only the root.
-The command enters its home as itself. Every other log of the family takes it only as an
-**import**, never as itself (`FAMILY_NOT_HOME`):
+A family command has a home: the log it was written in, which its entry names like any other. It
+enters its home as itself. Every other log of the family takes it only as an **import**, never as
+itself (`ENTRY_ELSEWHERE`):
 
-- An import is a fact a device of the receiving log signs now, `log`-targeted and public, whose one
-  part (`{ kind: 'import', fact }`) carries the family command with its original signature. It is
-  an ordinary fact of that log: it folds at the import's place, is listed, anchored and made final
-  like any other, and a checkpoint covers it.
+- An import is an entry a device of the receiving log signs now, public, whose part `entry` carries
+  the family command with its original signature. It is an ordinary entry of that log: it folds at
+  the import's place, is listed, voted on and made final like any other, and a checkpoint covers it.
 - A family command is final in its home before another log sees it, so it is at least a window
   old. Judged at its original author time it would be refused as late wherever the receiving log's
   signer had already passed that window. Judged at the import's place, it never is: a write final
@@ -92,18 +90,17 @@ The command enters its home as itself. Every other log of the family takes it on
   the state root once non-empty) and refuses any other import of one of them
   (`FAMILY_IMPORT_DUPLICATE`). A log never imports its own command (`FAMILY_IMPORT_OWN`) or one dated
   before its genesis (`BEFORE_GENESIS`).
-- The fold enforces the two paths itself, knowing its log and family root: a family command taken
-  as itself outside its home is refused (`FAMILY_NOT_HOME`), and so is an import of a command this
-  log wrote (`FAMILY_IMPORT_OWN`), or of another family's (`FAMILY_IMPORT_TARGET`). A command it holds
-  as itself is never applied again by an import, whatever reached it, and its own commands add
+- The fold checks imports itself, knowing its log and family root: it refuses an import of a command
+  this log wrote (`FAMILY_IMPORT_OWN`) or of another family's (`FAMILY_IMPORT_TARGET`). A command it
+  holds as itself is never applied again by an import, whatever reached it, and its own commands add
   nothing to its state.
 
-Family facts move between logs this way:
+Family commands move between logs this way:
 
 - `familyFacts(after)` lists the family commands this device holds final, per public domain: its
-  own, and those it imported, under the original fact id at the import's time.
+  own, and those it imported, under the original id at the import's time.
   `fetchFamilyFacts(after)` also reaches before a domain's checkpoint by asking the service.
-- `importFamilyFacts(facts, { admitAuthors })` signs one import per command and submits them, then
+- `importFamilyFacts(domain, entries, { admitAuthors })` signs one import per command and submits them, then
   syncs. Each result says what the receiving log decided: `ok` with the `importId` when it holds
   (or is still provisional), `known` when it held the command already, otherwise the refusal
   (`UNAUTHORIZED`, `quota`, `late` for a log's own command, `BEFORE_GENESIS`, ...). `admitAuthors`
@@ -122,7 +119,7 @@ import them. Importing syncs with the service; nothing waits for finality.
   import above.
 - A fork confers no authority in its parent, and the parent's later grants, revocations and seals
   do not reach the child.
-- Log-targeted facts stay in their log. To use another log's result without importing its facts,
+- Entries not offered to the family stay in their log. To use another log's result without importing its entries,
   share it as a verified [observation](PAGE_OBSERVATIONS.md).
 
 For short-lived work over the real fold, `LogApplicationSession.branch()` opens a local or shared

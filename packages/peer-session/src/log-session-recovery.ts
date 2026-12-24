@@ -17,8 +17,8 @@ import type {GivenEntry,RestoreStep,StoredLogEntry} from './log-session-types.js
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
-import { asSent, keysById, shownOpenly, signerKeys, type EntryLogs, type KeptEntry, type KeyOf } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
+import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 
 export interface LogSessionRecoveryAccess {
   readonly store: LogSessionStore | null
@@ -123,7 +123,7 @@ async function sendRecords(service: LogServiceApi, logId: string, domain: string
 
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
-  const {logId} = history.genesis, keyOf = keysById(history.keys)
+  const {logId} = history.genesis, keyOf = keysBeside(history.keys)
   const req = async(step:RestoreStep) => signHostRequest({logId,to:service.address,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
   await service.beginRestore({genesis:history.genesis,request:await req('begin')})
   for (const domain of new Set(history.entries.map(e=>e.domain))) await sendRecords(service, logId, domain, { entries: history.entries.filter(e=>e.domain===domain) }, keyOf, req)

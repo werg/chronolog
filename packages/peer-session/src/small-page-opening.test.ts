@@ -5,7 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { encodeLogWire } from './log-wire.js'
+import { encodeLogValue } from './log-wire.js'
 import { admitPrincipal, createLog, createLogIdentity, groupEpoch, LogService, LogSession, type LogServiceApi } from './log-session.js'
 
 const SLACK = 1_000, LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
@@ -21,7 +21,7 @@ function counted(host: LogServiceApi) {
     return async (...args: unknown[]) => {
       if (key !== 'boot') await held
       const answer = await (value as (...args: unknown[]) => Promise<unknown>).apply(target, args)
-      calls.push({ name: String(key), bytes: encodeLogWire(answer).length })
+      calls.push({ name: String(key), bytes: encodeLogValue(answer).length })
       return answer
     }
   } })

@@ -29,13 +29,13 @@ function slowFetch(bytes: Uint8Array, parts: number, gapMs: number, stallAfter =
 }
 
 describe('log service calls: the deadline counts silence, not size', () => {
-  const answer = encodeLogValue({ result: { voterKeyHex: 'ab'.repeat(16), padding: 'x'.repeat(4_000) } })
+  const answer = encodeLogValue({ result: { voterId: 'ab'.repeat(16), padding: 'x'.repeat(4_000) } })
 
   it('finishes an answer that keeps arriving for longer than the deadline', async () => {
     // 8 parts 80 ms apart: about 600 ms in all, with a 250 ms deadline
     const client = connectLogService('http://service.test/log', { fetch: slowFetch(answer, 8, 80), timeoutMs: 250 })
     const started = Date.now()
-    await expect(client.info()).resolves.toMatchObject({ voterKeyHex: 'ab'.repeat(16) })
+    await expect(client.info()).resolves.toMatchObject({ voterId: 'ab'.repeat(16) })
     expect(Date.now() - started).toBeGreaterThan(250)
   })
 

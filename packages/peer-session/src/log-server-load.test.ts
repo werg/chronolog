@@ -11,6 +11,7 @@
  * in seconds. A plain call counts as held while it stays unanswered for `HELD_AFTER_MS`; none
  * should. Each size prints a `SERVER_LOAD` JSON line with the counts.
  */
+import type { WholeKey } from './log-keys.js'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -76,9 +77,9 @@ function meteredHost(service: LogService, watchers: Watchers, m: Meter, now: () 
     }
   }]))
   // A frame is a message on the member's socket, counted here as a request (an upper bound)
-  methods.relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null) => {
+  methods.relaySignalFrame = async (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
     m.requests.set('relaySignalFrame', (m.requests.get('relaySignalFrame') ?? 0) + 1)
-    return service.relaySignalFrame(logId, frame, to)
+    return service.relaySignalFrame(logId, frame, ...rest)
   }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     m.upgrades += 1

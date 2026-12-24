@@ -5,6 +5,7 @@
  * through the relay, pushed as a deployed service pushes them), negotiation, lanes and fact
  * protocol run on it.
  */
+import type { WholeKey } from './log-keys.js'
 import { assertKnownOptions, optionKeys, utf8, type PrincipalId } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -70,7 +71,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     return (service[m] as (...a: unknown[]) => unknown)(...args)
   }]))
   // Frames go on the device's signal stream
-  methods.relaySignalFrame = (logId: string, frame: Uint8Array, to: string | null = null) => {
+  methods.relaySignalFrame = (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
     gate.requests.push('relaySignalFrame')
     if (gate.muted === true || gate.off === true) return Promise.reject(new Error('OFFLINE'))
     if (gate.socketDown === true) return Promise.reject(new Error('SIGNAL_STREAM_UNAVAILABLE'))
@@ -81,7 +82,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     r.maxInFlight = Math.max(r.maxInFlight, r.inFlight)
     const delay = gate.relayDelayMs ?? 0
     return (delay > 0 ? new Promise(resolve => setTimeout(resolve, delay)) : Promise.resolve())
-      .then(() => service.relaySignalFrame(logId, frame, to))
+      .then(() => service.relaySignalFrame(logId, frame, ...rest))
       .finally(() => { r.inFlight -= 1 })
   }
   const relayed = (signals: readonly RelayedSignal[]) => gate.relay === undefined ? signals : gate.relay(signals)

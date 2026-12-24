@@ -5893,21 +5893,18 @@ export class LogApplicationSession {
     this.#signalEngine = new LogSignals({
       logId: this.logId,
       id: this.id,
-      publicKeyHex: this.publicKeyHex,
       signingSeed: this.identity.signingSeed,
       lifetime: this.signal,
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
-      resolveKey: id => app.session.keys.get(id),
+      keyOf: app.session.keyOf,
       missesKey: id => { void app.session.wantKeys([id]) },
-      heardKey: (id, key) => { if (app.session.authority?.latest().registers.devices.has(id) === true) app.session.keys.learn(key) },
-      isListed: () => app.session.authority?.latest().registers.devices.has(app.id) === true,
       isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
       // One relay send at a time, in order, on the signal stream
-      relay: (_topic, frame, to) => {
-        const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to))
+      relay: (_topic, frame, to, withKey) => {
+        const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to, withKey))
         app.#relayChain = sent.then(() => undefined, () => undefined)
         return sent.then(() => undefined)
       },

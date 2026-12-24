@@ -460,17 +460,20 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await aliceSession.syncWithHost()
     const late = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after-rotation' }, authorTimeMs: 11_500 })
 
-    // Alice, who folded the rotation, refuses the epoch-1 envelope written after it and takes the one written before
+    // Alice, who folded the rotation, takes the epoch-1 envelope written before it. The one written after counts for
+    // nothing unless the votes say otherwise: it waits, and the link stays
     const idOf = (entry: Uint8Array) => { const e = decodeAnyEntry(entry); return bytesToHex(entryId(e.head, 'root' in e ? e.root : entryRoot(e.seed, e.parts))) }
     const epochOf = (entry: Uint8Array) => { const e = decodeAnyEntry(entry); return 'sealing' in e ? bytesToHex(e.sealing.epoch) : null }
     const copiesOf = async (ids: readonly string[]) => (await given(bobSession, 'team', bobSession.peerItems('team').map(i => i.id))).filter(e => ids.includes(idOf(e.entry)))
     const stale = await copiesOf([early.factId, late.factId])
     expect(stale.map(e => epochOf(e.entry))).toEqual([epochKeyCommitment(epoch1Key), epochKeyCommitment(epoch1Key)])
     const refused = await give(aliceSession, 'team', stale)
-    expect(refused.rejected).toBe(1)
+    expect(refused.rejected).toBe(0)
+    expect(aliceSession.getEngine('team').getTopicState('notes')).toHaveLength(1)
     expect(refused.accepted).toEqual(stale.filter(e => idOf(e.entry) === early.factId).map(e => e.copy))
 
-    // Once Bob holds the new key, his unsettled write goes out to peers sealed again under epoch 2
+    // Once Bob has heard of the rotation and holds the new key, his unsettled write goes out to peers sealed again under epoch 2
+    await give(bobSession, 'authority', await given(aliceSession, 'authority', aliceSession.peerItems('authority').map(i => i.id)))
     bobSession.setGroupKey(groupId, epoch2Key)
     const again = async () => (await copiesOf([late.factId])).filter(e => epochOf(e.entry) === epochKeyCommitment(epoch2Key))
     await expect.poll(async () => (await again()).length).toBe(1)

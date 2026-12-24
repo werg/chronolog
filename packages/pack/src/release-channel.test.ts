@@ -62,7 +62,7 @@ describe('Chronolog-as-Git release channels', () => {
     const builder2 = createLogIdentity()
     const stagingVerifier = createLogIdentity()
 
-    const channelFinality = { signers: { keys: [m1.publicKeyHex, m2.publicKeyHex] }, quorum: 2, slackMs: 500, intervalMs: 0 }
+    const channelFinality = { signers: { keys: [m1.id, m2.id] }, quorum: 2, slackMs: 500, intervalMs: 0 }
     const channelGenesis = await createReleaseChannelLog(host, { creator: m1, finality: channelFinality })
     await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: m2.id, role: 'admin' })
     await admitPrincipal(host, channelGenesis.logId, { admitter: m1, principalHex: builder1.id, role: 'writer' })

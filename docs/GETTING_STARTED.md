@@ -16,7 +16,7 @@ For an existing page, start with the [session read and write guide](../packages/
 
 ## Try the browser playground
 
-Run `pnpm demo` and open the printed loopback URL. Click **Reserve seat** in both panels, then deliver one writer’s operations to the other. Watch the losing transaction and the two state roots. Start over, reverse the delivery order, or give both operations the same timestamp to exercise the operation-ID tie breaker. Each Worker owns a separate device and store. The page lets you control delivery using `session.peerFacts()` and `session.ingestPeerFacts()`.
+Run `pnpm demo` and open the printed loopback URL. Click **Reserve seat** in both panels, then deliver one writer’s operations to the other. Watch the losing transaction and the two state roots. Start over, reverse the delivery order, or give both operations the same timestamp to exercise the entry-ID tie breaker. Each Worker owns a separate device and store. The page lets you control delivery using `session.peerEntries(domain, ids)` and `session.ingestPeerEntries(domain, entries, { keys })`.
 
 Run `pnpm demo:build` to generate the static site in `artifacts/playground`. Serve that directory over HTTPS or loopback HTTP. All JavaScript and WASM assets are local. [Playground source](../examples/playground/)
 

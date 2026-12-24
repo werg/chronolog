@@ -42,7 +42,7 @@ export async function saidBy(key: { readonly publicKey: Uint8Array; readonly sig
   const { domain, throughMs, before, cut, stateRoot } = base
   const parts: EntryPart[] = [['after', null], ...voteParts({ under, root: { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot), ...(picture === undefined ? {} : { picture: hexToBytes(contentRootOf(picture)) }) } })]
   const { entry } = await signVote(key, { log: hexToBytes(base.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', key.publicKey), at: atMs }, parts)
-  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null, key: key.publicKey })], ...(picture === undefined ? {} : { picture }) }
+  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null })], ...(picture === undefined ? {} : { picture }) }
 }
 
 /** `bundle` of the authority with other registers, and the root they come to. */

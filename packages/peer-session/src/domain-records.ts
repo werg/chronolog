@@ -8,7 +8,7 @@
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
-import { assertKnownOptions, optionKeys, principalOf } from '@chronolog/canonical'
+import { assertKnownOptions, isPrincipalId, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
@@ -173,7 +173,7 @@ export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>
     else if (policy !== 'none') for (const k of policy.signers.keys ?? []) closes.add(typeof k === 'string' ? k : k.key)
   }
   for (const key of orders) {
-    const other = closes.has(key) ? 'signs what makes a domain in authored order final' : use(key)
+    const other = closes.has(principalOf(key)) ? 'signs what makes a domain in authored order final' : use(key)
     if (other !== null) return `ORDERING_KEY_IN_USE: a key that orders a domain signs nothing else, and ${key.slice(0, 16)} ${other}`
   }
   return null
@@ -190,12 +190,13 @@ export function genesisRecordsProblem(genesis: {
   readonly authorityFinality: unknown
   readonly signers: unknown
   readonly domains: unknown
-  readonly creatorPublicKeyHex: string
+  readonly creator: PrincipalId
   readonly grants: readonly { readonly subject: string }[]
   readonly trustedIssuers: readonly string[]
   readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
+  if (!isPrincipalId(genesis.creator)) return 'GENESIS_CREATOR_INVALID: the creator is named by the id of their key'
   const signers = genesisSignersProblem(genesis.signers)
   if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
   const finality = verifierBindingProblem(genesis.authorityFinality)
@@ -229,7 +230,7 @@ export function genesisRecordsProblem(genesis: {
   const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
   const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
   const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by, ...roots.keys, ...list.keys])
-  return orderingKeyProblem(policies, key => key === genesis.creatorPublicKeyHex ? 'is the creator’s device'
+  return orderingKeyProblem(policies, key => principalOf(key) === genesis.creator ? 'is the creator’s device'
     : genesis.trustedIssuers.includes(key) ? 'signs guests in'
       : signs.has(principalOf(key)) ? 'has a say in who signs'
         : genesis.grants.some(g => g.subject === `pid:${principalOf(key)}`) ? 'holds a role' : null)

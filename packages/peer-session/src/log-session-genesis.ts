@@ -4,7 +4,8 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis, type GroupEpochRegister } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
-import { signerKeys, votedOn, votesRecord, type KeyOf } from './entry-log.js'
+import { signerKeys, votedOn, votesRecord } from './entry-log.js'
+import type { KeyOf } from './log-keys.js'
 import type { FamilyEntry } from './log-session-foreign.js'
 import { isGenesisOf } from './genesis-parts.js'
 import { STANDARD_USES } from './program-registry.js'
@@ -83,7 +84,7 @@ export function groupEpoch(group: string, epochKey: Uint8Array, pseudonyms: read
 
 /**
  * A log's creator must hold an ML-DSA-65 key (1952 bytes, hex): the log is post-quantum from its
- * genesis, so a classical or malformed key is refused when the log is built and when a service opens it.
+ * genesis, so a classical or malformed key is refused when the log is built. The genesis names it by its id.
  */
 export function assertCreatorKey(hex: unknown): void {
   if (typeof hex !== 'string' || !/^[0-9a-f]{3904}$/u.test(hex)) throw new Error('GENESIS_CREATOR_KEY_INVALID: the creator key must be an ML-DSA-65 public key')
@@ -132,7 +133,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
   let own = AUTHORITY_GENESES.get(genesis)
   if (own === undefined) AUTHORITY_GENESES.set(genesis, own = {
     logId: genesis.logId,
-    creatorPublicKeyHex: genesis.creatorPublicKeyHex,
+    creator: genesis.creator,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
     authorityRules: genesis.authorityRules,
     roles: genesis.roles,

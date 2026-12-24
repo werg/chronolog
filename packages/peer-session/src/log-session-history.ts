@@ -1,6 +1,6 @@
 import { checkedEntry, type CheckedEntry } from './log-entries.js'
-import { entryHolds, entryRow, keysById, openEntry, votedOn, type KeyOf } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { entryHolds, entryRow, openEntry, votedOn } from './entry-log.js'
+import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
 import { decodeAnyEntry, type LogEntry } from '@chronolog/kernel'
@@ -132,7 +132,7 @@ export async function verifyLogHistory(
   const { logId } = options
   if (!isGenesisOf(genesis, logId)) throw historyFailure('genesis', `the genesis is not that of log ${logId}`)
   const runs = new Set<string>()
-  const { keys } = h, keyOf = keysById(keys)
+  const { keys } = h, keyOf = keysBeside(keys)
   const verified: VerifiedLogEntry[] = [], seen = new Set<string>()
   /** Whom to find a named entry with: by the id its readers know it by, and by the one everybody does. */
   const byId = new Map<string, VerifiedLogEntry>()

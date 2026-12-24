@@ -39,9 +39,9 @@ const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
-const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'voterKeyHex'])
+const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'voterId'])
 
-interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly voterKeyHex?: string }
+interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly voterId?: string }
 
 /** Refuse `createLog`/`buildLogGenesis` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertCreateLogOptions(options: CreateDomainLogOptions, where: string): void {
@@ -65,12 +65,12 @@ export function buildLogGenesis(
     .sort((a, b) => a.domain < b.domain ? -1 : 1)
   const body: Omit<DomainLogGenesis, 'logId'> = {
     seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
-    creatorPublicKeyHex: options.creator.publicKeyHex,
+    creator: options.creator.id,
     createdAtMs,
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
-    signers: genesisSigners(options.creator.publicKeyHex, info.voterKeyHex, options.signers),
+    signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
     authorityFinality: anchorBinding(finality),
     domains,
     signals: options.signals ?? domains.find(d => d.isDefaultDomain)?.domain ?? '',
@@ -98,7 +98,7 @@ export function buildLogGenesis(
 /**
  * Create a log on `service`: build its genesis here (its domain records and finality, a fresh seed, the log
  * id over all of it), sign the creator's entry for its first key groups, and open it. The service is
- * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterKeyHex)`).
+ * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterId)`).
  */
 export async function createLog(
   service: LogServiceApi,
@@ -111,7 +111,7 @@ export async function createLog(
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
   const { genesis, entries } = buildLogGenesis({ ...options, createdAtMs },
-    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.voterKeyHex !== undefined ? { voterKeyHex: info.voterKeyHex } : {}) })
+    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.voterId !== undefined ? { voterId: info.voterId } : {}) })
   if (entries.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the entries that start their epochs')
   // The lockboxes go with the last entry: by then every epoch is started
   return service.openLog({

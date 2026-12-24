@@ -55,9 +55,9 @@ import { MAX_SIGNERS } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } from './log-topic-affinity.js'
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
-import { KEY_SCHEME, bytesToHex, hexToBytes, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
-import { MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'
+import { MAX_KEYS_ASKED, idOfKey, type WholeKey, wholeKeys } from './log-keys.js'
 import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
@@ -172,7 +172,7 @@ export type PeerFactMessage =
   /** Ask for the checkpoint the peer offers of domain `d`. */
   | { readonly t: 'ckpt-want'; readonly d: string }
   /** The checkpoint of `d`: its votes and bundle location, then `count` content nodes in `ckpt-nodes` messages. */
-  | { readonly t: 'ckpt'; readonly d: string; readonly cp: LogCheckpoint; readonly count: number }
+  | { readonly t: 'ckpt'; readonly d: string; readonly cp: LogCheckpoint; readonly count: number; readonly keys?: readonly WholeKey[] }
   | { readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
   /** The peer offers no checkpoint of `d` (none held, the domain is not one the asker may read, or the budget is spent). */
   | { readonly t: 'ckpt-none'; readonly d: string }
@@ -334,7 +334,7 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       const d = domain()
       const { cp, count } = value
       if (!Number.isSafeInteger(count) || (count as number) < 1 || (count as number) > MAX_CHECKPOINT_NODES || !isLogCheckpoint(cp)) fail('PEER_FACT_CHECKPOINT_INVALID')
-      return { t: 'ckpt', d, cp, count: count as number }
+      return { t: 'ckpt', d, cp, count: count as number, ...beside() }
     }
     case 'ckpt-nodes': {
       const d = domain()
@@ -1141,8 +1141,7 @@ export class PeerFactLink {
         this.#o.onPresence?.(message.frames)
         return
       case 'key-want': {
-        const { keys } = this.#o.session
-        const found = message.ids.flatMap((id): WholeKey[] => { const key = keys.get(id); return key === null ? [] : [[KEY_SCHEME, hexToBytes(key)]] })
+        const found = wholeKeys(message.ids, this.#o.session.keyOf)
         if (found.length > 0) this.#send({ t: 'keys', keys: found })
         return
       }
@@ -1190,6 +1189,7 @@ export class PeerFactLink {
           request.waiting?.(null)
           fail('PEER_FACT_CHECKPOINT_INVALID')
         }
+        this.#o.session.passKeys(message.keys ?? [])
         request.checkpoint = message.cp
         request.count = message.count
         request.alive()
@@ -1354,7 +1354,7 @@ export class PeerFactLink {
     }
     this.#checkpointBudgetUsed += bytes
     this.#checkpointBytesSent += bytes
-    this.#send({ t: 'ckpt', d: domain, cp: offered.checkpoint, count: offered.nodes.length })
+    this.#send({ t: 'ckpt', d: domain, cp: offered.checkpoint, count: offered.nodes.length, keys: offered.keys })
     let batch: CheckpointNodeSlice[] = []
     let batchBytes = 0
     const flush = () => {

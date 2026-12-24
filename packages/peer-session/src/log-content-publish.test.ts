@@ -120,13 +120,13 @@ it('publishes the roots a write declares in one request and still sends availabl
     const refused = await app.submit({ operationId: 'install.partial', updates: [{ topic: 'notes', input: 'partial' }], content: [good, bad] })
     await app.sync()
     expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
-    // Only the available root is sent (initial separate publish + one retry after clearing hostHolds).
-    expect(batches).toEqual([[good], [good]])
+    // Both went along with the entry, whose refusal names the node that is nowhere. Nothing is sent twice
+    expect(batches).toEqual([])
     expect(await app.query('notes', null)).toBe('all')
   } finally { await app.close() }
 }, 60_000)
 
-it('the service refuses a root missing a node, and a publication sent on a wrong hint goes again whole', async () => {
+it('the service refuses a root missing a node, and after a wrong hint gets only what it lacks', async () => {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(service, { finality: 'none', creator: identity,
@@ -138,12 +138,12 @@ it('the service refuses a root missing a node, and a publication sent on a wrong
     const under = await put('under mid')
     const mid = await put('mid', [under])
     const root = await put('root', [mid])
-    // Named as a root without `mid`, which the service never got: refused, nothing kept
+    // Named as a root without `mid`, which the service never got: refused, and not held as a whole
     const body = (await app.cas.getTransferBody(root))!.body
     await expect(service.putContent(signHostRequest({ to: service.address, action: 'put_content', logId: genesis.logId, signer: identity, issuedAtMs: Date.now(),
       body: { nodes: [{ hash: root, encoded: body, partition: 'public' }], roots: [root] } }))).rejects.toThrow(`CONTENT_UNAVAILABLE:${mid}`)
     expect((await service.holdsContent(genesis.logId, [root])).held).toEqual([])
-    // A hint the service does not bear out skips `mid`: refused, the hints go, and it is sent again whole
+    // A hint the service does not bear out skips `mid`: refused, the hints go, and what lies there follows
     let puts = 0
     const send = service.putContent.bind(service)
     service.putContent = async request => { puts++; return send(request) }
