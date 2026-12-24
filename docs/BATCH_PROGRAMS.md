@@ -57,7 +57,7 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 |---|---|
 | `bindTopic`, `rebindTopic` | Tries it first on this device: `BATCH_GENESIS_REFUSED` if the program doesn't take what it is to begin with, `BATCH_PROGRAM_NOT_FOLLOWED` if it can't take the topics over. Then nothing is written |
 | `refusedPrograms` | The bindings in the log whose program couldn't take over, why, and which program goes on instead |
-| `boundOf` | The topics a payload uses, and its fuel. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
+| `boundOf` | The topics a payload uses, its fuel, and `signers`: whose signatures it holds. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
 | `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
 | `batchTopics` | The names of the topics that have something in them |
 | `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
@@ -154,6 +154,17 @@ A session does all of this by itself. A program has to bring what `BatchTopic.ke
 A payload may bear its author's own signature. Then `bound` also says whose it is, its id, its dates and which signature is to be checked. What proves the
 payload and is not in its id stands beside it as `seal`. With a wrong seal there is no `entry`, and `run` refuses the fact.
 
+## Signatures
+
+The module checks none itself. It asks the host about some of them (`needs`: `by`, the id of the key, `message`, `signature`), and the host finds the key.
+
+- **`bound` names in `signers` whose signatures the program will ask about,** sorted, at most 512. The author need not be among them. So whoever
+  gets a fact knows from its bytes alone which keys it takes. In a log the entry has to name them too (`signers`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §4),
+  or it is refused with `ENTRY_NEEDS_KEY:<topic>`. The session does that when it writes. If it can't get a key, it throws `ENTRY_KEY_UNKNOWN:<id>` and
+  writes nothing: `passKeys` gives it one that came with what is to be signed.
+- **A signature of anybody else doesn't hold,** whether the key is on this device or not. Otherwise the outcome would depend on what a device happens to have.
+- **A key that `bound` named and that isn't here** (`BatchHost.key`) is a fault of the host, and no outcome.
+
 ## Units that are free
 
 A program often does something for nothing up to a limit: so many payments a month for each account, before a fee is due. `spend(row, at, units, allowance)`
@@ -181,6 +192,9 @@ fails at that fact. It has to see to it that a fact never relies on bytes that o
 **A batch program that made a step elsewhere:** what does it say of that step (a `judge` message, without `instructions`)? **A fact may ask only the modules that it declares** (`content` of the fact, which its id has to cover). A log orders a fact once what it declares is there, so the module can be had. For any
 other there is no verdict, and nobody looks for it. Otherwise one fact that names a module nobody has would stop the log for good. There is no verdict either
 if the content is no program.
+
+The other step's signatures count as the asking fact's: its `bound` has to name their signers. If the other module asks about one that it didn't name, there
+is no verdict, and never the verdict that the signature is wrong.
 
 ## Following another program
 

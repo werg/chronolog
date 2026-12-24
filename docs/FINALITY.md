@@ -159,9 +159,9 @@ late write on a copy of the state, then its own newer writes to those topics on 
   offer to send it again. One in its place that the moved writes leave as it is holds up nothing.
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
-them was still in time under its old date. `tx.opId`, `tx.factId` and `tx.authorTimestampMs` are those
-of the new fact, while `tx.operationId` stays. A program that names a record by `tx.opId` gives it another name
-then, so take record names from the input or from `tx.operationId`. `op.inspect().revisions` lists the
+them was still in time under its old date. `tx.factId` and `tx.authorTimestampMs` are those
+of the new fact, while `tx.opId` and `tx.operationId` stay. A program that names a record by `tx.opId` gives it the same name
+again. Don't name one by `tx.operationId`: another author can use the same. `op.inspect().revisions` lists the
 old fact with the code `late`, or `moved` where it was in time.
 
 **No write counts twice.** A write moves only when no copy of it can count any more: the signers

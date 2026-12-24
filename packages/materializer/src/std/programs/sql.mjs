@@ -1,4 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
+import { sha256 } from 'chronolog:crypto';
 import { openDb } from 'chronolog:sqlite';
 import { rowsToObjects } from './shared/sqlite-db.mjs';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
@@ -327,22 +328,14 @@ export const sqlDatabaseComponent = {
     }
 
     if (action === 'applyFrom') {
-      // The writes another topic of this domain staged for this same operation (a machine
-      // command's: `{ staged: { opId, topics: { [topic]: [{ command, arguments }] } } }`), this
-      // topic's applied in order as this operation's own writes, all or none.
-      const self = Array.isArray(tx.updates) && Number.isSafeInteger(tx.updateIndex) ? tx.updates[tx.updateIndex] : null;
-      const source = typeof input.topic === 'string' && typeof ctx.topic === 'function' ? ctx.topic(input.topic) : null;
-      const staged = source && typeof source === 'object' ? source.staged : null;
-      if (!self || typeof self.topic !== 'string' || !staged || staged.opId !== tx.opId || !staged.topics || typeof staged.topics !== 'object') {
-        return { ok: false, code: 'sql:nothing_to_apply' };
-      }
-      const commands = staged.topics[self.topic] ?? [];
-      if (!Array.isArray(commands)) return { ok: false, code: 'invalid_input' };
+      // What another topic of this domain sent with this write (a machine command's), applied in
+      // order as its author's own writes, all or none. Each has an id of its own.
+      if (!Array.isArray(input.commands)) return { ok: false, code: 'invalid_input' };
       let next = state;
       const events = [];
-      for (const c of commands) {
+      for (const [i, c] of input.commands.entries()) {
         if (!c || typeof c.command !== 'string' || c.command === 'applyFrom') return { ok: false, code: 'invalid_input' };
-        const out = sqlDatabaseComponent.reduce(next, { ...tx, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
+        const out = sqlDatabaseComponent.reduce(next, { ...tx, opId: sha256(tx.opId + ':' + i), payload: { ...(c.arguments || {}), action: c.command } }, ctx);
         if (!out || out.ok !== true) return out || { ok: false, code: 'sql:rejected' };
         next = out.state;
         if (Array.isArray(out.events)) for (const e of out.events) events.push(e);
@@ -621,7 +614,7 @@ export const sqlDatabaseComponent = {
         { name: 'setRls', description: 'Update table write policies as an administrator.', input: object({ policies, events }, ['policies']) },
         { name: 'setConfig', description: 'Update SQL topic configuration as an administrator.', input: object({ allowUserDdl: boolean, events }) },
         { name: 'resolveConflict', description: 'Resolve a recorded conflict as its author or an administrator.', input: object({ opId: hash, resolution: text, events }, ['opId']) },
-        { name: 'applyFrom', description: 'Apply the writes another topic of this domain staged for this operation (a machine command\'s)', input: object({ topic: text }, ['topic']) },
+        { name: 'applyFrom', description: 'What another topic of this domain sends (`applies`): only the fold hands it over', input: object({ commands: array(true) }, ['commands']) },
       ],
       queries: [
         { name: 'sql', description: 'Execute a read-only SQL query.', input: object({ sql: text, params, format: { type: 'string', enum: ['rows', 'objects'] } }, ['sql']) },

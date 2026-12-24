@@ -223,8 +223,14 @@ declare module 'chronolog/reducer' {
     readonly effectId?: string
   }
   export interface ReducerTx<TPayload = unknown> {
-    /** This write's id: the operation id (a page log: the intent id). */
+    /**
+     * This command's own id, to name what it makes. It covers the author, the log, the request and what the write does, so
+     * nobody else's command has it, nor one of the same author that does something else. A write signed again keeps it.
+     * What another topic made for this write comes with `applies`, never by comparing ids in a state.
+     */
     readonly opId: string
+    /** In `applyFrom` alone: the topic that sent these commands, and the hash of its program. Only the fold sets it. */
+    readonly from?: { readonly topic: string; readonly program: string }
     /**
      * Page log: the fact id of the write being folded, shared by every part of a multi-part write.
      * It is the id the fold's last writes name once the write is accepted (`ctx.topicLastOpId`,
@@ -272,12 +278,20 @@ declare module 'chronolog/reducer' {
     readonly result: T
   }
   /**
+   * Commands for another topic of the domain (`applies`): it gets them right after this one, as this write's author, with its
+   * command `applyFrom { commands }`, or the whole write is refused. Its binding says whose it takes (`config.takesFrom`).
+   */
+  export interface TopicCommands {
+    readonly topic: string
+    readonly commands: readonly { readonly command: string; readonly arguments: unknown }[]
+  }
+  /**
    * `result` is what the command answers; the topic keeps the newest (`config.results` of them).
    * `keep: true` leaves the state as it was: such commands on one topic run at once.
    */
   export type ReducerOutcome<TState = unknown> =
     | { readonly ok: true; readonly keep: true; readonly state?: undefined; readonly result?: unknown }
-    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly string[] }
+    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[] }
     | { readonly ok: false; readonly code: string; readonly detail?: string }
   export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>> {
     readonly description?: string
@@ -286,7 +300,7 @@ declare module 'chronolog/reducer' {
     readonly requiredScope?: string
     readonly pre?: unknown
     readonly post?: unknown
-    run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly string[] }
+    run(state: TState, args: TArgs, tx: ReducerTx, ctx: ReducerContext): TState | ReducerOutcome<TState> | { readonly state: TState; readonly events?: readonly ReducerEvent[]; readonly applies?: readonly TopicCommands[] }
   }
   export interface QuerySpec<TState = unknown, TArgs = Record<string, unknown>, TOut = unknown> {
     readonly description?: string
@@ -476,11 +490,7 @@ declare module 'chronolog/proc-tree' {
   export const HTTP_RECEIPT_FORMAT: string
   /** The lower-cased `https://host[:port]` prefix of a request URL, or null. */
   export function httpRequestOrigin(url: unknown): string | null
+  /** What its processes wrote comes back as `applies`. A program that runs several of its commands in one returns them all. */
   export const procTreeComponent: BuiltReducer
-  /**
-   * The topics that take what processes wrote in this part, the drive among them: the `applies` of a
-   * program that runs processes with `procTreeComponent`.
-   */
-  export function appliesOf(state: unknown, tx: unknown): string[]
   export default procTreeComponent
 }

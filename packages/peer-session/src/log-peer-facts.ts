@@ -1286,7 +1286,7 @@ export class PeerFactLink {
         const result = await session.ingestPeerEntries(message.d, message.entries, { from: this, ...(keys === undefined ? {} : { keys }), ...(results === undefined ? {} : { results }) })
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
-        this.#reject(result.rejected)
+        this.#reject(result.rejected - result.broken)
         return
       }
       case 'lockboxes': {

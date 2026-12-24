@@ -104,6 +104,8 @@ export interface BatchCommandBound {
   readonly fuel: number
   /** The topics it uses, each once. None for bytes that are no command of the program. */
   readonly uses: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
+  /** Whose signatures it holds beside its author's, by the ids of their keys. */
+  readonly signers: readonly Uint8Array[]
 }
 export interface BatchCommand {
   readonly entry: LogEntry

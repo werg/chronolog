@@ -60,19 +60,17 @@ export const packageRegistryComponent = {
     if (tx.guest === undefined && !isWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_registry_input' };
-    if (input.action === 'publish' && ctx.config?.releaseTopic) {
-      const staged = ctx.topic(ctx.config.releaseTopic)?.staged;
-      if (staged?.opId !== tx.opId || !staged?.topics?.packages?.some(item =>
-        item.name === input.name && item.version === input.version && item.pkgRef === input.pkgRef && item.drvRef === input.drvRef)) {
-        return { ok: false, code: 'registry:promotion_required' };
-      }
+    // Where releases decide, only their topic publishes: the fold says who sent a command (`tx.from`)
+    if (input.action === 'publish' && ctx.config?.releaseTopic && tx.from?.topic !== ctx.config.releaseTopic) {
+      return { ok: false, code: 'registry:promotion_required' };
     }
-    if (input.action === 'applyFrom' && input.topic === 'releases') {
-      const staged = ctx.topic('releases')?.staged;
-      if (!staged || staged.opId !== tx.opId || !Array.isArray(staged.topics?.packages)) return { ok: false, code: 'registry:nothing_to_apply' };
+    if ((input.action ?? input.command) === 'applyFrom') {
+      const commands = input.commands ?? input.arguments?.commands;
+      if (!Array.isArray(commands)) return { ok: false, code: 'invalid_registry_input' };
       let next = state;
-      for (const item of staged.topics.packages) {
-        const result = packageRegistryComponent.reduce(next, { ...tx, payload: { ...item, action: 'publish' } }, ctx);
+      for (const c of commands) {
+        if (!c || typeof c.command !== 'string' || c.command === 'applyFrom') return { ok: false, code: 'invalid_registry_input' };
+        const result = packageRegistryComponent.reduce(next, { ...tx, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
         if (!result.ok) return result;
         next = result.state;
       }
@@ -307,6 +305,7 @@ export const packageRegistryComponent = {
           input: object({ name: text, version: text, pkgRef: ref, drvRef: ref, runtime: text, description: text, builtins: { type: 'array', items: text }, describeSchema: true }, ['name', 'version', 'pkgRef']) },
         { name: 'attest', description: 'Record a signed ML-DSA-65 build or audit attestation.', input: object({ attestation }, ['attestation']) },
         { name: 'revoke', description: 'Revoke a published package version.', input: object({ name: text, version: text }, ['name', 'version']) },
+        { name: 'applyFrom', description: 'What another topic of this domain sends (`applies`): only the fold hands it over', input: object({ commands: { type: 'array', items: true } }, ['commands']) },
       ],
       queries: [
         { name: 'search', description: 'Full-text search packages.', input: object({ q: text, limit: { type: 'integer', minimum: 1, maximum: 100 } }) },

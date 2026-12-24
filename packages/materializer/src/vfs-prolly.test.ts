@@ -244,12 +244,10 @@ it('enforces VFS byte limits for UTF-8, decoded base64, growth, and CAS referenc
 })
 
 it('enforces VFS ACLs on applyFrom atomically using the writing principal', async () => {
-  const drive = (command: string, args: JsonValue) => ({ driveOutput: {
-    opId: '1'.padStart(64, '0'), commands: [
-      { command: 'writeFile', arguments: { path: '/home/alice/allowed', text: 'yes' } },
-      { command, arguments: args },
-    ],
-  } })
+  const drive = (command: string, args: JsonValue) => ({ commands: [
+    { command: 'writeFile', arguments: { path: '/home/alice/allowed', text: 'yes' } },
+    { command, arguments: args },
+  ] })
   for (const [command, args, code] of [
     ['writeFile', { path: '/home/alice/../allowed', text: 'x' }, 'vfs:invalid_path'],
     ['writeFile', { path: '/demo/locked', text: 'x' }, 'vfs:path_locked'],
@@ -257,12 +255,12 @@ it('enforces VFS ACLs on applyFrom atomically using the writing principal', asyn
     ['writeFile', { path: '/home/bob/denied', text: 'x' }, 'vfs:home_denied'],
     ['writeFile', { path: '/home/alice/oversize', text: '😀a' }, 'vfs:file_too_large'],
   ] as const) {
-    const h = await vfsHarness({ policy: vfsPolicy, topics: { ...vfsTopics, machine: drive(command, args) } })
-    expect(await h.run('applyFrom', { topic: 'machine' }, 'acct-alice')).toMatchObject({ code })
+    const h = await vfsHarness({ policy: vfsPolicy, topics: vfsTopics })
+    expect(await h.run('applyFrom', drive(command, args), 'acct-alice')).toMatchObject({ code })
     expect(await h.query('stat', { path: '/home/alice/allowed' })).toBeNull()
   }
-  const h = await vfsHarness({ policy: vfsPolicy, topics: { ...vfsTopics, machine: drive('writeFile', { path: '/home/alice/ok', text: 'x' }) } })
-  expect(await h.run('applyFrom', { topic: 'machine' }, 'acct-alice')).toMatchObject({ ok: true })
+  const h = await vfsHarness({ policy: vfsPolicy, topics: vfsTopics })
+  expect(await h.run('applyFrom', drive('writeFile', { path: '/home/alice/ok', text: 'x' }), 'acct-alice')).toMatchObject({ ok: true })
   expect(await h.query('stat', { path: '/home/alice/ok' })).toMatchObject({ size: 1 })
 })
 
@@ -631,11 +629,8 @@ it('rejects malformed path assertions rather than accepting an empty preconditio
   } finally { h.sandbox.dispose() }
 })
 
-/** Run `commands` as the drive output of one operation: in one `applyFrom`, or each in its own as the same operation. */
-async function applyStaged(h: Awaited<ReturnType<typeof vfsHarness>>, topics: Record<string, JsonValue>, commands: readonly JsonValue[], as: number) {
-  topics['machine'] = { driveOutput: { opId: as.toString(16).padStart(64, '0'), commands: [...commands] } }
-  return h.run('applyFrom', { topic: 'machine' }, undefined, as)
-}
+/** Run `commands` as what one operation sends the drive: in one `applyFrom`, or each in its own as the same operation. */
+const applySent = (h: Awaited<ReturnType<typeof vfsHarness>>, commands: readonly JsonValue[], as: number) => h.run('applyFrom', { commands: [...commands] }, undefined, as)
 
 it('applyFrom leaves the drive its writes leave one at a time, refusals included, for generated sequences', async () => {
   let seed = 20261223
@@ -658,20 +653,19 @@ it('applyFrom leaves the drive its writes leave one at a time, refusals included
   }
   const policy = { adminPaths: ['/locked'] }
   const outcomes = { accepted: 0, refused: 0 }
-  const together = await vfsHarness({ policy, topics: {} }), topicsA = {} as Record<string, JsonValue>
-  const a = await vfsHarness({ policy, topics: topicsA, cas: together.cas })
+  const together = await vfsHarness({ policy, topics: {} })
+  const a = await vfsHarness({ policy, topics: {}, cas: together.cas })
   for (let round = 1; round <= 250; round++) {
     const before = a.state()
     const commands = Array.from({ length: 1 + pick(5) }, step)
-    const topicsB = {} as Record<string, JsonValue>
-    const b = await vfsHarness({ policy, topics: topicsB, cas: together.cas, state: before })
+    const b = await vfsHarness({ policy, topics: {}, cas: together.cas, state: before })
     try {
       let single: { ok: boolean; code?: string | undefined } = { ok: true }
       for (const command of commands) {
-        single = await applyStaged(b, topicsB, [command], round)
+        single = await applySent(b, [command], round)
         if (!single.ok) break
       }
-      const batch = await applyStaged(a, topicsA, commands, round)
+      const batch = await applySent(a, commands, round)
       expect({ ok: batch.ok, code: batch.code }, JSON.stringify(commands)).toEqual({ ok: single.ok, code: single.code })
       expect(a.state(), JSON.stringify(commands)).toEqual(single.ok ? b.state() : before)
       outcomes[single.ok ? 'accepted' : 'refused']++
@@ -684,10 +678,9 @@ it('applyFrom leaves the drive its writes leave one at a time, refusals included
 })
 
 it('one command that writes many files fits in the fuel of one fact', async () => {
-  const topics = {} as Record<string, JsonValue>
-  const h = await vfsHarness({ topics, maxFuel: 1_000_000 })
+  const h = await vfsHarness({ topics: {}, maxFuel: 1_000_000 })
   const commands = Array.from({ length: 1000 }, (_, i) => ({ command: 'writeFile', arguments: { path: `/tree/d${i % 20}/f${i}`, base64: bytesToBase64(utf8(`file ${i}\n`)) } }))
-  expect(await applyStaged(h, topics, commands, 1)).toMatchObject({ ok: true })
+  expect(await applySent(h, commands, 1)).toMatchObject({ ok: true })
   expect(await h.query<unknown[]>('readdir', { path: '/tree/d7' })).toHaveLength(50)
   h.sandbox.dispose()
 })

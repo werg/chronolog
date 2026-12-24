@@ -34,7 +34,7 @@
  * the right digests (`WrongNodeError`), and an instance that has seen one would take them into a state that is right. For the same reason
  * it keeps the nodes of each topic apart.
  */
-import { bytesToHex, equalBytes, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, principalIdSync, sha256Sync } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 import { BatchMachine, batchCounters, Stopped } from './batch-machine.js'
@@ -106,14 +106,23 @@ interface Call {
   /** By the number of the topic: the digests of the tops it is about (in hex), with their parts, and what the instance knows. */
   readonly tops: readonly ReadonlyMap<string, StatePart>[]
   readonly topics: readonly TopicNodes[]
-  /** For each of its facts what it declares, and how many instructions the programs that it asks may still take. Without facts nobody can ask any. */
-  readonly facts?: readonly { readonly declared: readonly string[]; left: number }[]
+  /** Its facts, by their numbers. Without them nobody can ask for a verdict, another program or about a signature. */
+  readonly facts?: readonly CallFact[]
   /** The programs that it gave so far, by content hash. Null: these bytes are no program that anybody may run, on any device. */
   readonly given?: Map<string, PinnedWasm | null>
   readonly made?: MadeNodes
+  /** Gathers about whose signatures it asks. */
+  readonly asked?: Set<string>
   /** A judge asks for no nodes; one that judges for another program gets no verdicts either. */
   readonly judge?: 'own' | 'other'
 }
+/** `declared`: the content its author declares. `signers`: its author and all whose signatures it holds, in hex. */
+interface Behind { readonly declared: readonly string[]; readonly signers: ReadonlySet<string> }
+/** `left`: how many instructions the programs that it asks may still take. */
+interface CallFact extends Behind { left: number }
+const signersOf = (bound: BatchBound, author?: Uint8Array): Set<string> => new Set([...bound.signers, ...author === undefined ? [] : [author]].map(bytesToHex))
+/** `asked`: about whose signatures the other module asked, in hex. */
+interface Verdict { readonly bytes: Uint8Array | null; readonly asked: ReadonlySet<string> }
 
 type Phase = 'reading' | 'judging' | 'loading'
 /** A batch that did not come to its end: in which phase, and how many of its facts had been judged. */
@@ -187,7 +196,7 @@ class Program implements BatchProgram {
   /** For the states of topics: a number that is the same for all that come from one. The oldest first. */
   readonly #origins = new Map<string, number>()
   #lastOrigin = 0
-  readonly #verdicts = new Map<string, Uint8Array | null>()
+  readonly #verdicts = new Map<string, Verdict>()
 
   constructor(readonly module: string, wasm: PinnedWasm, readonly limits: BatchLimits) {
     this.#wasm = wasm
@@ -284,7 +293,18 @@ class Program implements BatchProgram {
     work.pay(needs.nodes.length * PRICE.node + needs.signatures.length * PRICE.signature)
     if (call.judge !== undefined && needs.nodes.length > 0) throw new Stopped('message', 'a judge asks for nodes')
     const nodes = this.#nodes(call, needs)
-    const signatures = needs.signatures.map(s => verifyMLDSA65Sync(s.key, s.message, s.signature))
+    const signatures = needs.signatures.map(({ by, message, signature }) => {
+      const id = bytesToHex(by)
+      call.asked?.add(id)
+      if (call.facts?.some(f => f.signers.has(id)) !== true) {
+        // Its own log knew whether that one signed: a guess here could convict somebody
+        if (call.judge === 'other') throw new Stopped('message', 'it asks about somebody whom the fact does not name')
+        return false
+      }
+      const key = call.host.key?.(by) ?? null
+      if (key === null || !equalBytes(principalIdSync(key), by)) throw new HostFaultError(`batch program: the key of ${id} is not here`)
+      return verifyMLDSA65Sync(key, message, signature)
+    })
     // Answering null would give a step that did have a verdict another outcome than its log signed, and so convict who signed it
     if (call.judge === 'other' && needs.asks.some(a => a.instructions === undefined)) throw new Stopped('work', 'a step judged for another program needs a verdict itself')
     for (const bytes of needs.modules) this.#take(call, bytes)
@@ -294,7 +314,7 @@ class Program implements BatchProgram {
       if (instructions === undefined) {
         // Also one that is known here, or that nobody has, counts: another device has to work it out
         if (--work.judges < 0) throw new Stopped('work', 'it asks for too many verdicts')
-        return fact.declared.includes(module) ? this.#verdict(call, module, message) : null
+        return fact.declared.includes(module) ? this.#verdict(call, fact, module, message) : null
       }
       const program = call.given?.get(module)
       if (program === undefined) throw new Stopped('message', 'it asks a program without giving it')
@@ -354,23 +374,26 @@ class Program implements BatchProgram {
     return found
   }
 
-  /** What another module says of a step. The same question has the same answer, so it is asked once. */
-  #verdict(call: Call, module: string, message: Uint8Array): Uint8Array | null {
+  /** What another module says of a step that `fact` shows. The same question has the same answer, so it is asked once; but only who names all signers it is about hears it. */
+  #verdict(call: Call, fact: Behind, module: string, message: Uint8Array): Uint8Array | null {
     const ceiling = 2 * Math.min(this.limits.judgeFuel * this.about.guard, this.limits.maxGuard)
     const key = `${module}${bytesToHex(sha256Sync(message))}`
+    const heard = ({ bytes, asked }: Verdict): Uint8Array | null => [...asked].every(id => fact.signers.has(id)) ? bytes : null
     const known = this.#verdicts.get(key)
-    if (known !== undefined) return known
+    if (known !== undefined) return heard(known)
     const step = readJudge(module, message)
-    let verdict: Uint8Array | null = null
+    const asked = new Set<string>()
+    let bytes: Uint8Array | null = null
     if (step !== null) {
       if (call.host.program === undefined) throw new HostFaultError('batch program: no other module can be asked here')
       const other = call.host.program(module)
       if (other !== null && !(other instanceof Program)) throw new HostFaultError('batch program: another module of another host')
-      verdict = other === null ? null : other.#judgeForOther(message, step, call.host, ceiling)
+      bytes = other === null ? null : other.#judgeForOther(message, step, { declared: [], signers: fact.signers }, call.host, ceiling, asked)
     }
     if (this.#verdicts.size >= MAX_VERDICTS) this.#verdicts.delete(this.#verdicts.keys().next().value!)
-    this.#verdicts.set(key, verdict)
-    return verdict
+    // Of one that stopped for want of a name another fact may bring that
+    if ([...asked].every(id => fact.signers.has(id))) this.#verdicts.set(key, { bytes, asked })
+    return bytes
   }
 
   // ---- one batch ----
@@ -418,7 +441,7 @@ class Program implements BatchProgram {
     const times = alone ? 2 : 1
     const guards = bounds.map(b => times * Math.min(this.about.guard * b, this.limits.maxGuard))
     const work = new Work(times * LOADING, times * JUDGES)
-    const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, facts: facts.map((f, i) => ({ declared: f.content ?? [], left: guards[i]! })), given: new Map(), made }
+    const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, facts: facts.map((f, i) => ({ declared: f.content ?? [], signers: signersOf(run.bounds[at + i]!, f.author), left: guards[i]! })), given: new Map(), made }
     const used = machine.used
     const outcomes: BatchOutcome[] = []
     let phase: Phase = 'reading'
@@ -839,17 +862,17 @@ class Program implements BatchProgram {
   // ---- judging one step ----
 
   judge(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, host: BatchHost): BatchVerdict {
-    const { topics } = step
-    return this.#sure(() => this.#judge(judgeMessage(this.module, context, step), { ...context, topics, fact: 'fact' in step ? step.fact : null }, 'fact' in step ? step.fact.content ?? [] : [], host, null))!
+    const { topics } = step, fact = 'fact' in step ? step.fact : null
+    return this.#sure(() => this.#judge(judgeMessage(this.module, context, step), { ...context, topics, fact }, bound => ({ declared: fact?.content ?? [], signers: signersOf(bound, fact?.author) }), host, null))!
   }
 
   /**
    * A step that another program shows. This module's own guard draws the line, as it did where the step was made, and `ceiling` is the
    * most it may take. Beyond it, or if the module breaks the interface, there is no verdict: that convicts nobody.
    */
-  #judgeForOther(message: Uint8Array, step: JudgeMessage, host: BatchHost, ceiling: number): Uint8Array | null {
+  #judgeForOther(message: Uint8Array, step: JudgeMessage, shown: Behind, host: BatchHost, ceiling: number, asked: Set<string>): Uint8Array | null {
     try {
-      const verdict = this.#judge(message, step, [], host, ceiling)
+      const verdict = this.#judge(message, step, () => shown, host, ceiling, asked)
       return verdict === null ? null : verdictMessage(verdict)
     } catch (error) {
       if (error instanceof Stopped || error instanceof BatchFaultError || error instanceof BatchProgramError) return null
@@ -873,8 +896,8 @@ class Program implements BatchProgram {
     }
   }
 
-  /** Alone and in a fresh instance, as a fact that has to be decided. Null: it needs more than `ceiling`. */
-  #judge(message: Uint8Array, step: JudgeMessage, declared: readonly string[], host: BatchHost, ceiling: number | null): BatchVerdict | null {
+  /** Alone and in a fresh instance, as a fact that has to be decided. `of`: what stands behind it, by what it is bound to. Null: it needs more than `ceiling`. */
+  #judge(message: Uint8Array, step: JudgeMessage, of: (bound: BatchBound) => Behind, host: BatchHost, ceiling: number | null, asked?: Set<string>): BatchVerdict | null {
     const roots = step.topics.map(t => t.root ?? null)
     if (step.fact === null) return this.#judgeAdopt(message, roots, host, ceiling)
     const bound = this.bound(step, [step.fact])[0]!
@@ -884,7 +907,7 @@ class Program implements BatchProgram {
     const guard = 2 * Math.min(this.about.guard * bound.fuel, this.limits.maxGuard)
     const most = ceiling === null ? guard : Math.min(guard, ceiling)
     const call: Call = {
-      machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other', facts: [{ declared, left: most }], given: new Map(),
+      machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other', facts: [{ ...of(bound), left: most }], given: new Map(), ...(asked === undefined ? {} : { asked }),
       work: new Work(2 * LOADING, 2 * JUDGES),
     }
     for (let answer = this.#ask(call, message); ;) {

@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { principalIdSync, bytesToHex as hex, hexToBytes, KEY_SCHEME, utf8, NO_STEP } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, decodeKernelCbor, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, keysBeside, MAX_REQUEST_MS, onceMark, requestId, requestMark, sealEntries, showPart, STEPS_TOPIC, voteParts, type EntryHead, type EntryPart, type EntrySealing, type AgreementStep } from '@chronolog/kernel'
+import { alongMessage, closingDigest, commandId, commandsBase, copyPath, decodeEntry, decodeKernelCbor, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, keysBeside, MAX_REQUEST_MS, onceMark, requestId, requestMark, sealEntries, showPart, STEPS_TOPIC, voteParts, type EntryHead, type EntryPart, type EntrySealing, type AgreementStep } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -59,6 +59,10 @@ const entries = [
   await entry('private, two sign along the id alone, sealed twice', headOf({ domain: 'secret' }), fill(0x66), both, [first, second], alongInOrder),
   await entry('private, names content', headOf({ domain: 'secret' }), fill(0x67), [['content', [fill(0x71), fill(0x72)]], ...one], [first]),
 ]
+const signersOf: EntryPart = ['signers', [ben.id, cleo.id].sort((a, b) => hex(a) < hex(b) ? -1 : 1)]
+entries.push(await entry('public, with signatures of two others that its programs check', headOf(), fill(0x6f), [...one, signersOf], [null]),
+  await entry('private, the same: a key too few, a key too many, and then a good one', headOf({ domain: 'secret' }), fill(0x70), [...one, signersOf],
+    [{ ...first, keys: keys => keys.slice(1) }, { ...first, nonce: 0x33, keys: () => [ada, ben, cleo].sort((a, b) => hex(a.key) < hex(b.key) ? -1 : 1).map(who => [KEY_SCHEME, who.key]) }, second]))
 const inner = headOf({ domain: 'secret' }), innerCopy = entryId(inner, entryRoot(fill(0x68), one))
 const innerValue: EntryPart = ['entry', [2, inner.log, inner.domain, inner.by, inner.at], fill(0x68), one, [[sealEntries([innerCopy], ada.signingSeed)[0]!.signatures[0]!]]]
 // Rows of another log, with the word of two who signed there. In a private domain their keys are inside, and a copy with one too few, one too many or in another order is none
@@ -250,6 +254,15 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
       ['an end that is text', ['request', 'r', '5'], null], ['an end before 1970', ['request', 'r', -1], null], ['half a ms', ['request', 'r', 0.5], null],
     ] as const).map(([name, part, reads]) => ({ name, json: json([part]), cbor: hex(encodeKernelCbor([part])), reads })),
   },
+  commands: ([
+    ['one command', { id: 'r-1' }, [['notes', 'add', { text: 'Käse' }]], ada, [0]], ['by somebody else', { id: 'r-1' }, [['notes', 'add', { text: 'Käse' }]], ben, [0]],
+    ['something else under the same name', { id: 'r-1' }, [['notes', 'add', { text: 'Brot' }]], ada, [0]], ['an end', { id: 'r-1', ends: at + 5 }, [['notes', 'add', { text: 'Käse' }]], ada, [0]],
+    ['for good', { id: 'r-1', ends: null }, [['notes', 'add', { text: 'Käse' }]], ada, [0]],
+    ['the second of two', { id: 'r-1' }, [['notes', 'add', null], ['notes', 'add', null]], ada, [1]], ['what the first of two sends on', { id: 'r-1' }, [['notes', 'add', null], ['notes', 'add', null]], ada, [0, 2]],
+  ] as const).map(([name, request, commands, author, place]) => {
+    const head = headOf({ domain: 'app', by: author.id })
+    return { name, log: hex(head.log), domain: head.domain, by: hex(head.by), request, commands: JSON.stringify(commands), place, id: commandId(commandsBase(head, request, commands), place) }
+  }),
   effects: ([[e1, 0, 'send'], [e1, 1, 'send'], [e1, 0, 'send/1'], [e2, 0, 'send']] as const).map(([entry, command, slot]) => ({ entry: hex(entry), command, slot, id: hex(effectId(entry, command, slot)) })),
   votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused, roots,
     closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ ...span, copies: copies.map(hex), digest: hex(closingDigest(span, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },

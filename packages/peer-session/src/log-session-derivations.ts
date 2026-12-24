@@ -222,13 +222,6 @@ export const commandTopics = (entry: Pick<LogEntry, 'commands' | 'takes'>): read
 /** The commands an entry carries out: its own, or those of the entry it takes over. */
 export const commandsOf = (entry: Pick<LogEntry, 'commands' | 'takes'>) => entry.takes?.entry.commands ?? entry.commands
 
-/** Whether two entries write the same topics with the same commands: one written again does. */
-export function sameCommands(a: LogEntry, b: LogEntry): boolean {
-  const commands = (entry: LogEntry) => JSON.stringify(entry.commands.map(c => [c.topic, c.command]))
-  return commands(a) === commands(b)
-}
-
-
 /** The hash by which the log names what `entry` asks for: the ids of its effects are made from it, as `ctx.effectId` makes them. */
 export const requestHash = (logId: string, label: FactLabel, entry: LogEntry): string =>
   commandRequestKey({ logId, topic: 'application', partition: label === 'public' ? 'public' : `encrypted/${label}`, author: entry.by, commandId: entry.request!.id })

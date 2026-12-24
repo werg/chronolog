@@ -257,6 +257,8 @@ export interface PeerIngestResult {
   readonly accepted: readonly string[]
   readonly added: readonly string[]
   readonly rejected: number
+  /** Of the rejected those that only the group's members could tell: a link that brought one did nothing wrong. */
+  readonly broken: number
 }
 
 export interface BootRequest {

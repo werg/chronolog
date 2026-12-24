@@ -233,7 +233,7 @@ export interface ChronologFsDirEntry {
   readonly ino: number
 }
 
-/** A command a program sends to a topic, whose `applyFrom` applies it in the fact of the run. */
+/** A command a program sends to a topic, which applies it in the fact of the run (`applies`). */
 export interface TopicWrite {
   readonly command: string
   readonly arguments: JsonValue

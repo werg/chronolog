@@ -9,7 +9,7 @@ import { storable, TextKeysMergedError, wellFormedText } from './recordable-text
 import type { FactLabel } from './codec.js'
 import type { EntryRequest } from './entry.js'
 import { bringsSource, type Given, type ShownRows, type TakenRow } from './shown.js'
-import { writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
+import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
 import type { DurableContinuation } from './contracts.js'
 import {
   DEFAULT_COST_SCHEDULE,
@@ -298,6 +298,11 @@ export interface DomainProgram {
   /** A pure, reentrant reducer whose result can be discarded and retried.
    * Bindings with effectful hosts or derivation evidence must leave this off. */
   readonly parallel?: boolean
+  /**
+   * The topics whose writes its topics take (`applies`), by name or by template (`procs/*`); without it none. What they send is
+   * still judged as its author's.
+   */
+  readonly takesFrom?: readonly string[]
   /** What it returns holds no half of a character (a module's: the sandbox sees to it), so the fold needn't look. */
   readonly wellFormed?: boolean
   /** How many of its topic's newest results the fold keeps (`result`; default `RESULTS_KEPT`, 0: none). */
@@ -312,11 +317,11 @@ export interface DomainProgram {
     readonly state: unknown
     readonly continuation?: DurableContinuation
     /**
-     * Topics of this domain to run `applyFrom { topic: <this part's topic> }` on right after this
-     * part, as the same author in the same fact (derived applies): the writes it staged for them.
-     * The part's outcome covers them, and a refused apply refuses the part.
+     * Commands for other topics of this domain, run right after this part as the same author in the
+     * same fact (derived applies). Each topic gets its own with one `applyFrom`, in the order it is
+     * first named. The part's outcome covers them, and a refused one refuses the whole fact.
      */
-    readonly applies?: readonly string[]
+    readonly applies?: readonly TopicCommands[]
     /** The state is as it was (`state` is ignored). Commands that only answer then fold at once. */
     readonly keep?: boolean
     /**
@@ -326,6 +331,15 @@ export interface DomainProgram {
      */
     readonly result?: unknown
   }>
+}
+
+/** The command by which the fold hands a topic what another one sent it. No entry may carry it. */
+export const APPLY = 'applyFrom'
+
+/** Commands that one topic's program sends to another topic (`applies`). */
+export interface TopicCommands {
+  readonly topic: string
+  readonly commands: readonly { readonly command: string; readonly arguments: unknown }[]
 }
 
 /** One command's `result`, as its topic keeps it. */
@@ -373,6 +387,10 @@ export interface DomainFoldContext {
   readonly factId: string
   /** What it asks for (`tx.operationId`, and `tx.ends` if it may count only once). Whoever signs a request again keeps it. */
   readonly request: EntryRequest
+  /** This command's own id, the same however often its request is signed (`tx.opId`, `commandIdOf`). */
+  readonly opId: string
+  /** With `applyFrom` alone: the topic whose program sent these commands, and that program's hash (`tx.from`). */
+  readonly from?: { readonly topic: string; readonly program: string }
   /**
    * The fact's command parts in order (`tx.updates`), and which of them this one is
    * (`tx.updateIndex`): two updates of one topic in one write are two updates.
@@ -796,12 +814,24 @@ export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLab
 /** How many topics one part may apply to (`applies`). */
 const MAX_APPLIES = 64
 
-/** A part's derived applies as the fold takes them: distinct topics other than its own, else it is refused. */
-function appliesOf(applies: unknown, source: string): readonly string[] {
-  if (applies === undefined) return []
-  if (!Array.isArray(applies) || applies.length > MAX_APPLIES || applies.some(t => typeof t !== 'string' || t.length === 0 || t === source) ||
-    new Set(applies).size !== applies.length) throw new ProgramRejectedError('APPLY_INVALID', source)
-  return applies as readonly string[]
+/** What a part sends to other topics, by topic: a program may name one several times, and gets its commands together. Anything else is refused. */
+function appliesOf(applies: unknown, source: string): ReadonlyMap<string, TopicCommands['commands']> {
+  const byTopic = new Map<string, TopicCommands['commands'][number][]>()
+  if (applies === undefined) return byTopic
+  const must = (holds: boolean): void => { if (!holds) throw new ProgramRejectedError('APPLY_INVALID', source) }
+  must(Array.isArray(applies))
+  for (const item of applies as readonly (Partial<TopicCommands> | null)[]) {
+    const topic = item?.topic, commands = item?.commands
+    must(typeof topic === 'string' && topic.length > 0 && topic !== source && Array.isArray(commands))
+    const list = byTopic.get(topic!) ?? []
+    for (const c of commands as readonly (Partial<TopicCommands['commands'][number]> | null)[]) {
+      must(typeof c?.command === 'string' && c.command.length > 0 && c.command !== APPLY)
+      list.push({ command: c!.command!, arguments: c!.arguments ?? {} })
+    }
+    if (list.length > 0) byTopic.set(topic!, list)
+    must(byTopic.size <= MAX_APPLIES)
+  }
+  return byTopic
 }
 
 /**
@@ -910,6 +940,12 @@ export class DomainFoldEngine {
 
   /** Whether commands to `topic` count only with their author's approval, as far as this engine's bindings say. */
   approves(topic: string): boolean { return this.#batches.get(this.programAt(topic) ?? '')?.approves === true }
+
+  /** Whose signatures `entry` holds beside its author's, as this engine's batch programs say: it has to name them (`LogEntry.signers`). */
+  signersOf(entry: LogEntry): readonly Uint8Array[] {
+    const command = this.#batchCommand(entry)
+    return command?.input instanceof Uint8Array ? command.program.bound([command.input])[0]?.signers ?? [] : []
+  }
 
   /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
   async batchTopics(): Promise<(readonly [string, TopicTree])[]> {
@@ -1379,7 +1415,13 @@ export class DomainFoldEngine {
     if (batch.refused !== undefined) return batch.refused
     if (entry.shown.length > 0) return `SHOWN_NOT_READ:${batch.topic}`
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
-    const { by: authorHex } = entry, since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
+    const { by: authorHex } = entry
+    // Without a key nobody can tell whether it signed. The log has those of all whom the entry names
+    if (batch.bound.signers.length > 0) {
+      const named = new Set([authorHex, ...entry.signers.map(bytesToHex)])
+      if (batch.bound.signers.some(id => !named.has(bytesToHex(id)))) return `ENTRY_NEEDS_KEY:${batch.topic}`
+    }
+    const since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
     if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
     // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
@@ -1573,7 +1615,7 @@ export class DomainFoldEngine {
       needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic))],
       claims: [...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(entry.by), HEADS],
       own: [],
-      batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [] }, ...(refused !== undefined ? { refused } : {}) },
+      batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) },
     }
   }
 
@@ -1813,7 +1855,7 @@ export class DomainFoldEngine {
           }
 
           note(programKey(topic))
-          const closed = openTopic(topic, command)
+          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : openTopic(topic, command)
           if (closed !== null) {
             stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: closed, usage: ZERO_USAGE, totalFuel: 0 })
             factFailed = true
@@ -1878,6 +1920,7 @@ export class DomainFoldEngine {
             authorHex,
             factId,
             request: writing.request!,
+            opId: commandIdOf(row.entry, index),
             updates: writing.commands,
             updateIndex: index,
             expects: writing.expects.map(e => e.topic),
@@ -1949,16 +1992,17 @@ export class DomainFoldEngine {
             meter.charge('jsTicks', 5)
             const { res, commit } = await reduceStaged(prog, topic, prevState, command, input, ctx)
             commit()
-            // Derived applies (docs/PARALLEL_FOLDS.md): the writes this part staged for other topics
-            // of the domain, applied right after it by their own programs, as its author, on its
-            // meter. They are part of this part: its outcome covers them, and one refused refuses it.
-            const applies = appliesOf(res.applies, topic)
-            if (applies.length > 0 && res.continuation !== undefined) throw new ProgramRejectedError('APPLY_YIELDED', topic)
+            // Derived applies (docs/PARALLEL_FOLDS.md): the commands this part sends to other topics of
+            // the domain, applied right after it by their own programs, as its author, on its meter.
+            // They go from hand to hand and never through the state, where a later write could take
+            // them up again. They are part of this part: its outcome covers them, and one refused refuses it.
+            const applies = appliesOf(res.applies === undefined ? undefined : keptOutput(prog, res.applies, topic), topic)
+            if (applies.size > 0 && res.continuation !== undefined) throw new ProgramRejectedError('APPLY_YIELDED', topic)
             const applyUpdates = [...ctx.updates]
-            for (const target of applies) {
+            for (const [target, commands] of applies) {
               note(programKey(target))
               note(target)
-              const closedTarget = openTopic(target, 'applyFrom')
+              const closedTarget = openTopic(target, APPLY)
               if (closedTarget !== null) throw new ProgramRejectedError(closedTarget)
               const targetStanding = row.authority.guest?.(writing, target, row.authorityPosition, clockOf(row))
               const targetJoins = targetStanding?.joins
@@ -1972,14 +2016,19 @@ export class DomainFoldEngine {
               if (targetSince !== undefined ? placeOf(row) < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
               const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
+              // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
+              const taken = targetProg.takesFrom, sender = templateOf(topic)
+              if (taken?.includes(topic) !== true && (sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
               const before = getStagedState(target)
-              const applyInput = { command: 'applyFrom', arguments: { topic: topic } }
-              applyUpdates.push({ topic: target, command: 'applyFrom', input: applyInput })
+              const applyInput = { command: APPLY, arguments: { commands } }
+              applyUpdates.push({ topic: target, command: APPLY, input: applyInput })
               const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
               const applyCtx: DomainFoldContext = {
                 authorHex: ctx.authorHex,
                 factId: ctx.factId,
                 request: ctx.request,
+                opId: commandIdOf(row.entry, index, applyUpdates.length - 1),
+                from: { topic, program: progHash! },
                 updates: [...applyUpdates],
                 updateIndex: applyUpdates.length - 1,
                 expects: ctx.expects,
@@ -2006,7 +2055,7 @@ export class DomainFoldEngine {
                 beforeWork,
               }
               meter.charge('jsTicks', 5)
-              const { res: applied, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx).catch((error: unknown) => {
+              const { res: applied, commit: commitApplied } = await reduceStaged(targetProg, target, before, APPLY, applyInput, applyCtx).catch((error: unknown) => {
                 // The part's outcome is all its author sees of it: it says which topic refused
                 throw error instanceof ProgramRejectedError ? new ProgramRejectedError(error.message, `topic ${target}`) : error
               })

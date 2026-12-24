@@ -11,7 +11,7 @@ import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, takenForMs } from './domain-records.js'
-import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
+import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, namedIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -71,7 +71,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { bringsSource, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, commandIdOf, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -195,7 +195,7 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
+  type DerivationModule, requestHash, commandsOf, commandTopics } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
@@ -527,6 +527,7 @@ export {
   type EntryOffer,
   NOTICE_MAX_ENTRIES,
   NOTICE_TAG_HEX,
+  lockboxTag,
   noticeTag,
   noticeForGuest,
   type LogChangeNotice,
@@ -1563,6 +1564,7 @@ export class LogSession {
       localAuthor: this.identity.id,
       batch: new BatchSource(modules.cas, {
         creator: async () => hexToBytes((await this.#logGenesis()).creator),
+        key: this.keyOf,
         label: domain => domainLabel(this.#domainSpecs.get(domain)) ?? 'public',
         topics: domain => this.#states.topics(domain),
         parts: (domain, hashes) => this.#states.nodes(domain, hashes),
@@ -2676,7 +2678,7 @@ export class LogSession {
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(signersIn(entry), this.keyOf), said: entry }
+      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(namedIn(entry), this.keyOf), said: entry }
     })
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)
@@ -6117,12 +6119,17 @@ export class LogSession {
       // Steps left pending past `deferUnclaimedMs` run here now
       await this.#resolveDuePending()
       // What the fold ran for others, attested and sent in the same sync
-      if ((this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0) && (await this.publishAttestations()) > 0) {
+      if (this.owesClaims && (await this.publishAttestations()) > 0) {
         const next = await this.#syncWithHostOnce()
         return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
       }
       return first
     })
+  }
+
+  /** Whether this device executed steps it has not claimed yet: the next sync signs and sends the claims. */
+  get owesClaims(): boolean {
+    return this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0
   }
 
   /**
@@ -7529,8 +7536,8 @@ export class LogSession {
     const facts = this.#entries.known.get(domain)
     const entry = facts?.get(factId)
     if (facts === undefined || entry === undefined) return false
-    // A write of commands (an entry of claims alone is made again by its derivations)
-    if (entry.by !== this.identity.id || commandTopics(entry).length === 0 || entry.takes !== null) return false
+    // A write of commands (an entry of claims alone is made again by its derivations) that this device alone can sign: whoever signs along signs its id
+    if (entry.by !== this.identity.id || commandTopics(entry).length === 0 || entry.takes !== null || entry.along.length > 0) return false
     if (this.#genesis !== null && entry.head.at! < this.#genesis.createdAtMs) return false
     return this.revisedWrite(factId) === undefined
   }
@@ -10984,8 +10991,8 @@ export class LogSession {
   }
 
   /**
-   * Of `open`, entries of others nobody decided yet, those their author has written again, by the
-   * newer copy held (among `open` or the `settled` ones): the signers refused the old one, and
+   * Of `open`, entries of others nobody decided yet, those their author has written again (the same request
+   * for the same commands: something else under one name is a write of its own), by the newer copy held (among `open` or the `settled` ones): the signers refused the old one, and
    * their statement is only not here yet. A request then shows once while both copies are held.
    */
   #writtenAgain(open: readonly LogRow[], settled: readonly LogRow[]): ReadonlySet<string> {
@@ -11002,7 +11009,7 @@ export class LogSession {
     for (const { id, entry, t } of open) {
       // This device's own: `#movedElsewhere`
       if (this.#origins.has(id)) continue
-      if (entry.request !== null && copies.get(entry.request.id)?.some(c => c.t > t && c.entry.by === entry.by && sameCommands(c.entry, entry)) === true) again.add(id)
+      if (entry.request !== null && copies.get(entry.request.id)?.some(c => c.t > t && c.entry.by === entry.by && commandIdOf(c.entry, 0) === commandIdOf(entry, 0)) === true) again.add(id)
     }
     return again
   }
@@ -12275,7 +12282,7 @@ export class LogSession {
   ingestPeerEntries(domain: string, entries: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> {
     return this.#whileOpen(() => this.#whileRunning(() => this.#whileTaking(domain, async () => {
       if (this.#specOf(domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-      if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }
+      if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0, broken: 0 }
       // A link passes them on once they are checked, before they are folded here: only an application hears of them after
       const taken = await this.#takeEntries(domain, entries.map(entry => ({ entry })), 'peer', options)
       if (taken.added.length === 0) return taken
@@ -12787,6 +12794,8 @@ export class LogSession {
       keyOf: this.keyOf,
       domainSpecs: this.#domainSpecs,
       now: this.#now,
+      wantKeys: ids => this.wantKeys(ids),
+      keepKeys: ids => { for (const id of ids) this.keys.add(this.keyOf(id)!) },
       getGroupKey: (...args) => this.getGroupKey(...args),
       lowestEpochAt: (...args) => this.#lowestEpochAt(...args),
       get authorityView() { return session.#authorityView },

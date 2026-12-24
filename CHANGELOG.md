@@ -62,9 +62,26 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | A stopped fold went on with the next sync | It goes on by itself, also with no sync: at once when what it lacks is written to the store (`cas.whenWritten`). A step that ended in a fault of the runtime runs three times, only while the page is visible, and then rests (`pending.resting`) until something changed, `operations.retry` or a long wait |
 | `LogSession` in a log whose policy reckons with voters that lie | Give a session that votes there `engine: loadCommitteeEngine` (`/native`) or `createCommitteeEngine` |
 | An entry for a batch program alone was refused where its author had no `write`, and counted against the guests' limits | The program looks at the author itself. The log keeps nobody out any more |
+| `applies: ['drive']` from a program, with the commands in its state (`staged`, `driveOutput`) and `applyFrom { topic }` | `applies: [{ topic: 'drive', commands: [{ command, arguments }] }]`. Keep nothing in the state |
+| An `applyFrom` beside the write that staged something | Leave it out. An entry that names it is refused with `APPLY_ONLY_BY_FOLD:<topic>` |
+| Any topic can be the target of `applyFrom` | The target's binding names who sends: `config: { takesFrom: ['procs'] }`, or a template such as `procs/*`. Otherwise `APPLY_NOT_TAKEN:<topic>` |
+| `staged.opId === tx.opId` as proof that this very write made something | `tx.from.topic` for what another topic sent. For what this write left in its own topic, `tx.factId` |
+| `tx.opId` is the request's id, the same for all commands of a write | It is one command's id, made by the fold. The request's name is `tx.operationId`; the app gets the ids from `op.commandIds` |
+| `deltaOp` in a process's row, compared with `tx.opId` | `deltaFact`, compared with `tx.factId` |
+| `appliesOf` of `chronolog/proc-tree` | Gone: `reduce` returns `applies`. A program that runs several of its commands puts the lists behind each other |
+| A batch program's `needs.signatures` with whole keys, and a `bound` without `signers` | `{ by, message, signature }` with the key's id, and `bound` always names in `signers` whose signatures it will ask about, the author aside. An empty list is allowed, none isn't |
+| A `BatchHost` that knows no keys | It has `key(by)`: the key with this id |
+| `boundOf` | It also gives `signers`. Whoever makes entries without a session puts them into the draft's `signers`; `ENTRY_NEEDS_KEY:<topic>` where one is missing |
+| `vfs:topic_denied` for a process's files, `proc:applies_itself`, `release:atomic_writes_required`, `registry:nothing_to_apply` | `proc:topic_denied`; the others are gone |
 
 ### Outer shell
 
+- **Nobody can pass off a write as another's by copying its request's name.** Breaking. Since 04a64a22a, in no release, `tx.opId` was the name an author gave their request. Several standard programs took the same id for proof that this very write had staged something, and what was staged stayed in the state. So whoever could write could read the name, use it themselves and have it applied again: move `main` or `production`, publish a package, write files or rows. Ids made from it could be made to collide.
+  - *`tx.opId` is computed by the fold,* for each command: from its author, the log and domain, their request, and all the entry asks for (docs/ENTRY_FORMAT.md §3). Somebody else's is different, and so is the same author's for something else. A write signed again keeps it, so a late one keeps the names of what it made. Nothing is stored for it.
+  - *A program sends commands to other topics with its answer* (`applies`), and nothing of them is left in the state. The target says whom it takes commands from, and `tx.from` tells it who sent them. See docs/PARALLEL_FOLDS.md, "Derived applies".
+  - *An approval of a release is one command.* `chronolog/release-channel` sends the refs and packages on itself.
+  - `op.commandIds` has the ids of a write's commands, and `operations.get` finds the write by one.
+  - Until the vote, a write under the name of an earlier one by the same person hid that one on other devices, also if it said something else. Now only the same write does.
 - **Each domain counts its own guests, and a write past the limit waits instead of being lost or sent in vain.** Breaking.
   - `guest_limits` is now `domain_guest_limits { domain, limits }`, `perLog` is `perDomain`, `maxFactBytes` is `maxEntryBytes`; `setGuestLimits(limits, domain?)` and `guestLimits(domain?)` name the domain. Counts are no longer shared by all public domains, so these no longer share one final cut: a domain whose signers are away holds up no other.
   - The fold counts, before a program runs, in a row of 16 bytes for each key and account under the domain's signed root (`spend`, `spendGuest` in `@chronolog/kernel`). Windows begin at multiples of `windowMs`. What goes past has the outcome `GUEST_LIMIT:<when it can go>` or `GUEST_ENTRY_TOO_LARGE:<bytes>`, no longer the refusal `quota`.
@@ -76,6 +93,9 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 - **What a key without a right sends to a batch program is judged before anybody keeps it, and the service isn't the one who judges.** Such an entry was stored by the service and by every device, though its author can be made up by the million. Now a device tries it first and keeps it if something comes of it or a batch names it. The service hands it on to the voters that are connected and answers `VOTERS_JUDGE` with their number, and stores it once a batch or a vote names it. The author's device keeps it until then ([docs/BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#keys-without-a-right)).
   - For a host: `createLogServiceHandler(host, { caller })` and `host.call(method, args, caller)` say who calls, so that one caller can't use up what is handed on for all. `signalListener` may answer `false` if nobody listens whom a signal is for. Then the service knows that this voter is gone. `takeOffers` is a new method.
   - In a private domain only keys with `write` get an entry in.
+- **An entry names everybody whose key it takes.** Breaking. If a program checks signatures of others inside a command, their ids stand in the new part `signers`, and their keys travel beside the entry like its author's (docs/ENTRY_FORMAT.md §4). Until now the program carried whole keys in each command, 1,952 bytes for each signature.
+  - *In a private domain* the keys of all who signed inside always stand under the seal, and a copy without exactly those is none. Before, one with an invented signer could be put in order by a voter who can't open it, and whoever could waited for a key that didn't exist. An entry of a hidden author is 1,952 bytes larger in return.
+  - The session fills in `signers` when it writes. It takes a key from the log, from the service, or from `passKeys`.
 - **Passkeys have one module,** `@chronolog/peer-session/passkey`: ask for one or make one, derive a secret for a named purpose, lock and unlock bytes with it, and hear in one word why it didn't work (`unsupported`, `declined`, `exists`, `failed`). It is one small file that imports nothing.
 - **A log that a service lost comes back whole, from more than one device.** Breaking. Whichever device is there first gives its copy back, also the one that made the page if no device that governs was let in yet. A device that governs and holds more adds it by itself with its next sync, also where the older copy doesn't know it; other members hand in their own entries again.
   - `status.hostRestored` says that the service has the log back, `status.onlyHere` how many entries on this device it isn't known to have.
@@ -195,6 +215,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *Breaking:* `LogApplicationSession.history()` and `LogSession.ownFactOfCommand()` return promises. `heldFacts()` is `null` until `holdEarlier(domain)` has read the earlier entries.
   - *The device store* has another layout: the log stands under `le/`, in the order of its times.
 
+- **Joining ends as soon as the log is read.** A new device of an owner waited for ten requests in a row; now for three: the join, the page, its program. Keys for others and a place among the signers come after that, beside what its person does. If the tab closes first, or a request of it fails, the next opening does it.
 - **A small page has a checkpoint too.** An administrator's device published one after 256 settled entries, so a new device read a page with ten entries as a chain of signed entries, together with everything about its rights. Now it also publishes once nothing more has settled for 15 s (`checkpoints.quietMs`), and at once when somebody is invited or gets a key. Several administrators' devices take turns, so one of them does it.
 
 - **A new device shows a small page after one request.** The boot answer carries the content of the checkpoints it offers (`BootResponse.content`), and a device shows what stands on them while it still asks for the signers' statements. Ten notes take one request and 45 KB, where it was two requests one after the other and 116 KB without a checkpoint, or four and 93 KB with one (72 KB with five devices, before that 192 KB). `small-page-opening.test.ts` holds this for public and private pages. The authority's checkpoint is published with each of a domain's, so neither has to wait for what the other lacks.
@@ -402,6 +423,19 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 ### On-log modules
 
 - `chronolog/proc-tree` takes a receipt with `parts` for such a request, and the error `undeliverable`, with which a device ends a wait whose response the process cannot take in.
+
+## [0.3.10] - 2026-12-23
+
+### Outer shell
+
+- **A member always gets its keys, whoever let it in.** When a second person's agreement or another administrator let a device in, only a device that holds the group's key could deliver it, and it did so only in a sync of its own. If a link brought the news before the service's notice did, or something else on the device pulled the log, that sync never came: the new device waited up to ten minutes, with nothing said. A device now looks at what it owes after every change of the log or of its keys, by whatever way it came: linked members get their keys at once, and a sync delivers the rest. There is one delivery for all of it.
+- **`status.owedKeys` says which keys a device owes and could not deliver** (`{ group, epoch, principalHex }`), the other side of `missingKeys`. It keeps trying while any is owed. A delivery that fails or gets no answer no longer keeps the sync from publishing content and fetching the device's own keys, nor a later delivery from starting.
+- **A member whose published wrap key is none keeps nobody else from a key.** Sealing to it failed, and with it every delivery and every new epoch of the group. That member is now left out until it publishes a usable one.
+- **Of several devices online that owe the same key, one delivers it.** Each of them asked the service whether the key was there, and each that could start a group's next epoch did. The one that made the change now acts first, and the others follow only if it is still missing. A change notice names the lockboxes the service stored (`LogChangeNotice.lockboxes` is a list of tags, `lockboxTag`, no longer `true`), so the others know without asking, and a member that waits for its key syncs only for its own.
+- **A checkpoint or execution claims a device owes are no longer left out** when another session on the device pulled the log's news first: a sync for them comes within ten minutes.
+- **A rotation asks the service nothing more.** The device that started an epoch asked at its next sync whether the lockboxes it had just stored were there.
+
+### On-log modules
 
 ## [0.3.9] - 2026-12-23
 

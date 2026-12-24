@@ -1,9 +1,10 @@
 // docs/BATCH_PROGRAMS.md: a session with a batch program. Whatever reached a device, in whatever order and in however many folds, its live and its final state are
 // those of a device that folds what it holds from the start; and a part of the state that can't be read is never an outcome.
 import { readFileSync } from 'node:fs'
-import { bytesToHex, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
+import { signMLDSA65Sync } from '@chronolog/crypto'
 import { judgeMessage } from '../../materializer/src/batch-messages.js'
-import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set } from '../../materializer/src/batch-program.test-support.js'
+import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set, signed } from '../../materializer/src/batch-program.test-support.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, sequencerPolicy, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
@@ -73,7 +74,7 @@ async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?
   if (bind) expect(await a.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(people) })).toMatchObject({ ok: true })
   const reopen = (identity: LogPrincipalIdentity, store: MemoryBytesStore) =>
     LogSession.open({ logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: () => clock.t, store })
-  return { clock, open, reopen, a, module, facts }
+  return { clock, open, reopen, a, module, facts, genesis }
 }
 const send = async (s: LogSession, input: Uint8Array, authorTimeMs?: number) => {
   const bound = await s.boundOf(DOMAIN, 't0', input)
@@ -378,9 +379,85 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await again.close()
   })
 
+  it('names whose signatures only its program checks, and their keys go with it', async () => {
+    const { a, clock, open } = await setUp(sealed), co = createLogIdentity(), yes = utf8('yes')
+    const input = signed(hexToBytes(co.id), yes, signMLDSA65Sync(co.signingSeed, yes), 'p1')
+    clock.t += 10
+    // Nobody could take it without the key, so it isn't written
+    await expect(send(a, input)).rejects.toThrow(`ENTRY_KEY_UNKNOWN:${co.id}`)
+    expect(a.heldEntries(DOMAIN)).toEqual([])
+    a.passKeys([[KEY_SCHEME, co.publicKey]])
+    const { factId } = await send(a, input), cold = await coldCopy(a, open)
+    for (const s of [a, cold]) {
+      expect(s.provisionalCommands(DOMAIN).map(c => [c.factId, c.parts[0]!.reason ?? 'accepted'])).toEqual([[factId, 'accepted']])
+      expect(held(s, DOMAIN, factId)!.said.signers).toEqual([hexToBytes(co.id)])
+      expect(s.keyOf(co.id)).toEqual(co.publicKey)
+    }
+    expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
+    for (const s of [a, cold]) await s.close()
+  })
+
+  it('is refused before it runs where it holds a signature of somebody it does not name, on every device alike', async () => {
+    const { a, clock, open } = await setUp(sealed), co = createLogIdentity(), yes = utf8('yes'), key = [KEY_SCHEME, co.publicKey] as const
+    const input = signed(hexToBytes(co.id), yes, signMLDSA65Sync(co.signingSeed, yes), 'p1'), topic = (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name
+    const by = (signers: readonly Uint8Array[]) => written(owner, { logId: a.logId, domain: DOMAIN, at: clock.t += 10, commands: [{ topic, command: 'entry', input }], ...(signers.length === 0 ? {} : { signers }) })
+    const silent = by([]), says = by([hexToBytes(co.id)]), named = { ...says, keys: [...says.keys, key] }
+    const early = open(other)
+    await giveTo(early, AUTHORITY, a.heldEntries(AUTHORITY)!)
+    // One device hears of the silent one before it knows the key, the other one after
+    a.takeKeys([key])
+    await hand([silent], early)
+    await hand([named, silent], a)
+    await hand([named], early)
+    for (const s of [a, early, await coldCopy(a, open)]) {
+      expect(s.provisionalCommands(DOMAIN).map(c => [c.factId, c.parts[0]!.reason ?? 'accepted'])).toEqual([[silent.said.id, `ENTRY_NEEDS_KEY:${topic}`], [named.said.id, 'accepted']])
+      await s.close()
+    }
+  })
+
+  it('takes nobody with it when its author invented a signer', async () => {
+    const { a, clock, facts, open, genesis } = await setUp(sealed), ghost = createLogIdentity(), w = open(writer), told: string[][] = []
+    await reconcilePeerSessions(a, w)
+    // It votes without the group's key, so it can't look inside what it puts in order
+    const voter = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
+    await giveTo(voter, AUTHORITY, facts)
+    await giveTo(voter, AUTHORITY, a.heldEntries(AUTHORITY)!)
+    const reader = open(other), input = pay('p1', 'p2', 1), topic = (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name
+    await reconcilePeerSessions(a, reader)
+    reader.askForKeys(ids => { told.push([...ids]) })
+    clock.t += 10
+    const commands = [{ topic, command: 'entry', input }], bad = written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands, signers: [hexToBytes(ghost.id)] })
+    const seal = (entry: typeof bad) => sealedBy(entry, writer, { group: GROUP, epoch: 1, key: KEYS[0]!, inside: [] }), sent = sealed ? await seal(bad) : bad
+    if (sealed) {
+      // Nor does one of a family that this log isn't of, which nobody without the key can tell either
+      const odd = await seal(written(writer, { logId: a.logId, domain: DOMAIN, at: clock.t, commands, family: 'fa'.repeat(32) }))
+      expect(await reader.ingestPeerEntries(DOMAIN, [odd.entry], { keys: odd.keys })).toMatchObject({ rejected: 1, broken: 1 })
+      expect(await voter.ingestPeerEntries(DOMAIN, [odd.entry], { keys: odd.keys })).toMatchObject({ rejected: 0 })
+    }
+    // Sealed, it is no entry for whoever can read it. In clear it waits, since the key may come
+    expect(await reader.ingestPeerEntries(DOMAIN, [sent.entry], { keys: sent.keys })).toMatchObject({ rejected: sealed ? 1 : 0 })
+    expect(told).toEqual(sealed ? [] : [[writer.id, ghost.id]])
+    await voter.ingestPeerEntries(DOMAIN, [sent.entry], { keys: sent.keys })
+    clock.t += 10
+    const { factId } = await send(w, pay('p1', 'p3', 5))
+    await reconcilePeerSessions(w, voter)
+    for (let i = 0; i < 3; i++) { clock.t += SLACK + 1; await voter.publishVotes() }
+    await reconcilePeerSessions(voter, reader)
+    expect(reader.finalCommands(DOMAIN, { limit: 10 }).map(c => [c.factId, c.parts[0]!.reason ?? 'accepted'])).toEqual([[factId, 'accepted']])
+    expect(reader.knownFact(DOMAIN, bad.said.id)).toBeUndefined()
+    if (!sealed) {
+      // Another key under that id is none, and the right one is all it lacked
+      await reader.ingestPeerEntries(DOMAIN, [sent.entry], { keys: [[KEY_SCHEME, createLogIdentity().publicKey]] })
+      expect(reader.knownFact(DOMAIN, bad.said.id)).toBeUndefined()
+      reader.takeKeys([[KEY_SCHEME, ghost.publicKey]])
+      await expect.poll(() => reader.knownFact(DOMAIN, bad.said.id)).toBeDefined()
+    }
+    for (const s of [a, w, voter, reader]) await s.close()
+  })
+
   it('asks another module for a fact that declares it, and is held up by none that nobody has', async () => {
     const { a, module } = await setUp(sealed), hash = module.slice('cas:sha256-'.length), nobody = 'c3'.repeat(32), none = await cas.put(utf8('no program'), [], 'public')
-    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
     const ask = (of: string, content: readonly string[]) => a.authorCommand({
       domain: DOMAIN, topic: home, command: 'entry', content,
       input: judged(hexToBytes(of), judgeMessage(of, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1'),
@@ -403,7 +480,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     })
     onTestFinished(() => { spy.mockRestore() })
     const { a, clock, module, open } = await setUp(sealed), hash = module.slice('cas:sha256-'.length)
-    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const topic = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
     const input = judged(hexToBytes(hash), judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1')
     const ask = (approved: boolean) => {
       clock.t += 10
@@ -420,7 +497,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('gives a fact that waited its verdict and its outcome, although its log has gone on to another program meanwhile', async () => {
     const { a, clock, open, module } = await setUp(sealed), hash = module.slice('cas:sha256-'.length), w = open(writer)
     await reconcilePeerSessions(a, w)
-    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: hexToBytes(owner.id) }
     const inner = judgeMessage(hash, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) })
     // One dated before the change and one after it, and the log hears of both later. They ask the module that ran when they were written
     const asks = async () => (await w.authorCommand({ domain: DOMAIN, topic: home, command: 'entry', content: [hash], input: judged(hexToBytes(hash), inner, 'p1') })).factId
