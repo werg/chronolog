@@ -137,6 +137,53 @@ describe('a log whose members vote while they are there', () => {
     expect(fresh.authority!.signerSegments(policy!, after).at(-1)!.signers).toEqual([...ids].sort())
   }, 60_000)
 
+  it('lets a device that would rather not vote go at the end of the period, and come back when it likes', async () => {
+    const { clock, ids, sessions } = await world(5), [tired] = sessions as [LogSession]
+    tired.validates = false
+    // It still votes for the others in this period
+    await lasts(clock, sessions, tired, 'still here')
+    await run(clock, sessions, CALL - 1_000, HOUR / 4)
+    // Not asked for anything before the voters are fixed
+    await run(clock, sessions, CALL + ANSWER_MS - 1_000)
+    expect(tired.nextVoteDueAt() ?? Number.POSITIVE_INFINITY).toBeGreaterThan(clock.t)
+    await settle(clock, sessions)
+    for (const s of sessions) expect(votersAt(s, NEXT)).toEqual([...ids.slice(1)].sort())
+    clock.t = NEXT + 5 * 60_000
+    await gossip(sessions)
+    await lasts(clock, sessions, tired, 'reads and writes as always')
+    expect(tired.signsFinality).toBe(false)
+    tired.validates = true
+    await run(clock, sessions, CALL + HOUR - 1_000, HOUR / 4)
+    await settle(clock, sessions, NEXT + HOUR)
+    for (const s of sessions) expect(votersAt(s, NEXT + HOUR)).toEqual([...ids].sort())
+  }, 120_000)
+
+  it('counts a person once, whatever they let work for them and however many devices they have', async () => {
+    const { clock, k, ids, open, sessions, owner, logId, entries } = await world(6, 5), workers = Array.from({ length: 3 }, () => createLogIdentity()), second = createLogIdentity()
+    clock.t += 1_000
+    // The sixth person comes with two devices, and with three keys that work for them
+    const more = createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.t, assertions: [
+      ...admitAs(second.publicKeyHex, 'voter', 'person-5'),
+      ...workers.flatMap(w => [{ relation: 'admit' as const, principalHex: w.publicKeyHex, worksFor: 'person-5' }, { relation: 'grant' as const, subject: `pid:${w.id}`, role: 'voter', target: 'page' }]),
+    ] })
+    const all = [...sessions, ...await Promise.all([second, ...workers].map(x => open(x)))]
+    for (const s of all) await give(s, AUTHORITY_DOMAIN, [...entries, more])
+    // The right to vote is never lent, though they were granted it by name
+    expect(all.map(s => s.authority!.can(s.identity.id, 'anchor', logId, clock.t + 1))).toEqual([...sessions, second].map(() => true).concat(workers.map(() => false)))
+    await run(clock, all, CALL - 1_000, HOUR / 4)
+    await settle(clock, all)
+    // Six voters and the owner of the log may vote, by any of their devices
+    for (const s of all) {
+      const now = s.authority!.signerSegments(s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
+      expect([now.from, now.signers.length, now.liars]).toEqual([NEXT, 6, 1])
+      expect([...now.people!].sort()).toEqual(k.map((_, i) => `acct:person-${i}`))
+      expect(now.signers.filter(id => !ids.includes(id) && id !== second.id)).toEqual([])
+      expect(s.authority!.latest().registers.voters.at(-1)!.enrolled).toBe(7)
+    }
+    // Who works for somebody isn't even asked
+    for (const w of all.slice(-3)) expect([w.votesOn(AUTHORITY_DOMAIN).filter(v => v.by === w.identity.id).length, w.signsFinality]).toEqual([0, false])
+  }, 120_000)
+
   it('stops one who is removed at once, and what a decision takes stays the same until the period ends', async () => {
     const { clock, ids, sessions, owner, logId } = await world(5), out = ids[2]!
     clock.t += 1_000

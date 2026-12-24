@@ -113,6 +113,7 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: hex(fill(0x9e)) }, entry: e1 }] }) },
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
   { name: 'one with a root and what its signer made of that state', says: true, parts: voteParts({ root: { through: at - 5, authority: at - 7, root: fill(0x99), picture: fill(0x9b) } }) },
+  { name: 'one that says what came in among the topics of its group', says: true, parts: voteParts({ came: { from: at - 1_000, group: 3, span: { afterMs: at - 1_001, throughMs: at - 5 }, digest: closingDigest({ afterMs: at - 1_001, throughMs: at - 5 }, [e1, e2]) } }) },
 ]
 const chain: ({ readonly says: boolean } & Awaited<ReturnType<typeof entry>>)[] = []
 let before: Uint8Array | null = null
@@ -162,6 +163,11 @@ const refused = ([
   ['seen, not ascending', [['seen', [e2, e1]]]],
   ['seen, 17 of them', [['seen', Array.from({ length: 17 }, (_, i) => fill(i + 1))]]],
   ['seen as one digest', [['seen', e1]]],
+  ['what came in, without a group', [['came', at - 9, null, at - 10, at - 5, e1]]],
+  ['what came in, without a digest', [['came', at - 9, 0, at - 10, at - 5]]],
+  ['what came in, in no time at all', [['came', at - 9, 0, at - 5, at - 5, e1]]],
+  ['what came in before the segment began', [['came', at - 9, 0, at - 20, at - 10, e1]]],
+  ['what came in later than the vote', [['came', at - 9, 0, at - 10, at + 1_000_000, e1]]],
   ['a listing without `under`', [['list/0', e1, 5]], 'votes/ledger', null],
   ['a root without `under`', [['root', 5, 4, e1, null]], 'votes/ledger', null],
   ['`under` with nothing', [['under']]],

@@ -63,9 +63,9 @@ under both. What a program failed to put into a topic stands under `waiting`, by
 - What waits is part of the state: two domains that differ in nothing else have two roots.
 - When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 
-**The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
-kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
-[Between a log and Namlu's Postgres, §2](LOGS_AND_POSTGRES.md#2-permissions-as-paths).
+**The authority state** is a tree of the same kind. Its registers stand in maps and lists. Beside them the
+kernel keeps a seat for each person and a row for each audience, so that a permission is three short paths. See
+[Rights that others can check](AUTHORITY_MODEL.md#210-rights-that-others-can-check).
 
 **Private domains.** Without more, anyone shown a path could guess the neighbours: a "yes" or an amount is easy to try out. So in a private state every *place* (the
 root itself, each member of a map, each item of a list) holds a **blind** node over what stands there, be it a value, a record, a map, a list or a long text:

@@ -36,6 +36,6 @@ export function shownCheck(keyOf: KeyOf): ShownCheck {
       }
     },
     seated: (record, device, cohort, until, slots) => { try { return seated(record, device, cohort, until, slots) } catch (error) { if (error instanceof WitnessError) return false; throw error } },
-    source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: firstRecord(said.rule) } },
+    source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: said.rule === null ? null : firstRecord(said.rule) } },
   }
 }

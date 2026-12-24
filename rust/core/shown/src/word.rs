@@ -1,4 +1,4 @@
-//! Whose word a root is (docs/SHOWN.md §2): from a step that the reader knows, or the log's genesis, over the steps since, to the votes for it.
+//! Whose word a root is (docs/SHOWN.md §6): from a step that the reader knows, or the log's genesis, over the steps since, to the votes for it.
 
 use crate::entry::{in_genesis, Entry, Part};
 use crate::value::Item;

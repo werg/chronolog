@@ -7,20 +7,8 @@
  * Where nobody could vote by what it says then, or fewer are present than it takes for the liars reckoned with, those of the period before go on.
  */
 import { segmentWeight, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
-import { DRAW_MS, groupsOf, oneGroup, type Groups } from './member-groups.js'
-import { votersFixedMs, VOTING_PERIODS, type PeriodTimes } from './periods.js'
-
-/** A closing every `everyMs`. Voters name what is dated before one until `waitMs` after it. */
-export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number }
-/** The first closing of the calendar at `ms` or later, and the last one up to it. */
-export const closingFrom = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
-export const closingUpTo = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1
-
-/** Through what times the authority has to be final for a topic's entry dated `ms` to be settled for good: when the voters of its period are fixed and drawn, and the closing it falls under. */
-export const settlingTimes = ({ closingEveryMs, oneLiarIn }: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'>, genesisMs: number, ms: number): readonly number[] => {
-  const fixedMs = votersFixedMs(VOTING_PERIODS, genesisMs, ms)
-  return [fixedMs, ...oneLiarIn === null ? [] : [fixedMs + DRAW_MS], closingFrom({ everyMs: closingEveryMs! }, ms)]
-}
+import { groupsOf, oneGroup, type Groups } from './member-groups.js'
+import { votersFixedMs, type PeriodTimes } from './periods.js'
 
 export interface VotersThen {
   readonly policy: ResolvedSettlement

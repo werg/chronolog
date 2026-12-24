@@ -34,6 +34,7 @@ import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
+import type { CommitteeClock } from './clock.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -824,6 +825,11 @@ export interface LogSessionOptions {
    */
   readonly gatherMs?: number
   /**
+   * Whether this device votes where members vote while they are there (docs/FINALITY.md#members-who-validate-while-present), as far as it may. Default true. Say false on a
+   * battery or mobile data, say; `LogSession.validates` changes it at any time.
+   */
+  readonly validates?: boolean
+  /**
    * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
    * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.
    * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
@@ -840,6 +846,8 @@ export interface LogSessionOptions {
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
+  /** How voters wait for each other in an agreement; whoever gives a `now` that stands still gives this too. Defaults to the system's timers. */
+  readonly after?: CommitteeClock['after']
   /**
    * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
    * signatures of a batch of peer or service facts are checked there first

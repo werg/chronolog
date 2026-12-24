@@ -1,4 +1,4 @@
-/** Who is in here because another log has them in an audience (docs/SHOWN.md §4): both authorities as folds, and between them only signed roots and rows. */
+/** Who is in here because another log has them in an audience (docs/SHOWN.md §1): both authorities as folds, and between them only signed roots and rows. */
 import { can, fromSubject, PAGE } from '@chronolog/authority'
 import type { ShownRow } from '@chronolog/kernel'
 import { sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
@@ -177,6 +177,7 @@ it('a source that is taken back, or that is another log now, leaves nobody in', 
   p.ok(p.owner, [goesBy()])
   expect(outcome(p.submit(ann, [goesBy()]))).not.toBe('ok')
   expect(outcome(p.submit(p.owner, [{ relation: 'source', name: 'home', rule: { of: 3 } }]))).toBe('AUTHORITY_MALFORMED')
+  expect(outcome(p.submit(p.owner, [{ relation: 'source', name: 'home', rule: {} }]))).toBe('AUTHORITY_MALFORMED')
 })
 
 describe('on a page that approves who comes in', () => {

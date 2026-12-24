@@ -226,8 +226,8 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 39 KB of Chronolog and its worker with 660 KB (gzip). The interpreter of programs and
-the content store come beside each other as a session opens, 719 KB with the start. `page-size.check.ts` holds
+A page's tab starts with 39 KB of Chronolog and its worker with 672 KB (gzip). The interpreter of programs and
+the content store come beside each other as a session opens, 731 KB with the start. `page-size.check.ts` holds
 all three to a limit and fails when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
@@ -237,6 +237,8 @@ all three to a limit and fails when something meant for later is in the first tw
 - **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
 - **The server's side of a log** is no part of a page.
+- **What members need who vote and may lie** (43 KB unpacked, and 21 KB of the agreement among them): closings, histories by topic,
+  presence and groups load while a session opens whose log's policy asks for them (`log-session-members.ts`).
 - **What few pages do**: the check of P-256 signatures in a program, direct
   connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, content of
   private domains, recovery through guardians, and the runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.

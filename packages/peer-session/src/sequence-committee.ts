@@ -8,7 +8,8 @@
 import { assertKnownOptions, optionKeys, utf8, type StepName } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import { systemClock, type AgreementKind, type AgreementTiming, type AnswerVerdict, type CommitteeClock } from './agreement.js'
+import type { AgreementKind, AgreementTiming, AnswerVerdict } from './agreement.js'
+import { systemClock, type CommitteeClock } from './clock.js'
 import type { ByteReader, ByteWriter } from './finality-call.js'
 import {
   maxLeadOf, certificateProblem, sequenceMembers,

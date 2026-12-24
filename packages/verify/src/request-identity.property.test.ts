@@ -19,7 +19,7 @@ import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { effectId } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
-import { signMLDSA65Sync, LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
 import type { LogPrincipalIdentity } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
@@ -158,34 +158,3 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
   }, 600_000)
 })
 
-it('a protected main stays at its reviewed target across direct and stale writes', async () => {
-  const { session, members } = await pageLog([])
-  const author = members[0]![1].id
-  const server = createLogIdentity()
-  let at = Date.now()
-  const write = async (input: Record<string, unknown> & { action: string }) =>
-    (await session.authorCommand({ domain: 'app', topic: 'source', command: input.action, input, authorTimeMs: at += 10 })).provisionalOutcome!.status
-  const from = 'refs/heads/proposal'
-  const ref = 'refs/heads/main'
-  const read = () => session.query('app', 'source', { kind: 'mergeReview', topic: 'source', author, from }) as Promise<{ message: string; head: string }>
-  const offline = createLogIdentity()
-  expect(await write({ action: 'protectMain', mode: 'server', server: server.publicKeyHex, recovery: offline.publicKeyHex })).toBe('accepted')
-  const rotate = { action: 'recoverMain', server: server.publicKeyHex, recovery: createLogIdentity().publicKeyHex }
-  const request = await session.query('app', 'source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: author }) as { message: string }
-  const signRotation = (seed: Uint8Array) => Buffer.from(signMLDSA65Sync(seed, utf8(request.message))).toString('hex')
-  expect(await write({ ...rotate, signature: signRotation(server.signingSeed) })).toBe('rejected')
-  expect(await write({ ...rotate, signature: signRotation(offline.signingSeed) })).toBe('accepted')
-  expect(await session.query('app', 'source', { kind: 'mainApproval' })).toMatchObject({ mode: 'server', owner: author, recovery: rotate.recovery })
-  expect(await write({ action: 'push', ref: from, newSha: CHAIN[0]!.sha, commits: CHAIN.map(c => c.item) })).toBe('accepted')
-  const old = await read()
-  expect(await write({ action: 'push', ref: from, newSha: CHAIN[1]!.sha })).toBe('accepted')
-  const current = await read()
-  expect(current.message).not.toBe(old.message)
-  const issued = at
-  for (const { message, head } of [old, current]) {
-    const signature = Buffer.from(signMLDSA65Sync(server.signingSeed, utf8(message + ':' + issued))).toString('hex')
-    expect(await write({ action: 'push', ref, force: true, newSha: head })).toBe('rejected')
-    expect(await write({ action: 'mergeMain', ref, from, issued, message, signature })).toBe(head === CHAIN[1]!.sha ? 'accepted' : 'rejected')
-  }
-  expect(await session.query('app', 'source', { kind: 'resolve', ref })).toMatchObject({ sha: CHAIN[1]!.sha })
-})

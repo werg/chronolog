@@ -39,6 +39,7 @@ import {
   type SharedContentSource,
 } from './log-session.js'
 
+export type { ShownWithKeys } from './log-session-types.js'
 export {
   OBJECT_STORE_INLINE_BYTES,
   OBJECT_STORE_STAGE_WRITE_PARALLEL,

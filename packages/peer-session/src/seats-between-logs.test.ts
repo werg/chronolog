@@ -1,4 +1,4 @@
-/** Two logs on a service, or on two: people come into the one by their seat in the other, and lose there what they lose here (docs/SHOWN.md §4). */
+/** Two logs on a service, or on two: people come into the one by their seat in the other, and lose there what they lose here (docs/SHOWN.md §1). */
 import { fromSubject, PAGE } from '@chronolog/authority'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'

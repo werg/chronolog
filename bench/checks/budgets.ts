@@ -21,8 +21,8 @@ export const BUDGET = {
     authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
     uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0, noticeTags: 1 },
     receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0, noticeTags: 1 },
-    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
-    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 2 },
+    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
+    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 1 },
     receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0, noticeTags: 2 },
     // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
     presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
@@ -91,14 +91,14 @@ export const BUDGET = {
   } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
   /**
    * A reader's device opening a page (`page-log.check.ts`, default sizes: 24 and 48 facts before the
-   * checkpoint, 6 after). Set on 2026-12-14 from the measured values (cold join: 6 reducer calls, 10
-   * fact and 19 signature verifications, 6 requests, the same at both sizes; warm open: none of
+   * checkpoint, 6 after). Set on 2026-12-14 from the measured values (cold join: 6 reducer calls,
+   * 19 signature verifications, votes among them, 6 requests, the same at both sizes; warm open: none of
    * them) at 1.25x + 1. Each tail fact is folded exactly once, and a warm open of an unchanged log
    * folds and verifies nothing and asks the service nothing. The two wall times are coarse ceilings
    * (measured 70-80 ms cold, 15 ms warm), against order-of-magnitude regressions only.
    */
   pageLog: {
-    coldJoin: { reducesPerTailFact: 1, factVerifies: 13.5, verifies: 24.75, requests: 8.5 },
+    coldJoin: { reducesPerTailFact: 1, verifies: 24.75, requests: 8.5 },
     coldRead: { readMs: 3_000, requests: 8.5 },
     warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
   } as Record<string, Record<string, number>>,
@@ -107,5 +107,5 @@ export const BUDGET = {
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
    * loading it when it is used, not from a higher limit.
    */
-  pageSize: { tab: 39_700, worker: 679_500, open: 740_600 },
+  pageSize: { tab: 37_500, worker: 668_500, open: 728_500 },
 } as const

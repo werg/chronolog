@@ -26,8 +26,8 @@ A domain folds its facts in canonical `(authorTime, factId)` order through `Doma
 ## Dependencies and authority
 
 A committed dependency value establishes exactly which bytes were used. Authorization additionally
-requires an authenticated authority relationship. Use the supported observation verifier for
-observation references, or have a pinned program verify its declared signed authority inputs.
+requires an authenticated authority relationship. For a value of another log, let the write show it
+([Going by another log](SHOWN.md)), or have a pinned program verify its declared signed authority inputs.
 Never treat an arbitrary host-supplied JSON value as a verified permission merely because it has a hash.
 
 ## Identity and acceptance

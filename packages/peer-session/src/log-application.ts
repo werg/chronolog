@@ -23,7 +23,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, WriteResult, EntryExpectation, EntryRequest, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -42,9 +42,12 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
-import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns } from './signer-steps.js'
+import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
+import type { Approver } from './log-approver.js'
+import type { ApprovalObject } from './approval.js'
+import { releaseDigest } from './named-bytes.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -99,6 +102,7 @@ import {
   type LogSessionOptions,
   decodeCheckpointBundle,
   encodeCheckpointBundle,
+  withApproval,
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRowsOptions, SignedState } from './show-rows.js'
@@ -114,7 +118,7 @@ import { encodeLogWire, decodeLogWire } from './log-wire.js'
 /** What `LogApplicationSession.openSealed` found. */
 export type OpenedCell = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly reason: 'no-key' | 'damaged' }
 
-/** A binding that follows a release line of another log, as this device knows it (docs/SHOWN.md §9). */
+/** A binding that follows a release line of another log, as this device knows it (docs/SHOWN.md §3). */
 export interface FollowedRelease {
   readonly topics: readonly string[]
   readonly domain: string
@@ -126,13 +130,21 @@ export interface FollowedRelease {
   /** A release that is out and needs what only an administrator gives, as far as this device has both logs open. */
   readonly waits: { readonly seq: number; readonly needs: readonly string[] } | null
 }
+/** What this log says of another one it goes by (`setSource`). */
+export interface LogSourceRule extends Partial<Pick<SourceRule, 'age' | 'old' | 'need' | 'who' | 'stronger' | 'from'>> {
+  readonly logId: string
+  /** The domain there whose state counts. Left out: its people. */
+  readonly domain?: string
+  /** The topics of that domain that count. Left out: all of them. */
+  readonly topics?: readonly string[]
+}
 /** A log this one goes by for people's rights. */
 export interface LogSource {
   readonly name: string
   readonly logId: string
   /** As of when this log knows who has what there: a list of people says it, so that everybody sees if news has stopped coming. Null: nothing was shown yet. */
   readonly heardMs: number | null
-  /** How long that lasts, in ms (docs/SHOWN.md §8). Null: until there is news. */
+  /** How long that lasts, in ms (docs/SHOWN.md §1). Null: until there is news. */
   readonly age: number | null
   /** Why it counts for nothing any more. */
   readonly ended: SourceRecord['ended']
@@ -156,7 +168,7 @@ export interface LogMember {
   readonly attested?: true
   /** The keyring it came in through, and when its person came back with it (`ReturnRegister`). */
   readonly returned?: ReturnRegister
-  /** The seats in other logs by which it is here (docs/SHOWN.md §8). */
+  /** The seats in other logs by which it is here (docs/SHOWN.md §1). */
   readonly seats?: readonly SeatOfPerson[]
   readonly capabilities: readonly string[]
   /** Whether its wrap key is on-log, so members can seal group keys to it. */
@@ -347,9 +359,10 @@ export interface LogSubmission {
   /**
    * The person was shown these updates and agreed to them (`LogEntry.approved`). A program that asks for it (a ledger, for whatever
    * spends) refuses a write without it: `ENTRY_NEEDS_APPROVAL:<topic>`. Only the app that holds the session can say so, after asking
-   * the person itself: from a client of `serveLogApplication` it is refused.
+   * the person itself: from a client of `serveLogApplication` it is refused. An `Approver` is somebody else who is asked and signs the
+   * write, where the log guards what it changes (docs/APPROVALS.md): it goes to this log alone, and is not signed again by itself.
    */
-  readonly approved?: boolean
+  readonly approved?: boolean | Approver
   /**
    * Abort this write while this device prepares it: before signing, and after each local run of
    * its derivations (`attest: true`). It then rejects with the signal's reason and leaves no fact
@@ -419,10 +432,11 @@ export interface LogOperationInspection {
   readonly stored: boolean
   /**
    * What its outcome here waits for: a key, content, a step's claim or a runtime that recovers (`interruptedFolds`); past the limit for guests, the next
-   * window (`againMs`), and then a new sign-in where the one it was written with is over (`writeAsGuest`). It is written again by itself then with the
+   * window (`againMs`), and then a new sign-in where the one it was written with is over (`writeAsGuest`); or, where its author's right to write here has
+   * ended by the clock, that somebody gives them a new one (`right-ended`). It is written again by itself then with the
    * same operation id, also after the page was closed; `withdraw` takes it back. Null for one that is folded, or is in a moment.
    */
-  readonly pending: FoldInterruption | NonNullable<ReturnType<LogSession['waitingAsGuest']>> | null
+  readonly pending: FoldInterruption | NonNullable<ReturnType<LogSession['waitsFor']>> | null
   /** Its outcome as folded here (provisional until finalized), or the refusal, also of one that was accepted here first. */
   readonly materialized: LogMaterialized | null
   /** Inside its domain's final cut and folded in the final prefix, or refused for good. */
@@ -913,7 +927,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -945,6 +959,8 @@ export interface OpenLogApplicationOptions {
   /** The key this session orders with (`LogSessionOptions.orderingKey`). */
   readonly orderingKey?: LogSessionOptions['orderingKey']
   readonly gatherMs?: LogSessionOptions['gatherMs']
+  /** Whether this device votes where members vote while they are there; `validate` changes it later. */
+  readonly validates?: LogSessionOptions['validates']
   readonly engine?: LogSessionOptions['engine']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
@@ -1297,7 +1313,7 @@ const NO_ONE: ReadonlySet<PrincipalId> = new Set()
 
 export interface RemovalOptions {
   /** A passkey, a recovery code, or both: they say yes to the step that takes the removed keys off the lists. */
-  readonly proofs?: readonly LogPrincipalIdentity[]
+  readonly proofs?: readonly OwnersKey[]
 }
 
 /** Whether something else stood in the way of a step that only comes along with another act: that act is done, and the step can be asked for again. */
@@ -1680,6 +1696,7 @@ export class LogApplicationSession {
       identity: options.identity,
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
+      ...(options.validates !== undefined ? { validates: options.validates } : {}),
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
@@ -2182,6 +2199,8 @@ export class LogApplicationSession {
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
     const onLateRefusal = submission.onLateRefusal ?? 'report'
     if (onLateRefusal !== 'report' && onLateRefusal !== 'rebase') throw Object.assign(new Error('ON_LATE_REFUSAL_INVALID'), { code: 'ON_LATE_REFUSAL_INVALID' })
+    const approver = typeof submission.approved === 'object' ? submission.approved : undefined
+    if (approver !== undefined && onLateRefusal === 'rebase') throw Object.assign(new Error('REBASE_OF_APPROVED'), { code: 'REBASE_OF_APPROVED' })
     // The write it was refused for may fall away later, and then both would count
     if (onLateRefusal === 'rebase' && submission.once === undefined) throw Object.assign(new Error("REBASE_NEEDS_ONCE: name it, for example once: { name: 'coffee-bill', ends: Date.now() + 86_400_000 }"), { code: 'REBASE_NEEDS_ONCE' })
     if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
@@ -2216,7 +2235,7 @@ export class LogApplicationSession {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
     }
     // A session that writes to its family by default keeps private domains to this log
-    const family = (submission.target ?? this.#writeTarget) === 'family' && publicDomain ? familyRootOf(this.genesis) : null
+    const family = approver === undefined && (submission.target ?? this.#writeTarget) === 'family' && publicDomain ? familyRootOf(this.genesis) : null
     let preview: PreviewAttachment | undefined
     if (submission.preview !== undefined) {
       const { bytes, mediaType, topic = first.topic } = submission.preview
@@ -2233,7 +2252,7 @@ export class LogApplicationSession {
       factId: entry.id,
       parts: commandTopics(entry).length,
       commandIds: commandIdsOf(entry),
-      authorTimeMs,
+      authorTimeMs: entry.head.at!,
       visibility,
     })
     // Known by its operation id before the fold shows it: a change that shows the write is never
@@ -2259,7 +2278,7 @@ export class LogApplicationSession {
         ...(request !== undefined ? { request } : {}),
         ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
         ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
-        ...(submission.approved === true ? { approved: true } : {}),
+        ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
         ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
         ...(submission.shown !== undefined ? { shown: submission.shown } : {}),
         ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
@@ -2288,13 +2307,13 @@ export class LogApplicationSession {
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(family !== null ? { family: true as const } : {}),
       ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
-      ...(submission.approved === true ? { approved: true as const } : {}),
+      ...(submission.approved !== undefined && submission.approved !== false ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
       ...(request?.ends !== undefined ? { ends: request.ends } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
-      authorTimeMs,
+      authorTimeMs: authored.entry.head.at!,
     }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
@@ -2491,7 +2510,7 @@ export class LogApplicationSession {
   #fromSimulation(submission: LogSubmission): LogSubmission {
     const sim = this.#simulated
     this.#simulated = null
-    if (sim === null || submission.operationId !== undefined || submission.once !== undefined || submission.authorTimeMs !== undefined) return submission
+    if (sim === null || submission.operationId !== undefined || submission.once !== undefined || submission.authorTimeMs !== undefined || typeof submission.approved === 'object') return submission
     if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission
     return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }
   }
@@ -2842,7 +2861,7 @@ export class LogApplicationSession {
 
   #outcomes(record: StoredOperation): LogMaterialized | null {
     // Past the limit for guests: it is written again
-    if (this.session.waitingAsGuest(record.factId) !== null) return null
+    if (this.session.waitsFor(record.factId) !== null) return null
     const engine = this.session.getEngine(record.domain)
     const outcomes: CommandOutcomeRecord[] = []
     for (let i = 0; i < record.parts; i++) {
@@ -2868,7 +2887,7 @@ export class LogApplicationSession {
         operationId,
         visibility: record.visibility,
         stored: true,
-        pending: materialized !== null ? null : this.session.waitingAsGuest(record.factId) ?? this.#pendingOf(record.domain),
+        pending: materialized !== null ? null : this.session.waitsFor(record.factId) ?? this.#pendingOf(record.domain),
         materialized,
         finalized,
         lasts: finalized || (withdrawal === 'none' && materialized !== null && this.session.lasts(record.domain, record.factId)),
@@ -3583,6 +3602,21 @@ export class LogApplicationSession {
     return this.session.guestAllowance(domain ?? this.#defaultDomain())
   }
 
+  /** What changes here only with an approval, and what for (docs/APPROVALS.md); null: nothing. */
+  approval(): ApprovalRule | null {
+    return this.session.authority?.latest().registers.approval ?? null
+  }
+
+  /**
+   * Let `on` (topics and branches) change only with an approval that `origin` asks for; null ends it. It takes a device of the owner, and a passkey
+   * of theirs that signs for the log (`whoSigns`): that one is let in here, so it can do what it approves. The same rule once more lets in a passkey that
+   * came since. Where a rule stands, `approved` is asked about the change.
+   */
+  async setApproval(rule: ApprovalRule | null, options: { readonly approved?: Approver } = {}): Promise<void> {
+    const { ruleChanges } = await import(/*! @chronolog-lazy */ './session-approvals.js')
+    for (const { says, approved } of ruleChanges(this.session.authority?.latest().registers, rule)) await this.#authority(says, approved ? withApproval(options) : undefined)
+  }
+
   /**
    * Write as a guest of this sign-in (the host's attestation for this device's key and account,
    * as for `join`): later writes carry it while this device holds no write. `null`: write as anyone.
@@ -3791,7 +3825,7 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'approval_scope', scope }, ...await Promise.all(ageless.map(async ({ name }) => this.#sourceWith(name, { age: STRICT_AGE_MS })))])
   }
 
-  /** The logs this one goes by for people's rights (docs/SHOWN.md §8), by name. */
+  /** The logs this one goes by for people's rights (docs/SHOWN.md §1), by name. */
   sources(): readonly LogSource[] {
     return [...this.session.authority?.latest().registers.sources ?? []].flatMap(([name, { record }]) => {
       const { rule, ended } = record as SourceRecord
@@ -3800,27 +3834,29 @@ export class LogApplicationSession {
   }
 
   /**
-   * Go by another log under this name: whoever is in its audience `writer` is in the group `from:<name>/writer` here. Null: no longer, and whoever came
-   * in by it is out. Where every device is approved its word ages in 14 days, unless `age` says otherwise.
+   * Go by another log, and call it `name` here (docs/SHOWN.md). Without `domain` by its people: whoever is in its audience `writer` is in the group
+   * `from:<name>/writer`. With one, by what stands in those of its `topics`, or in all: bindings can follow the releases there (`BindTopicParams.follows`).
+   * `for` names a domain of this log whose programs get rows of it, which then keeps the source itself. Null: no longer, and whoever came in by it is out.
+   * Where every device is approved, its word on people ages in 14 days, unless `age` says otherwise. `approved`: where something
+   * that goes by it takes an approval (docs/APPROVALS.md).
    */
-  async setSource(name: string, source: { readonly logId: string } & Partial<Pick<SourceRule, 'age' | 'need' | 'who' | 'stronger' | 'from'>> | null): Promise<void> {
-    if (source === null) { await this.#authority([{ relation: 'source', name, rule: null }]); return }
-    const { logId, ...rule } = source, { sourceValue } = await import('@chronolog/state-tree/shown')
-    const { name: _, ...said } = sourceValue(name, {
-      of: [logId, AUTHORITY_DOMAIN], at: [['seats'], ['audience']], need: null, who: null, sample: null, old: null, age: this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
-    })
-    await this.#authority([{ relation: 'source', name, rule: said }])
-  }
-
-  /**
-   * Know the state of a topic of another log under this name, so that bindings here can follow the releases that stand in it (`BindTopicParams.follows`):
-   * the word of that log's signers counts. Null: no longer, and what follows it stays as it is.
-   */
-  async setReleaseLine(name: string, line: { readonly logId: string; readonly domain: string; readonly topic: string } & Partial<Pick<SourceRule, 'need' | 'who' | 'stronger' | 'from'>> | null): Promise<void> {
-    if (line === null) { await this.#authority([{ relation: 'source', name, rule: null }]); return }
-    const { logId, domain, topic, ...rule } = line, { sourceValue } = await import('@chronolog/state-tree/shown')
-    const { name: _, ...said } = sourceValue(name, { of: [logId, domain], at: [['topic', topic]], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null, ...rule })
-    await this.#authority([{ relation: 'source', name, rule: said }])
+  async setSource(name: string, source: LogSourceRule | null, { for: reader = AUTHORITY_DOMAIN, approved }: { readonly for?: string; readonly approved?: Approver } = {}): Promise<void> {
+    let said: Readonly<Record<string, unknown>> | null = null
+    if (source !== null) {
+      const { logId, domain = AUTHORITY_DOMAIN, topics, ...rule } = source, people = domain === AUTHORITY_DOMAIN
+      said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
+        of: [logId, domain], at: people ? [['seats'], ['audience']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
+        need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
+      })
+    }
+    if (reader !== AUTHORITY_DOMAIN) {
+      const { provisionalOutcome: is } = await this.session.authorSource(reader, { rule: said ?? { name }, ...(approved === undefined ? {} : { approved }) })
+      if (is?.status === 'rejected') throw Object.assign(new Error(is.reason), { code: is.reason })
+      this.#emitStatus()
+      return
+    }
+    const { name: _, ...rule } = said ?? { name }
+    await this.#authority([{ relation: 'source', name, rule: said === null ? null : rule }], approved === undefined ? undefined : { approved })
   }
 
   /** The bindings that follow a release line, and how it stands with each. */
@@ -3863,9 +3899,16 @@ export class LogApplicationSession {
 
   /**
    * Rows of this log for another one (docs/SHOWN.md), under the newest state that enough of its signers signed: this device's own where it signs states, or
-   * the last one published. They go into a write there as `shown`. Null while nothing signed can be shown.
+   * the last one published. They go into a write there as `shown`. Null while nothing signed can be shown, or a row that is to be taken doesn't stand there yet:
+   * a write counts for others once it is final.
    */
   async show(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
+    try { return await this.#showNewest(domain, rows, options) } catch (error) {
+      if ((error as { code?: unknown }).code === 'SHOW_ROW_MISSING') return null
+      throw error
+    }
+  }
+  async #showNewest(domain: string, rows: readonly ShownRow[], options?: ShowRowsOptions): Promise<ShownWithKeys | null> {
     const { session } = this, { host } = session
     const shown = async (checkpoint: BootCheckpoint, hints: SignedState) => {
       try { await session.signedRoot(checkpoint, checkpoint.steps) } catch (error) { throwHostFault(error); return null }
@@ -3952,12 +3995,12 @@ export class LogApplicationSession {
    * where it says so. Two of the owner's three keys (passkey, code, more than half of the devices) do it at once. With one it holds from
    * `dueMs` on, by itself, unless a device and a key say no before. `insteadOf` names a step it is to take the place of, because somebody else made it.
    */
-  changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly LogPrincipalIdentity[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
+  changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
     return changeSigners(this.#signersDesk, changes, options.with ?? [this.identity], options.insteadOf)
   }
 
   /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
-  answerSigners(ask: string, options: { readonly no?: boolean; readonly with?: readonly LogPrincipalIdentity[] } = {}): Promise<SignersAnswer> {
+  answerSigners(ask: string, options: { readonly no?: boolean; readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
     return answerWith(this.#signersDesk, ask, options.with ?? [this.identity], options.no)
   }
 
@@ -3965,13 +4008,13 @@ export class LogApplicationSession {
    * Ask that `device` (this one, if nothing is said) signs what the owner's devices sign. `proofs`: the passkey, the recovery code, or both, for
    * a new device in the dialog that lets it in. With both it signs at once, with one after the days.
    */
-  letSign(device: string = this.id, options: { readonly proofs?: readonly LogPrincipalIdentity[] } = {}): Promise<SignersAnswer> {
+  letSign(device: string = this.id, options: { readonly proofs?: readonly OwnersKey[] } = {}): Promise<SignersAnswer> {
     const change = letIn(this.#signersDesk.regs(), principalOf(device)), asked = askedFor(this.#signersDesk.regs(), [change]), by = this.#withProofs(options.proofs)
     return asked === null ? this.changeSigners([change], { with: by }) : this.answerSigners(asked, { with: by })
   }
 
   /** This device where it is one of the owner's, and what proofs there are. Without either it asks for itself. */
-  #withProofs(proofs: readonly LogPrincipalIdentity[] = []): readonly LogPrincipalIdentity[] {
+  #withProofs(proofs: readonly OwnersKey[] = []): readonly OwnersKey[] {
     return this.id in this.#signersDesk.regs().signers.devices || proofs.length === 0 ? [this.identity, ...proofs] : proofs
   }
 
@@ -4059,8 +4102,8 @@ export class LogApplicationSession {
     return res
   }
 
-  /** The same by another key this device holds. */
-  async #submitAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+  /** The same by another key: one this device holds, or a passkey in the approval window. */
+  async #submitAs(author: OwnersKey, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     const res = await this.session.submitAuthorityAs(author, assertions)
     if (res.ok && !res.sent) this.#kick(0)
     return res
@@ -4145,17 +4188,17 @@ export class LogApplicationSession {
    * This device endorses it; it applies as soon as the threshold is reached, here if this device's
    * account is enough. Lapses after `expiresAtMs` (a week by this device's clock by default).
    */
-  async propose(assertions: readonly AuthorityAssertion[], options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult> {
+  async propose(assertions: readonly AuthorityAssertion[], options: { readonly expiresAtMs?: number; readonly approved?: Approver } = {}): Promise<LogProposalResult> {
     const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
     const expiresAtMs = options.expiresAtMs ?? this.session.nowMs() + PROPOSAL_TTL_MS
-    await this.#authority([{ relation: 'propose', nonce, expiresAtMs, assertions }])
+    await this.#authority([{ relation: 'propose', nonce, expiresAtMs, assertions }], withApproval(options))
     const proposalId = proposalIdOf(this.logId, nonce, assertions)
     return this.#proposalOutcome(proposalId)
   }
 
   /** Endorse a pending proposal (an approver); resolves whether it applied. */
-  async endorse(proposalId: string): Promise<LogProposalResult> {
-    await this.#authority([{ relation: 'endorse', proposalId }])
+  async endorse(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+    await this.#authority([{ relation: 'endorse', proposalId }], withApproval(options))
     return this.#proposalOutcome(proposalId)
   }
 
@@ -4626,7 +4669,7 @@ export class LogApplicationSession {
   }
 
   /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
-  async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<{ readonly refusedFromMs: number | null }> {
+  async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly OwnersKey[] = []): Promise<{ readonly refusedFromMs: number | null }> {
     const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id))
     if (listed.length === 0) return { refusedFromMs: this.session.nowMs() }
     if (!(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
@@ -4890,18 +4933,21 @@ export class LogApplicationSession {
    * Publish a release on `branch` (default `main`; needs `bind`): its files' `chronolog-tree/v1`
    * root, HTML entry, and each file's sha256, size and media type. The log's host serves it.
    */
-  async publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>> }): Promise<void> {
-    await this.#authority([{ relation: 'release', branch: params.branch ?? 'main', treeRoot: params.treeRoot, entry: params.entry, files: params.files }])
+  async publishRelease(params: { readonly branch?: string; readonly treeRoot: string; readonly entry: string; readonly files: Readonly<Record<string, ReleaseFile>>; readonly approved?: Approver }): Promise<void> {
+    const branch = params.branch ?? 'main'
+    // Whoever approves it is shown what changes, and that has to hold when it counts
+    const replaces = params.approved === undefined ? {} : { replaces: releaseDigest(this.session.authority?.latest().registers.releases.get(branch)) }
+    await this.#authority([{ relation: 'release', branch, treeRoot: params.treeRoot, entry: params.entry, files: params.files, ...replaces }], withApproval(params))
   }
 
   /** Withdraw `branch`'s release (needs `bind`). */
-  async unpublishRelease(branch: string): Promise<void> {
-    await this.#authority([{ relation: 'unrelease', branch }])
+  async unpublishRelease(branch: string, options: { readonly approved?: Approver } = {}): Promise<void> {
+    await this.#authority([{ relation: 'unrelease', branch }], withApproval(options))
   }
 
   /** Route participants matching `key` (`acct:…`, `pid:…`, `invite:…`, `link:…`, `default`) to `branch`; null removes it (needs `admin`). */
-  async setRoute(key: string, branch: string | null): Promise<void> {
-    await this.#authority([{ relation: 'route', key, branch }])
+  async setRoute(key: string, branch: string | null, options: { readonly approved?: Approver } = {}): Promise<void> {
+    await this.#authority([{ relation: 'route', key, branch }], withApproval(options))
   }
 
   /** Set who may read a published branch as the page host serves it (needs `admin`); null: everyone. */
@@ -4919,6 +4965,14 @@ export class LogApplicationSession {
   releases(): Readonly<Record<string, ReleaseRegister>> {
     const at = this.session.authority?.latest()
     return at === undefined ? {} : Object.fromEntries([...at.registers.releases])
+  }
+
+  /**
+   * What the approval window wants to look at (`openApproval`'s `object`), as far as the log has it: the release and the program that are
+   * replaced, a program's source, somebody's request. A published file and a Git object are the page's to find. Null: not here.
+   */
+  async approvalObject(what: ApprovalObject): Promise<Uint8Array | null> {
+    return (await import(/*! @chronolog-lazy */ './session-approvals.js')).approvalObjectOf(this.session, what)
   }
 
   /** The log's participant routes (key to branch). */
@@ -5593,6 +5647,12 @@ export class LogApplicationSession {
   /** Consecutive wakes that found the vote already overdue (backs the timer off). */
   #voteOverdue = 0
 
+  /** Whether this device votes from the next period on, where members vote while they are there (`LogSession.validates`). An app decides it by its battery and connection, say. */
+  validate(on: boolean): void {
+    this.session.validates = on
+    this.#scheduleVoteDue()
+  }
+
   /**
    * A signer's votes fall due with time alone (a closing one once a window passes),
    * and no write or notice need come then: one debounced timer syncs when the next is due
@@ -5718,7 +5778,7 @@ export class LogApplicationSession {
    * waiting for content or a fault.
    */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > this.session.waitingAsGuestCount || this.#missingKeys().length > 0 || this.#owedKeys.length > 0 || this.session.settlingOwnWrites ||
+    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > this.session.waitingCount || this.#missingKeys().length > 0 || this.#owedKeys.length > 0 || this.session.settlingOwnWrites ||
       (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
@@ -6369,7 +6429,7 @@ export class LogApplicationSession {
 
   /**
    * Go by `there` from now on while both are open here: this log goes by its authority (`source`), and hears from this device who
-   * lost a right there, and that this device's person has one (docs/SHOWN.md §4). A service that holds both logs does the same
+   * lost a right there, and that this device's person has one (docs/SHOWN.md §1). A service that holds both logs does the same
    * without anybody; so this waits a little, and says only what nobody has said. Where bindings here follow a release line in it, this
    * device puts in what is out there, if it may write (§9). Returns how to stop.
    */

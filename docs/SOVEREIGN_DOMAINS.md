@@ -324,7 +324,10 @@ on that evidence.
 
 The standard verifier programs are compiled from one
 Rust crate (`rust/core/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
-source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
+source and artifact hashes (`node tools/build-finality-verifiers.mjs --check`/`--update`), like `nanoda-lean4.wasm`.
+They are built on **Linux on x64** (GitHub's `ubuntu-latest`, say): there everybody gets the same bytes, in any folder. On an ARM machine the
+same functions come out in another order, because Cargo puts the kind of machine into the names of some crates. `--check` says so there, and
+then only compares the committed files with each other. The state tree's modules (`tools/build-tree-wasm.mjs`) are built there too.
 
 | Program | For | Evidence |
 | --- | --- | --- |
@@ -643,7 +646,7 @@ come from the authority domain's final cut:
 - Evidence about times in a segment is judged by that segment's verifier. A vote listing facts
   on both sides of `from` is split by fact time; each side is judged by its own verifier and state.
 - The per-domain decision record lists, for each segment, the verifier ref and its state root. That
-  record is what checkpoints, finality certificates and offline verifiers carry.
+  record is what checkpoints and offline verifiers carry.
 - The authority domain's own finality is self-determined (`selfDetermined`): a rotation of
   its verifier applies only after every earlier authority fact is final. So the signers it replaces
   accept or refuse the rotation itself, and the new ones decide nothing until that is done. A

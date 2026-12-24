@@ -65,6 +65,11 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * joined without one and for anyone's write.
    */
   readonly account?: string
+  /**
+   * Present where the log lets something of this topic change only with an approval (docs/APPROVALS.md): whether this entry has one that
+   * counts. The program says what of its topic that is, and refuses it where this is false.
+   */
+  readonly approved?: boolean
 }
 
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {

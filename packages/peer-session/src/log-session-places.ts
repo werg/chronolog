@@ -1,22 +1,16 @@
 /**
  * Domains that settle each topic by itself, in a session (docs/FINALITY.md#histories-by-topic): what the votes say of
- * their entries, and this device's own voice. The code is loaded once a policy asks for it.
+ * their entries, and this device's own voice.
  */
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
-import type { CommitteeClock } from './agreement.js'
+import type { CommitteeClock } from './clock.js'
 import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
 import type { SessionVotes } from './log-session-votes.js'
-import type * as Histories from './place-histories.js'
-import type { Place, PlaceHistories } from './place-histories.js'
-import type * as Voting from './place-voter.js'
-import type { PlaceVoter, PlaceVoterTimes } from './place-voter.js'
+import { PlaceHistories, type Place } from './place-histories.js'
+import { PlaceVoter, type PlaceVoterTimes } from './place-voter.js'
 import type { MayComeNext, TopicEntry } from './topic-histories.js'
 import { VotingPeriods, type VotersThen } from './voting-periods.js'
 import { VOTING_PERIODS } from './periods.js'
-
-type Module = typeof Voting & Pick<typeof Histories, 'PlaceHistories'>
-/** Once one session has needed it, all have it. */
-let code: Module | null = null
 
 export interface SessionPlacesHost {
   readonly votes: SessionVotes
@@ -25,8 +19,6 @@ export interface SessionPlacesHost {
   readonly engine: (() => Promise<ProtocolEngineFactory>) | null
   /** Whether this device may vote yet. */
   mayVote(): boolean
-  /** The code is there: decide these again. */
-  ready(domains: readonly string[]): Promise<void>
   /** This device gave a vote: count it. */
   given(domain: string): void
 }
@@ -81,18 +73,15 @@ const PACE = { unknownMs: 1_000, decidingMs: 300, exchangeMs: 400 }
 export class SessionPlaces {
   readonly #host: SessionPlacesHost
   readonly #lines = new Map<string, Line>()
-  readonly #waiting = new Set<string>()
   /** Something that others named is missing here: the next sync may bring it. */
   #wantsMs = Number.POSITIVE_INFINITY
-  #loading: Promise<void> | null = null
   #closed = false
 
   constructor(host: SessionPlacesHost) { this.#host = host }
 
-  /** What the votes held say of every entry of `domain`. Without the code yet nothing is decided. */
+  /** What the votes held say of every entry of `domain`. */
   decide(domain: string, now: PlacesNow): DomainDecisions {
     const line = this.#line(domain, now), decisions = new Map<string, FactDecision>()
-    if (line === null) return { decisions, finalThroughMs: null, waitingOn: [] }
     line.now = now
     line.turn++
     const { votes, clock } = this.#host, { histories, decided, since } = line
@@ -141,11 +130,10 @@ export class SessionPlaces {
     return line.lasts.ids.has(id) || (fact !== undefined && fact.atMs <= histories.closedMs && decided.get(id) === 'accepted')
   }
 
-  #line(domain: string, now: PlacesNow): Line | null {
+  #line(domain: string, now: PlacesNow): Line {
     const known = this.#lines.get(domain)
     if (known !== undefined) return known
-    if (code === null) { this.#load(domain); return null }
-    const { PlaceHistories, PlaceVoter } = code, { votes, clock, engine } = this.#host, { genesisMs, startsMs } = now, times = { ...now.times, ...PACE }
+    const { votes, clock, engine } = this.#host, { genesisMs, startsMs } = now, times = { ...now.times, ...PACE }
     const at = (): PlacesNow => line.now
     const periods = new VotingPeriods({ genesisMs, startsMs, times: VOTING_PERIODS, authorityFinalMs: () => at().authorityFinalMs, votersAt: ms => at().votersAt(ms) })
     const groupsAt = (ms: number) => periods.at(ms), entryOf = (id: string) => at().entryOf(id)
@@ -175,20 +163,6 @@ export class SessionPlaces {
     }
   }
 
-  #load(domain: string): void {
-    this.#waiting.add(domain)
-    this.#loading ??= Promise.all([import(/*! @chronolog-lazy */ './place-voter.js'), import(/*! @chronolog-lazy */ './place-histories.js')]).then(([voting, histories]) => {
-      code = { ...voting, PlaceHistories: histories.PlaceHistories }
-      if (this.#closed) return
-      const waiting = [...this.#waiting]
-      this.#waiting.clear()
-      return this.#host.ready(waiting)
-    }).catch(() => { this.#loading = null })
-  }
-
-  /** Resolves once what was asked for so far is decided, if the code it needs can be had. */
-  loaded(): Promise<void> { return this.#loading ?? Promise.resolve() }
-
   /** `domain` is decided anew, from the first vote on. */
   restart(domain: string): void {
     this.#lines.get(domain)?.voter.close()
@@ -206,6 +180,9 @@ export class SessionPlaces {
     this.#wantsMs = Number.POSITIVE_INFINITY
     for (const { voter } of [...this.#lines.values()]) await voter.look()
   }
+
+  /** Resolves when it has named and settled what there is by now. */
+  async settled(): Promise<void> { for (const { voter } of [...this.#lines.values()]) await voter.settled() }
 
   /** When this device has to look again if nothing comes, or null. */
   dueAt(): number | null {

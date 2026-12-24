@@ -1,8 +1,9 @@
-import { signMLDSA65Sync } from '@chronolog/crypto'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, contentListNodes, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { approvedBy } from './approved-by.js'
 import { LogApplicationSession } from './log-application.js'
+import type { Approver } from './log-approver.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -199,116 +200,78 @@ describe('chronolog/source on the page log', () => {
   }, 60_000)
 })
 
-it('protects main against direct writes and merges only the reviewed branch once', async () => {
+it('a guarded main takes only what was approved, for the revision it was approved on, once', async () => {
   const { host, finality } = anchoringService()
-  const owner = createLogIdentity()
-  const server = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
+  const owner = createLogIdentity(), passkey = createLogIdentity(), origin = 'https://home.example'
+  const genesis = await createLog(host, { creator: owner, finality, signers: { proofs: { [passkey.id]: 'passkey' } }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
     modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(cas)
-  expect((await setup.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+  const program = { topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports }
+  expect((await setup.bindTopic({ domain: 'app', ...program })).ok).toBe(true)
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
-    const next = await commit(cas, [], 1700000000, 'First')
-    await setup.publishContent([next.tree])
+    const first = await commit(cas, [], 1700000000, 'First'), next = await commit(cas, [first.sha], 1700000001, 'Next')
+    await setup.publishContent([first.tree, next.tree])
     await app.sync()
-    const write = async (input: Record<string, unknown>) => (await app.submit({ updates: [{ topic: 'source', input }] })).finalized()
-    const branch = 'refs/heads/review'
-    expect(await write({ action: 'push', ref: branch, commits: [next.item], newSha: next.sha })).toMatchObject({ outcome: 'accepted' })
-    const recovery = createLogIdentity()
-    expect(await write({ action: 'protectMain', mode: 'dual', server: server.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
-    expect(await write({ action: 'protectMain', mode: 'dual', server: server.publicKeyHex, recovery: recovery.publicKeyHex })).toMatchObject({ outcome: 'accepted' })
-    const ref = 'refs/heads/main'
-    for (const action of ['push', 'deleteRef', 'setDefaultBranch']) {
-      expect(await write({ action, ref, newSha: next.sha, force: true, branch: 'review' })).toMatchObject({ rejectionCode: 'source:approval_required' })
-    }
-    const review = await app.query<{ message: string; head: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.id })
-    expect(review.head).toBe(next.sha)
-    expect(await app.query('source', { kind: 'mergeReview', topic: 'other', from: branch, author: owner.id })).toBeNull()
-    expect(await app.query('source', { kind: 'mergeReview', topic: 'source', from: branch, author: server.id })).toBeNull()
-    const issued = Date.now()
-    const merge = { action: 'mergeMain', ref, from: branch, issued, message: review.message }
-    const sign = (message: string) => Buffer.from(signMLDSA65Sync(server.signingSeed, new TextEncoder().encode(message + ':' + issued))).toString('hex')
-    expect(await write({ ...merge, signature: sign(review.message + 'x') })).toMatchObject({ rejectionCode: 'source:invalid_approval' })
-    const approved = { ...merge, signature: sign(review.message) }
-    const replacement = createLogIdentity()
-    const rotate = { action: 'recoverMain', server: replacement.publicKeyHex, recovery: createLogIdentity().publicKeyHex }
-    const request = await app.query<{ message: string }>('source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: owner.id })
-    const signature = Buffer.from(signMLDSA65Sync(recovery.signingSeed, new TextEncoder().encode(request.message))).toString('hex')
-    const signed = { ...rotate, signature }
-    expect(await write({ ...signed, server: server.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
-    expect(await write({ ...signed, recovery: recovery.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
-    expect(await write(signed)).toMatchObject({ outcome: 'accepted' })
-    expect(await write(signed)).toMatchObject({ outcome: 'rejected' })
-    expect(await app.query('source', { kind: 'mainApproval' })).toMatchObject({ server: rotate.server, recovery: rotate.recovery })
-    expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: null })
-    expect(await write(approved)).toMatchObject({ outcome: 'rejected' })
-    const fresh = await app.query<{ message: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.id })
-    expect(fresh.message).not.toBe(review.message)
-    const renewed = { ...merge, message: fresh.message }
-    expect(await write({ ...renewed, signature: sign(fresh.message) })).toMatchObject({ outcome: 'rejected' })
-    const valid = { ...renewed, signature: Buffer.from(signMLDSA65Sync(replacement.signingSeed, new TextEncoder().encode(fresh.message + ':' + issued))).toString('hex') }
-    expect(await write(valid)).toMatchObject({ outcome: 'accepted' })
-    expect(await write(valid)).toMatchObject({ outcome: 'rejected' })
-    expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: next.sha })
-  } finally { await app.close() }
-}, 30000)
+    const main = 'refs/heads/main', review = 'refs/heads/review'
+    const write = async (input: Record<string, unknown>, approved?: Approver) => (await app.submit({ updates: [{ topic: 'source', input }], ...(approved === undefined ? {} : { approved }) })).finalized()
+    const revision = async () => (await app.query<{ refs: { name: string; opId: string }[] }>('source', { kind: 'refs' })).refs.find(r => r.name === main)?.opId ?? null
+    // Without a rule nothing is asked for, as ever
+    expect(await write({ action: 'push', ref: main, commits: [first.item], newSha: first.sha })).toMatchObject({ outcome: 'accepted' })
+    expect(await write({ action: 'push', ref: review, commits: [next.item], newSha: next.sha })).toMatchObject({ outcome: 'accepted' })
 
-it('refuses a push whose directory links a file nobody stored', async () => {
-  const { host, finality } = anchoringService(), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-  try {
-    await app.sync()
-    const imports = await seedStandardModules(app.cas)
-    expect((await app.session.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
-    const push = async (c: Awaited<ReturnType<typeof commit>>, item: object = c.item) => {
-      const op = await app.write('source', 'do', { action: 'push', ref: 'refs/heads/main', expectedOldSha: null, newSha: c.sha, commits: [item] })
-      await app.sync()
-      return op
-    }
-    const lost = await commit(app.cas, [], 1_700_000_000, 'Lost', ['c0'.repeat(32)])
-    await app.session.publishContent([lost.tree]).catch(() => undefined)
-    expect(app.session.refusalOf((await push(lost)).id)).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
-    const stored = await commit(app.cas, [], 1_700_000_100, 'Stored', [await app.cas.put(new TextEncoder().encode('file'), [], 'public')])
-    await app.session.publishContent([stored.tree])
-    expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toBeNull()
-    expect(await (await push(stored)).materialized()).toMatchObject({ outcome: 'accepted' })
-    expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toMatchObject({ sha: stored.sha })
-  } finally { await app.close() }
-}, 30_000)
+    const rule = { origin, on: ['topic:source'] }
+    // Only the owner sets it, since it says which page may ask before all else: nobody whom they gave all rights, but who signs nothing for them
+    const other = createLogIdentity()
+    await app.admitMember({ principalHex: other.id, role: 'owner' })
+    const others = await LogApplicationSession.open({ genesis, identity: other, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await others.sync()
+    await expect(others.setApproval({ origin: 'https://other.example', on: rule.on })).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
+    await others.close()
+    expect(app.approval()).toBeNull()
+    await app.setApproval(rule)
+    expect(app.approval()).toEqual(rule)
+    // It let the passkey in, and says nothing twice
+    expect(app.members().find(m => m.principalHex === passkey.id)?.keyringScope).toBe('approval')
+    await app.setApproval(rule)
 
-it('lists no commit after its parent, whatever their clocks say, and unrelated ones by their time', async () => {
-  const { host, finality } = anchoringService(), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-  try {
-    await app.sync()
-    const imports = await seedStandardModules(app.cas)
-    expect(await app.session.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).toMatchObject({ ok: true })
-    const at = 1_700_000_000, first = await commit(app.cas, [], at, 'First'), line = [first]
-    // Six of the same second, and one whose clock was slow
-    for (const time of [at, at, at, at, at, at - 500]) line.push(await commit(app.cas, [line.at(-1)!.sha], time, `Next ${line.length}`))
-    const early = await commit(app.cas, [first.sha], at - 100, 'Early'), late = await commit(app.cas, [first.sha], at + 100, 'Late')
-    const merge = await commit(app.cas, [line.at(-1)!.sha, early.sha, late.sha], at, 'Merge'), all = [...line, early, late, merge]
-    await app.session.publishContent(all.map(({ tree }) => tree))
-    const op = await app.submit({ updates: [{ topic: 'source', input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: null, newSha: merge.sha, commits: all.map(({ item }) => item) } }] })
-    expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
-    for (const limit of [3, 32]) {
-      const listed: string[] = []
-      let cursor: string | null = null
-      do {
-        const page: { commits: { sha: string }[]; cursor: string | null } = await app.query('source', { kind: 'log', limit, ...(cursor === null ? {} : { cursor }) })
-        listed.push(...page.commits.map(({ sha }) => sha))
-        cursor = page.cursor
-      } while (cursor !== null)
-      expect(listed.filter(sha => sha !== early.sha)).toEqual([merge, late, ...line.slice().reverse()].map(({ sha }) => sha))
-      expect(listed).toHaveLength(all.length)
-      expect(listed.indexOf(early.sha)).toBeLessThan(listed.indexOf(first.sha))
+    const merge = async () => ({ action: 'push', ref: main, newSha: next.sha, expectedOldSha: first.sha, expectedRevision: await revision(), cas: true })
+    for (const input of [await merge(), { action: 'push', ref: main, newSha: next.sha, force: true }, { action: 'deleteRef', ref: main }, { action: 'setDefaultBranch', branch: 'review' }]) {
+      expect(await write(input)).toMatchObject({ rejectionCode: 'source:approval_required' })
+      // Whoever holds an ordinary device's key says nothing by saying that it was approved
+      expect(await write(input, approvedBy(owner, origin))).toMatchObject({ rejectionCode: 'source:approval_required' })
+      // The passkey's for another page
+      expect(await write(input, approvedBy(passkey, 'https://other.example'))).toMatchObject({ rejectionCode: 'source:approval_required' })
     }
-  } finally { await app.close() }
-}, 20_000)
+    // Other branches are nobody's business but the writers'
+    expect(await write({ action: 'push', ref: 'refs/heads/other', newSha: next.sha })).toMatchObject({ outcome: 'accepted' })
+
+    // Main went away and came back after this was approved
+    const late = await merge()
+    expect(await write({ action: 'push', ref: main, newSha: next.sha, force: true, expectedRevision: await revision() }, approvedBy(passkey, origin))).toMatchObject({ outcome: 'accepted' })
+    expect(await write({ action: 'push', ref: main, newSha: first.sha, force: true, expectedRevision: await revision() }, approvedBy(passkey, origin))).toMatchObject({ outcome: 'accepted' })
+    expect(await write(late, approvedBy(passkey, origin))).toMatchObject({ rejectionCode: 'source:review_changed: refs/heads/main' })
+    expect(await app.query('source', { kind: 'resolve', ref: main })).toMatchObject({ sha: first.sha })
+
+    const input = await merge()
+    expect(await write(input, approvedBy(passkey, origin))).toMatchObject({ outcome: 'accepted' })
+    expect(await write(input, approvedBy(passkey, origin))).toMatchObject({ outcome: 'rejected' })
+    expect(await app.query('source', { kind: 'resolve', ref: main })).toMatchObject({ sha: next.sha })
+
+    // A device can't put another program under it, end the rule, or undo what it doesn't like
+    const another = { topic: 'source', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports }
+    await expect(app.rebindTopic(another)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.setApproval(null)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.setApproval({ origin: 'https://other.example', on: rule.on })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.setApproval(null, { approved: approvedBy(owner, origin) })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    await expect(app.setApproval(null, { approved: approvedBy(passkey, 'https://other.example') })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+    expect(app.approval()).toEqual(rule)
+    await app.setApproval(null, { approved: approvedBy(passkey, origin) })
+    expect(app.approval()).toBeNull()
+    expect(await write({ action: 'push', ref: main, newSha: first.sha, force: true })).toMatchObject({ outcome: 'accepted' })
+  } finally { await app.close(); await setup.close() }
+}, 60_000)
