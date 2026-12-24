@@ -1,10 +1,12 @@
 /** What programs write in a private domain, on its way to the others who read the domain: when it is sent, how often, and what the service learns of it. */
-import { hexToBytes, utf8 } from '@chronolog/canonical'
+import { hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
+import { clearPureWasiProcV3Memo } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import type { PutContentRequest } from './log-session-types.js'
-import { caught, fills, KEYS, page, watched, writes } from './runs.fixture.js'
+import { caught, copies, fills, KEYS, page, watched, writes } from './runs.fixture.js'
 
 const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true } as const
 const KB = 1024
@@ -162,4 +164,29 @@ it.each([true, false])('is there for a device that runs nothing where every size
     expect(await lastTree(reader)).toBe(await lastTree(p.a))
   } else expect([...reader.session.interruptedFolds.values()]).toMatchObject([{ reason: 'host-fault', message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') as string }])
   expect(reader.session.costs()).toMatchObject({ executedSteps: 0 })
+})
+
+it('a run in a private domain that waits for a drive file never asks the service for it by its plain name', async () => {
+  const p = await page(TRUST, [writes('/mnt/secret.txt', 'only members know this'), copies('/mnt/secret.txt', '/mnt/copy.txt')], true)
+  const { host, said } = watched(p.host)
+  await p.run(p.a)
+  await p.settle(p.a)
+  await p.a.publishCheckpoint('os')
+  const vfs = p.a.session.getEngine('os').getTopicState('vfs') as { readonly treeRoot?: string } | undefined
+  const driveNodes = vfs?.treeRoot ? [...await p.a.cas.reachable([vfs.treeRoot.slice('cas:sha256-'.length)], 'private')] : []
+  expect(driveNodes.length).toBeGreaterThan(0)
+  // Second run executes on a cold replica that starts from the checkpoint and lacks the private drive file
+  await p.run(p.a, { program: 1 })
+  await p.settle(p.a)
+  const expected = stateRootOf(p.a.session.getEngine('os'))
+  clearPureWasiProcV3Memo()
+  resetPerfCounters()
+  const other = await p.open(p.member, 1, EXECUTE, {}, host)
+  await caught(other)
+  expect(stateRootOf(other.session.getEngine('os'))).toBe(expected)
+  expect(perfCounters()['wasi-proc-v3.fault-fetch']).toBeGreaterThanOrEqual(1)
+  for (const name of driveNodes) {
+    for (const word of [name, Buffer.from(hexToBytes(name)).toString('latin1')]) expect(said.some(one => one.includes(word)), name).toBe(false)
+  }
+  expect(said.some(one => one.includes('only members know this'))).toBe(false)
 })
