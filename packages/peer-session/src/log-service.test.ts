@@ -1720,3 +1720,70 @@ it('GET /getBlob?...&t=pack streams verified arbitrary CAS subgraphs and LogSess
     await fallbackReader.close()
   }
 })
+
+it('GET /getBlob returns 404 while a multi-node root is incomplete, and publishContent uploads children before parents', async () => {
+  const { putBlobDag, CAS_BLOB_CHUNK_BYTES } = await import('@chronolog/records')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  const bigPayload = new Uint8Array(CAS_BLOB_CHUNK_BYTES * 2 + 4096)
+  for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = (i * 19 + 3) & 0xff
+  const bigBlob = await putBlobDag(localCas, bigPayload, 'public')
+  const rootRaw = (await localCas.getRaw(bigBlob.hash, 'public'))!
+
+  // 1. Simulate a loose root landing before its children (e.g. an older uploader or interrupted upload).
+  await service.putContent(signHostRequest({
+    to: HERE,
+    logId: genesis.logId,
+    action: 'put_content',
+    body: { nodes: [{ hash: bigBlob.hash, encoded: rootRaw, partition: 'public' }], roots: [] },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+  const handler = createLogServiceHandler(host)
+  const client = connectLogService('http://service.test/log', {
+    signals: false,
+    fetch: async (input, init) => (await handler(new Request(input, init)))!,
+  })
+  expect(await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName)).toBeNull()
+  expect(await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName, { mediaType: 'pack' })).toBeNull()
+
+  // 2. publishContent uploads children before parents so a root never lands ahead of its subtree.
+  const uploaded: string[] = []
+  const trackedHost = new Proxy(service, {
+    get(target, prop) {
+      if (prop === 'putContent') {
+        return async (req: Parameters<LogServiceApi['putContent']>[0]) => {
+          for (const node of req.body.nodes) uploaded.push(node.hash)
+          return target.putContent(req)
+        }
+      }
+      const value = Reflect.get(target, prop, target) as unknown
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+    },
+  })
+  const app = await LogApplicationSession.open({
+    genesis,
+    identity: owner,
+    host: trackedHost,
+    store: new MemoryBytesStore(),
+    cas: localCas,
+    syncIntervalMs: 0,
+    prefetch: false,
+  })
+  try {
+    await app.session.publishContent([bigBlob.hash])
+  } finally {
+    await app.close()
+  }
+  expect(uploaded.at(-1)).toBe(bigBlob.hash)
+
+  // 3. Once whole on the host, GET /getBlob streams the complete payload.
+  const ready = await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName)
+  expect(ready).not.toBeNull()
+  expect(new Uint8Array(await ready!.arrayBuffer())).toEqual(bigPayload)
+})

@@ -249,6 +249,11 @@ async function blobByGet(
     const rootMap = await loadNodes([hash])
     const root = rootMap.get(hash)
     if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
+    if (root.links.length > 0) {
+      // Never start a 200 stream while a root's subtree is incomplete (e.g. mid-upload loose root).
+      const { held } = await host.call('holdsContent', [logId, [hash]]) as Awaited<ReturnType<LogServiceApi['holdsContent']>>
+      if (!held.includes(hash)) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
+    }
     if (mediaType === 'pack') {
       const maxPackBytes = handlerOptions?.maxStreamPackBytes ?? DEFAULT_MAX_STREAM_PACK_BYTES
       const maxPackNodes = handlerOptions?.maxStreamPackNodes ?? DEFAULT_MAX_STREAM_PACK_NODES

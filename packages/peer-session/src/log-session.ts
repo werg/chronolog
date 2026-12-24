@@ -4757,9 +4757,10 @@ export class LogSession {
       }
     }
     try {
-      // Bounded store reads, preserving traversal order, byte caps and the final root claim.
-      for (let at = 0; at < hashes.length; at += PUBLICATION_READS) {
-        const slice = hashes.slice(at, at + PUBLICATION_READS)
+      // Bounded store reads, children before parents so a root never lands on the host ahead of its subtree.
+      const order = [...hashes].reverse()
+      for (let at = 0; at < order.length; at += PUBLICATION_READS) {
+        const slice = order.slice(at, at + PUBLICATION_READS)
         const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
         for (const [index, hash] of slice.entries()) {
           const outcome = bodies[index]!
