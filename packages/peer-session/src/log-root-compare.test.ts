@@ -4,12 +4,13 @@ import { bytesToHex } from '@chronolog/canonical'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { lyingAbout } from './checkpoint-state-fixture.js'
+import { lyingAbout, saidBy } from './checkpoint-state-fixture.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession, type LogPrincipalIdentity } from './log-session.js'
+import { votesBy } from './votes.fixture.js'
 
 const TALLY = 'export default { reduce(state, tx) { const s = { ...state }; s[tx.payload] = (s[tx.payload] ?? 0) + 1; return { ok: true, state: s } }, query(state) { return state } }'
 const SLACK = 1_000, GROUP = 'c4'.repeat(32), FALSE = new Uint8Array(32).fill(7)
@@ -111,29 +112,35 @@ it('a voter that checks the state it started from signs nothing for that: its vo
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['tally'] }],
   })
   for (const who of [ben, dan]) await admitPrincipal(host, genesis.logId, { admitter: ada, principalHex: who.publicKeyHex, role: 'writer' })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), module = `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`
-  const open = async (identity: LogPrincipalIdentity) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), cas, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0, checkAfterMs: 0 } })
+  const store = new MemoryBytesStore(), module = `cas:sha256-${await new ContentAddressedStore({ store }).put(new TextEncoder().encode(TALLY), [], 'public')}`
+  const open = async (identity: LogPrincipalIdentity, at = new MemoryBytesStore()) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: at, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app
   }
   const settle = async (...apps: LogApplicationSession[]) => { for (let i = 0; i < 4; i++) { for (const app of apps) await app.sync(); clock.t += SLACK + 1 } }
-  const a = await open(ada), d = await open(dan)
+  const a = await open(ada, store), d = await open(dan)
   expect((await a.session.bindTopic({ domain: 'app', topic: 'tally', module, initialState: {} })).ok).toBe(true)
   for (const what of ['yes', 'no']) { await a.write('tally', 'vote', what); clock.t++ }
   await settle(a, d)
   expect(await a.publishCheckpoint('app')).toHaveLength(1)
-  const b = await open(ben)
-  expect(b.session.startsAfter('app')).toBeGreaterThan(0)
-  await a.write('tally', 'vote', 'maybe')
-  await settle(a, d, b)
-  await vi.waitFor(() => { expect(b.session.entriesUnchecked()).toBe(0) }, { timeout: 10_000 })
-  await settle(b, a, d)
-  // One would never vote again
-  for (const app of [a, d, b]) expect([app.session.finality('app').forks, app.session.finality(AUTHORITY_DOMAIN).forks]).toEqual([[], []])
-  expect(b.session.votingError).toBeNull()
-  expect(a.session.votesOn('app').filter(v => bytesToHex(v.head.by) === ben.id).length).toBeGreaterThan(0)
+  const made = (await a.session.exportCheckpoint('app'))!, checkpoint = await saidBy(ada, made.base)
+  // Ben's key hasn't voted yet, and a vote of it is due: whichever session of it votes begins its chain
+  const b = await LogSession.open({ logId: genesis.logId, genesis, identity: ben, host, domains: genesis.domains, now, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+  onTestFinished(() => b.close())
+  await b.bootFromHost({ beforeCatchUp: async () => { expect(await b.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(made) }])).toEqual({ installed: ['app'], refused: [] }) } })
+  const bens = async () => { await a.sync(); return [AUTHORITY_DOMAIN, 'app'].flatMap(d => votesBy(a.session, d, ben.publicKeyHex)).length }
+  expect([b.startsAfter('app') > 0, b.entriesUnchecked() > 0, b.nextVoteDueAt()! <= clock.t, await bens()]).toEqual([true, true, true, 0])
+  await b.checkBases()
+  expect([b.entriesUnchecked(), await bens()]).toEqual([0, 0])
+  await b.publishVotes()
+  await b.syncWithHost()
+  expect(await bens()).toBeGreaterThan(0)
+  await settle(a, d)
+  // Two first votes would have ended it for good
+  for (const session of [a.session, d.session, b]) expect([session.finality('app').forks, session.finality(AUTHORITY_DOMAIN).forks]).toEqual([[], []])
+  expect(b.votingError).toBeNull()
 }, 60_000)
 
 it('a new device that started from a false state on its one signature finds that out by itself, and shows what the entries say', async () => {
