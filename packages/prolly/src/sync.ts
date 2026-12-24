@@ -403,6 +403,63 @@ export function getProllyValueNodeSync(
   return getCasSync(store, valHash, partition, options.onMissingCas, 'value', currentHash)
 }
 
+/**
+ * The value hash at each of `keys`, null where the tree has none: `getProllyValueNodeSync` for many keys,
+ * which reads every node on the way to them once. The nodes a level lacks are named together.
+ */
+export function prollyValueHashesSync(
+  store: ContentAddressedStore,
+  root: string,
+  keys: readonly Uint8Array[],
+  options: { readonly partition?: CasPartition | 'any'; readonly onMissingCas?: (hashes: readonly string[]) => never } = {},
+): readonly (string | null)[] {
+  const partition = options.partition ?? 'any'
+  const load = (hashes: readonly string[]): readonly (ProllyLeafNode | ProllyBranchNode)[] => {
+    const found = hashes.map(hash => store.getSyncView(hash, partition)), missing = hashes.filter((_, i) => found[i] === null)
+    if (missing.length > 0) {
+      options.onMissingCas?.(missing)
+      throw new ProllyMissingNodeError(missing[0]!, 'node')
+    }
+    return found.map((node, i) => {
+      const decoded = decodeProllyNodeCached(store, hashes[i]!, node!)
+      if (decoded.kind === 'root') throw new CasContentInvalidError(`PROLLY_UNEXPECTED_ROOT_NODE: ${hashes[i]!}`)
+      return decoded
+    })
+  }
+  const { onMissingCas } = options
+  const header = getProllyRootInfoSync(store, root, { partition, ...(onMissingCas === undefined ? {} : { onMissingCas: hash => onMissingCas([hash]) }) })
+  const out = new Array<string | null>(keys.length).fill(null)
+  if (header.count === 0 || keys.length === 0) return out
+  const storageKeys = keys.map(key => toStorageKey(key, header.keyMode, header.domain))
+  // Each node with the keys below it, by their places in `keys`
+  let nodes: [hash: string, wanted: number[]][] = [[header.nodeCasHash, keys.map((_, i) => i)]]
+  for (let level = header.height; level > 0; level--) {
+    const loaded = load(nodes.map(([hash]) => hash))
+    const below: typeof nodes = []
+    for (const [n, [, wanted]] of nodes.entries()) {
+      const node = loaded[n]!
+      if (node.kind !== 'branch' || node.level !== level) throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+      const perChild = new Map<number, number[]>()
+      for (const i of wanted) {
+        const at = findChildIndex(node.children, storageKeys[i]!)
+        if (compareBytes(storageKeys[i]!, node.children[at]!.maxKey) > 0) continue
+        const known = perChild.get(at)
+        if (known === undefined) perChild.set(at, [i])
+        else known.push(i)
+      }
+      for (const [at, of] of perChild) below.push([node.children[at]!.casHash, of])
+    }
+    nodes = below
+  }
+  const leaves = load(nodes.map(([hash]) => hash))
+  for (const [n, [, wanted]] of nodes.entries()) {
+    const leaf = leaves[n]!
+    if (leaf.kind !== 'leaf') throw new CasContentInvalidError('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
+    for (const i of wanted) out[i] = leaf.entries[findEntryIndex(leaf.entries, storageKeys[i]!)]?.valueHash ?? null
+  }
+  return out
+}
+
 interface PointEdit {
   readonly storageKey: Uint8Array
   readonly valueHash: string | null

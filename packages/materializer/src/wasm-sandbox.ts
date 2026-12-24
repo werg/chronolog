@@ -496,7 +496,7 @@ export class WasmSandbox {
     const envelope = JSON.stringify({
       state: input.state,
       payload: input.payload,
-      tx: input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, payload: input.payload },
+      tx: input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, factFuel: input.host.fuel.limit, payload: input.payload },
       topics: input.topics,
       config: input.config ?? null,
       logId: input.logId,

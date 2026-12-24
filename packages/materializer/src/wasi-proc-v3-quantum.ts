@@ -30,7 +30,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, countCommittedVfsBelow, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -192,11 +192,10 @@ type TopicWrites = Record<string, TopicWrite[]>
 const STEP_WRITES_LIMITS = { maxBytes: 57_344, maxNodes: 7168, maxDepth: 32 }
 const STEP_WRITES_ENOUGH = { ...STEP_WRITES_LIMITS, maxBytes: 16_384, maxNodes: 2048 }
 /**
- * The drive paths a step changes before the program goes on in the next one. The fold applies a
- * step's changes in one call, whose budget (a domain's `factFuel`) takes some 1,300 files where
- * the domain names none, and refuses the whole step past it.
+ * The drive paths a step changes before the program goes on in the next one, where its request names
+ * none (`paths`, which a process tree works out from what one fact may spend in its domain).
  */
-const STEP_PATHS_ENOUGH = 800
+const STEP_PATHS_ENOUGH = 600
 const writesFit = (writes: TopicWrites, limits: typeof STEP_WRITES_LIMITS): boolean => {
   try { canonicalJson(writes as unknown as JsonValue, limits) } catch (error) {
     if (error instanceof ProtocolError) return false
@@ -1727,6 +1726,8 @@ function buildQuantumWasiHost(init: {
   readonly context: JsonValue
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
+  /** The drive paths this step changes at most, but for what its last call changes. */
+  readonly pathLimit: number
   readonly topicWrites: readonly string[]
   /** The first step of a fork: the checkpoint is the process's it was forked from. */
   readonly forked: boolean
@@ -2225,6 +2226,15 @@ function buildQuantumWasiHost(init: {
     return bytes.byteLength
   }
 
+  /** How many entries a drive directory holds at any depth, counted up to `most` of the committed ones. */
+  const entriesBelow = (sub: string, most: number): number => {
+    const at = treeRoot === null ? null : committedPathOf(moves, sub)
+    const committed = treeRoot === null || at === null ? 0 : countCommittedVfsBelow(cas, treeRoot, at, most, partition, onMissingCas)
+    if (at !== null) reads.pure = false
+    const own = new Set<string>()
+    for (const paths of [overlay, overlayDirs, linked, linkedDirs]) for (const path of paths.keys()) if (path.startsWith(sub + '/')) own.add(path)
+    return committed + own.size
+  }
   /** The names a drive directory lists (the committed ones read as this step's reads). */
   const driveNames = (sub: string): string[] => {
     const names = new Set<string>(movedInNames(moves, sub))
@@ -2252,13 +2262,14 @@ function buildQuantumWasiHost(init: {
   const sealedPresent = new Set<string>()
   const sealedGone = new Set<string>()
   let phaseLinks = 0
-  /** The paths the sealed commands change: one command may name many files. */
-  let sealedPaths = 0
+  /** The paths changed besides `quantumWritten`, `quantumDeleted` and `quantumDirs`: by the sealed commands, one of which may name many files, and by links. */
+  let otherPaths = 0
+  const changedPaths = (): number => otherPaths + quantumWritten.size + quantumDeleted.size + quantumDirs.size
   const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
   /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
   const pathChanged = (): void => {
-    if (changedEnough || sealedPaths + quantumWritten.size + quantumDeleted.size + quantumDirs.size < STEP_PATHS_ENOUGH) return
+    if (changedEnough || changedPaths() < init.pathLimit) return
     changedEnough = true
     stopNext()
   }
@@ -2311,7 +2322,7 @@ function buildQuantumWasiHost(init: {
     for (const p of quantumDeleted) { sealedGone.add(p); sealedPresent.delete(p) }
     const phaseLinked = [...linked].filter(([p, link]) => link.group >= phaseLinks && !quantumWritten.has(p)).map(([p]) => p)
     for (const p of [...quantumDirs, ...linkedDirs, ...phaseLinked, ...quantumWritten.keys()]) { sealedPresent.add(p); sealedGone.delete(p) }
-    sealedPaths += quantumWritten.size + quantumDeleted.size + quantumDirs.size
+    otherPaths = changedPaths()
     quantumWritten.clear()
     quantumDeleted.clear()
     quantumDirs.clear()
@@ -3233,9 +3244,15 @@ function buildQuantumWasiHost(init: {
       }
       const phaseOwns = quantumWritten.has(fromSub) || quantumDeleted.has(fromSub) || (linked.get(fromSub)?.group ?? -1) >= phaseLinks
       if (src.kind === 'dir' || (treeRoot !== null && !phaseOwns && atPhaseStart(fromSub))) {
+        // A directory moves with all it holds, in one step. One that holds more than a step may change
+        // is not moved but copied by the caller, file by file, as between two file systems.
+        const below = src.kind === 'dir' ? entriesBelow(fromSub, init.pathLimit) : 0
+        chargeCall(0, below)
+        if (2 * (1 + below) > init.pathLimit && below > 0) return ERRNO_XDEV
         seal()
         sealed.push({ command: 'move', arguments: { from: fromSub, to: toSub, ...(dst !== null ? { overwrite: true } : {}) } })
-        sealedPaths++
+        // Each entry leaves its old path and takes the new one
+        otherPaths += 2 * (1 + below)
         moves.push({ from: fromSub, to: toSub })
         for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
         detachFds(to)
@@ -3403,17 +3420,20 @@ function buildQuantumWasiHost(init: {
   // files are this process's at once; the step stages them as one `writeTree`, so neither their
   // bytes nor a command per file enter its output.
   const linkFiles = (request: Readonly<Record<string, JsonValue>>): ChronologDeviceReply => {
-    const { from, to } = request
-    if (typeof from !== 'string' || typeof to !== 'string' || Object.keys(request).some(k => k !== 'from' && k !== 'to')) return { error: STAGE_ERRORS[-1]! }
+    const { from, to, skip = 0 } = request
+    if (typeof from !== 'string' || typeof to !== 'string' || typeof skip !== 'number' || !Number.isSafeInteger(skip) || skip < 0 ||
+      Object.keys(request).some(k => k !== 'from' && k !== 'to' && k !== 'skip')) return { error: STAGE_ERRORS[-1]! }
     const source = normVfsPath(from) === from ? pkgSub(from) : null
-    const files = source === null || source === '/' ? null : init.packages.filesBelow(source)
-    if (files === null) return { error: 'link:no_source' }
+    const all = source === null || source === '/' ? null : init.packages.filesBelow(source)
+    if (all === null) return { error: 'link:no_source' }
     // Linked files are read back from the drive in later steps: a run without a drive tree (whose
     // writes its checkpoint carries) has none to link into.
     if (treeRoot === null) return { error: 'chronolog:unavailable' }
     const base = normVfsPath(to) === to && allowed(to) ? stripMnt(to) : null
     if (base === null || base === '/') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-    if (files.length > DRIVE_FILE_LIST_MAX_FILES) return { error: 'link:too_many_files' }
+    if (all.length > DRIVE_FILE_LIST_MAX_FILES) return { error: 'link:too_many_files' }
+    // No more than this step has room for: the program asks again for the rest
+    const files = all.slice(skip, skip + Math.max(0, init.pathLimit - changedPaths()))
     // A host call for each file, and the bytes of its path.
     for (const file of files) chargeCall(utf8(file.path).byteLength)
     // The directory is one, or is made with those above it that are missing.
@@ -3425,7 +3445,7 @@ function buildQuantumWasiHost(init: {
       else break
     }
     // A directory removed earlier in the step is made again
-    const makeDir = (p: string) => { linkedDirs.add(p); deleted.delete(p) }
+    const makeDir = (p: string) => { if (!linkedDirs.has(p) && stat(p) === null) otherPaths++; linkedDirs.add(p); deleted.delete(p) }
     for (const p of missing) makeDir(p)
     const group = links.push(base) - 1
     for (const file of files) {
@@ -3439,7 +3459,11 @@ function buildQuantumWasiHost(init: {
       for (const fd of fds.values()) if (fd.path === full) fd.detached = true
       linked.set(target, { ref: casRef(file.hash), size: file.size, group })
     }
-    return { value: { files: files.length } }
+    otherPaths += files.length
+    if (skip + files.length < all.length) otherPaths = Math.max(otherPaths, init.pathLimit)
+    pathChanged()
+    const left = all.length - skip - files.length
+    return { value: { files: files.length, ...(left > 0 ? { left } : {}) } }
   }
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceReply => {
     chargeCall(req.bytes)
@@ -4178,6 +4202,7 @@ async function runQuantum(
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
+      pathLimit: typeof quantum.paths === 'number' && Number.isSafeInteger(quantum.paths) && quantum.paths > 0 ? quantum.paths : STEP_PATHS_ENOUGH,
       forked: quantum.forked === true,
       forks: quantum.forks as SourceForks | undefined,
       queries,

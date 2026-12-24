@@ -41,6 +41,8 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * is dated when it goes out. For what a person or a program reads as the time of day, and never for a rule: the author picks it.
    */
   readonly clockMs: number
+  /** The fuel this command may spend here, the same on every device. Past it the whole entry is refused. */
+  readonly factFuel: number
   readonly operationId: string
   readonly payload: TPayload
   readonly logId?: string
