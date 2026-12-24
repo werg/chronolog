@@ -7970,12 +7970,15 @@ export class LogSession {
   /** Writes of the outbox that no sync moves (`waitsFor`). */
   get waitingCount(): number { return this.#pendingOutbox.filter(item => this.waitsFor(item.factId) !== null).length }
 
-  /** Whether a certificate held here names `factId`: it has its place in the order then, and nobody writes it anew, refuses it or lets it go. */
+  /**
+   * Whether a certificate held here names `factId`: nobody refuses it or lets it go then. Also one of a batch that the log didn't go on from, whose
+   * entries may still get another place.
+   */
   #isOrdered(domain: string, factId: string): boolean { return this.#laneRuntime?.runtime.names(domain, factId) === true }
 
   /** Whether this device's write `factId` can be written again at all. */
   #movable(domain: string, factId: string): boolean {
-    if (this.#origins.get(factId) == null || this.#superseded.has(factId) || this.#refusedWrites.has(factId) || this.#isOrdered(domain, factId)) return false
+    if (this.#origins.get(factId) == null || this.#superseded.has(factId) || this.#refusedWrites.has(factId)) return false
     // What the log withdrew does not come back under another id
     if (this.withdrawal(domain, factId) === 'final') return false
     const facts = this.#entries.known.get(domain)
@@ -7989,7 +7992,7 @@ export class LogSession {
 
   /** Whether this device wrote `entry` when its person's right to had ended by the clock, and gave it to nobody: dated then it can't count, so it is written again. */
   #madeWhileOut(domain: string, entry: LogEntry): boolean {
-    return entry.head.at !== null && this.#unsent.has(entry.id) && this.#writeEnded(domain, entry, entry.head.at)
+    return entry.head.at !== null && this.#unsent.has(entry.id) && this.#decisions.get(domain)?.decisions.get(entry.id) !== 'final' && this.#writeEnded(domain, entry, entry.head.at)
   }
 
   /** Whether the log withdrew `factId` of `domain`: `open` while its signers may still refuse the withdrawal. */
@@ -12675,7 +12678,7 @@ export class LogSession {
       return 'take'
     }
     // The service refused this device's own by the rights at its date, but it had its place in the order before, or got it since
-    if (this.#isOrdered(domain, entry.id)) { this.#refusedWrites.delete(entry.id); return 'take' }
+    if (this.#isOrdered(domain, entry.id) && this.revisedWrite(entry.id) === undefined) { this.#refusedWrites.delete(entry.id); return 'take' }
     if (this.#refusedWrites.has(entry.id)) return 'leave'
     const view = this.#authorityView, at = entry.head.at!
     if (epoch === null || view === null) return 'take'
