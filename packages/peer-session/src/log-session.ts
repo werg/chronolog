@@ -1735,7 +1735,7 @@ export class LogSession {
           memoScope: label ?? 'public',
           ...(isPrivate ? {
             privateContent: {
-              get: ref => this.#privateContentBridge ? this.#privateContentBridge.get(ref) : Promise.resolve(null),
+              get: ref => this.#privateContentBridge ? this.#privateContentBridge.get(ref) : Promise.reject(new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })),
             },
           } : {}),
           sandbox: modules.sandbox,

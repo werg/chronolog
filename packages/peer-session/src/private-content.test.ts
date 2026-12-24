@@ -1,12 +1,14 @@
 /** What programs write in a private domain, on its way to the others who read the domain: when it is sent, how often, and what the service learns of it. */
 import { hexToBytes, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
-import { clearPureWasiProcV3Memo } from '@chronolog/materializer'
+import { clearPureWasiProcV3Memo, QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { createBuiltinRuntime } from './builtin-providers.js'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
+import { LogSession } from './log-session.js'
 import type { PutContentRequest } from './log-session-types.js'
-import { caught, copies, fills, KEYS, page, watched, writes } from './runs.fixture.js'
+import { caught, copies, fills, GROUP, KEYS, page, push, watched, writes } from './runs.fixture.js'
 
 const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true } as const
 const KB = 1024
@@ -189,4 +191,30 @@ it('a run in a private domain that waits for a drive file never asks the service
     for (const word of [name, Buffer.from(hexToBytes(name)).toString('latin1')]) expect(said.some(one => one.includes(word)), name).toBe(false)
   }
   expect(said.some(one => one.includes('only members know this'))).toBe(false)
+})
+
+it('a bare LogSession without a private content bridge reports host-fault instead of waiting forever on sealed content', async () => {
+  const p = await page(EXECUTE, [copies('/src/secret.txt', '/src/copy.txt')])
+  expect((await push(p.a, 'secret.txt', 'sealed bytes', null)).outcome).toBe('accepted')
+  await p.settle(p.a)
+  clearPureWasiProcV3Memo()
+  const store = new MemoryBytesStore(), sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime() })
+  const bare = await LogSession.open({
+    logId: p.genesis.logId, genesis: p.genesis, identity: p.member, host: p.host, domains: p.genesis.domains, store,
+    modules: { cas: new ContentAddressedStore({ store }), sandbox, derive: EXECUTE },
+  })
+  onTestFinished(async () => { await bare.close(); sandbox.dispose() })
+  bare.setGroupKey(GROUP, KEYS[0]!)
+  await bare.syncWithHost()
+  const branch = await bare.openBranch('os', { isolateCas: true })
+  try {
+    await expect(branch.simulate([{ topic: 'tool', command: 'run', input: {} }])).rejects.toThrow('PRIVATE_CONTENT_UNAVAILABLE')
+  } finally {
+    branch.close()
+  }
+  await p.run(p.a)
+  await p.settle(p.a)
+  clearPureWasiProcV3Memo()
+  await bare.syncWithHost()
+  expect([...bare.interruptedFolds.values()]).toMatchObject([{ reason: 'host-fault', message: expect.stringContaining('PRIVATE_CONTENT_UNAVAILABLE') as string }])
 })

@@ -11,6 +11,7 @@ import {
 } from '@chronolog/derivations'
 import {
   encodeKernelCbor,
+  FoldInterruptedError,
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
@@ -284,7 +285,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             cas, partition: isPrivate ? 'private' : 'public', memoScope: label,
             ...(isPrivate ? {
               privateContent: {
-                get: ref => session.privateContentBridge ? session.privateContentBridge.get(ref) : Promise.resolve(null),
+                get: ref => session.privateContentBridge ? session.privateContentBridge.get(ref) : Promise.reject(new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })),
               },
             } : {}),
             sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
