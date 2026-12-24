@@ -54,7 +54,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   ban: [{ subject: 'acct:ann', banned: true }, { subject: `pid:${ann}`, banned: false }],
   remove_person: [{ accountId: 'ann' }],
   audience: [{ name: 'editors', question: { caps: ['write'], target: PAGE } }, { name: 'editors', question: null }],
-  signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: null, waitMs: 0 }], step }],
+  signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: [], waitMs: 0 }], step }],
   signers_say: [{ ask: hash('ask'), word: { yes: {} }, step }],
   refresh: [{ people: ['acct:ann', `pid:${ben}`] }],
   seat_secret: [{ changingHex: hash('a'), lastingHex: hash('b') }, { changingHex: hash('a'), lastingHex: null }],

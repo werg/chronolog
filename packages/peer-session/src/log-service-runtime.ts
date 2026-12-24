@@ -2818,7 +2818,7 @@ export class LogService {
   /** Whether this service has something to sign for the log: any of its domains, or the days of a change of who signs. Nothing in a restored one (`StoredLogMeta.restored`). */
   #signsFor(log: HostLogState): boolean {
     if (log.restored) return false
-    return (log.authority.signersAsks.size > 0 && log.authority.signers.by === principalOf(this.identity.publicKeyHex)) || [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
+    return (log.authority.signersAsks.size > 0 && log.authority.signers.by.includes(principalOf(this.identity.publicKeyHex))) || [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
   }
 
   /** Run the voting duty of a log this service votes in, after `delayMs` (an earlier run wins). */
@@ -2991,7 +2991,7 @@ export class LogService {
   async #countDays(log: HostLogState): Promise<number | null> {
     const logId = log.genesis.logId, key = EntryKeys.counted(logId), { signers, signersAsks } = log.authority, now = this.#now()
     const had = (await this.#get<CountedDays>(key)) ?? { seen: {}, signed: null }
-    if (signers.by !== principalOf(this.identity.publicKeyHex) || (signersAsks.size === 0 && Object.keys(had.seen).length === 0)) return null
+    if (!signers.by.includes(principalOf(this.identity.publicKeyHex)) || (signersAsks.size === 0 && Object.keys(had.seen).length === 0)) return null
     const seen: CountedDays['seen'] = Object.fromEntries([...signersAsks].flatMap(([id, { since, after }]) => (since === null || after !== signers.step.number ? [] : [[id, had.seen[id]?.since === since ? had.seen[id] : { since, at: Math.max(now, since) }]])))
     const due = Object.entries(seen).filter(([, s]) => s.refused !== true).map(([id, { at }]) => ({ id, from: at, to: at + signers.waitMs })).sort((a, b) => a.to - b.to || (a.id < b.id ? -1 : 1))
     const { number, hash } = signers.step, first = had.signed === hash ? undefined : due[0]

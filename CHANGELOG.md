@@ -14,6 +14,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A removed device is told by those linked to it,* by the entry that removed it and nothing else.
   - *Signers go on without the service* once it has been silent for 30 s, and ask it again before each vote. One request that fails now and then changes nothing.
 - **A group's key is named by itself.** Breaking: the bytes of sealed entries, lockboxes, signals and the statements `group_epoch` and `group_pseudonyms` differ. An epoch was a number that the device counted up; two devices that removed somebody at once took the same one, and the second removal was refused. Now an epoch's name is the commitment to its key (32 bytes), the newest is the one whose entry stands last in the log's order, and both keys count. A `group_epoch` says which departures its author knew (`left`); if one is missing, the next device that may starts another key at once.
+- **More than one may count the days** that a change of who signs waits for. Breaking: `signers.by` is a list, and at least half of those named have to say that the days are over: one named, that one; two, either; three, two. Nobody named: nobody counts, and one key alone waits for ever.
 - **What an app has to change:**
   - `submitEntry`, `submitAuthorityEntry` (service): `submitEntries(logId, { domain, items: [{ entry, keys, lockboxes? }], content?, after? })`, the authority's entries included. An entry the service has already is `ok` like the first time.
   - `selfAdmit(logId, entry, options)`: `selfAdmit(logId, { entry, keys, lockboxes? })`.
@@ -23,6 +24,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - `encryptEpochPayload(key, epoch, …)`: `encryptEpochPayload(key, plaintext, aad, nonce?, options?)`; `decryptEpochPayload(key, { nonce, ciphertext }, aad)`.
   - `inheritedGroupKeys` of a copy: a map from the epoch's name to its key.
   - `minWriteEpoch` and `isEpochKey` are gone: a write goes under the newest key.
+  - `signers.by` in a genesis and in a change of who signs: a list of key ids. `null` is `[]`, one id is `[id]`.
   - `submitAuthority` answers with `sent`, `enrollKeyring` with `sent`. Where `sent` is false, say so: no other device can rely on it yet.
   - An app that shows members reads `status.ownChanges` and marks what isn't in force for everybody yet.
 - **Passkeys have one module,** `@chronolog/peer-session/passkey`: ask for one or make one, derive a secret for a named purpose, lock and unlock bytes with it, and hear in one word why it didn't work (`unsupported`, `declined`, `exists`, `failed`). It is one small file that imports nothing.

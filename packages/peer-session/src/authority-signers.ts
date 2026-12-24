@@ -41,8 +41,8 @@ export interface GenesisSigners {
   readonly proofs: Readonly<Record<string, ProofKind>>
   /** People who together stand in for the recovery code. */
   readonly helpers: Helpers | null
-  /** Who counts the days (the host's key, where the log has a host). */
-  readonly by: string | null
+  /** Who counts the days (the host's key, where the log has a host): at least half of those named have to say that they are over. */
+  readonly by: readonly string[]
   readonly waitMs: number
   /** Null: one owner has the log. A number: a group has it, and as many of `devices` make a step at once (`Signers.need`). Then there are no proofs, no helpers and nobody who counts days. */
   readonly need: number | null
@@ -63,7 +63,7 @@ const firstLists = (creatorKeyHex: string, { devices = [principalOf(creatorKeyHe
 }
 
 export const genesisSigners = (creatorKeyHex: string, hostKeyHex?: string, given: Partial<GenesisSigners> = {}): GenesisSigners => ({
-  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? null : principalOf(hostKeyHex), waitMs: USUAL_WAIT_MS, need: null, ...firstLists(creatorKeyHex, given), ...given,
+  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? [] : [principalOf(hostKeyHex)], waitMs: USUAL_WAIT_MS, need: null, ...firstLists(creatorKeyHex, given), ...given,
 })
 
 /** Why a log can't begin with these, or null. */

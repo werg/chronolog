@@ -570,7 +570,8 @@ names the first keys of `list` in the same way, and with `keys: []` the log neve
 
 After that three keys of the owner count: **the passkey, the recovery code, and more than half of the standing devices.**
 
-- **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
+- **Two make a step at once. One alone waits** until those whom the log names (`signers.by`) have counted the days (`waitMs`, 7 days by default). At least half of them have to say so: one named, that one;
+  two, either; three, two. With three, one that lies alone or is gone decides nothing. Each counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
 - **A device and any of the three keys stop what waits.** Not a device alone: a thief who has unlocked one could stop an owner with only the paper code left, for ever.
 - **Helpers** with enough weight together are the recovery code, not a key beside it.

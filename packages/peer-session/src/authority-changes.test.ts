@@ -194,7 +194,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   signers_ask: { atOnce: by(owner, asks({ admit: second.id, lists: { closings: 1 } })) },
   signers_say: {
     waits: after(log => log.act(owner, [asks({ admit: second.id, lists: { closings: 1 } })]), agrees),
-    atOnce: after(log => log.act(owner, [asks({ by: null, waitMs: 30 * 86_400_000 })]), agrees),
+    atOnce: after(log => log.act(owner, [asks({ by: [], waitMs: 30 * 86_400_000 })]), agrees),
   },
   revoke_keyring: {
     waits: after(keyringOf(second), by(owner, { relation: 'revoke_keyring', principalHex: phone.id, keeps: [] })),
