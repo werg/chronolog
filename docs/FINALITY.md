@@ -743,12 +743,13 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   it, its writer seals the entry again under the new key, or the domain is final past its date. At most
   1,024 entries or 8 MiB of one link wait like that, and 4,096 or 32 MiB of all; the oldest go first, and
   are asked for again when a vote lists them. Key delivery to a new member never waits for finality: a
-  device that may deliver keys seals them as soon as it folds the admission and wrap key, and keeps
-  a list of the keys it sealed on admissions not final yet (in its store). Once such an admission is
-  final the entry is dropped. Should the log refuse the admission (late), the recipient is no member
-  in that device's authority, and the device starts a new epoch of the group without it, so the
-  recipient reads nothing written after. A private log's members deliver keys among themselves,
-  with no service.
+  device that may deliver keys seals them as soon as it folds the admission and wrap key. Should the log refuse the
+  admission (late), the group gets a new key without them, so they read nothing written after. Two things see to that.
+  An epoch's entry names the readers whose admission wasn't final when it was started (`pending`); if one of them isn't let in,
+  the group is marked stale on every device, also on one that never heard of the admission, and any writer starts the next epoch.
+  And every member's device keeps a list, in its store, of those it saw let in and whose admission isn't final. Where one is refused who may have
+  the group's newest key, a device that hands out keys starts a new one, whether it was the one that let them in or not. A private log's members deliver
+  keys among themselves, with no service.
 - **Expiries** (invites, proposals, delegation grants, join attestations) compare against author
   time. A backdated redemption can stretch an expiry by at most the open window, `slackMs`. Not-before
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by

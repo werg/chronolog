@@ -1692,7 +1692,7 @@ export class LogApplicationSession {
     })
     await hints.open()
     // Writes earlier sessions left unsettled are followed again: a refusal while closed is reported now
-    await app.#own.load()
+    await Promise.all([app.#own.load(), app.#loadPending()])
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
     app.#watchPeerCheckpoints()
@@ -3296,8 +3296,8 @@ export class LogApplicationSession {
     if (!authority) return []
     const latest = authority.latest()
     // Keys go out on the authority as this device folds it, provisional admissions included: a new
-    // member never waits for finality. Should the log refuse an admission later (late), the
-    // device that keyed it rotates the group (`#keysToProvisional`)
+    // member never waits for finality. Should the log refuse an admission later (late), the group
+    // gets another key (`#followPending`, and `pending` of the epoch's entry)
     // A keyring gets its own keys too: whoever comes in as it next has nothing of this session
     const self = latest.registers.keyringScopes.has(this.id) ? null : this.id
     return this.members().filter(m => {
@@ -3329,83 +3329,70 @@ export class LogApplicationSession {
       settled.registers.wrapKeys.get(principalHex) === authority.latest().registers.wrapKeys.get(principalHex)
   }
 
-  #provisionalKeysKey(): string {
-    return `la/${this.logId}/provisional-keys`
+  #pendingKey(): string {
+    return `la/${this.logId}/pending-keys`
   }
 
-  /** Keys this device sealed to members whose admission was not final yet: `group` → recipient → newest epoch sealed. */
-  async #provisionalKeys(): Promise<Map<string, Map<PrincipalId, string>>> {
-    const raw = await this.#store.get(this.#provisionalKeysKey())
-    const out = new Map<string, Map<PrincipalId, string>>()
-    if (raw === null) return out
+  /** Who may have which group's key though their admission isn't final yet: group → member → the newest epoch they may have it of (`#followPending`). */
+  readonly #pending = new Map<string, Map<PrincipalId, string>>()
+
+  async #loadPending(): Promise<void> {
+    const raw = await this.#store.get(this.#pendingKey())
+    if (raw === null) return
     try {
-      for (const [group, recipients] of Object.entries(JSON.parse(new TextDecoder().decode(raw)) as Record<string, Record<string, string>>)) {
-        out.set(group, new Map(Object.entries(recipients).filter((r): r is [PrincipalId, string] => isPrincipalId(r[0]) && typeof r[1] === 'string')))
+      for (const [group, members] of Object.entries(JSON.parse(new TextDecoder().decode(raw)) as Record<string, Record<string, string>>)) {
+        this.#pending.set(group, new Map(Object.entries(members).filter((m): m is [PrincipalId, string] => isPrincipalId(m[0]) && typeof m[1] === 'string')))
       }
-    } catch { /* unreadable: nothing to watch */ }
-    return out
+    } catch { /* unreadable: nobody to follow */ }
   }
 
-  async #keepProvisionalKeys(watch: ReadonlyMap<string, ReadonlyMap<string, string>>): Promise<void> {
-    const record = Object.fromEntries([...watch].filter(([, r]) => r.size > 0).map(([g, r]) => [g, Object.fromEntries([...r].sort(([a], [b]) => (a < b ? -1 : 1)))]))
-    const key = this.#provisionalKeysKey()
-    if (Object.keys(record).length > 0) await this.#store.put(key, utf8(JSON.stringify(record)))
-    else if (this.#store.delete !== undefined) await this.#store.delete(key)
-    else if ((await this.#store.get(key)) !== null) await this.#store.put(key, utf8('{}'))
-  }
-
-  /** Follow keys sealed now to members whose admission is not final yet (`#keysToProvisional`). A group's epochs come in their order. */
-  async #watchProvisional(sealed: readonly { readonly group: string; readonly epoch: string; readonly recipientHex: PrincipalId }[]): Promise<void> {
-    const provisional = sealed.filter(t => !this.#finallyAdmitted(t.group, t.recipientHex))
-    if (provisional.length === 0) return
-    const watch = await this.#provisionalKeys()
-    for (const t of provisional) {
-      const recipients = watch.get(t.group) ?? new Map<PrincipalId, string>()
-      recipients.set(t.recipientHex, t.epoch)
-      watch.set(t.group, recipients)
-    }
-    await this.#keepProvisionalKeys(watch)
+  #keepingPending: Promise<unknown> = Promise.resolve()
+  #keepPending(): void {
+    const key = this.#pendingKey(), record = Object.fromEntries([...this.#pending].map(([group, members]) => [group, Object.fromEntries(members)]))
+    this.#keepingPending = this.#keepingPending.then(async () => {
+      if (Object.keys(record).length > 0) await this.#store.put(key, utf8(JSON.stringify(record)))
+      else if (this.#store.delete !== undefined) await this.#store.delete(key)
+      else await this.#store.put(key, utf8('{}'))
+    }).catch(() => undefined)
   }
 
   /**
-   * Follow the keys this device sealed on provisional admissions: one the final authority admits is
-   * done with; one whose recipient this device's authority no longer admits (the log refused the
-   * admission as late) while it still holds the group's newest epoch gets the group rotated, so it
-   * reads nothing written after. A group already marked stale is left to `#rotateStale`. One with a
-   * newer epoch than the recipient has needs nothing, once that epoch is final: until then it may be
-   * refused, and the recipient's is the newest again. One whose newest epoch this device cannot key
-   * stays on the list. Returns the groups rotated.
+   * Keys go out before an admission is final, whoever hands them out: so every member's device follows who may have one. A member
+   * whose admission is final is done with, and so is one who isn't let in any more once a newer epoch is final: until then that may be refused, and
+   * theirs is the newest again.
    */
-  async #keysToProvisional(): Promise<readonly string[]> {
-    const watch = await this.#provisionalKeys()
-    if (watch.size === 0) return []
-    const rotate = this.#judgeProvisional(watch)
-    // Kept first: the rotation follows its own provisional recipients on top
-    await this.#keepProvisionalKeys(watch)
-    if (rotate.length > 0) await this.#startEpochs(rotate)
-    return rotate
-  }
-
-  /** Takes what is decided off `watch` (`#keysToProvisional`); returns the groups a refused member still reads. */
-  #judgeProvisional(watch: ReadonlyMap<string, Map<PrincipalId, string>>): string[] {
+  #followPending(): void {
     const latest = this.session.authority?.latest()
-    if (latest === undefined || watch.size === 0) return []
-    const readers = new Set(this.members().filter(m => m.capabilities.includes('read')).map(m => m.principalHex))
-    const rotate: string[] = []
-    for (const [group, recipients] of watch) {
-      const g = latest.registers.groups.get(group)
-      for (const [r, epoch] of [...recipients]) {
-        if (this.#finallyAdmitted(group, r)) { recipients.delete(r); continue }
-        if (readers.has(r) && groupAdmits(this.#authorityGenesis, latest.registers, group, r)) continue
-        if (g === undefined) recipients.delete(r)
-        else if (g.epochs.get(g.currentEpoch)! > (g.epochs.get(epoch) ?? 0)) { if (this.#finalEpoch(group, g.currentEpoch)) recipients.delete(r) }
-        else if (!latest.registers.staleGroups.has(group) && this.#mayStart(group)) {
-          recipients.delete(r)
-          if (!rotate.includes(group)) rotate.push(group)
-        }
+    if (latest === undefined) return
+    const { policy, finalThroughMs } = this.session.finality(AUTHORITY_DOMAIN)
+    if (this.#pending.size === 0 && (policy === null || (finalThroughMs ?? -1) >= latest.timeMs)) return
+    let changed = false
+    for (const [group, g] of latest.registers.groups) {
+      if (!this.#mayStart(group)) continue
+      const before = this.#pending.get(group), members = new Map(before), readers = new Set(this.#recipients(group).map(m => m.principalHex))
+      for (const id of new Set([...members.keys(), ...readers])) {
+        if (this.#finallyAdmitted(group, id)) members.delete(id)
+        else if (readers.has(id)) members.set(id, g.currentEpoch)
+        // The epoch itself was refused: they may have the one before
+        else if (!g.epochs.has(members.get(id)!)) members.set(id, g.currentEpoch)
+        else if (this.#isNewer(g, members.get(id)!) && this.#finalEpoch(group, g.currentEpoch)) members.delete(id)
       }
+      if (members.size === (before?.size ?? 0) && [...members].every(([id, epoch]) => before?.get(id) === epoch)) continue
+      changed = true
+      if (members.size > 0) this.#pending.set(group, members)
+      else this.#pending.delete(group)
     }
-    return rotate
+    if (changed) this.#keepPending()
+  }
+  /** Whether the group has a newer epoch than this one. */
+  #isNewer(g: GroupEpochRegister, epoch: string): boolean { return g.epochs.get(g.currentEpoch)! > (g.epochs.get(epoch) ?? 0) }
+
+  /** Whether somebody who isn't let in any more may have the group's newest key: their admission was refused after they had been given it. */
+  #heldByRefused(group: string, g: GroupEpochRegister): boolean {
+    const members = this.#pending.get(group)
+    if (members === undefined) return false
+    const readers = new Set(this.#recipients(group).map(m => m.principalHex))
+    return [...members].some(([id, epoch]) => !readers.has(id) && !this.#isNewer(g, epoch))
   }
 
   /**
@@ -3428,6 +3415,7 @@ export class LogApplicationSession {
 
   /** The groups `#rotateStale` would start a new epoch of now. */
   #groupsToRotate(): string[] {
+    this.#followPending()
     const at = this.session.authority?.latest()
     if (at === undefined) return []
     const keyer = this.can('admit') || this.can('deliver_keys')
@@ -3436,6 +3424,8 @@ export class LogApplicationSession {
     const may = (group: string): boolean => keyer || isCircle(group) || this.can('write')
     const groups = new Set<string>(at.registers.staleGroups)
     for (const group of at.registers.groups.keys()) if (this.#epochExpired(group, at)) groups.add(group)
+    // The log says of nobody that they were refused, so only who may start a key at any time does it here
+    for (const [group, g] of at.registers.groups) if ((keyer || isCircle(group)) && this.#heldByRefused(group, g)) groups.add(group)
     if (keyer) {
       for (const d of this.genesis.domains) {
         if (domainLabel(d) !== 'public' && !at.registers.groups.has(domainLabel(d))) groups.add(domainLabel(d))
@@ -3472,8 +3462,10 @@ export class LogApplicationSession {
       // could write unseen), this device included when it may write
       const seeds = new Map(recipients.map(r => [r.principalHex, hidden && this.session.authority!.writes(r.principalHex) ? createPseudonym() : null]))
       const mine = seeds.get(this.id), own = mine !== undefined ? mine : hidden && this.session.authority!.writes(this.id) ? createPseudonym() : null
+      // Whoever comes in by this very entry stands or falls with it
+      const pending = recipients.filter(m => !added.has(m.principalHex) && !this.#finallyAdmitted(group, m.principalHex)).map(m => m.principalHex)
       const spec = groupEpoch(group, key, [...new Set([...seeds.values(), own])].flatMap(p => (p === null ? [] : [p.publicKey])))
-      assertions.push({ relation: 'group_epoch', ...spec })
+      assertions.push({ relation: 'group_epoch', ...spec, ...(pending.length > 0 ? { pending } : {}) })
       for (const r of recipients) {
         const pseudonym = seeds.get(r.principalHex), wrapKeyHex = at.registers.wrapKeys.get(r.principalHex)!
         const lockbox = await this.#seal(group, key, r.principalHex, wrapKeyHex, pseudonym?.seed)
@@ -3490,7 +3482,6 @@ export class LogApplicationSession {
     let sent = false
     try { ({ sent } = await this.#authority(assertions, { ...rest, lockboxes, epochKeys: started })) }
     finally { if (!sent) for (const id of ids) this.#delivered.delete(id) }
-    await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
     return { sent }
   }
 
@@ -5153,7 +5144,7 @@ export class LogApplicationSession {
       this.#emitStatus()
     }
     const missing = this.#missingKeys().map(k => `${k.group}@${k.epoch}`).join()
-    if (this.#wrapKeyDue() || (missing !== '' && missing !== this.#keysAsked) || (this.#handsOnKeys() && this.#judgeProvisional(await this.#provisionalKeys()).length > 0)) return now
+    if (this.#wrapKeyDue() || (missing !== '' && missing !== this.#keysAsked)) return now
     const turns = this.#keyWork().map(work => this.#keyTurn(work))
     return turns.length === 0 ? null : Math.min(...turns)
   }
@@ -5184,7 +5175,6 @@ export class LogApplicationSession {
   async #deliverKeysNow(explicitRecipient: string | null, service: boolean, inTurnOnly = !service): Promise<void> {
     await this.#tendSeat(service)
     if (!this.#handsOnKeys()) { this.#owedKeys = []; return }
-    if (service) await this.#keysToProvisional()
     const linked = new Set(this.#mesh?.list().map(info => info.peer))
     if (!service && linked.size === 0) return
     const owed = this.#keysOwed(explicitRecipient).filter(t => (service || (linked.has(t.member.principalHex) && !t.pseudonym && !this.#handed.has(t.id))) &&
@@ -5212,8 +5202,6 @@ export class LogApplicationSession {
       if (!service) {
         const reached = this.#mesh?.pushLockboxes(lockboxes)
         const handed = sealed.filter(t => reached?.has(t.member.principalHex) === true)
-        // Keys sealed to a member whose admission is not final yet are followed until it is
-        await this.#watchProvisional(handed.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
         for (const t of handed) this.#handed.add(t.id)
         return
       }
@@ -5228,7 +5216,6 @@ export class LogApplicationSession {
         this.#mesh?.pushLockboxes(lockboxes)
       }
       if (lockboxes.length > 0) this.#expectReader()
-      await this.#watchProvisional(owed.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
       for (const t of owed) this.#delivered.add(t.id)
       this.#owedKeys = []
     } catch (err) {

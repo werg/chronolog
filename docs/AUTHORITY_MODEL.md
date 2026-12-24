@@ -239,6 +239,9 @@ somebody leave the group and who that was, each upon the one before. If the log 
 it, or not all of these, the group stays marked: the device that started it may have given the key to
 somebody whose removal it hadn't heard of. The next writer starts a further epoch. One key too many
 does no harm, one too few would.
+Keys go out before an admission is final, and the log may still refuse it. So the entry also names
+those readers whose admission was open (`pending`), and the group is marked where one of them turns
+out not to be let in ([FINALITY.md](FINALITY.md)).
 Nobody starts a circle under the name of one that ended: they would come back to its keys.
 Peers check the epoch too, as the service does, but at the entry's author time. They refuse an
 entry under an epoch that a rotation closed before it was written. History written before

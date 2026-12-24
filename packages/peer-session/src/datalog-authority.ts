@@ -775,7 +775,8 @@ export type AuthorityAssertion =
    * key, and its name. Which one is the newest, the order of the entries says, so that two devices that start one at once start two,
    * and what is sealed under either can be read. Writes under earlier epochs stop. `left`: who had left the group, as far as its author
    * knew (`GroupEpochRegister.left`; none: nobody). If that isn't how it was, the key may be somebody's who had left, and the group
-   * needs another one. `number`: which one it is, for the first one of a copy, which goes on with its parent's. `pseudonyms` are the sorted hashes of the epoch's hidden-sender keys, one per
+   * needs another one. `pending`: who gets the key though their admission isn't final yet, by the ids of their keys (none: left out). If one of them
+   * turns out not to have been let in, the group needs another one too. `number`: which one it is, for the first one of a copy, which goes on with its parent's. `pseudonyms` are the sorted hashes of the epoch's hidden-sender keys, one per
    * member (plus spares): the service counts each one's writes without learning whose it is.
    */
   | {
@@ -784,6 +785,7 @@ export type AuthorityAssertion =
       readonly epoch: string
       readonly pseudonyms: readonly string[]
       readonly left?: string
+      readonly pending?: readonly string[]
       readonly number?: number
     }
   | CircleAssertion
@@ -5375,6 +5377,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       nowLeft(id, [...regs.circles.get(id)?.keys() ?? []].filter(who => next.circles.get(id)?.has(who) !== true))
       if (!rotated.has(id) || next.circles.get(id)?.has(author) !== true) next.staleGroups.add(id)
     }
+  }
+  // Nor may the key be with somebody whose admission was refused, or fell away for another reason, after they had been given it
+  for (const a of ruled) {
+    if (a.relation !== 'group_epoch' || a.pending === undefined) continue
+    const reads = (id: string): boolean => isCircle(a.group) ? next.circles.get(a.group)?.has(principalOf(id)) === true : canOn(after, deviceSubjectOf(id), 'read', `keys:${a.group}`, at)
+    if (!a.pending.every(reads)) next.staleGroups.add(a.group)
   }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)

@@ -328,6 +328,8 @@ content = [ part, salt, place, way ]                            as any shown par
   left out. Each entry by which somebody loses the right to read the group makes it `SHA-256(cbor([left, id, who]))`: the hash before it, the entry's id,
   and the key ids of those who left with it, sorted. All of it is text, hashes and ids as hex. The key only counts as fresh if the epoch names the hash as
   it stands just before its own entry. Otherwise somebody who had left may have the key, and the group waits for another epoch.
+- **And it says who got the key with their admission still open** (`pending` in `group_epoch`): the ids of their keys, sorted, left out where there is nobody.
+  If the log refuses one of these admissions, that one may not read the group where the epoch stands in the order, and the group waits for another epoch too.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the
   sealing.
 - **A hidden author:** the entry outside is signed by the pseudonym, has `at: null`, and its only sealed part is `entry`, the real one. The log goes by
@@ -646,7 +648,7 @@ enters it in the authority first.
 | `invite` | `key` (whole), `role`, `uses`, `until`, `account?` (a hash) |
 | `revoke_invite` | `invite` |
 | `redeem` | `invite`, `signature` |
-| `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `number?` (at least 2) |
+| `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `pending?` (key ids), `number?` (at least 2) |
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `import` | `alias`, `log`, `view`, `cut`, `genesis?`, `grants?`, `proofs?` |
