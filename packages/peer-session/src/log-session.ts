@@ -1551,8 +1551,7 @@ export class LogSession {
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
-    this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key))
-    this.keys.add(hexToBytes(options.identity.publicKeyHex))
+    this.keys = new LogKeys((id, key) => this.#store?.putKey(id, key), hexToBytes(options.identity.publicKeyHex))
     this.#entries = new EntryLogs(this.#entryHost())
     this.#votes = new SessionVotes(this.#votesHost(options.store ?? null), this.identity.id)
     const { engine } = options
@@ -1775,6 +1774,7 @@ export class LogSession {
     await Promise.all([preloadMLDSA65(), preloadStateTree()])
     const session = new LogSession(options)
     await session.#restore()
+    session.keys.keepOwn()
     // What was final before is so from the start
     await session.#closings.loaded()
     await session.#places.loaded()

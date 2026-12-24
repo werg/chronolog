@@ -24,7 +24,7 @@ import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authori
 import { sharedPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
-import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
+import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Gate, type Meter } from './page-harness.js'
 import { SigTrace, siteTable, type SigSummary } from './sig-trace.js'
 import { BUDGET } from './budgets.js'
 
@@ -64,13 +64,13 @@ interface Costs {
 
 async function makePage(n: number, options: { readonly mesh?: boolean; readonly presenceTtlMs?: number } = {}) {
   const serviceStore = new CountingBytesStore()
-  const service = new LogService({ identity: createLogIdentity(), store: serviceStore })
+  const service = new LogService({ identity: createLogIdentity(), store: serviceStore, autoVote: false })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
-    // Votes follow every entry half a second later, whatever is measured then. They have a budget of their own (`server-load.check.ts`), so none is due here
+    // Votes follow every entry half a second later, whatever is measured then. They have a budget of their own (`server-load.check.ts`), so none is due here, and the service doesn't look
     finality: sharedPolicy(service.info().voterId, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
@@ -95,7 +95,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
   for (let i = 1; i < n; i++) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i === 1 ? 'writer' : 'reader' })
   const watchers = pushHub(service)
   const meters: Meter[] = identities.map(() => newMeter())
-  const gates = identities.map(() => ({ paused: false }))
+  const gates = identities.map((): Gate => ({ paused: false }))
   const stores = identities.map(() => new CountingBytesStore())
   const rtc = meteredRtcNetwork()
   const apps: LogApplicationSession[] = []
@@ -177,15 +177,22 @@ describe('signatures and bytes per page-log operation', () => {
       await writer.sync()
       await reader.sync()
 
-      const ids: string[] = []
-      record('authorPublic', await page.measure(REPS, async r => { ids.push((await writer.write('feed', 'add', `public ${r}`)).id) }))
+      /** What a write itself costs, `REPS` of them: it waits for no request, and what goes out behind it counts with the upload. */
+      const author = async (name: string, write: (rep: number) => Promise<unknown>) => {
+        let release!: () => void
+        page.gates[1]!.hold = new Promise(resolve => { release = resolve })
+        record(name, await page.measure(REPS, async r => { await write(r) }))
+        delete page.gates[1]!.hold
+        return release
+      }
+      const sendPublic = await author('authorPublic', r => writer.write('feed', 'add', `public ${r}`))
       // Per fact: one upload and one receipt carry the REPS facts
-      record('uploadPublic', perFact(await page.measure(1, async () => { await writer.sync() }), REPS))
+      record('uploadPublic', perFact(await page.measure(1, async () => { sendPublic(); await writer.sync() }), REPS))
       record('receivePublicViaService', perFact(await page.measure(1, async () => { await reader.sync() }), REPS))
       expect((await reader.query<unknown[]>('feed', null)).length).toBe(1 + REPS)
 
-      record('authorPrivate', await page.measure(REPS, async r => { await writer.write('notes', 'add', { text: `private ${r}` }) }))
-      record('uploadPrivate', perFact(await page.measure(1, async () => { await writer.sync() }), REPS))
+      const sendPrivate = await author('authorPrivate', r => writer.write('notes', 'add', { text: `private ${r}` }))
+      record('uploadPrivate', perFact(await page.measure(1, async () => { sendPrivate(); await writer.sync() }), REPS))
       record('receivePrivateViaService', perFact(await page.measure(1, async () => { await owner.sync() }), REPS))
       expect((await owner.query<unknown[]>('notes', null)).length).toBe(REPS)
 

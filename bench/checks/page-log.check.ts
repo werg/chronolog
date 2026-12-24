@@ -35,7 +35,6 @@ const SLACK = 1_000
 interface Measured {
   readonly reduces: number
   readonly verifies: number
-  readonly factVerifies: number
   readonly requests: number
   readonly ms: number
   readonly byMethod: Record<string, number>
@@ -90,7 +89,7 @@ async function makePage(before: number) {
     const c1 = perfCounters()
     const d = (k: string) => (c1[k] ?? 0) - (c0[k] ?? 0)
     const t = meterTotals([meter])
-    return { app: device, measured: { reduces: d('vm.reduce'), verifies: d('mldsa65.verify'), factVerifies: d('mldsa65.verify:chronolog/entries/v2'), requests: t.requests, ms: Math.round(ms), byMethod: t.byMethod } }
+    return { app: device, measured: { reduces: d('vm.reduce'), verifies: d('mldsa65.verify'), requests: t.requests, ms: Math.round(ms), byMethod: t.byMethod } }
   }
   return { open, close: () => app.close() }
 }
@@ -129,6 +128,6 @@ describe('page-log opens: cold join from the checkpoint, warm open with nothing 
     }
     // The checkpoint makes a cold join's work independent of the history before it
     expect(new Set(joins.map(j => j.reduces)).size, JSON.stringify(joins)).toBe(1)
-    expect(new Set(joins.map(j => j.factVerifies)).size, JSON.stringify(joins)).toBe(1)
+    expect(new Set(joins.map(j => j.verifies)).size, JSON.stringify(joins)).toBe(1)
   })
 })
