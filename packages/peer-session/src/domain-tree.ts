@@ -9,6 +9,7 @@
  * | `program` | by topic, and by the name with a `*` that topics are made by: the hash of the program bound to it |
  * | `results` | by topic: the results it keeps, by their numbers |
  * | `last` | by author (principal id): id and time of the last accepted write |
+ * | `history` | what came of every entry: `list`, the root of a list of its own, and `edge`, what its next item needs (domain-history.ts). Not there before the first |
  * | `imported` | ids of the family facts folded as imports |
  * | `guests` | what guests have spent of their limits (`spendGuest`): `all`, `key:<id>` and `account:<name>` |
  * | `once` | what counts once (kernel/src/once-marks.ts): by the day its end falls on, or `ever`, then by the log and domain it stands in, and by its mark the id of the entry that counts |
@@ -22,7 +23,8 @@ import { bytesToHex, concatBytes, equalBytes, hexToBytes, isTemplate, sha256Sync
 import { aes256GcmOpenSync, aes256GcmSealSync, epochKeyCommitment, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
-import { ALLOWANCE_BYTES, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
+import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
+import { type HistoryEnd, historyAfter, historyLength, outcomeRoot } from './domain-history.js'
 import type { ChainRow, LogRows } from './log-rows.js'
 import { changes, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 import { ContentPlaces } from './log-sealed-content.js'
@@ -108,6 +110,14 @@ function readLog(value: unknown): LogRows {
   }
 }
 
+function readHistory(value: unknown): EntryHistory {
+  if (value === null) return EntryHistory.none()
+  const { list, edge } = value as { readonly list?: unknown; readonly edge?: unknown }
+  if (!(list instanceof Uint8Array) || !(edge instanceof Uint8Array)) throw damaged('the history')
+  const end: HistoryEnd = { list, edge }
+  return EntryHistory.from(historyLength(end), end)
+}
+
 /** The edits that lead from the tree of `before` to that of `after`: work for what is another object in the two, where one began as a copy of the other. */
 function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null, logAfter: LogRows | null, isPrivate: boolean): Edit[] {
   const out: Edit[] = []
@@ -115,6 +125,10 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
     if (logAfter === null) out.push({ path: ['log'], gone: true })
     else if (logBefore === null) out.push({ path: ['log'], value: logValue(logAfter) })
     else out.push(...changes(logValue(logBefore), logValue(logAfter), ['log']))
+  }
+  if (!after.history.same(before.history)) {
+    out.push(after.history.count === 0 ? { path: ['history'], gone: true }
+      : { path: ['history'], value: after.history.end<HistoryEnd>((from, entries) => historyAfter(from, entries.map(entry => outcomeRoot(entry, isPrivate)))) })
   }
   for (const topic of after.states.changedSince(before.states)) topicEdits(topic, before.states, after.states, isPrivate, out)
   for (const [at, was, now] of [['program', before.programs, after.programs], ['write', before.writes, after.writes]] as const) for (const key of now.changedSince(was)) {
@@ -259,9 +273,9 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log] = await Promise.all([
+      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history] = await Promise.all([
         this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
-        this.#at(tree, ['log'], 'whole', null),
+        this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null),
       ])
       if ((trees as string[]).length > 0) await this.#topics.ready()
       const states = new TopicState()
@@ -281,7 +295,7 @@ export class DomainTree {
           if (typeof time !== 'number') throw damaged('the last write of an author')
           return [hexOf(author), { opId: hexOf(id), authorTimestampMs: time }]
         })),
-        imported: new SharedSet(entriesOf(imported).map(([id]) => hexOf(id))), once,
+        imported: new SharedSet(entriesOf(imported).map(([id]) => hexOf(id))), once, history: readHistory(history),
         guests: new SharedMap(entriesOf(guests).map(([who, row]): [string, Uint8Array] => {
           if (typeof who !== 'string' || !(row instanceof Uint8Array) || (row.length !== ALLOWANCE_BYTES && row.length !== 2 * ALLOWANCE_BYTES)) throw damaged('what a guest has spent')
           return [who, row]
@@ -648,8 +662,11 @@ export class DomainTree {
   }
 }
 
-/** The root of a fold's state, made from all of it, so every value has to be there. For comparing two; a session's own tree follows its fold. */
-export function stateRootOf(fold: { rows(): DomainRows }): string {
-  const tree = new DomainTree()
+/**
+ * The root of a fold's state, made from all of it, so every value has to be there. For comparing two; a session's own tree follows its fold. A private domain's
+ * is one that nobody signs: it is under no key of the domain.
+ */
+export function stateRootOf(fold: { readonly label: string; rows(): DomainRows }): string {
+  const tree = new DomainTree(fold.label === 'public' ? undefined : stateKeyOf(new Uint8Array(32), 0, '', ''))
   try { return bytesToHex(tree.root(fold.rows())) } finally { tree.close() }
 }

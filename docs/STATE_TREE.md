@@ -48,10 +48,13 @@ to one member shows no other. A string or byte value over 4 KB is a list of 4 KB
 late, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
 ones would have two roots.
 
-- An item is a small map: the entry's id, who signed it, and the outcome of each part: topic, command, input, and the answer or why it was refused. So one field can be shown
-  without the others. A list finds an item by its number, so whoever shows an outcome must know its place.
-- Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 300 bytes, and not the items. Payer and payee
+- An item is the root of a small map: `id`, the entry's, and `parts`, what came of each of its commands: `answer`, or `refused` with why, or `unfinished`. So one field can be shown
+  without the others. Who signed the entry, its topics, commands and input aren't said again: the id stands for them, and [the entry's own parts](ENTRY_FORMAT.md) show each of
+  them under it. A list finds an item by its number, so whoever shows an outcome must know its place.
+- Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 700 bytes, and not the items. Payer and payee
   keep the path of their own entry; whoever has the entries can make any path.
+- In a private domain a key made of the entry's own seed hides the places of an item, and not the group's key. So the list is the same on a device that folded an entry when it
+  came as on one that folds it years and many keys later.
 - A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
   moves all items behind it.
 

@@ -62,9 +62,9 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 |---|---|
 | `topic` | By topic, the root of its state's own tree stands here, so a path goes right on into it. A topic without a state has no entry |
 | `program` | By topic: hash of the program that runs. Also under a name that binds many topics (`account/*`), for those not made yet |
-| `write` | By topic, 72 bytes: id of the last accepted write, the running digest over the topic's places, and their number |
+| `write` | By topic: id of the last accepted write, 32 bytes |
 | `results` | By topic: the results it keeps, by their numbers |
-| `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
+| `history` | What came of every entry: `list`, the root of a list of its own, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
 | `last` | By author: the last accepted write |
 | `guests` | What guests used up in the current window: `all`, `key:<id>`, `account:<name>` ([guest limits](FINALITY.md#guest-limits)) |
 | `once` | What counts once: requests with an end, and rows of other logs that were taken. By the day the end falls on, or `ever` for those without one, then by log and domain, then the mark ([Entry format §3](ENTRY_FORMAT.md)) with the id of the entry that counts. A day goes whole, once nothing dated on it or before can come in any more |

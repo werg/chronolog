@@ -9,6 +9,7 @@ import { storable, TextKeysMergedError, wellFormedText } from './recordable-text
 import type { FactLabel } from './codec.js'
 import { onceRefusal, requestMark, type EntryRequest } from './entry.js'
 import { bringsSource, type Given, type ShownRows } from './shown.js'
+import { EntryHistory, partOutcome } from './entry-history.js'
 import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
 import type { DurableContinuation } from './contracts.js'
@@ -216,7 +217,7 @@ const keysOf = (change: FactChange | undefined): readonly string[] => change ===
 ]
 
 /**
- * Everything a domain holds at some point but its outcomes, and all that stands under its root
+ * Everything a domain holds at some point, and all that stands under its root
  * (peer-session/src/domain-tree.ts). Values may still be in storage. A copy costs nothing, and later facts don't change it.
  */
 export interface DomainRows {
@@ -240,12 +241,14 @@ export interface DomainRows {
   readonly once: OnceMarks
   /** Each topic's newest results. */
   readonly results: SharedMap<TopicResults | TopicPage<TopicResults>>
+  /** What came of every entry. */
+  readonly history: EntryHistory
 }
 /** The rows of a domain that begins. */
-export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap() })
+export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap(), history: EntryHistory.none() })
 const copyRows = (cut: DomainRows): DomainRows => ({
   topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
-  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(),
+  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(), history: cut.history.copy(),
 })
 /** The state of a batch program's topic. One with nothing in it is as one that never was. */
 const treeAt = (cut: DomainRows, topic: string): TopicTree => { const state = cut.states.raw(topic); return state instanceof TopicTree ? state : EMPTY_TREE }
@@ -1182,7 +1185,7 @@ export class DomainFoldEngine {
 
   /**
    * The domain's settled state as data: each topic's binding, state and results.
-   * `importState` puts it into a fresh engine. Outcomes of the facts before it are history, not state, and stay out.
+   * `importState` puts it into a fresh engine. What came of the facts before it stays out, so that engine has no root to sign (`start` goes on with one that has).
    */
   exportState(): DomainFoldState {
     const topics: Array<readonly [string, string | null, unknown]> = []
@@ -1362,6 +1365,8 @@ export class DomainFoldEngine {
     if (run.change !== undefined) applyTo(this.#at, run.change)
     // Only with an accepted write, so that every device drops the same ones with the same entry
     if (run.change?.author != null) this.#at.once.pass(row.decidedMs ?? timeOf(row))
+    // A withdrawn entry comes to nothing
+    if (run.outcomes.length > 0) this.#at.history.add({ id: row.entry.id, seed: row.entry.seed, parts: run.outcomes.map(partOutcome) })
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
       const { result, applies, ...outcome } = rec

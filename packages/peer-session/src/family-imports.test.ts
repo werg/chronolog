@@ -547,7 +547,7 @@ describe('the fold applies a family command once, as itself or imported', () => 
     expect(e.exportState().imported).toBeUndefined()
     // A replica from a checkpoint of that fold refuses it alike
     const restored = engine()
-    restored.importState(e.exportState())
+    restored.start(e.rows())
     expect(stateRootOf(restored)).toBe(stateRootOf(e))
     expect(await apply(restored, [importOf(own, 30)])).toEqual([['rejected', `FAMILY_IMPORT_OWN:${ownId}`]])
     expect(posts(restored)).toEqual([[{ text: 'own' }]])

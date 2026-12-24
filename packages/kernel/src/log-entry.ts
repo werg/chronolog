@@ -25,6 +25,8 @@ export interface LogEntry {
   readonly head: EntryHead
   /** `head.by` in hex. */
   readonly by: PrincipalId
+  /** What hides its parts from whoever isn't shown them. */
+  readonly seed: Uint8Array
   readonly parts: readonly EntryPart[]
   /** Null only where its value is wrong. */
   readonly request: EntryRequest | null
@@ -113,7 +115,7 @@ function takenOf(part: EntryPart, parts: readonly EntryPart[]): NonNullable<LogE
 export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?: { readonly id: Uint8Array; readonly copy: Uint8Array }): LogEntry {
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
-  const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
+  const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, seed: entry.seed, parts, request: readRequest(parts) }
   const nothing = { commands: [], says: [], notes: [], expects: [], content: [], shown: [], approved: false, askedFrom: null, along: [], signers: [], family: null, takes: null }
   let expects: EntryExpectation[] = [], content: string[] = [], approved = false, askedFrom: string | null = null, along: Uint8Array[] = [], signers: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
   const shown: ShownRows[] = []
@@ -171,7 +173,7 @@ export function readShownRequest(id: Uint8Array, shown: Uint8Array): LogEntry | 
     if (note === null || (note !== undefined && !note[0].startsWith('note/'))) return null
     const hex = bytesToHex(id)
     return {
-      id: hex, copy: hex, head, by: bytesToHex(head.by) as PrincipalId, parts: [first, ...note === undefined ? [] : [note]], request, notes: note === undefined ? [] : [statementOf(note)],
+      id: hex, copy: hex, head, by: bytesToHex(head.by) as PrincipalId, seed: new Uint8Array(), parts: [first, ...note === undefined ? [] : [note]], request, notes: note === undefined ? [] : [statementOf(note)],
       commands: [], says: [], expects: [], content: [], shown: [], approved: false, askedFrom: null, along: [], signers: [], family: null, takes: null, wrong: null,
     }
   } catch { return null }

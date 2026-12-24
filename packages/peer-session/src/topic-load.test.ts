@@ -74,7 +74,7 @@ describe('a topic that is loaded when a program first reads it', () => {
     const root = async (app: LogApplicationSession) => {
       const rows = app.session.getEngine('app').rows()
       for (const topic of rows.states.keys()) for (const held of [rows.states.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
-      return stateRootOf({ rows: () => rows })
+      return stateRootOf({ label: 'public', rows: () => rows })
     }
 
     const desk = await open(owner)
