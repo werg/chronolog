@@ -3,8 +3,11 @@ import type { CommandOutcomeRecord } from './domain-fold.js'
 /** An entry that was folded, and what came of it. Who signed it and what it asked for is not said here: its id stands for that. */
 export interface FoldedEntry {
   readonly id: string
-  /** What hides its parts in a private log. It hides here what came of them. */
-  readonly seed: Uint8Array
+  /**
+   * In a private domain what hides the entry's parts: it hides here what came of them. Null in a public one. It goes by the domain and not by who sums up: a device
+   * that waits for a new key has a public tree meanwhile, and all copies share the sum.
+   */
+  readonly seed: Uint8Array | null
   /** What came of its commands, in their order. */
   readonly parts: readonly PartOutcome[]
 }

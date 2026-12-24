@@ -20,11 +20,11 @@ const EDGE = { maxBytes: 4_096, maxNodes: 256 }
 const HERE: Path = []
 
 /** The tree of an item. The caller gives it back. */
-export function outcomeTree({ id, seed, parts }: FoldedEntry, isPrivate: boolean): Tree {
-  return Tree.of({ id: hexToBytes(id), parts }, isPrivate ? [keyOf(hkdfSha256(seed, hexToBytes(id), utf8('chronolog/outcome'), 32))] : undefined)
+export function outcomeTree({ id, seed, parts }: FoldedEntry): Tree {
+  return Tree.of({ id: hexToBytes(id), parts }, seed !== null ? [keyOf(hkdfSha256(seed, hexToBytes(id), utf8('chronolog/outcome'), 32))] : undefined)
 }
-export function outcomeRoot(entry: FoldedEntry, isPrivate: boolean): Uint8Array {
-  const tree = outcomeTree(entry, isPrivate)
+export function outcomeRoot(entry: FoldedEntry): Uint8Array {
+  const tree = outcomeTree(entry)
   try { return tree.root } finally { tree.release() }
 }
 
