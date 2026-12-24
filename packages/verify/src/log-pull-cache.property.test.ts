@@ -8,7 +8,7 @@
  * position, a pull through the cache answers what the service itself answers, and each `$log`
  * notice names a settlement mark no earlier notice named.
  */
-import { written } from '../../peer-session/src/entries.fixture.js'
+import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
@@ -111,7 +111,7 @@ describe('Layer 3: cached public pulls after notices', () => {
         const settled: string[] = []
         const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
         const authority = async (...assertions: Parameters<typeof createAuthorityEntry>[0]['assertions'][number][]) => {
-          const res = await service.submitAuthorityEntry(logId, createAuthorityEntry({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }))
+          const res = await handIn(service, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }) })
           expect(res.ok).toBe(true)
         }
         const fact = () => written(owner, { logId, domain: 'app', at: genesis.createdAtMs + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
@@ -143,7 +143,7 @@ describe('Layer 3: cached public pulls after notices', () => {
             if (s.kind === 'settle' || s.kind === 'admit' || s.kind === 'withdraw' && settled.length) ms++
             if (s.kind === 'settle') {
               for (let i = 0; i < s.n; i++) {
-                const res = await service.submitEntry(logId, { domain: 'app', ...fact() })
+                const res = await handIn(service, logId, { domain: 'app', ...fact() })
                 expect(res.ok).toBe(true)
               }
               settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.id))

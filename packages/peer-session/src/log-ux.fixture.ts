@@ -19,13 +19,13 @@ export async function openMessages(encrypted = false) {
   const genesis = await createLog(host, {
     creator: identity,
     // The service anchors alone with a short window, so writes become final within a test
-    finality: notaryPolicy(host.info().voterId, { slackMs: 2_500, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { quietMs: 2_500, intervalMs: 0 }),
     domains: [{ domain: 'app', privacy: { content: encrypted ? { group: label } : 'public' }, isDefaultDomain: true, topics: ['messages'] }],
     ...(encrypted ? { initialGroups: [groupEpoch(label, key)] } : {}),
   })
   const open = async () => {
     const app = await LogApplicationSession.open({ identity, host, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    if (encrypted) app.session.setGroupKey(label, 1, key)
+    if (encrypted) app.session.setGroupKey(label, key)
     await app.sync()
     return app
   }

@@ -179,7 +179,7 @@ it('standard error is cut the same way, without a blob', async () => {
   expect(await step('f')).toMatchObject({ status: 'suspended', stderrBytes: 100_001 })
 })
 
-it('each member of a private domain runs such a step, comes to the same output and holds the blob: a private step has no claim', async () => {
+it('each member of a private domain runs such a step, comes to the same output and holds the blob', async () => {
   const bytes = wat(`(module ${IMPORTS} (memory (export "memory") 8 64) (func (export "_start")
     (memory.fill (i32.const 4096) (i32.const 116) (i32.const 100000)) (i32.store (i32.const 0) (i32.const 4096)) (i32.store (i32.const 4) (i32.const 100000))
     (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 12)))))`)
@@ -189,7 +189,7 @@ it('each member of a private domain runs such a step, comes to the same output a
     const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
       program: await putWasmContinuationProgram(cas, compiled, 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
     const table = new DerivationTable({ cas, allowed: new Set([fn]), partition: 'private', memoScope: 'team', policy: { mode: 'trust', trustedSigners: '*', threshold: 1 },
-      privateContent: { get: () => Promise.resolve(null), seal: () => Promise.resolve({ id: 'sealed' }) }, sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
+      sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
     const request = { fn, context: {}, inputs: { quantum: { entry: '_start' } } }
     await table.resolve(request)
     return { cas, answer: table.known(request)! }
@@ -198,8 +198,6 @@ it('each member of a private domain runs such a step, comes to the same output a
   expect(second.answer.outputRoot).toBe(first.answer.outputRoot)
   for (const { cas, answer } of [first, second]) {
     expect(answer.basis).toBe('executed')
-    // Its output names private content (its memory, this blob), so it is not sealed for a claim
-    expect(answer.outputContentRef).toBeUndefined()
     const hash = parseCasRef((answer.output as unknown as Output).stdoutDeltaRef!)
     expect(await cas.get(hash, 'public')).toBeNull()
     expect((await readBlobDag(cas, hash, 'private', { canonical: true, maxBytes: 1 << 20 }))?.byteLength).toBe(100_000)

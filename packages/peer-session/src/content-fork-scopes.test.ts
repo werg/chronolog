@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { epochKeyCommitment } from '@chronolog/crypto'
 import { ApplicationContent, type ContentAuthority } from './content.js'
 import { contentFixture, payload } from './content-test-fixture.js'
 
@@ -19,12 +20,12 @@ describe('inherited encrypted content scopes', () => {
     const childStore = new MemoryBytesStore()
     const childCas = new ContentAddressedStore({ store: childStore })
     await childCas.putManyVerified(closure)
-    const childId = 'a1'.repeat(32), childKey = new Uint8Array(32).fill(0xa1)
+    const childId = 'a1'.repeat(32), childKey = new Uint8Array(32).fill(0xa1), childEpoch = epochKeyCommitment(childKey), parentEpoch = epochKeyCommitment(f.epochKey)
     const authority: ContentAuthority = {
-      applicationId: childId, isReader: () => true, currentEpoch: () => 0,
-      epochKey: epoch => epoch === 0 ? childKey : null,
+      applicationId: childId, isReader: () => true, currentEpoch: () => childEpoch,
+      epochKey: epoch => epoch === childEpoch ? childKey : null,
       inheritedScope: applicationId => applicationId === f.applicationId
-        ? { epochKey: epoch => epoch === 0 ? f.epochKey : null } : null,
+        ? { epochKey: epoch => epoch === parentEpoch ? f.epochKey : null } : null,
     }
     const child = new ApplicationContent({ store: childStore, cas: childCas, authority, identity: f.identities[1]!, storageId: 'child' })
     cleanup.push(() => child.close())
@@ -52,7 +53,7 @@ describe('inherited encrypted content scopes', () => {
     const child = new ApplicationContent({
       store: childStore, cas: childCas, identity: f.identities[1]!, storageId: 'new-child-reader',
       authority: {
-        applicationId: 'b2'.repeat(32), isReader: () => reader, currentEpoch: () => 0,
+        applicationId: 'b2'.repeat(32), isReader: () => reader, currentEpoch: () => reference.profile === 'authored-content-v1' ? reference.epoch : null,
         // Even equal destination key bytes must not stand in for an original recipient grant.
         epochKey: () => f.epochKey,
         inheritedScope: applicationId => applicationId === f.applicationId ? { epochKey: () => sourceKey } : null,

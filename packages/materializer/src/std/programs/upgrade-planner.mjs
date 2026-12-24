@@ -3,7 +3,7 @@
  * (docs/SOVEREIGN_UPDATES.md §7.1).
  *
  * Computes one canonical `UpgradePlan` across CLI, MCP, `SessionStart` hooks, and browser UI
- * from the log's own authority/track state + verified imported `chronolog-release-view/v1` entries.
+ * from the log's own bindings and the releases a release log showed it (docs/SHOWN.md).
  */
 
 function parseSemver(v) {

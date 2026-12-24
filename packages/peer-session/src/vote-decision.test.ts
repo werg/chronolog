@@ -77,7 +77,7 @@ describe('what votes decide', () => {
     const outcome = (fork: Vote) => {
       const book = new VoteBook()
       for (const st of [...honest, fork]) book.add(st)
-      return decide({ votes: book, policy: resolveSettlement({ signers: { roles: ['admin'] }, slackMs: 100, equivocators: 1 })!, facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
+      return decide({ votes: book, policy: resolveSettlement({ signers: { roles: ['admin'] }, quietMs: 100, equivocators: 1 })!, facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
     }
     // One of four may lie, so the first votes accept or refuse only where all four agree
     expect(outcome(forks[0]!).decisions.get(id(1))).toBe('accepted')

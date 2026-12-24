@@ -43,7 +43,7 @@ export interface ProllySyncReadOptions extends ProllyReadOptions {
 
 export interface ProllySyncWriteOptions extends ProllyWriteOptions {
   readonly readPartition?: CasPartition | 'any'
-  readonly onMissingCas?: (hash: string) => never
+  readonly onMissingCas?: (hash: string, parent?: string) => never
 }
 
 export interface ProllySyncRangeOptions extends ProllyRangeOptions {
@@ -376,18 +376,19 @@ export function getProllyValueNodeSync(
   if (header.count === 0) return null
   const storageKey = toStorageKey(key, header.keyMode, header.domain)
   let currentHash = header.nodeCasHash
-  let level = header.height
+  let level = header.height, parent: string | undefined
   while (level > 0) {
-    const node = loadLeafOrBranchSync(store, currentHash, partition, options.onMissingCas)
+    const node = loadLeafOrBranchSync(store, currentHash, partition, options.onMissingCas, parent)
     if (node.kind !== 'branch' || node.level !== level) {
       throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
     }
     const idx = findChildIndex(node.children, storageKey)
     if (compareBytes(storageKey, node.children[idx]!.maxKey) > 0) return null
+    parent = currentHash
     currentHash = node.children[idx]!.casHash
     level -= 1
   }
-  const leaf = loadLeafOrBranchSync(store, currentHash, partition, options.onMissingCas)
+  const leaf = loadLeafOrBranchSync(store, currentHash, partition, options.onMissingCas, parent)
   if (leaf.kind !== 'leaf') throw new CasContentInvalidError('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
   const entryIdx = findEntryIndex(leaf.entries, storageKey)
   if (entryIdx < 0) return null
@@ -652,6 +653,20 @@ export function missingRangeValuesSync(store: ContentAddressedStore, root: strin
   return missing
 }
 const MISSING_VALUES = 4096
+
+/**
+ * `hash`, which memory lacks, and up to `most` nodes beside it under the branch `parent` that it lacks too: whoever reads or writes one key after another goes
+ * there next. Never what the tree's values name. A hint, as `missingRangeValuesSync` is.
+ */
+export function missingBesideSync(store: ContentAddressedStore, hash: string, parent: string | undefined, partition: CasPartition | 'any' = 'any', most = MISSING_BESIDE): readonly string[] {
+  try {
+    const node = parent === undefined ? null : store.getSyncView(parent, partition), branch = node === null ? null : decodeProllyNodeCached(store, parent!, node)
+    if (branch?.kind !== 'branch') return [hash]
+    const all = branch.children.map(child => child.casHash), at = all.indexOf(hash), from = Math.max(0, Math.min(at - (most >> 1), all.length - most))
+    return [hash, ...at < 0 ? [] : all.slice(from, from + most).filter(other => other !== hash && store.getSyncView(other, partition) === null)]
+  } catch { return [hash] }
+}
+const MISSING_BESIDE = 32
 
 /** Read the ordered keys in a range without loading the value nodes. */
 export function rangeProllyKeysSync(

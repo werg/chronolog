@@ -21,6 +21,7 @@ import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
 import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
+import { sharedPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Meter } from './page-harness.js'
@@ -69,6 +70,8 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
   const secretKey = generateEpochKey()
   const genesis = await createLog(service, {
     creator: owner,
+    // Votes follow every entry half a second later, whatever is measured then. They have a budget of their own (`server-load.check.ts`), so none is due here
+    finality: sharedPolicy(service.info().voterId, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
@@ -82,7 +85,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-  setup.setGroupKey(SECRET, 1, secretKey)
+  setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
@@ -102,7 +105,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
       ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
       ...(options.mesh === true ? { peers: { createPeerConnection: rtc.network.createPeerConnection(String(i)), ice: { iceServers: [{ urls: 'stun:stun.example.test' }] }, retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: 500, timeoutMs: 30_000 } } : {}),
     })
-    if (i <= 1) app.session.setGroupKey(SECRET, 1, secretKey)
+    if (i <= 1) app.session.setGroupKey(SECRET, secretKey)
     await app.sync()
     apps.push(app)
   }
@@ -290,15 +293,11 @@ describe('signatures and bytes per page-log operation', () => {
       expect(rtcBytes / rtcFrames).toBeLessThanOrEqual(4_900)
       // Each exchange is measured settled, so a window holds what its write caused and nothing of
       // the one before: neither end has a frame left to send when a write is measured, nor when it
-      // is done. The owner votes at most every `intervalMs` (a minute): the warm
-      // write's vote has reached the writer before the first window, and the next is due long
-      // after the last
+      // is done
       const settledLinks = async () => { await Promise.all([owner.peers.settled(), writer.peers.settled()]) }
       const votes = () => owner.session.peerVoteItems('feed').map(i => i.id).join()
-      const before = votes()
       await writer.write('feed', 'add', 'warm')
       await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
-      await waitFor(() => votes() !== before && writer.session.peerVoteItems('feed').map(i => i.id).join() === votes(), 20_000)
       await settledLinks()
       const signed = votes()
       // As deployed: the link carries the fact and the service's change notice still reaches the owner

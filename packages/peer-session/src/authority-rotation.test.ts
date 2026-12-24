@@ -1,22 +1,20 @@
 import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
 import { bytesToHex, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeEntry, type DomainProgram } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import type { DomainProgram } from '@chronolog/kernel'
+import { MemoryBytesStore } from '@chronolog/records'
 import {
   admitAs, buildLogGenesis, committeePolicy, createLog, createLogIdentity, LogService, LogSession, notaryPolicy, reconcilePeerSessions,
   encodeCheckpointBundle, type SettlementPolicy,
 } from './index.js'
-import { certifyDomain, putFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
-import type { OpenedEntry } from './entry-log.js'
-import { giveVotes, signedVote, votesBy, votesFor, votesOf } from './votes.fixture.js'
+import { giveVotes, signedVote, votesBy, votesOf } from './votes.fixture.js'
 
 /**
  * A `domain_finality` fact for the authority domain itself: the signers it replaces decide it and
  * everything before it, the ones it names everything after (docs/SOVEREIGN_DOMAINS.md §7).
  */
 type Identity = ReturnType<typeof createLogIdentity>
-const SLACK = 1000, TIMING = { slackMs: SLACK, intervalMs: 0 }
+const SLACK = 1000, TIMING = { quietMs: SLACK, intervalMs: 0 }
 const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
@@ -260,8 +258,8 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   expect([joiner.factStatus('authority', written.factId), joiner.factStatus('d', factId)]).toEqual(['final', 'final'])
 })
 
-it('an offline certificate follows the rotation from the genesis alone; the replaced signers certify nothing past it, unless a quorum of them hides it', async () => {
-  const { clock, genesis, own, olds, youngs, round } = await log(people(4), people(4))
+it('who has the genesis alone follows a rotation: the replaced signers close nothing past it, unless a quorum of them hides it', async () => {
+  const { clock, genesis, own, olds, youngs, open, round } = await log(people(4), people(4))
   const all = [own, ...olds, ...youngs], young = youngs.map(s => s.identity)
   await round(all)
   const before = own.heldEntries('authority')!
@@ -270,69 +268,28 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   for (let i = 0; i < 3; i++) await round(all)
   clock.t += 5
   await own.submitAuthority(guest())
-  const { factId } = await own.authorCommand({ domain: 'd', topic: 'list', command: 'add', input: 'x' })
   for (let i = 0; i < 2; i++) await round([own, ...youngs])
-  const held = {
-    genesis, authorityFacts: own.heldEntries('authority')!, facts: own.heldEntries('d')!,
-    ...await votesFor(own, 'd'),
+  const olders = olds.map(s => s.identity), late = clock.t + 100_000
+  const goesOn = async (from: (atMs: number) => boolean) => Promise.all(olders.map(o =>
+    signedVote(o, { logId: genesis.logId, domain: 'authority', at: late, after: votesBy(own, 'authority', o.publicKeyHex).filter(v => from(v.head.at!)).at(-1)?.id, closed: late - SLACK })))
+  const newcomer = async (entries: NonNullable<ReturnType<typeof own.heldEntries>>, from: (atMs: number) => boolean) => {
+    const to = open(createLogIdentity())
+    await give(to, 'authority', entries)
+    await to.ingestPeerVotes('authority', votesOf(own, 'authority', v => olders.some(o => o.id === bytesToHex(v.head.by)) && from(v.head.at!)), { keys: olders.map(o => [KEY_SCHEME, o.publicKey]) })
+    for (const { entry, keys } of await goesOn(from)) await to.ingestPeerVotes('authority', [entry], { keys })
+    return through(to)
   }
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const authority = await certifyDomain(cas, { ...held, domain: 'authority' })
-  expect(authority.certificate.segments.map(s => s.from)).toEqual([null, at + 1])
-  expect((await verifyFinalityCertificate(authority.certificate, cas)).cut).toEqual({ lane: 'authored-order', finalThroughMs: through(own) })
-  const d = await certifyDomain(cas, { ...held, domain: 'd' })
-  expect(d.accepted.has(factId)).toBe(true)
-  expect(d.certificate.segments).toHaveLength(2)
-  expect((await verifyFinalityCertificate(d.certificate, cas)).cut).toEqual({ lane: 'authored-order', finalThroughMs: own.finality('d').finalThroughMs })
-  // Left out of the segments, or its signers changed
-  for (const segments of [authority.certificate.segments.slice(0, 1), [authority.certificate.segments[0]!, { ...authority.certificate.segments[1]!, binding: authority.certificate.segments[0]!.binding }]]) {
-    const forged = { ...authority.certificate, segments }
-    await putFinalityCertificate(cas, forged)
-    await expect(verifyFinalityCertificate(forged, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
-  }
-
+  clock.t = late + 1
   // The old signers alone, closing on and on over what they hold: nothing past the rotation is final by them
-  const olders = olds.map(s => s.identity), theirs = (vote: OpenedEntry) => olders.some(o => o.id === bytesToHex(decodeEntry(vote.entry).head.by))
-  const opened = (await own.openedVotes('authority')).filter(theirs), late = clock.t + 100_000
-  const goesOn = (o: Identity, after?: string) => signedVote(o, { logId: genesis.logId, domain: 'authority', at: late, after, closed: late - SLACK })
-  const more = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).at(-1)?.id)))
-  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry }) => ({ entry, sealing: null }))] })
-  expect(stale.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: at })
-
-  // Second votes that never list the rotation, after those before it: a reader with the genesis alone cannot tell
-  const hiding = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).filter(v => v.head.at! < at).at(-1)?.id)))
-  const hidden = await certifyDomain(cas, {
-    ...held, domain: 'authority', authorityFacts: before, votes: [],
-    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry }) => ({ entry, sealing: null }))],
-  })
-  expect(hidden.certificate.segments).toHaveLength(1)
-  expect((hidden.certificate.cut as { finalThroughMs: number }).finalThroughMs).toBeGreaterThan(at)
-})
-
-it('an offline certificate refuses a late rotation as the replicas do', async () => {
-  const { clock, owner, genesis, own, olds, youngs, open, round } = await log(people(4), people(4))
-  const away = open(owner), all = [own, ...olds, ...youngs]
-  await round([...all, away])
-  clock.t += 5
-  const late = await away.submitAuthority(rotation(youngs.map(s => s.identity))) as { factId: string }
-  clock.t += 500
-  await own.submitAuthority(guest())
-  for (let i = 0; i < 2; i++) await round(all)
-  for (let i = 0; i < 2; i++) await round([...all, away])
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const made = await certifyDomain(cas, {
-    genesis, domain: 'authority', authorityFacts: own.heldEntries('authority')!, facts: [], ...await votesFor(own, 'authority'),
-  })
-  expect(made.accepted.has(late.factId)).toBe(false)
-  expect(made.certificate.segments).toHaveLength(1)
-  expect(made.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: through(own) })
-  await verifyFinalityCertificate(made.certificate, cas)
+  expect(await newcomer(own.heldEntries('authority')!, () => true)).toBe(at)
+  // Second votes that never list the rotation, after those before it: whoever hears of nothing else can't tell
+  expect(await newcomer(before, t => t < at)).toBeGreaterThan(at)
 })
 
 it('a log whose replaced signer was away waits at the rotation, and goes on when it comes back days later', async () => {
   const { clock, owner, own, olds, youngs, stores, open, round } = await log(people(1), people(1))
   const all = [own, ...olds, ...youngs]
-  await round(all)
+  for (let i = 0; i < 2; i++) await round(all)
   const at = clock.t += 5
   const turned = await own.submitAuthority(rotation(youngs.map(s => s.identity))) as { factId: string }
   await own.submitAuthority(guest())

@@ -9,7 +9,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest } from './datalog-authority.js'
 import { DeclaredContent } from './declared-content.js'
-import { give, written } from './entries.fixture.js'
+import { handIn, give, written } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -27,7 +27,7 @@ async function committee() {
   const engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../../materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
-    creator: ids[0]!, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
+    creator: ids[0]!, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
     domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(ids.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 60_000, intervalMs: 0 }) }],
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
@@ -114,7 +114,7 @@ describe('content that an entry declares', () => {
 describe('where votes decide', () => {
   /** An owner, whose votes decide, and a writer, both with a store of their own for content. */
   function voted() {
-    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 } as const
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
     const { genesis, entries } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: policy, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list', 'other'], finality: policy }],
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
@@ -172,7 +172,7 @@ describe('where votes decide', () => {
 describe('where nobody is reckoned to lie', () => {
   it('an entry counts once its content lies in one of the places of the log, however it came here; no vote loads it', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), now = () => clock.t
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), finality = { signers: { roles: ['owner'] }, slackMs: 60_000, intervalMs: 0 } as const
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), finality = { signers: { roles: ['owner'] }, quietMs: 60_000, intervalMs: 0 } as const
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality }], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
     const far = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const put = async (name: string) => {
@@ -199,7 +199,7 @@ describe('where nobody is reckoned to lie', () => {
     // The service gives this one: nobody has to ask whether it has the content
     const third = await put('third'), three = write(third.root)
     await third.give()
-    expect(await host.submitEntry(genesis.logId, { domain: 'notes', ...three })).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: 'notes', ...three })).toMatchObject({ ok: true })
     asked.mockClear()
     await app.sync()
     await lists(three.said.id)

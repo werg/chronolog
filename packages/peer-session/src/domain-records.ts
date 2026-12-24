@@ -9,7 +9,7 @@
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type ShownCheck } from '@chronolog/kernel'
 import { assertKnownOptions, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
-import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementOf, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
+import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
@@ -44,6 +44,16 @@ export function finalityBinding(policy: SettlementPolicy | SequencePolicy = DEFA
   return isSequencePolicy(policy) ? { verifier: policy.kind, policy } : anchorBinding(policy)
 }
 
+/** Whether voters settle each topic of a domain under this binding by itself. */
+export const settlesTopics = ({ policy }: VerifierBinding): boolean => policy !== 'none' && !isSequencePolicy(policy) && policy.settles === 'topics'
+
+/** The times that every place is named after where topics are settled singly, or null: they stay as the domain's first policy has them. */
+export function topicTimes(binding: VerifierBinding): string | null {
+  if (!settlesTopics(binding)) return null
+  const { closingEveryMs, quietMs, maxFutureSkewMs } = resolveSettlement(binding.policy)!
+  return `${closingEveryMs}/${quietMs}/${maxFutureSkewMs}`
+}
+
 /** The lane a finality policy orders: a sequence policy certifies batches, any other finalizes authored order. */
 export function laneOfPolicy(policy: VerifierBinding['policy']): OrderingLane {
   return isSequencePolicy(policy) ? 'settled-sequence' : 'authored-order'
@@ -51,14 +61,6 @@ export function laneOfPolicy(policy: VerifierBinding['policy']): OrderingLane {
 
 /** Whether a domain with these finality segments has an order of its own, or had one. */
 export const hasOrder = (segments: readonly { readonly verifier: VerifierBinding }[] | undefined): boolean => segments?.some(s => isSequencePolicy(s.verifier.policy)) === true
-
-/**
- * For how long after its date an entry may still be taken, by either way of finality: until voters close that time (`slackMs`), or
- * until batches leave it behind (`windowMs`). Null: for as long as anybody likes, nothing is ever final there.
- */
-export function takenForMs(binding: VerifierBinding): number | null {
-  return isSequencePolicy(binding.policy) ? binding.policy.windowMs : settlementOf(binding)?.slackMs ?? null
-}
 
 /** Who orders under a finality, and by what kind of agreement: only a step of the log's signers changes it. Empty: nobody does. */
 export const whoOrders = ({ policy }: VerifierBinding): string =>
@@ -87,8 +89,8 @@ export function verifierBindingProblem(binding: unknown): string | null {
   const policy = binding['policy']
   if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
-    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators'])) return 'malformed policy'
-    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys'])) return 'malformed policy signers'
+    if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'quietMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])) return 'malformed policy'
+    if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'roleWeight', 'keys', 'present'])) return 'malformed policy signers'
   }
   return settlementPolicyProblem(policy as SettlementPolicy)
 }
@@ -211,6 +213,7 @@ export function genesisRecordsProblem(genesis: {
   const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
   if (authorityBinding !== null) return authorityBinding
   if (isSequencePolicy((genesis.authorityFinality as VerifierBinding).policy)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} stays in authored order`
+  if (settlesTopics(genesis.authorityFinality as VerifierBinding)) return `DOMAIN_FINALITY_INVALID: ${authorityDomain} has no topics to settle`
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
   const names = new Set<string>([authorityDomain])
   const topics = new Set<string>()
@@ -221,6 +224,8 @@ export function genesisRecordsProblem(genesis: {
     const r = record as DomainRecord
     const binding = genesisBindingProblem(r.finality, r.uses)
     if (binding !== null) return binding
+    const present = resolveSettlement(r.finality.policy)?.oneLiarIn ?? null
+    if (present !== null && resolveSettlement((genesis.authorityFinality as VerifierBinding).policy)?.oneLiarIn !== present) return `DOMAIN_FINALITY_INVALID: ${r.domain}: members vote while they are there only where they do so in ${authorityDomain} too`
     if (names.has(r.domain)) return `DOMAIN_RECORD_INVALID: domain ${r.domain} is named twice or is reserved`
     names.add(r.domain)
     if (r.isDefaultDomain === true) {
@@ -236,7 +241,7 @@ export function genesisRecordsProblem(genesis: {
   if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
   const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
   const { devices, proofs, helpers, by, roots, list } = genesis.signers as GenesisSigners
-  const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by === null ? [] : [by], ...roots.keys, ...list.keys])
+  const signs = new Set([...devices, ...Object.keys(proofs), ...Object.keys(helpers?.weights ?? {}), ...by, ...roots.keys, ...list.keys])
   return orderingKeyProblem(policies, key => principalOf(key) === genesis.creator ? 'is the creator’s device'
     : genesis.trustedIssuers.includes(key) ? 'signs guests in'
       : signs.has(principalOf(key)) ? 'has a say in who signs'

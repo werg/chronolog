@@ -3,7 +3,7 @@
  * short proof: another log, a page, Postgres. It has no other part of Chronolog behind it.
  *
  *     seats             a list of 64-byte records, one for each person and each key that has no account
- *     audience/<name>   { caps, target, anyone?: until, cohorts: { number: until }, bits: { number: bit }, lost }
+ *     audience/<name>   { caps, target, anyone?: until, cohorts: { number: until }, bits: { number: bit }, lost, left }
  *
  * A cohort is a group, a kind of sign-in, or "granted directly" for one audience, and has a number.
  * The kernel works out which cohorts lead to a right (climbing, cuts, nested groups, ends), so a
@@ -11,8 +11,11 @@
  * an end rounded down and a beginning up; `lost` is a place, the author time in ms of an authority fact.
  *
  * A record is two digests (rust/core/tree/src/seat.rs): the half without a name, over a record of its
- * own (`encodeUnnamed`), and the root of the slots, one for each device and cohort.
+ * own (`encodeUnnamed`), and the root of the slots, one for each device and cohort. The slot of a device
+ * that nobody confirmed holds another id in place of the key's (`onSignIn`): it is here on a sign-in's word.
  */
+import { concatBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+
 export const SEATS = 'seats'
 export const AUDIENCE = 'audience'
 /** Cohorts that a record without a name has room for. One with a higher number gets a bit when an audience asks for it without a name. */
@@ -26,9 +29,16 @@ export const ACCOUNT_COHORT = 0
 export const AGENT_COHORT = 1
 export const UNNAMED_COHORT = 2
 
+/** What stands in the slot of a device that is in the log on a sign-in's word alone, by its key's id. */
+export const onSignIn = (device: Uint8Array): Uint8Array => sha256Sync(concatBytes(ON_SIGN_IN, device))
+const ON_SIGN_IN = /* @__PURE__ */ utf8('chronolog/seat/on-a-sign-in/v1')
+
 /** The rows that show one right by name: when anybody last lost it, until when the cohort has it, and the seat. */
 export const rightPaths = (audience: string, seat: number, cohort: number): readonly (readonly (string | number)[])[] =>
   [[AUDIENCE, audience, 'lost'], [AUDIENCE, audience, 'cohorts', String(cohort)], [SEATS, seat]]
+
+/** A row names so many seats that lost the right last. */
+export const MAX_LEFT = 32
 
 export const MINUTE = 60_000
 /** The minute that stands for no end. */
@@ -82,6 +92,16 @@ export interface AudienceRow {
   readonly bits: Readonly<Record<string, number>>
   /** The place of the last act by which anybody lost this right (`passStands`). */
   readonly lost: number
+  /** Whose seats did (`encodeLeft`). */
+  readonly left: Uint8Array
+}
+/**
+ * Whose seats lost the right last, and when: all of them after `since`. So another log that let people in by it, and has seen all up to `since`,
+ * looks at these again and at nobody else. Where a cohort lost it, everybody has to be looked at, and `since` is that time.
+ */
+export interface LeftSeats {
+  readonly since: number
+  readonly seats: readonly (readonly [seat: number, atMs: number])[]
 }
 
 const isNumber = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= NO_END
@@ -89,16 +109,31 @@ const isNumber = (v: unknown): v is number => Number.isInteger(v) && (v as numbe
 const isNumbers = (v: unknown, below: number): v is Readonly<Record<string, number>> => v !== null && typeof v === 'object' && !Array.isArray(v) &&
   Object.entries(v).every(([name, n]) => /^(?:0|[1-9]\d{0,9})$/u.test(name) && isNumber(Number(name)) && isNumber(n) && n <= below)
 
+/** `LeftSeats` as a row has them, in one value: `since` in 8 bytes, then 4 for each seat and 8 for its time, the lowest byte first. */
+export function encodeLeft({ since, seats }: LeftSeats): Uint8Array {
+  const out = new Uint8Array(8 + seats.length * 12), view = new DataView(out.buffer)
+  view.setBigUint64(0, BigInt(since), true)
+  seats.forEach(([seat, atMs], i) => { view.setUint32(8 + i * 12, seat, true); view.setBigUint64(12 + i * 12, BigInt(atMs), true) })
+  return out
+}
+/** The same read back, or null. */
+export function readLeft(v: unknown): LeftSeats | null {
+  if (!(v instanceof Uint8Array) || v.length < 8 || (v.length - 8) % 12 !== 0 || v.length > 8 + MAX_LEFT * 12) return null
+  const view = new DataView(v.buffer, v.byteOffset, v.length), ms = (at: number): number => Number(view.getBigUint64(at, true))
+  return { since: ms(0), seats: Array.from({ length: (v.length - 8) / 12 }, (_, i) => [view.getUint32(8 + i * 12, true), ms(12 + i * 12)] as const) }
+}
+
 /** An audience from its row; throws where the value is none. */
 export function parseAudience(value: unknown): AudienceRow {
   const row = value as { [K in keyof AudienceRow]?: unknown } | null
   const bad = (what: string): never => { throw new Error(`AUDIENCE_ROW: ${what}`) }
   if (row === null || typeof row !== 'object' || Array.isArray(row)) return bad('no row')
-  const { caps, target, cohorts, bits, lost } = row
-  if (Object.keys(row).filter(k => k !== 'anyone').sort().join() !== 'bits,caps,cohorts,lost,target') return bad('other fields than a row has')
+  const { caps, target, cohorts, bits, lost, left } = row
+  if (Object.keys(row).filter(k => k !== 'anyone').sort().join() !== 'bits,caps,cohorts,left,lost,target') return bad('other fields than a row has')
   if (!Array.isArray(caps) || caps.length === 0 || !caps.every(c => typeof c === 'string') || typeof target !== 'string') return bad('caps or target')
   if ('anyone' in row && !isNumber(row.anyone)) return bad('anyone')
   if (!Number.isSafeInteger(lost) || (lost as number) < 0) return bad('lost')
+  if (readLeft(left) === null) return bad('left')
   if (!isNumbers(cohorts, NO_END)) return bad('cohorts')
   if (!isNumbers(bits, COHORT_BITS * MAX_SLOTS) || Object.keys(bits).some(n => !(n in cohorts)) || new Set(Object.values(bits)).size !== Object.keys(bits).length) return bad('bits')
   return row as AudienceRow

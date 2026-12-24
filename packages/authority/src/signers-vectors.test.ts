@@ -55,9 +55,9 @@ const LOG = id('log')
 /** Each step by whoever counts then: the first asks, the others say yes. The owner's proofs, and once a group has the log enough of its devices. */
 const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readonly SignerChange[] }[] = [
   { by: [passkey, code], changes: [{ remove: [phone] }, { admit: tablet, lists: { roots: 1 }, until: 30_000_000 }, { admit: desk, lists: { 'closings:später': 300 } }] },
-  { by: [passkey, code], changes: [{ proofs: { [passkey]: 'passkey', [paper]: 'code' }, helpers: { weights: { [ann]: 1, [ben]: 2 }, threshold: 2 } }, { by: service, waitMs: 0 }] },
+  { by: [passkey, code], changes: [{ proofs: { [passkey]: 'passkey', [paper]: 'code' }, helpers: { weights: { [ann]: 1, [ben]: 2 }, threshold: 2 } }, { by: [service], waitMs: 0 }] },
   { by: [passkey, paper], changes: [{ list: 'roots', settings: { quorum: 1, least: 1, liars: 0, spanMs: 5_000_000_000, tie: 'out' } }, { service, with: another }] },
-  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { by: null, waitMs: USUAL_WAIT_MS }] },
+  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { by: [], waitMs: USUAL_WAIT_MS }] },
   { by: [passkey, paper], changes: [{ proofs: {}, helpers: null }, { admit: phone, lists: { roots: 1, closings: 1 } }, { need: 3 }] },
   { by: [phone, desk, tablet], changes: [{ remove: [laptop] }, { need: 3 }] },
   { by: [tablet, phone, desk], changes: [{ need: null }, { proofs: { [passkey]: 'passkey' }, helpers: null }] },
@@ -66,7 +66,7 @@ const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readon
 function make(): Vectors {
   const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (...keys: string[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(keys.map(k => [k, { weight: 1, until: NO_END, since: 0 }]))) as SignerList
-  state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: service, waitMs: USUAL_WAIT_MS, need: null },
+  state.signers = firstSigners({ devices: { [phone]: 0, [laptop]: 0 }, proofs: { [passkey]: 'passkey', [code]: 'code' }, helpers: null, by: [service], waitMs: USUAL_WAIT_MS, need: null, handed: {} },
     [['roots', list(phone, laptop, service)], ['closings', list(phone, laptop)], ['closings:später', list(laptop)]], state)
   const now = () => {
     const { step: _step, former: _former, ...signers } = state.signers

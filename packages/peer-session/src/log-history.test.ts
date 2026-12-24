@@ -16,6 +16,7 @@ import {
   type LogHistoryExport,
   type LogPrincipalIdentity,
 } from './log-session.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 /**
  * A device exports the history it verified (`exportHistory`): a domain's statements by height, or
@@ -73,14 +74,14 @@ beforeAll(async () => {
     ],
     initialGroups: [groupEpoch(group, key1)],
   })
-  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key1, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
+  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key1, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [lockbox] })
   // The member's writes are dated after its admission
   clock.ms += 1
   ownerSession = await open(owner)
   memberSession = await open(member)
-  ownerSession.setGroupKey(group, 1, key1)
-  memberSession.setGroupKey(group, 1, key1)
+  ownerSession.setGroupKey(group, key1)
+  memberSession.setGroupKey(group, key1)
   for (let i = 0; i < 3; i++) {
     feedFact = (await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: `feed-${i}` } })).factId
     teamFact = (await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `team-${i}` } })).factId
@@ -101,7 +102,7 @@ describe('exporting and verifying a log history', () => {
     expect(fact!.factId).toBe(teamFact)
     expect(fact!.author).toBe(member.id)
     expect(fact!.settlement).toMatchObject({ body: 'encrypted', entry: null, entryId: teamFact })
-    const reader = await verifyLogHistory(history, { logId: genesis.logId, groupKey: (g, epoch) => (g === group && epoch === 1 ? key1 : null) })
+    const reader = await verifyLogHistory(history, { logId: genesis.logId, groupKey: (g, epoch) => (g === group && epoch === epochKeyCommitment(key1) ? key1 : null) })
     expect(reader.facts[0]!.settlement).toMatchObject({ factId: teamFact, entry: { commands: [{ topic: 'notes', input: { text: 'team-2' } }] } })
     // What another write of the same author says is not what this one sealed
     const both = await memberSession.exportHistory({ factIds: [teamFact, firstTeamFact] })

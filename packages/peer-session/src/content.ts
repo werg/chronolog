@@ -18,7 +18,7 @@ import {
   type CasPublication,
   type CasRetentionUpdate,
 } from '@chronolog/records'
-import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, type EncryptedEpochPayload } from '@chronolog/crypto'
+import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, epochKeyCommitment, type EncryptedEpochPayload } from '@chronolog/crypto'
 import { bytesToHex, concatBytes, equalBytes, sha256, utf8, compareCodePoints } from '@chronolog/canonical'
 import { check, decodeRecord, encodeRecord, equalRecord, signRecord, verifyRecord, type Signed, type SigningIdentity } from '@chronolog/authority'
 import {
@@ -41,29 +41,27 @@ export type {
 
 export interface ContentReadScope {
   /** Only keys originally granted in this source scope; never substitute the destination's keys. */
-  epochKey(epoch: number): Uint8Array | null
+  epochKey(epoch: string): Uint8Array | null
 }
 
 export interface ContentAuthority {
   readonly applicationId: string
   isReader(publicKey: string): boolean
-  /** Current epoch of `group` (64-hex key group id; the default group when omitted). */
-  currentEpoch(group?: string): number
-  epochKey(epoch: number, group?: string): Uint8Array | null
-  /** Whether the log names `key` as the one of this epoch. One held before it does may be another. */
-  isEpochKey?(key: Uint8Array, epoch: number, group?: string): boolean
+  /** The newest epoch of `group` (64-hex key group id; the default group when omitted), named by its key (`epochKeyCommitment`); null while it has none. */
+  currentEpoch(group?: string): string | null
+  epochKey(epoch: string, group?: string): Uint8Array | null
   ensureReleaseEpoch?(group: string): Promise<void>
-  releaseKey?(group: string, epoch: number, id: string): Promise<Uint8Array | null>
+  releaseKey?(group: string, epoch: string, id: string): Promise<Uint8Array | null>
   /** Resolve an explicitly retained source application from immutable branch provenance. */
   inheritedScope?(applicationId: string): ContentReadScope | null
 }
 
 export const MAX_CONTENT_CHUNKS = MAX_CONTENT_BYTES / CONTENT_CHUNK_BYTES
 /**
- * Binary encrypted chunk (stored and sent as-is): [format u8 = 1][epoch u64 BE][salt 24][AES-GCM ciphertext+tag].
+ * Binary encrypted chunk (stored and sent as-is): [format u8 = 1][salt 24][AES-GCM ciphertext+tag].
  * Exactly `CONTENT_CHUNK_HEADER_BYTES + plaintext + CONTENT_CHUNK_OVERHEAD_BYTES` bytes (1-byte pad tag + 16-byte GCM tag); no hex, JSON or base64 anywhere.
  */
-export const CONTENT_CHUNK_HEADER_BYTES = 1 + 8 + EPOCH_PAYLOAD_SALT_BYTES
+export const CONTENT_CHUNK_HEADER_BYTES = 1 + EPOCH_PAYLOAD_SALT_BYTES
 const CONTENT_CHUNK_FORMAT = 1
 export const CONTENT_CHUNK_OVERHEAD_BYTES = 1 + 16
 export const MAX_CONTENT_ENCRYPTED_CHUNK_BYTES = CONTENT_CHUNK_BYTES + CONTENT_CHUNK_HEADER_BYTES + CONTENT_CHUNK_OVERHEAD_BYTES
@@ -72,7 +70,7 @@ export const MAX_CONTENT_MANIFEST_BYTES = 256 * 1024
 export const CONTENT_FETCH_WINDOW_BYTES = 4 * 1024 * 1024
 /** `id` is the encrypted manifest's CAS root, whose links retain every ciphertext chunk. */
 /** `group`: the key group (64-hex) whose epoch key encrypts it; absent for the default group. */
-export interface ContentReference { readonly releaseKey?: string; readonly profile: 'authored-content-v1'; readonly applicationId: string; readonly id: string; readonly epoch: number; readonly bytes: number; readonly mediaType: string; readonly group?: string }
+export interface ContentReference { readonly releaseKey?: string; readonly profile: 'authored-content-v1'; readonly applicationId: string; readonly id: string; readonly epoch: string; readonly bytes: number; readonly mediaType: string; readonly group?: string }
 export interface ContentManifest { readonly stageId: string; readonly reference: Omit<ContentReference, 'id'>; readonly chunks: readonly { readonly hash: string; readonly bytes: number }[] }
 export type ContentRetention = Signed<{ readonly reference: ContentReference; readonly peer: string; readonly storageId: string }>
 export interface ContentOptions { readonly signal?: AbortSignal }
@@ -110,7 +108,7 @@ function assertReferenceBody(value: unknown): asserts value is Omit<ContentRefer
   object(value, ['profile', 'applicationId', 'epoch', 'bytes', 'mediaType', ...(hasGroup(value) ? ['group'] : []), ...(value && typeof value === 'object' && Object.hasOwn(value, 'releaseKey') ? ['releaseKey'] : [])])
   check(value.releaseKey === undefined || digest(value.releaseKey), 'CONTENT_REFERENCE_INVALID')
   check(!hasGroup(value) || digest(value.group), 'CONTENT_REFERENCE_INVALID')
-  check(value.profile === 'authored-content-v1' && digest(value.applicationId) && Number.isSafeInteger(value.epoch) && Number(value.epoch) >= 0 &&
+  check(value.profile === 'authored-content-v1' && digest(value.applicationId) && digest(value.epoch) &&
     Number.isSafeInteger(value.bytes) && Number(value.bytes) >= 0 && Number(value.bytes) <= MAX_CONTENT_BYTES &&
     typeof value.mediaType === 'string' && value.mediaType.length > 0 && value.mediaType.length <= 256 && /^[\x20-\x7e]+$/u.test(value.mediaType), 'CONTENT_REFERENCE_INVALID')
 }
@@ -147,8 +145,7 @@ function encodeChunk(payload: EncryptedEpochPayload): Uint8Array {
   check(payload.nonce.length === EPOCH_PAYLOAD_SALT_BYTES, 'CONTENT_CHUNK_INVALID')
   const out = new Uint8Array(CONTENT_CHUNK_HEADER_BYTES + payload.ciphertext.length)
   out[0] = CONTENT_CHUNK_FORMAT
-  new DataView(out.buffer).setBigUint64(1, payload.epoch)
-  out.set(payload.nonce, 9); out.set(payload.ciphertext, CONTENT_CHUNK_HEADER_BYTES)
+  out.set(payload.nonce, 1); out.set(payload.ciphertext, CONTENT_CHUNK_HEADER_BYTES)
   return out
 }
 /** What `check` finds in a reference, or in bytes whose hash is right. */
@@ -156,11 +153,9 @@ function intact<T>(check: () => T): T {
   try { return check() } catch (error) { throw new ContentBrokenError(error) }
 }
 /** Parse a binary encrypted chunk as zero-copy views; the exact length binds it to its plaintext size. */
-function envelope(bytes: Uint8Array, epoch: number, plaintextBytes: number): EncryptedEpochPayload {
+function envelope(bytes: Uint8Array, plaintextBytes: number): EncryptedEpochPayload {
   check(bytes instanceof Uint8Array && bytes.length === CONTENT_CHUNK_HEADER_BYTES + plaintextBytes + CONTENT_CHUNK_OVERHEAD_BYTES && bytes[0] === CONTENT_CHUNK_FORMAT, 'CONTENT_CHUNK_INVALID')
-  const value = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getBigUint64(1)
-  check(value === BigInt(epoch), 'CONTENT_CHUNK_INVALID')
-  return { epoch: value, nonce: bytes.subarray(9, CONTENT_CHUNK_HEADER_BYTES), ciphertext: bytes.subarray(CONTENT_CHUNK_HEADER_BYTES) }
+  return { nonce: bytes.subarray(1, CONTENT_CHUNK_HEADER_BYTES), ciphertext: bytes.subarray(CONTENT_CHUNK_HEADER_BYTES) }
 }
 const plainBytesAt = (reference: Omit<ContentReference, 'id'>, index: number): number => Math.min(CONTENT_CHUNK_BYTES, reference.bytes - index * CONTENT_CHUNK_BYTES)
 function encodeContentManifest(manifest: ContentManifest): ReturnType<typeof encodeEncBlobManifest> {
@@ -483,6 +478,7 @@ export class ApplicationContent {
   async stage(options: { readonly bytes: number; readonly mediaType?: string }): Promise<ContentUpload> {
     this.#reader()
     const id = crypto.randomUUID(), epoch = this.#options.authority.currentEpoch()
+    check(epoch !== null, 'CONTENT_KEY_MISSING')
     const reference = { profile: 'authored-content-v1' as const, applicationId: this.#options.authority.applicationId, epoch, bytes: options.bytes, mediaType: options.mediaType ?? 'application/octet-stream' }
     assertReferenceBody(reference)
     check(this.#options.authority.epochKey(epoch) !== null, 'CONTENT_KEY_MISSING')
@@ -513,10 +509,10 @@ export class ApplicationContent {
           const epochKey = this.#options.authority.epochKey(stage.reference.epoch); check(epochKey !== null, 'CONTENT_KEY_MISSING')
           const aad = encodeRecord([this.#prefix, id, index]), existing = await this.#options.store.get(`${key}/chunk/${index}`)
           if (existing !== null) {
-            const plaintext = await decryptEpochPayload(epochKey, envelope(existing, stage.reference.epoch, bytes.length), aad)
+            const plaintext = await decryptEpochPayload(epochKey, envelope(existing, bytes.length), aad)
             check(equalBytes(plaintext, bytes), 'CONTENT_CHUNK_CONFLICT'); return
           }
-          const encrypted = encodeChunk(await encryptEpochPayload(epochKey, BigInt(stage.reference.epoch), bytes, aad))
+          const encrypted = encodeChunk(await encryptEpochPayload(epochKey, bytes, aad))
           await this.#options.store.put(`${key}/chunk/${index}`, encrypted)
         })
       },
@@ -526,7 +522,7 @@ export class ApplicationContent {
         for (let index = 0; index < count; index++) {
           const chunk = await this.#options.store.get(`${key}/chunk/${index}`)
           if (chunk === null) missingChunks.push(index)
-          else { envelope(chunk, stage.reference.epoch, Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES)); storedBytes += Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES) }
+          else { envelope(chunk, Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES)); storedBytes += Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES) }
         }
         return { bytes: stage.reference.bytes, storedBytes, missingChunks }
       }),
@@ -540,7 +536,7 @@ export class ApplicationContent {
           for (let index = 0; index < count; index++) {
             const bytes = await this.#options.store.get(`${key}/chunk/${index}`); check(bytes !== null, 'CONTENT_INCOMPLETE')
             const plainBytes = Math.min(CONTENT_CHUNK_BYTES, stage.reference.bytes - index * CONTENT_CHUNK_BYTES)
-            await decryptEpochPayload(epochKey, envelope(bytes, stage.reference.epoch, plainBytes), encodeRecord([this.#prefix, id, index]))
+            await decryptEpochPayload(epochKey, envelope(bytes, plainBytes), encodeRecord([this.#prefix, id, index]))
             const hash = await publication.cas.put(bytes, [], 'public', { cache: false })
             chunks.push({ hash, bytes: bytes.length })
           }
@@ -656,7 +652,7 @@ export class ApplicationContent {
     if (storedNode === null || storedNode.bytes.length === 0) return null
     intact(() => {
       check(storedNode.bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
-      envelope(storedNode.bytes, reference.epoch, plainBytesAt(reference, index))
+      envelope(storedNode.bytes, plainBytesAt(reference, index))
     })
     signal.throwIfAborted()
     return storedNode.bytes
@@ -667,7 +663,7 @@ export class ApplicationContent {
     check(bytes instanceof Uint8Array, 'CONTENT_CHUNK_INVALID')
     const verify = (): void => {
       check(bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
-      envelope(bytes, reference.epoch, plainBytesAt(reference, index))
+      envelope(bytes, plainBytesAt(reference, index))
     }
     // Another source may have the right bytes, unless these are the ones the manifest names
     try { verify() } catch (error) { throw computeCasHash(bytes, []) === descriptor.hash ? new ContentBrokenError(error) : error }
@@ -720,8 +716,8 @@ export class ApplicationContent {
       chunks = this.#chunkReader(reference, manifest, scope.signal, lease, false, localOnly)
       for (let index = 0; index < manifest.chunks.length; index++) {
         const bytes = await chunks.next(index)
-        const plaintext = await decryptEpochPayload(key, envelope(bytes, reference.epoch, plainBytesAt(reference, index)), encodeRecord([`content/${reference.applicationId}`, manifest.stageId, index]))
-          .catch((error: unknown) => { throw this.#options.authority.isEpochKey?.(key, reference.epoch, reference.group) === true ? new ContentBrokenError(error) : error })
+        const plaintext = await decryptEpochPayload(key, envelope(bytes, plainBytesAt(reference, index)), encodeRecord([`content/${reference.applicationId}`, manifest.stageId, index]))
+          .catch((error: unknown) => { throw epochKeyCommitment(key) === reference.epoch ? new ContentBrokenError(error) : error })
         scope.signal.throwIfAborted(); this.#reader(); yield plaintext
       }
     } finally { chunks?.close(); await scope.release() }
@@ -1053,7 +1049,8 @@ export class ApplicationContent {
     const group = options.group
     if (options.releaseKey) await this.#options.authority.ensureReleaseEpoch?.(group ?? 'default')
     const epoch = options.epoch ?? this.#options.authority.currentEpoch(group)
-    check(Number.isSafeInteger(epoch) && epoch >= 0, 'CONTENT_EPOCH_INVALID')
+    check(epoch !== null, 'CONTENT_KEY_MISSING')
+    check(digest(epoch), 'CONTENT_EPOCH_INVALID')
     const mediaType = options.mediaType ?? 'application/octet-stream'
     const refBody: Omit<ContentReference, 'id'> = {
       profile: 'authored-content-v1',
@@ -1082,7 +1079,7 @@ export class ApplicationContent {
         sha256(concatBytes(utf8('chronolog/convergent-nonce/v2:'), epochKey, utf8(this.#prefix), plainDigest, utf8(`:${index}`))),
       )
       const encrypted = encodeChunk(await awaitOwnedTask(signal, () =>
-        encryptEpochPayload(epochKey, BigInt(epoch), plainChunk, encodeRecord([this.#prefix, id, index]), nonceDigest.subarray(0, EPOCH_PAYLOAD_SALT_BYTES)),
+        encryptEpochPayload(epochKey, plainChunk, encodeRecord([this.#prefix, id, index]), nonceDigest.subarray(0, EPOCH_PAYLOAD_SALT_BYTES)),
       ))
       const hash = computeCasHash(encrypted, [])
       encryptedChunks.push({ hash, bytes: encrypted })

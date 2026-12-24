@@ -22,7 +22,7 @@ describe('claims and challenges as notes', () => {
       fn: `cas:sha256-${'1'.repeat(64)}`,
       inputs: [
         { name: 'vfs', ref: `cas:sha256-${'2'.repeat(64)}` },
-        { name: 'ram', salted: '3'.repeat(64), sealed: '4'.repeat(96), group: 'default', epoch: 0 },
+        { name: 'ram', salted: '3'.repeat(64), sealed: '4'.repeat(96), group: 'default', epoch: '5'.repeat(64) },
       ],
       params: { argv: ['ls', '/'] },
       limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 5_000_000 },

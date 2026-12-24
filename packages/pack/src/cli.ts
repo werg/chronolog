@@ -5,7 +5,7 @@ import process from 'node:process'
 import { parseArgs } from 'node:util'
 import type { BindRegister } from '@chronolog/peer-session'
 import { parseChronologGitUrl, parseGitRemotePushOptions, planGitMirror } from './git-remote-chronolog.js'
-import { verifyOuterShellArtifact } from './release-channel-client.js'
+import { parseReleaseChannelEntry, verifyOuterShellArtifact } from './release-channel-client.js'
 import { CHRONOLOG_VERSION } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, decodeDerivationNode, parseCasRef } from '@chronolog/records'
 import {
@@ -410,7 +410,7 @@ ${isPrivate ? `  const group = bytesToHex(crypto.getRandomValues(new Uint8Array(
 ${isPrivate ? '    initialGroups: [groupEpoch(group, key)],\n' : ''}  })
   const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
   try {
-${isPrivate ? '    session.session.setGroupKey(group, 1, key)\n' : ''}    await session.sync()
+${isPrivate ? '    session.session.setGroupKey(group, key)\n' : ''}    await session.sync()
     await session.cas.putManyVerified(bundle.casNodes)
     const imports = { ...await seedStandardModules(session.cas), ...bundle.imports }
     await session.bindTopic({ topic: 'app', module: imports['app/main'], imports })
@@ -1042,7 +1042,6 @@ async function cmdRelease(
       return 1
     }
     const bytes = await readFile(resolve(cwd, rest[fileIdx + 1]!))
-    const { parseReleaseChannelEntry } = await import('@chronolog/peer-session')
     const entry = parseReleaseChannelEntry(await readFile(resolve(cwd, rest[entryIdx + 1]!)))
     if (entry === null) {
       err('Invalid release channel entry\n')

@@ -13,9 +13,10 @@ import type { LogSession } from './log-session.js'
 
 /** Refusals a later sync may get past: the item stays in the outbox. */
 // A write dated ahead of the service's clock (FACT_FROM_FUTURE) stays queued: it goes out once due
+// EPOCH_UNKNOWN: the change that starts the epoch is still on its way there, or the write is sealed again
 // EPOCH_EXPIRED: kept until the application layer starts the group's next epoch (`#rotateStale`
 // after a sync), then sealed under the new key
-const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED'])
+const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED', 'EPOCH_UNKNOWN'])
 
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {
@@ -48,9 +49,9 @@ export interface LogSessionSyncAccess {
   heldBackWrites(domain: string): ReadonlySet<string>
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
   handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
-  /** Whether an item's window had passed at `at`, on the service's clock (`hostNow`). */
+  /** Whether an item had waited so long at `at`, on this device's clock (`now`), that its signers may have closed its date. */
   agedAt(item: PendingOutboxItem, at: number): boolean
-  hostNow(): number
+  now(): number
   readonly entries: EntryLogs
   readonly store: LogSessionStore | null
   readonly getGroupKey: LogSession['getGroupKey']
@@ -62,11 +63,13 @@ export interface LogSessionSyncAccess {
   prepareInlineDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<
     | { readonly kind: 'none' }
     | { readonly kind: 'separate' }
-    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }
+    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[]; readonly results: boolean }
   >
+  /** Sends what the claims of these entries name, which the service has by now. Nothing waits for it, and what fails is let go. */
+  publishResults(domain: string, entries: readonly LogEntry[]): void
   noteHostHolds(hashes: readonly string[]): void
   clearHostHolds(): void
-  obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
+  obtainGroupKey(group: string, epoch: string): Promise<Uint8Array | null>
   refreshAuthority(): Promise<boolean>
   readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
@@ -125,7 +128,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
       try {
         for (let at = 0; at < items.length; ) {
           const batch: PendingOutboxItem[] = []
-          const heldBack = session.heldBackWrites(domain), now = session.hostNow()
+          const heldBack = session.heldBackWrites(domain), now = session.now()
           let bytes = 0
           for (; at < items.length && batch.length < SUBMIT_BATCH_ENTRIES; at++) {
             const item = items[at]!
@@ -146,11 +149,12 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           if (chunk.length === 0) { if (agedMeanwhile) break; continue }
           const said = chunk.map(item => item.entry), submitItems = given(session, chunk)
           const prepared = await session.prepareInlineDeclaredContent(domain, said)
-          let results: readonly SubmitEntryResult[]
+          let results: readonly SubmitEntryResult[], whole = false
           if (prepared.kind === 'inline') {
             try {
               results = await session.submitEntries(domain, submitItems, prepared.request)
               session.noteHostHolds(prepared.hashes)
+              whole = prepared.results
             } catch (err) {
               // If inline content fails (e.g. clock skew on put_content), it goes by itself, root by root
               if ((err as { status?: unknown } | null)?.status === 429) throw err
@@ -162,31 +166,29 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             if (prepared.kind === 'separate') await session.publishDeclaredContent(domain, said)
             results = await session.submitEntries(domain, submitItems)
           }
+          if (!whole) session.publishResults(domain, results.flatMap((res, i) => res.ok ? [said[i]!] : []))
           // Items the service wants under a newer epoch: open that key once, seal the same
           // entries for it and send them again as one batch
-          const rewrap = new Map<number, PendingOutboxItem[]>()
+          const rewrap = new Map<string, PendingOutboxItem[]>()
           for (const [i, res] of results.entries()) {
             const item = chunk[i]!
             if (res.ok) {
               await settle(domain, item, res)
             } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
-              const list = rewrap.get(res.minWriteEpoch) ?? []
+              const list = rewrap.get(res.currentEpoch) ?? []
               list.push(item)
-              rewrap.set(res.minWriteEpoch, list)
+              rewrap.set(res.currentEpoch, list)
             } else {
               refuse(domain, item, res.code, 'reason' in res ? res.reason : undefined)
             }
           }
+          // The service only says that there is a newer one. Which it is, the log says, and the push runs before this sync's pull
+          if (rewrap.size > 0 && !authorityRefreshed) authorityRefreshed = await session.refreshAuthority()
           for (const [epoch, list] of rewrap) {
             const newKey = await session.obtainGroupKey(domainLabel(spec), epoch)
             if (newKey === null) {
               // Only a principal the log no longer lets write has lost these writes; anyone else
-              // waits for a member to seal the new key to it. Decide on the log's current authority
-              // (the push runs before this sync's authority pull)
-              if (!authorityRefreshed) {
-                authorityRefreshed = true
-                await session.refreshAuthority()
-              }
+              // waits for a member to seal the new key to it
               if (session.outside?.removed === true || session.authorityView !== null && !session.mayWriteIn(domain)) {
                 for (const item of list) refuse(domain, item, 'MEMBER_REMOVED_NO_KEY', `No key for epoch ${epoch}`)
               } else {
@@ -196,6 +198,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             }
             await session.sealForNow(list)
             const again = given(session, list), retried = await session.submitEntries(domain, again)
+            session.publishResults(domain, retried.flatMap((res, i) => res.ok ? [list[i]!.entry] : []))
             for (const [i, res] of retried.entries()) {
               const item = list[i]!
               if (res.ok) {

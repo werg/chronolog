@@ -153,8 +153,10 @@ export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, LogSign
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
 export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
 export * from './log-branch.js'
-export * from './log-sql-branch.js'
+// Types: the code loads with its first use
+export type * from './log-sql-branch.js'
 export * from './log-recovery.js'
+export type * from './recovery-shares.js'
 export * from './log-entrance.js'
 export { seatSecretsIn } from './seat-secrets.js'
 export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
@@ -182,18 +184,11 @@ export type {
 } from './effect-delivery.js'
 export * from './datalog-authority.js'
 export * from './program-registry.js'
-export * from './delegation-import.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
-export * from './release-track.js'
 export {
 
-  type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,
-  type QuorumState, type QuorumRotationCert,
-  signExportedViewCut, verifyExportedViewCut,
-  canonicalQuorumState, signQuorumRotationCert, verifyQuorumRotationCert, verifyQuorumRotationChain,
-  signExportedViewCutQuorum, createExportedViewCutObservation, verifyExportedViewCutQuorum, isWellFormedObservationCut,
   evaluateLogAuthority, compareAuthored,
 } from './log-entries.js'
 export * from './log-anchors.js'
@@ -220,6 +215,6 @@ export { OwnVotes, type OwnVote, type OwnVotesHost, type OwnVotesOptions, type S
 export { ProtocolStepJournal, type LastSigned, type SigningPlace } from '@chronolog/materializer/protocol-step-journal'
 export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
 export type { AppStateMismatch, CommitteeClock, CommitteeTiming, CommitteeWaiting, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
-export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 
-export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from './release-migration.js'
+export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation, type MigrationProgramSpec } from './binding-sync.js'
+export type { FollowedLine, SaidRelease } from './release-lines.js'

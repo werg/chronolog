@@ -1,5 +1,5 @@
 import { throwHostFault } from '@chronolog/canonical'
-import { readEntry, type LogEntry } from '@chronolog/kernel'
+import { readEntry, type LogEntry, type ShownCheck } from '@chronolog/kernel'
 import { entryHolds, entryRow, type OuterEntry } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 import { AuthorityFoldSession, AuthorityRegisters, applyAuthorityEntry } from './datalog-authority.js'
@@ -7,7 +7,12 @@ import type { ReferenceResult } from '@chronolog/datalog'
 import { authorityGenesisOf, familyAdmission } from './log-session-genesis.js'
 import type { DomainLogGenesis, DomainRecord, StoredLogEntry, PullAfterResponse } from './log-session-types.js'
 
-export * from './log-signatures.js'
+
+/** Fixed-width millisecond coordinates sort lexicographically in both storage backends. */
+export function logTimeKey(ms: number): string {
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms >= 1e15) throw new Error('LOG_TIME_INVALID')
+  return String(ms).padStart(15, '0')
+}
 
 // Pages of entries and votes share one more flag. Each cursor can advance alone.
 export function checkPullProgress(page: PullAfterResponse, cursor: string, votesAfter: string): void {
@@ -31,6 +36,7 @@ export function foldLogAuthority(
   entries: readonly LogEntry[],
   atTimeMs?: number,
   base?: { readonly throughMs: number; readonly registers: AuthorityRegisters },
+  check?: ShownCheck,
 ) {
   const rules = authorityGenesisOf(genesis)
   let registers = base ? base.registers.clone() : AuthorityRegisters.initial(rules)
@@ -48,15 +54,15 @@ export function foldLogAuthority(
     if (seen.has(id)) continue
     seen.add(id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityEntry(rules, registers, placeholder, entry, t, fold)
+    const result = applyAuthorityEntry(rules, registers, placeholder, entry, t, fold, check)
     if (result.ok) registers = result.registers
     snapshots.set(t, registers)
   }
   return { registers, evaluation: fold.snapshot(), latestTimeMs, snapshots, fold }
 }
 
-export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], atTimeMs?: number) {
-  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, entries, atTimeMs)
+export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], atTimeMs?: number, check?: ShownCheck) {
+  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, entries, atTimeMs, undefined, check)
   return { registers, evaluation, latestTimeMs, snapshots }
 }
 

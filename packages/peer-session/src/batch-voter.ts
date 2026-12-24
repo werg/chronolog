@@ -227,7 +227,7 @@ export class BatchVoter {
         votes: q => this.#votesOn(q),
         propose: q => this.#propose(q),
         judge: (q, proposal) => this.#judge(q, bytesToHex(proposal.answer)),
-        vote: ({ agreements }) => Promise.resolve(agreements.map(step => this.#say(step))),
+        vote: agreements => Promise.resolve(agreements.map(step => this.#say(step))),
         askOwn: heard => { this.#askOwn(heard) },
         // Whoever is still deciding asks for what it lacks
         handOn: () => undefined,
@@ -508,7 +508,7 @@ export class BatchVoter {
   #voteOf(at: Joined, m: BatchMessage): AgreeingVote {
     const word = { ...at.question, try: m.round, answer: m.answer }
     return {
-      id: hexToBytes(idOf(this.#committee, m)), by: hexToBytes(this.#ids[m.member]!), places: [],
+      id: hexToBytes(idOf(this.#committee, m)), by: hexToBytes(this.#ids[m.member]!),
       agreements: [m.kind === 'proposal' ? { ...word, step: 'propose', answer: hexToBytes(m.answer!), backed: m.backed, votes: [], span: atOnce(m.batch!.atMs) } : { ...word, step: STEP[m.kind], answer: m.answer === null ? null : hexToBytes(m.answer) }],
     }
   }

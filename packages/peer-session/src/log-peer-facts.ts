@@ -64,8 +64,6 @@ import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
 import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
-import type { ExportedViewCut } from './log-signatures.js'
-import type { ImportProofBundle } from './release-track.js'
 import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
 
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
@@ -151,6 +149,10 @@ export type PeerFactMessage =
   /** A frame of `d`'s committee driver, opaque here. */
   | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
+  /** The sender waits for this entry to be final: who votes on `d` votes soon (`LogSession.heardAsk`). */
+  | { readonly t: 'ask'; readonly d: string; readonly copy: string }
+  /** When this entry of the receiver reached the sender, who votes on `d`, by the sender's clock: said where its date is another (`LogSession.noteVoterClock`). */
+  | { readonly t: 'clock'; readonly d: string; readonly copy: string; readonly at: number }
   /** Ask for the keys of these ids. */
   | { readonly t: 'key-want'; readonly ids: readonly PrincipalId[] }
   /** The keys asked for that the sender has. */
@@ -176,15 +178,6 @@ export type PeerFactMessage =
   | { readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
   /** The peer offers no checkpoint of `d` (none held, the domain is not one the asker may read, or the budget is spent). */
   | { readonly t: 'ckpt-none'; readonly d: string }
-  /** Gossip a verified cross-log exported view cut + optional Prolly proof bundle over the page's peer mesh (§5.5). */
-  | {
-      readonly t: 'import-cut'
-      readonly alias: string
-      readonly sourceLogId: string
-      readonly viewName: string
-      readonly cut: ExportedViewCut
-      readonly proofs?: ImportProofBundle
-    }
 
 /** Thrown for a message that breaks the protocol: the link is closed. */
 export class PeerFactProtocolError extends Error {
@@ -284,6 +277,14 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       }
       return { t: 'entries', d, entries, ...beside(), ...(results.length ? { results: results as ResultNode[] } : {}) }
     }
+    case 'ask':
+    case 'clock': {
+      const d = domain(), { copy, at } = value
+      if (typeof copy !== 'string' || !FACT_ID.test(copy)) fail('PEER_FACT_ASK_INVALID')
+      if (value.t === 'ask') return { t: 'ask', d, copy }
+      if (!Number.isSafeInteger(at) || (at as number) < 0) fail('PEER_FACT_CLOCK_INVALID')
+      return { t: 'clock', d, copy, at: at as number }
+    }
     case 'presence': {
       const frames = list('frames', MAX_PRESENCE_FRAMES)
       if (!frames.every(f => f instanceof Uint8Array)) fail('PEER_FACT_PRESENCE_INVALID')
@@ -346,24 +347,6 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       }
       return { t: 'ckpt-nodes', d, nodes: nodes as unknown as CheckpointNodeSlice[] }
     }
-    case 'import-cut': {
-      const { alias, sourceLogId, viewName, cut, proofs } = value
-      if (
-        typeof alias !== 'string' || alias.length === 0 || alias.length > MAX_DOMAIN_CHARS
-        || typeof sourceLogId !== 'string' || !FACT_ID.test(sourceLogId)
-        || typeof viewName !== 'string' || viewName.length === 0 || viewName.length > MAX_DOMAIN_CHARS
-        || !isRecord(cut) || cut.v !== 2
-        || (proofs !== undefined && !isRecord(proofs))
-      ) fail('PEER_FACT_IMPORT_CUT_INVALID')
-      return {
-        t: 'import-cut',
-        alias,
-        sourceLogId,
-        viewName,
-        cut: cut as unknown as ExportedViewCut,
-        ...(proofs !== undefined ? { proofs: proofs as unknown as ImportProofBundle } : {}),
-      }
-    }
     default:
       return fail('PEER_FACT_MESSAGE_UNKNOWN')
   }
@@ -417,14 +400,6 @@ export interface PeerFactLinkOptions {
   readonly peer?: PrincipalId
   /** Signed presence frames the peer sent on open. */
   readonly onPresence?: (frames: readonly Uint8Array[]) => void
-  /** Verified cross-log release cut gossiped over the peer mesh (§5.5). */
-  readonly onImportCut?: (payload: {
-    readonly alias: string
-    readonly sourceLogId: string
-    readonly viewName: string
-    readonly cut: ExportedViewCut
-    readonly proofs?: ImportProofBundle
-  }) => void | Promise<void>
   /** A protocol violation or invalid fact: the caller closes the link. */
   readonly onViolation?: (error: Error) => void
   /** The clock of the body budget (default `Date.now`). */
@@ -749,8 +724,9 @@ export class PeerFactLink {
       if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
       this.#send({ t: 'hint', d: domain, request, commands, expects })
     })
+    const detachAsk = this.#o.session.onAsk((domain, copy, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, copy }) })
     const detachCommittee = this.#o.session.attachCommitteeLink(this)
-    const detach = () => { detachBody(); detachHint(); detachInterests(); detachCommittee() }
+    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee() }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -826,8 +802,13 @@ export class PeerFactLink {
       const { need, reach } = this.#o.session.peerSpan(domain, set)
       this.#compare(domain, set, { from: need, need, reach })
     }
+    this.#wantItems(domain, 'v', this.#o.session.peerVotesBefore(domain))
     this.#asked.delete(domain)
     this.#askCertificates(domain)
+  }
+
+  #wantItems(domain: string, set: ItemSet, ids: readonly string[]): void {
+    for (let at = 0; at < ids.length; at += MAX_WANT_IDS) this.#send({ t: 'want', d: domain, s: set, ids: ids.slice(at, at + MAX_WANT_IDS) })
   }
 
   /** Begin to compare `set` after `span.from`. */
@@ -855,6 +836,7 @@ export class PeerFactLink {
   async #answerSpan(domain: string, set: ItemSet, span: PeerSpan): Promise<NegentropyReconciler | null> {
     const { session } = this.#o, key = `${set}:${domain}`, mine = session.peerSpan(domain, set)
     const from = Math.max(span.again === true ? span.from : Math.min(mine.need, span.need), mine.reach, span.reach)
+    if (set === 'v' && span.again !== true) this.#wantItems(domain, 'v', session.peerVotesBefore(domain))
     this.#earlier.delete(key)
     const earlier = await session.peerEarlier(domain, from)
     if (earlier !== null) this.#earlier.set(key, earlier)
@@ -950,6 +932,14 @@ export class PeerFactLink {
     }
     this.#backgroundQueue.clear()
   }
+
+  /** The last thing a link says to a peer the log no longer lets read: the entries by which it stopped (`copies`). Nothing it sends is answered any more. */
+  sayLast(copies: readonly string[]): void {
+    this.#over = true
+    const lacks = copies.filter(copy => !this.#peerHas.has(`f:${copy}`))
+    if (lacks.length > 0) void this.#sendItems(AUTHORITY_DOMAIN, 'f', lacks)
+  }
+  #over = false
 
   /** Send the peer the domain's certificates it is not known to hold. */
   pushEvidence(domain: string): void {
@@ -1055,6 +1045,7 @@ export class PeerFactLink {
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own.
       const entries = skipOwnAuthor && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
       for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
+      session.noteSent(entries.map(({ copy }) => copy))
       this.#factsSent += entries.length
       for (const batch of batches(entries)) {
         const bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, batch.map(({ copy }) => copy), this.#remainingBudget(), this.#peerHasNodes)
@@ -1079,6 +1070,7 @@ export class PeerFactLink {
     try {
       for await (const bytes of this.#o.lane.frames(signal)) {
         if (signal.aborted) break
+        if (this.#over) continue
         this.#receivedMessages += 1
         const message = decodePeerFactMessage(bytes)
         if (message.t === 'nodes' || message.t === 'node-none' || message.t === 'node-want' ||
@@ -1126,6 +1118,13 @@ export class PeerFactLink {
         this.#peerInterests = message.topics === '*' ? '*' : new Set(message.topics)
         // Instant catch-up for any previously deferred facts touching the peer's newly focused topics.
         this.flushBackground(this.#peerInterests)
+        return
+      }
+      case 'ask':
+        if (this.#o.peer !== undefined && this.#accepts(message.d)) session.heardAsk(message.d, message.copy, this.#o.peer)
+        return
+      case 'clock': {
+        if (this.#o.peer !== undefined) session.noteVoterClock(this.#o.peer, message.copy, message.at)
         return
       }
       case 'presence':
@@ -1204,9 +1203,7 @@ export class PeerFactLink {
         let result: ReturnType<NegentropyReconciler['reconcile']>
         try { result = rec.reconcile(message.m) } catch { fail('PEER_FACT_NEG_INVALID') }
         if (result.haveIds.length > 0) await this.#sendItems(message.d, message.s, result.haveIds)
-        for (let at = 0; at < result.needIds.length; at += MAX_WANT_IDS) {
-          this.#send({ t: 'want', d: message.d, s: message.s, ids: result.needIds.slice(at, at + MAX_WANT_IDS) })
-        }
+        this.#wantItems(message.d, message.s, result.needIds)
         if (result.nextMessage === null || message.round + 1 >= MAX_ROUNDS) {
           // Done (or out of rounds: the next link open continues): tell the peer, which holds its side open
           this.#endComparison(key)
@@ -1282,6 +1279,8 @@ export class PeerFactLink {
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected - result.broken)
+        const apart = this.#o.peer === undefined ? null : session.clockApart(message.d, result.accepted, this.#o.peer)
+        if (apart !== null) this.#send({ t: 'clock', d: message.d, ...apart })
         return
       }
       case 'lockboxes': {
@@ -1289,29 +1288,7 @@ export class PeerFactLink {
         this.#reject(result.rejected)
         return
       }
-      case 'import-cut': {
-        await this.#o.onImportCut?.({
-          alias: message.alias,
-          sourceLogId: message.sourceLogId,
-          viewName: message.viewName,
-          cut: message.cut,
-          ...(message.proofs !== undefined ? { proofs: message.proofs } : {}),
-        })
-        return
-      }
     }
-  }
-
-  /** Gossip a verified cross-log exported view cut + optional Prolly proof bundle to this linked peer. */
-  sendImportCut(payload: {
-    readonly alias: string
-    readonly sourceLogId: string
-    readonly viewName: string
-    readonly cut: ExportedViewCut
-    readonly proofs?: ImportProofBundle
-  }): void {
-    if (this.#closed) return
-    this.#send({ t: 'import-cut', ...payload })
   }
 
   /** Serve body `ref` if the log's registry names it, this device holds it, and the budget allows. */

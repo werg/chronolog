@@ -46,7 +46,7 @@ const T0 = 1_000_000
 const owner = createLogIdentity()
 const writer = createLogIdentity()
 const SEALED: DomainPrivacy = { ...DEFAULT_DOMAIN_PRIVACY, authorTime: 'sealed', author: 'pseudonym' }
-const NOTARY: VerifierBinding = { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }) }
+const NOTARY: VerifierBinding = { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }) }
 
 function genesisOf(): DomainLogGenesis {
   return buildLogGenesis({

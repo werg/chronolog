@@ -31,6 +31,7 @@ import { DstCluster } from './dst.js'
 import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import { runTlaTraceValidation, type TraceRecorder } from './tla.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
+import { newestNo, epochNo, keyNo } from '@chronolog/peer-session/testing'
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..')
 const spec = (name: string) => readFile(join(REPO_ROOT, `specs/tla/${name}.tla`), 'utf8')
@@ -70,28 +71,28 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const genesis = await createLog(host, { creator: a, domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: admitAs(b.id, 'writer') })
     const seal = (epoch: number, to: readonly LogPrincipalIdentity[]) => Promise.all(to.map(m => sealGroupLockbox({
-      logId: genesis.logId, group, epoch, epochKey: keys.get(epoch)!, recipientHex: m.id, recipientWrapPublicKey: m.wrapPublicKey,
+      logId: genesis.logId, group, epochKey: keys.get(epoch)!, recipientHex: m.id, recipientWrapPublicKey: m.wrapPublicKey,
     })))
 
     const peer = (id: string, identity: LogPrincipalIdentity) => cluster.addPeer({ id, identity, host, genesis, programs: [NOTES],
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: NOTES.hash, initialState: [] }] })
     const [pa, pb, pc] = [await peer('a', a), await peer('b', b), await peer('c', c)]
-    pa.session.setGroupKey(group, 1, keys.get(1)!)
+    pa.session.setGroupKey(group, keys.get(1)!)
     await pa.session.syncWithHost()
     await pa.session.storeLockboxes(await seal(1, [a, b]))
     await pb.session.syncWithHost()
     expect(await pb.session.fetchGroupKeys()).toBeGreaterThanOrEqual(0)
-    expect(pb.session.getGroupKey(group, 1)).not.toBeNull()
+    expect(keyNo(pb.session, group, 1)).not.toBeNull()
 
     // Projection of the live state into the spec's variables (spec epoch = page-log epoch - 1)
     const everActive = new Set<string>()
     const project = async (): Promise<State> => {
       await pa.session.syncWithHost()
       const registers = pa.session.authority!.latest().registers
-      const current = registers.groups.get(group)!.currentEpoch - 1
+      const current = newestNo(registers, group) - 1
       const members = [a, b, c]
-      const held = await pa.session.lockboxPresence(members.flatMap(m => [0, 1, 2, 3].map(e => ({ group, epoch: e + 1, recipientHex: m.id }))))
-      const holds = (m: LogPrincipalIdentity, e: number) => held.has(`${group}@${e + 1}:${m.id}`)
+      const held = await pa.session.lockboxPresence(members.flatMap(m => [0, 1, 2, 3].map(e => ({ group, epoch: epochNo(registers, group, e + 1), recipientHex: m.id }))))
+      const holds = (m: LogPrincipalIdentity, e: number) => held.has(`${group}@${epochNo(registers, group, e + 1)}:${m.id}`)
       // A removed device stays known to the registers (as removed): active is admitted and not removed
       const active = members.filter(m => registers.devices.has(m.id) && !registers.revoked.has(m.id) && !(registers.withdrawn?.has(m.id) ?? false))
       for (const m of active) everActive.add(m.id)
@@ -106,7 +107,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
         joinedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.id)!, firstHeld(m) ?? 0])),
         currentEpoch: current,
         epochHolders: { $tlaFn: [0, 1, 2, 3].map(e => [e, { $tlaSet: members.filter(m => holds(m, e)).map(m => names.get(m.id)!).sort() }]) },
-        offlineOpEpoch: entries.length === 0 ? 0 : Math.max(...entries.map(e => { const open = decodeAnyEntry(e); return 'sealing' in open ? open.sealing.epoch : 0 })) - 1,
+        offlineOpEpoch: entries.length === 0 ? 0 : Math.max(...entries.map(e => { const open = decodeAnyEntry(e); return 'sealing' in open ? registers.groups.get(group)!.epochs.get(bytesToHex(open.sealing.epoch))! : 0 })) - 1,
         offlineApplied: notes.filter(t => t === 'offline-b').length,
       }
     }
@@ -123,16 +124,16 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: c.id, role: 'writer', lockboxes: await seal(1, [c]) })
     await pc.session.syncWithHost()
     await pc.session.fetchGroupKeys()
-    expect(pc.session.getGroupKey(group, 1)).not.toBeNull()
+    expect(keyNo(pc.session, group, 1)).not.toBeNull()
     trace.record('AdmitMember', { member: 'c' }, await project())
 
     // c is removed: the group rotates to epoch 2, sealed only to the survivors
     cluster.advanceTime(100)
     keys.set(2, generateEpochKey())
     await removeDeviceAndRotateGroup(host, genesis.logId, { remover: a, removedPrincipalHex: c.publicKeyHex,
-      next: groupEpoch(group, keys.get(2)!, 2), newLockboxes: await seal(2, [a, b]) })
-    expect((await host.authorityRegisters(genesis.logId)).groups.get(group)?.minWriteEpoch).toBe(2)
-    pa.session.setGroupKey(group, 2, keys.get(2)!)
+      next: groupEpoch(group, keys.get(2)!), newLockboxes: await seal(2, [a, b]) })
+    expect(newestNo(await host.authorityRegisters(genesis.logId), group)).toBe(2)
+    pa.session.setGroupKey(group, keys.get(2)!)
     trace.record('RemoveDevice', { member: 'c' }, await project())
 
     // The removed member gets no epoch-2 key and its write is refused
@@ -140,7 +141,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await pc.session.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'removed-c' }, authorTimeMs: cluster.virtualTimeMs })
     const refused = await pc.session.syncWithHost()
     expect(refused.rejected.some(r => r.code === 'MEMBER_REMOVED_NO_KEY')).toBe(true)
-    expect(pc.session.getGroupKey(group, 2)).toBeNull()
+    expect(keyNo(pc.session, group, 2)).toBeNull()
 
     // b reconnects: its offline write is rewrapped under epoch 2 and applied exactly once
     cluster.advanceTime(100)
@@ -175,7 +176,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const service = createLogIdentity()
     const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity(), writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -301,7 +302,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const now = () => ms
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const identity = createLogIdentity()
-    const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       domains: [{ domain: 'd', isDefaultDomain: true, topics: ['calc'] }] })
     // The writer's device answers the derivation dishonestly (99 where execution gives 1)
     const run = writerBox.invoke.bind(writerBox)

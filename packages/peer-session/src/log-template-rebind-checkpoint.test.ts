@@ -25,7 +25,7 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+      finality: notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['tpl/*'] }],
     })
     const settle = async (...apps: readonly LogApplicationSession[]) => {

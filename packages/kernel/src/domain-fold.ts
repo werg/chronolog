@@ -3,12 +3,13 @@ import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
-import { bytesToHex, CanonicalError, equalBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
-import type { EntryRequest } from './entry.js'
-import { bringsSource, type Given, type ShownRows, type TakenRow } from './shown.js'
+import { onceRefusal, requestMark, type EntryRequest } from './entry.js'
+import { bringsSource, type Given, type ShownRows } from './shown.js'
+import { markName, OnceMarks, type OnceMark } from './once-marks.js'
 import { commandIdOf, writingOf, type EntryExpectation, type LogEntry } from './log-entry.js'
 import type { DurableContinuation } from './contracts.js'
 import {
@@ -74,6 +75,8 @@ export interface FactChange {
   readonly importedId: string | null
   /** What it changed of the counts of guests' entries, also as a refused one. Null: the row goes. */
   readonly guests?: ReadonlyMap<string, Uint8Array | null>
+  /** What counts once by it, and never again (`markName`). */
+  readonly marks: readonly string[]
 }
 
 /**
@@ -146,7 +149,8 @@ interface FoldJob {
 interface FoldCall {
   readonly outcomes: CommandOutcomeRecord[]
   facts: number
-  readonly total: number
+  /** Rows still to fold. */
+  left: number
   readonly recover: ((interruption: FoldInterruptedError) => Promise<boolean>) | undefined
   resolve(outcomes: readonly CommandOutcomeRecord[]): void
   reject(error: unknown): void
@@ -173,6 +177,20 @@ const NOTHING: ReadonlySet<string> = new Set()
 
 /** Never a value: a run that read one key before and after a change of it stands nowhere. */
 const TORN = Symbol('torn')
+/** The mark by which the request of `writing` counts once, where it has an end and asks for something. */
+function requestMarks({ entry, authority, authorityPosition: at, withdrawn }: FoldRow, writing: LogEntry): readonly string[] {
+  const { by, head, request, commands } = writing
+  if (request?.ends === undefined || (commands.length === 0 && withdrawn !== true)) return []
+  const { id, ends } = request, person = authority.account?.(by, at) ?? authority.signedIn?.(writing, entry.head.at!) ?? hexToBytes(by)
+  return [markName({ place: `${bytesToHex(head.log)}/${head.domain}`, mark: requestMark(person, head, { id, ends }), ends })]
+}
+
+/** What `entry` asks for that counts once: another with the same waits for it. */
+const askedOnce = ({ request, shown }: LogEntry): string[] => [
+  ...(request?.ends === undefined ? [] : [askedKey([request.id, request.ends])]),
+  ...shown.flatMap(({ rows }) => rows.flatMap(({ path, taker }) => (taker === null ? [] : [askedKey([path, taker])]))),
+]
+
 /** What a topic reads as that isn't there. */
 const ABSENT = Symbol('absent')
 /** All heads, all topics' names, all their programs, all that guests have spent: what reads as a whole (`DomainRows`). */
@@ -181,6 +199,9 @@ const headKey = (topic: string): string => `${topic}\0head`
 const programKey = (topic: string): string => `${topic}\0program`
 const authorKey = (principal: string): string => `${principal}\0author`
 const importKey = (factId: string): string => `${factId}\0import`
+const onceKey = (name: string): string => `${name}\0once`
+/** Entries that may ask for the same mark, as far as that shows before one is judged. */
+const askedKey = (what: unknown): string => `${bytesToHex(encodeKernelCbor(what))}\0asked`
 /** The keys committing `change` writes. */
 const keysOf = (change: FactChange | undefined): readonly string[] => change === undefined ? [] : [
   ...change.states.keys(), ...change.adds?.keys() ?? [],
@@ -189,6 +210,7 @@ const keysOf = (change: FactChange | undefined): readonly string[] => change ===
   ...(change.topics.size > 0 ? [NAMES] : []),
   ...(change.importedId !== null ? [importKey(change.importedId)] : []),
   ...(change.guests !== undefined ? [GUESTS] : []),
+  ...change.marks.map(onceKey),
 ]
 
 /**
@@ -212,14 +234,16 @@ export interface DomainRows {
   readonly imported: SharedSet
   /** What guests have spent of their limits (`spendGuest`). */
   readonly guests: SharedMap<Uint8Array>
+  /** What was taken or asked for once. */
+  readonly once: OnceMarks
   /** Each topic's newest results. */
   readonly results: SharedMap<TopicResults | TopicPage<TopicResults>>
 }
 /** The rows of a domain that begins. */
-export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), results: new SharedMap() })
+export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap() })
 const copyRows = (cut: DomainRows): DomainRows => ({
   topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
-  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), results: cut.results.copy(),
+  writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(),
 })
 /** The state of a batch program's topic. One with nothing in it is as one that never was. */
 const treeAt = (cut: DomainRows, topic: string): TopicTree => { const state = cut.states.raw(topic); return state instanceof TopicTree ? state : EMPTY_TREE }
@@ -242,6 +266,7 @@ function applyTo(cut: DomainRows, change: FactChange): void {
   if (change.author !== null) cut.authors.set(change.author, change.head)
   if (change.importedId !== null) cut.imported.add(change.importedId)
   for (const [who, row] of change.guests ?? []) if (row === null) cut.guests.delete(who); else cut.guests.set(who, row)
+  for (const name of change.marks) cut.once.set(name, change.head.opId)
   for (const { topic, keep, record } of change.results) {
     const before = cut.results.get(topic), { first, kept } = before === undefined ? { first: 0, kept: [] } : residentValue(before)
     const all = [...kept, record], gone = Math.max(0, all.length - keep)
@@ -262,6 +287,7 @@ function valueIn(cut: DomainRows, key: string): unknown {
     case '\0program': return cut.programs.get(name) ?? null
     case '\0author': return cut.authors.get(name)?.opId ?? null
     case '\0import': return cut.imported.has(name)
+    case '\0once': return cut.once.peek(name)
     case HEADS: return new WholeRead([cut.writes.copy(), cut.authors.copy()])
     case NAMES: return new WholeRead([cut.topics.copy()])
     case GUESTS: return new WholeRead([cut.guests.copy()])
@@ -450,9 +476,11 @@ export interface DomainFoldContext {
  */
 export interface ShownCheck {
   /** One shown part against the record of its source, undefined where the domain has none. `ended`: by this very part the source stopped counting, and only that is kept. */
-  readonly take: (shown: ShownRows, record: unknown, atMs: number) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly TakenRow[]; readonly ended: boolean }
+  readonly take: (shown: ShownRows, record: unknown, atMs: number) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly OnceMark[]; readonly ended: boolean }
   /** What `["say/n", "source", value]` makes: a source with a new record. Null where it says none. */
   readonly source: (value: unknown) => { readonly name: string; readonly record: unknown } | null
+  /** Whether a seat's record, 64 bytes from another log's authority, has this device and this cohort until then, by the two slots shown. */
+  readonly seated: (record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array) => boolean
 }
 /** The record of the source `name` is this topic of the domain. Nothing binds such a name. */
 export const SOURCE_TOPICS = 'source/'
@@ -468,8 +496,12 @@ export interface FoldRow {
   readonly authorityPosition: number
   /** The time that counts for it, where a batch settled it: the batch's. Else the date its author gave it. */
   readonly atMs?: number
+  /** It was withdrawn with its request shown (`readShownRequest`): it leaves its mark, where no earlier entry has it, and nothing else. No fact is counted for it. */
+  readonly withdrawn?: true
   /** Its place in the log, where that isn't its author's date (`BatchCommand.placeMs`): what the log bound by then is bound for it. */
   readonly placeMs?: number
+  /** Up to when every date is decided once it is folded, where the order isn't that of the dates: no entry dated up to then comes after it. */
+  readonly decidedMs?: number
   /**
    * What it is judged by besides its place, as one value (the authority's version). A fact that
    * finished behind one the last fold stopped at is not run again when it comes back with the same.
@@ -507,6 +539,8 @@ export interface AuthorityOracle {
    * `undefined`: neither, and always for a joined device.
    */
   guest?(entry: LogEntry, topic: string, position: number, timeMs: number): GuestStanding | undefined
+  /** The account the author signed in as with the entry itself, as guests do; null: none, or it doesn't hold. */
+  signedIn?(entry: LogEntry, timeMs: number): string | null
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
   account?(principalHex: string, position: number): string | undefined
 }
@@ -598,7 +632,7 @@ export interface PendingStep {
 /** A private group's epoch key (`key-missing`). */
 export interface FoldInterruptionKey {
   readonly group: string
-  readonly epoch: number
+  readonly epoch: string
 }
 
 /** What stopped a domain's fold before a fact (as `LogSession.interruptedFolds` reports it). */
@@ -683,7 +717,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     for (const h of [...missing, ...trees, ...nodes]) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
     if (init.derivation !== undefined && !HEX64.test(init.derivation)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${init.derivation}`)
     if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
-    if (init.key !== undefined && (init.reason !== 'key-missing' || typeof init.key.group !== 'string' || !Number.isSafeInteger(init.key.epoch))) throw new Error('FOLD_INTERRUPTION_KEY_MISMATCH')
+    if (init.key !== undefined && (init.reason !== 'key-missing' || typeof init.key.group !== 'string' || !HEX64.test(init.key.epoch))) throw new Error('FOLD_INTERRUPTION_KEY_MISMATCH')
     const what = init.reason === 'missing-content'
       ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
       : init.reason === 'derivation-pending' ? `waiting for a claim of derivation ${init.derivation}`
@@ -858,6 +892,8 @@ export interface DomainFoldState {
   readonly imported?: readonly string[]
   /** `[who, row]`: what guests have spent (`DomainRows.guests`; absent when nothing). */
   readonly guests?: readonly (readonly [string, Uint8Array])[]
+  /** `[map, [mark, entry id][]]`: what counted once, by the map it stands in (absent when there is none). */
+  readonly once?: readonly (readonly [string, readonly (readonly [string, string])[]])[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
   readonly results?: readonly (readonly [string, TopicResults])[]
   /** `[topic, state, what waits]` of batch programs' topics, by topic (absent when none has one). */
@@ -890,7 +926,7 @@ export class DomainFoldEngine {
   /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
   broughtTo: unknown = undefined
   /** By name, the last change of a batch program's binding that was tried here, and why that program couldn't take the topics over; null: it did. Whoever starts from a state says it anew. */
-  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null }> = new Map()
+  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null; readonly form?: string | null | undefined }> = new Map()
   #at = noRows()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${index}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
@@ -1080,8 +1116,11 @@ export class DomainFoldEngine {
     return new Set([...this.#at.states.changedSince(then.states), ...this.#at.programs.changedSince(then.programs), ...this.#at.writes.changedSince(then.writes)])
   }
 
+  /** Load all of the state that is in storage. */
+  async hydrate(): Promise<void> { await Promise.all([this.hydrateTopics(this.topics), this.#at.once.load()]) }
+
   /** Load the states and results of these topics, as far as they are in storage. */
-  async hydrateTopics(names: Iterable<string> = this.topics): Promise<void> {
+  async hydrateTopics(names: Iterable<string>): Promise<void> {
     const pending = new Set<TopicPage>()
     for (const name of names) {
       for (const value of [this.#at.states.raw(name), this.#at.results.get(name)]) if (value instanceof TopicPage && !value.resident) pending.add(value)
@@ -1144,6 +1183,7 @@ export class DomainFoldEngine {
       authorLastOps: this.#authorHeadEntries(),
       ...(this.#at.imported.size > 0 ? { imported: [...this.#at.imported] } : {}),
       ...(this.#at.guests.size > 0 ? { guests: [...this.#at.guests] } : {}),
+      ...(this.#at.once.size > 0 ? { once: [...this.#at.once.entries()].map(([map, marks]) => [map, [...marks]] as const) } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
       ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state, tree.waiting] as const) } : {}),
     }
@@ -1201,6 +1241,7 @@ export class DomainFoldEngine {
       this.#at.imported.add(id)
     }
     for (const [who, row] of state.guests ?? []) this.#at.guests.set(who, row)
+    for (const [, marks] of state.once ?? []) for (const [name, entry] of marks) this.#at.once.set(name, entry)
     for (const [topic, tree, waiting] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree, waiting))
     for (const [topic, factId] of state.lastOps) this.#at.writes.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
@@ -1236,7 +1277,7 @@ export class DomainFoldEngine {
         this.#left.clear()
         if (left.size === 0) this.#ahead = null
       }
-      const call: FoldCall = { outcomes: [], facts: 0, total: rows.length, recover, resolve, reject }
+      const call: FoldCall = { outcomes: [], facts: 0, left: rows.length, recover, resolve, reject }
       const held = this.#jobs.length
       let at = 0
       for (const row of rows) {
@@ -1305,9 +1346,11 @@ export class DomainFoldEngine {
     return true
   }
 
-  #apply(run: FactRun): void {
+  #apply(run: FactRun, row: FoldRow): void {
     if ((run.change?.adds?.size ?? 0) > 0 && this.#at.unmerged.size === 0) this.#whole = this.#copy()
     if (run.change !== undefined) applyTo(this.#at, run.change)
+    // Only with an accepted write, so that every device drops the same ones with the same entry
+    if (run.change?.author != null) this.#at.once.pass(row.decidedMs ?? timeOf(row))
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
       const { result, ...outcome } = rec
@@ -1367,9 +1410,9 @@ export class DomainFoldEngine {
 
   /**
    * Take `job` into `group` (or a new one), which starts from this engine's states: a command may
-   * read what an earlier one of the group writes. `judged`: it is refused without a run. Null: it has to wait.
+   * read what an earlier one of the group writes. `judged`: it is refused without a run. A page: that has to be loaded first. Null: it has to wait.
    */
-  #join(group: BatchGroup | null, job: FoldJob, batch: BatchPlan, plan: FactPlan, free: (key: string) => boolean, sinceMs: number): BatchGroup | 'judged' | null {
+  #join(group: BatchGroup | null, job: FoldJob, batch: BatchPlan, plan: FactPlan, free: (key: string) => boolean, sinceMs: number): BatchGroup | TopicPage | 'judged' | null {
     // Heads change only where a command counts, and that shows after the run
     if (!plan.needs.every(k => free(k) && (!k.includes('\0') || group?.claims.has(k) !== true))) return null
     const missing = this.#missing, { row } = job, run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
@@ -1381,7 +1424,11 @@ export class DomainFoldEngine {
       job.final = true
       return 'judged'
     }
-    const refused = this.#refusedBefore(row, batch, key => { run.reads.set(key, valueIn(this.#at, key)) })
+    let refused: string | null
+    try { refused = this.#refusedBefore(row, batch, key => { run.reads.set(key, valueIn(this.#at, key)) }) } catch (error) {
+      if (error instanceof TopicPageMiss) return error.page
+      throw error
+    }
     if (refused !== null) {
       run.outcomes.push({ factId, index: batch.index, topic: batch.topic, status: 'rejected', reason: refused, usage: ZERO_USAGE, totalFuel: 0 })
       job.run = run
@@ -1402,7 +1449,7 @@ export class DomainFoldEngine {
 
   /** Why the domain refuses a batch program's command before it runs, or null. */
   #refusedBefore(row: FoldRow, batch: BatchPlan, note: (key: string) => void): string | null {
-    const { entry } = row, assumed = this.#failedExpectation(entry.expects, note)
+    const { entry } = row, assumed = this.#refusedRequest(row, entry, note) ?? this.#failedExpectation(entry.expects, note)
     if (assumed !== null) return assumed
     if (batch.refused !== undefined) return batch.refused
     if (entry.shown.length > 0) return `SHOWN_NOT_READ:${batch.topic}`
@@ -1418,6 +1465,20 @@ export class DomainFoldEngine {
     // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
     return batch.bound.fuel > Math.min(budget.mode === 'unmetered' ? Infinity : budget.max, this.#costSchedule.perPartMaxFuel) ? 'FACT_FUEL_EXCEEDED' : null
+  }
+
+  /** Load what `job` is judged by, and look at it again. */
+  #load(job: FoldJob, page: TopicPage): void {
+    job.state = 'running'
+    this.#active++
+    void page.hydrate().then(() => { job.state = 'waiting' }, (error: unknown) => {
+      job.state = 'failed'
+      job.run = { reads: new Map(), writes: [], outcomes: [] }
+      job.error = error
+    }).then(() => {
+      this.#active--
+      this.#advance()
+    })
   }
 
   #startBatch(group: BatchGroup): void {
@@ -1450,7 +1511,7 @@ export class DomainFoldEngine {
         for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
         run.outcomes.push({ factId, index, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
         if (accepted || next.size > 0 || adds.size > 0) {
-          run.change = { head: { opId: factId, authorTimestampMs: timeOf(job.row) }, author: accepted ? by : null, states: next, adds, written: accepted ? uses.filter(u => u.how === 'write').map(u => u.name) : [], topics: NOTHING, bindings: new Map(), results: [], importedId: null }
+          run.change = { head: { opId: factId, authorTimestampMs: timeOf(job.row) }, author: accepted ? by : null, states: next, adds, written: accepted ? uses.filter(u => u.how === 'write').map(u => u.name) : [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: accepted ? requestMarks(job.row, job.row.entry) : [] }
           const before = earlier[done]
           if (before !== undefined) keepSame(run, before)
           for (const [name, tree] of run.change.states) now.set(name, tree as TopicTree)
@@ -1490,12 +1551,13 @@ export class DomainFoldEngine {
     const jobs = this.#jobs
     for (let head = jobs[0]; head !== undefined && head.state === 'done' && this.#stands(head.run!); head = jobs[0]) {
       const { call, run, row } = head
-      this.#apply(run!)
+      this.#apply(run!, row)
       call.outcomes.push(...run!.outcomes)
       jobs.shift()
       row.committed?.(head.taken === true ? row.folded! : { reads: run!.reads, outcomes: run!.outcomes, ...(run!.change !== undefined ? { change: run!.change } : {}) })
       if (!head.told) row.shown?.(run!.outcomes)
-      if (++call.facts === call.total) call.resolve(call.outcomes)
+      if (row.withdrawn !== true) call.facts++
+      if (--call.left === 0) call.resolve(call.outcomes)
     }
     let ahead: DomainFoldEngine | null = null
     const blocked = new Set<string>()
@@ -1515,7 +1577,7 @@ export class DomainFoldEngine {
       const stands = ended && !open && base.#stands(job.run!)
       if (job.state === 'done' && stands && i > 0) {
         ahead ??= this.#copy()
-        ahead.#apply(job.run!)
+        ahead.#apply(job.run!, job.row)
         job.shown = true
         if (!job.told) { job.told = true; job.row.shown?.(job.run!.outcomes) }
         sinceMs = clockOf(job.row)
@@ -1528,7 +1590,8 @@ export class DomainFoldEngine {
         const base = ahead ?? this
         if (group === null || group.program === plan.batch.program) {
           const joined = base.#join(group, job, plan.batch, plan, k => !blocked.has(k), sinceMs)
-          if (joined === 'judged') { judged = true; break }
+          if (joined instanceof TopicPage) this.#load(job, joined)
+          if (joined === 'judged' || joined instanceof TopicPage) { judged = true; break }
           if (joined !== null) { group = joined; finished = false; sinceMs = clockOf(job.row); continue }
         }
       } else if (job.state === 'waiting' || early || (ended && !open && !stands)) {
@@ -1601,11 +1664,11 @@ export class DomainFoldEngine {
     const refused = !alone ? 'topic:one_command' : bound === null ? 'program:work_limit'
       : !uses.some(u => u.name === topic) ? 'topic:not_named'
       : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
-    const used = refused === undefined ? uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
+    const once = askedOnce(entry), used = refused === undefined ? uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
     return {
       alone: false,
-      needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic))],
-      claims: [...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(entry.by), HEADS],
+      needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic)), ...once],
+      claims: [...once, ...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(entry.by), HEADS],
       own: [],
       batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) },
     }
@@ -1638,8 +1701,8 @@ export class DomainFoldEngine {
     if (batch !== null) return batch
     if (entry.takes !== null) return null
     let alone = false
-    const own: { topic: string; command: string }[] = []
-    const needs = new Set<string>(), claims = new Set<string>([authorKey(entry.by), HEADS])
+    const own: { topic: string; command: string }[] = [], once = askedOnce(entry)
+    const needs = new Set<string>(once), claims = new Set<string>([authorKey(entry.by), HEADS, ...once])
     for (const { topic, command } of entry.commands) {
       const made = !this.hasTopic(topic), name = made ? templateOf(topic) : topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
       // No topic, and none that this command could make: it is refused, or an earlier fact makes it
@@ -1675,6 +1738,18 @@ export class DomainFoldEngine {
       const known = this.hasTopic(e.topic) ? e.topic : templateOf(e.topic)
       if (known !== undefined && known !== e.topic) note(programKey(known))
       if (known === undefined || !(this.hasTopic(known) || this.#at.programs.has(known)) || (this.#at.writes.get(e.topic) ?? null) !== e.entry) return `ASSUMPTION_FAILED:${e.topic}`
+    }
+    return null
+  }
+
+  /** Why the request of `writing` can't count, if it may count only once. */
+  #refusedRequest(row: FoldRow, writing: LogEntry, note: (key: string) => void): string | null {
+    for (const mark of requestMarks(row, writing)) {
+      const refused = onceRefusal(writing.request!, timeOf(row))
+      if (refused !== null) return refused
+      note(onceKey(mark))
+      const counted = this.#at.once.get(mark)
+      if (counted !== null) return `operation:counted:${counted}`
     }
     return null
   }
@@ -1716,7 +1791,14 @@ export class DomainFoldEngine {
       // lack something from replicas that do not.
       try {
         const { by: authorHex } = writing, effectiveTimeMs = timeOf(row)
-        const refusal = entry.wrong !== null ? `ENTRY_VALUE_WRONG:${entry.wrong}` : (taken === null ? null : this.#refusedTaking(row, taken, note)) ?? this.#failedExpectation(writing.expects, note)
+        if (row.withdrawn === true) {
+          const marks = requestMarks(row, entry)
+          for (const mark of marks) { note(onceKey(mark)); if (this.#at.once.get(mark) !== null) return }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks }
+          run.writes = keysOf(run.change)
+          return
+        }
+        const refusal = entry.wrong !== null ? `ENTRY_VALUE_WRONG:${entry.wrong}` : (taken === null ? null : this.#refusedTaking(row, taken, note)) ?? this.#refusedRequest(row, writing, note) ?? this.#failedExpectation(writing.expects, note)
         if (refusal !== null) {
           for (const [index, { topic }] of (entry.wrong !== null ? [{ topic: '' }] : writing.commands).entries()) outcomes.push({ factId, index, topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 })
           return
@@ -1769,7 +1851,7 @@ export class DomainFoldEngine {
         }
 
         /** The records of other logs that this fact changes, and what it shows, before any command runs. */
-        const given: Given[] = [], marks = new Set<string>()
+        const given: Given[] = [], marks = new Set(requestMarks(row, writing))
         const refuseShown = (index: number, topic: string, reason: string): void => {
           for (const [i, c] of (writing.commands.length > 0 ? writing.commands.map((c, i) => [i, c.topic] as const) : [[index, topic] as const])) outcomes.push({ factId, index: i, topic: c, status: 'rejected', reason, usage: ZERO_USAGE, totalFuel: 0 })
         }
@@ -1799,9 +1881,10 @@ export class DomainFoldEngine {
             const mayNot = writing.commands.length > 0 || topic === null || row.authority.can(authorHex, 'write', topic, row.authorityPosition) ? null : `UNAUTHORIZED_WRITE:${topic}`
             if (refused !== null || mayNot !== null) { refuseShown(writing.says.length + i, topic ?? '', refused ?? mayNot!); return }
             if ('refused' in taken) return
-            for (const { place, mark } of taken.takes) {
-              const name = `${place}/${bytesToHex(mark)}`
-              if (marks.has(name)) { refuseShown(writing.says.length + i, topic ?? '', 'shown:taken'); return }
+            for (const taking of taken.takes) {
+              const name = markName(taking)
+              note(onceKey(name))
+              if (marks.has(name) || this.#at.once.get(name) !== null) { refuseShown(writing.says.length + i, topic ?? '', 'shown:taken'); return }
               marks.add(name)
             }
             if (topic !== null && taken.record !== before) keepRecord(shown.of as string, taken.record)
@@ -1809,9 +1892,6 @@ export class DomainFoldEngine {
             if (writing.commands.length === 0) ownOutcome(writing.says.length + i, topic ?? '')
           }
         }
-
-        // Nothing keeps marks yet, so whether a row was taken before can't be told
-        if (marks.size > 0) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_MARKS_MISSING' })
 
         const there = (topic: string): boolean => this.hasTopic(topic) || stagedDynamicTopics.has(topic)
         /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
@@ -2099,10 +2179,10 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, ...(guests === undefined ? {} : { guests }) }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }) }
           run.writes = keysOf(run.change)
         } else if (guests !== undefined) {
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, guests }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }
           run.writes = keysOf(run.change)
         }
 

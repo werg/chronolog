@@ -2,7 +2,7 @@
  * The `settled-sequence` lane's evidence (docs/SOVEREIGN_DOMAINS.md §2, §3): batches of fact ids at
  * consecutive heights, each certified under the domain's finality binding by a sequencer, a BFT
  * committee or a crash-fault-tolerant one. The byte layouts are those of
- * `rust/finality-verifiers/src/sequence.rs`, which judges every certificate; nothing here decides.
+ * `rust/core/finality-verifiers/src/sequence.rs`, which judges every certificate; nothing here decides.
  *
  * A batch names its height, the digest of the batch before it, its time, the authority cut its facts
  * fold under, the programs they run in, and the fact ids in the order they settle. Facts keep their author time: it bounds

@@ -15,9 +15,8 @@ import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
-import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
-import { claimNote } from '@chronolog/derivations'
-import { claimContext, commandTopics } from './log-session-derivations.js'
+import type { ActUntil, AttestedFold, LogSessionDerivationsAccess, OwnDraft, PreparedFold } from './log-session-derivations.js'
+import { claimsFor, commandTopics } from './log-session-derivations.js'
 import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
@@ -35,8 +34,8 @@ export interface LogSessionAuthoringAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
-  /** The lowest epoch of a group that the log takes a write of `atMs` under. */
-  readonly lowestEpochAt: (group: string, atMs: number) => number
+  /** Whether the log takes a write of `atMs` under this epoch of a group. */
+  readonly sealsAt: (group: string, epoch: string, atMs: number) => boolean
   readonly authorityView: LogAuthorityView | null
   mayWriteIn(domain?: string): boolean
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
@@ -100,10 +99,12 @@ export interface LogSessionAuthoringAccess {
   readonly storing: Set<string>
   readonly privacyAt: LogSession['privacyAt']
   /** The seed of this member's pseudonym, and its id; null: it was given none. */
-  pseudonymFor(group: string, epoch: number): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
+  pseudonymFor(group: string, epoch: string): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
+  readonly claimed: LogSessionDerivationsAccess['claimed']
+  readonly claimAnySize: boolean
 }
 
 /**
@@ -126,7 +127,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   /** The family's root log (`familyRootOf`), if its other logs may take the write over. A guest's never may. */
   readonly family?: string | null
   /** Seal it for this epoch of the domain's group, not for the newest this device has a key of. */
-  readonly authoredEpoch?: number
+  readonly authoredEpoch?: string
   /** More commands of the same domain in the same entry (one atomic write). */
   readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   /** The write's final id, before it is folded or shown (`commitAuthored`'s `onFactId`). */
@@ -218,7 +219,7 @@ export interface AuthoredWrite {
 }
 
 /** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
-interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: number }
+interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: string }
 
 interface PendingSignature {
   readonly own: OwnEntry
@@ -313,7 +314,7 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
-    const id = idOf(open), contents = entryContents(open.seed, open.parts, session.keyOf), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
+    const id = idOf(open), contents = entryContents(open.seed, open.parts, session.keyOf), sealing = await sealFor(label, key, contents, id), copy = entryCopy(id, sealing)
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
@@ -345,7 +346,7 @@ export function ownEntryOf(row: KeptEntry): OwnEntry {
 export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, draft: OwnDraft, options: {
   readonly attest: boolean | 'deferred'
   /** Seal it for this epoch, not for the newest one this device has a key of. */
-  readonly epoch?: number
+  readonly epoch?: string
   /** Abort before the entry is stored (`authorCommand`'s `signal`). */
   readonly signal?: AbortSignal
   /**
@@ -456,21 +457,16 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly row: KeptEntry }
   try {
     if (attesting) {
-      // In a private domain only runs whose output and reads are sealed content of their own
-      const publishable = (answers: AttestedFold['answers']) => new Map([...answers].filter(([, a]) => label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)))
-      const claimsOf = (answers: AttestedFold['answers']) => [...answers.values()].map(a => claimNote({
-        kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile, context: claimContext(a),
-      }))
       const initial = await attest(entry)
-      let executions = publishable(initial.answers)
+      let executions = initial.answers, claims = await claimsFor(session, domain, executions, draft.at)
       prepared = initial.prepared
       // Its id changes with the claims in it, and a program may read that: checked with them before anybody gets it.
       // A run that goes by the request finds its answer.
-      if (entry.family !== null) separateClaims = claimsOf(executions)
-      else for (let tries = 0; executions.size > 0; tries++) {
-        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claimsOf(executions)] })
+      if (entry.family !== null) separateClaims = claims
+      else for (let tries = 0; claims.length > 0; tries++) {
+        const claiming = openOwn(session, domain, { ...said, notes: [...said.notes ?? [], ...claims] })
         const final = await attest(claiming.entry)
-        const confirmed = publishable(final.answers)
+        const confirmed = final.answers
         if (executions.size === confirmed.size && [...executions].every(([key, a]) => {
           const b = confirmed.get(key)
           return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot
@@ -484,10 +480,11 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
         if (now === movedAt) throw new Error('ATTESTATION_REQUEST_CHANGED')
         movedAt = now
         executions = confirmed
+        claims = await claimsFor(session, domain, executions, draft.at)
         prepared = undefined
         if (tries === ATTEST_TRIES) {
           // They keep coming: its claims follow it, as true wherever it folds
-          separateClaims = claimsOf(executions)
+          separateClaims = claims
           break
         }
       }
@@ -562,7 +559,7 @@ export async function sealForNow(session: LogSessionAuthoringAccess, items: read
     const newest = session.getGroupKey(row.label)
     if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return []
     const sent = row.entry === undefined ? null : decodeAnyEntry(row.entry)
-    return sent === null || ('sealing' in sent && sent.sealing.epoch < newest.epoch) ? [{ item, sent }] : []
+    return sent === null || ('sealing' in sent && bytesToHex(sent.sealing.epoch) !== newest.epoch) ? [{ item, sent }] : []
   })
   const rows = await signOwn(session, old.map(({ item: { row } }) => ownEntryOf(row)))
   for (const [i, { item, sent }] of old.entries()) {
@@ -572,7 +569,7 @@ export async function sealForNow(session: LogSessionAuthoringAccess, items: read
     item.row = row
     item.entry = { ...item.entry, copy: row.copy }
     session.entries.hold(item.domain, row, item.entry)
-    if (sent === null || !('sealing' in sent) || sent.sealing.epoch < session.lowestEpochAt(row.label, row.at)) session.entries.forget(item.domain, [before])
+    if (sent === null || !('sealing' in sent) || !session.sealsAt(row.label, bytesToHex(sent.sealing.epoch), row.at)) session.entries.forget(item.domain, [before])
     if (session.store !== null) await session.store.putSealedAgain(item)
   }
 }

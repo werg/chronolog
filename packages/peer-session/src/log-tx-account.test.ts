@@ -10,7 +10,7 @@ import { ANYONE } from '@chronolog/authority'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId?: string } }) => notaryPolicy(service.info().voterId!, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId?: string } }) => notaryPolicy(service.info().voterId!, { quietMs: SLACK_MS, intervalMs: 0 })
 
 // Remembers the account of the last write (null: none)
 const LAST_ACCOUNT = `export default {

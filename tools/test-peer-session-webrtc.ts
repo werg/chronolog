@@ -157,7 +157,7 @@ try {
     }) },
   })
   native = owned
-  owned.session.setGroupKey(group, 1, key)
+  owned.session.setGroupKey(group, key)
   await owned.sync()
   const program = await readFile(join(workspace, programFile))
   const moduleHash = await owned.cas.put(program, [], 'public')
@@ -188,19 +188,19 @@ try {
   const first = await connect()
   assert(signalSockets.stats.relayed > 0)
   const original = await publish('first', 'first connection')
-  await waitFor(async () => owned.session.peerItems('app').some(item => item.id === original), 'first encrypted fact')
+  await waitFor(async () => owned.session.knownFact('app', original) !== undefined, 'first encrypted fact')
   passed('worker-native-authenticated-webrtc')
 
   phase = 'authenticated-reconnect'
   await call('reopen')
   await waitFor(async () => first.signal.aborted, 'first connection retires')
   const saved = await publish('offline-original', 'saved without a route')
-  assert(!owned.session.peerItems('app').some(item => item.id === saved))
+  assert(owned.session.knownFact('app', saved) === undefined)
   const began = performance.now()
   await connect()
   const reconnectElapsedMs = performance.now() - began
   assert.equal(await publish('offline-original', 'saved without a route'), saved)
-  await waitFor(async () => owned.session.peerItems('app').some(item => item.id === saved), 'reconnected fact exchange')
+  await waitFor(async () => owned.session.knownFact('app', saved) !== undefined, 'reconnected fact exchange')
   passed('immutable-original-operation-survives-rtc-reconnect')
 
   phase = 'host-offline-data-plane'

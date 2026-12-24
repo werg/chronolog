@@ -59,7 +59,7 @@ describe('the final fold takes over from the live one', () => {
       const random = mulberry(seed), clock = { t: 1_000_000 }, from = 1_000_010
       const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!
       const { genesis, entries: facts } = buildLogGenesis({
-        creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
+        creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
         domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [TOPIC], ...(lane === 'settled-sequence' ? { finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) }],
         initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
       })

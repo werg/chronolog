@@ -1,6 +1,6 @@
 import { stateRootOf } from './domain-tree.js'
 import { SessionError } from './operation-error.js'
-import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -97,8 +97,7 @@ export interface LogSessionBranchesAccess {
   entriesOf(domain: string): ReadonlyMap<string, LogEntry>
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
   readyFor(entries: readonly LogEntry[]): Promise<void>
-  readonly groupKeys: Map<string, Map<number, Uint8Array>>
-  onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
+  readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly host: LogSession['host']
   noteHostHolds(hashes: readonly string[]): void
@@ -318,7 +317,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     for (const binding of bindingsAtCut.values()) {
       if (binding.domain !== domain) continue
       clone.registerProgram(await overlayPrograms.prepare(binding))
-      if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
+      if (needsBindingSync(clone, binding)) await syncBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding
@@ -631,7 +630,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   let cleanForkResult: CleanForkReconstructionResult | undefined
   // The fork goes on from the state this session folded from the base (never a root the service
   // names: a checkpoint can be stale, of another height, or wrong)
-  await baseEngine.hydrateTopics()
+  await baseEngine.hydrate()
   let sharedStateRoot = stateRootOf(baseEngine)
 
   if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {
@@ -650,22 +649,21 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   }
 
   // Inherit parent epoch keys for O(1) full-history private forks (never for clean forks!)
-  const inheritedGroupKeys = new Map<string, Map<number, Uint8Array>>()
+  const inheritedGroupKeys = new Map<string, Map<string, Uint8Array>>()
   if (forkMode === 'full-history') {
     for (const [g, byEpoch] of session.groupKeys.entries()) {
-      const copy = new Map<number, Uint8Array>()
-      for (const [ep, key] of byEpoch.entries()) copy.set(ep, Uint8Array.from(key))
-      inheritedGroupKeys.set(g, copy)
+      inheritedGroupKeys.set(g, new Map([...byEpoch].map(([epoch, key]) => [epoch, Uint8Array.from(key)])))
     }
   }
   // A full-history fork continues each inherited group at its parent's latest epoch, keeping the
   // parent's pseudonym list so members can still write hidden with the seeds they hold
   const inheritedGroupSpecs: GroupEpochSpec[] = []
   const inheritedPseudonymSeeds = new Map<string, Uint8Array>()
-  for (const [group, byEpoch] of inheritedGroupKeys) {
-    const epoch = Math.max(...byEpoch.keys())
-    const onLog = await session.onLogGroupEpoch(group, epoch)
-    inheritedGroupSpecs.push({ ...groupEpoch(group, byEpoch.get(epoch)!, epoch), pseudonyms: [...onLog.pseudonyms].sort() })
+  for (const group of inheritedGroupKeys.keys()) {
+    const g = session.authorityView?.latest().registers.groups.get(group), held = session.getGroupKey(group)
+    if (g === undefined || held === null) throw new Error(`GROUP_EPOCH_NOT_ON_LOG:${group}`)
+    const { epoch } = held, number = g.epochs.get(epoch)!
+    inheritedGroupSpecs.push({ ...groupEpoch(group, held.key), pseudonyms: [...g.pseudonyms.get(epoch) ?? []].sort(), ...(number > 1 ? { number } : {}) })
     const seed = session.pseudonymSeeds.get(`${group}@${epoch}`)
     if (seed !== undefined) inheritedPseudonymSeeds.set(`${group}@${epoch}`, Uint8Array.from(seed))
   }

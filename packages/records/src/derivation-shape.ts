@@ -34,7 +34,7 @@ export function derivationNodeShapeError(node: unknown): string | null {
     if ('salted' in input) {
       if (Object.keys(input).length !== 5 || typeof input.salted !== 'string' || !HASH.test(input.salted) ||
           typeof input.sealed !== 'string' || !SEALED.test(input.sealed) || typeof input.group !== 'string' || !GROUP.test(input.group) ||
-          !Number.isSafeInteger(input.epoch) || (input.epoch as number) < 0) return `DRV_INPUT_SALT_INVALID:${input.name}`
+          typeof input.epoch !== 'string' || !HASH.test(input.epoch)) return `DRV_INPUT_SALT_INVALID:${input.name}`
     } else if (Object.keys(input).length !== 2 || typeof input.ref !== 'string' || !CAS_REF.test(input.ref)) {
       return `DRV_INPUT_INVALID:${input.name}`
     }

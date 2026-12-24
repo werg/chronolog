@@ -132,13 +132,11 @@ function sandboxFailure(code: string, detail: string | undefined): Error {
 }
 
 /** What an entry says that may name content. */
-type Says = Pick<EntryDraft, 'commands' | 'says' | 'notes'>
+type Says = Pick<EntryDraft, 'commands' | 'says'>
 
 /**
  * The content an entry names: what its command inputs reference (`contentResourceHashes`:
- * `cas:` references, blob and authored-content descriptors), the output and read set its execution
- * claims name (an output's node links the content it names, such as machine
- * checkpoints), and the module, imports, config and initial state of the topics it binds (`bind`,
+ * `cas:` references, blob and authored-content descriptors), and the module, imports, config and initial state of the topics it binds (`bind`,
  * such as `config.derive.descriptors`).
  */
 export function namedContent(entry: Says): readonly string[] {
@@ -153,13 +151,12 @@ export function sealedEntryContent(entry: Says): readonly string[] {
   return sealedContentIds(namedValues(entry))
 }
 
-function namedValues({ commands = [], says = [], notes = [] }: Says): unknown[] {
+function namedValues({ commands = [], says = [] }: Says): unknown[] {
   const fields = ({ value }: { readonly value: unknown }, ...names: readonly string[]) =>
     value === null || typeof value !== 'object' ? [] : names.map(name => (value as Record<string, unknown>)[name] ?? null)
   return [
     ...commands.map(c => c.input),
-    ...notes.flatMap(note => note.relation === 'claim' ? fields(note, 'outputRoot', 'context') : []),
-    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? fields(s, 'module', 'imports', 'config', 'state') : []),
+    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? [...fields(s, 'module', 'imports', 'config', 'state'), ...fields({ value: fields(s, 'release')[0] ?? null }, 'converter')] : []),
   ]
 }
 
@@ -169,9 +166,10 @@ function namedValues({ commands = [], says = [], notes = [] }: Says): unknown[] 
  * private one the `content` part only, which stands in clear (the service cannot read the others).
  * A private writer declares there the content its sealed parts bring in, as the ids
  * the service stores: an encrypted manifest root (`ContentReference.id`, `sealedEntryContent`),
- * never a plaintext hash (`declarations` does it). One that takes another over declares what that one declares.
+ * never a plaintext hash (`declarations` does it). What its claims name is not among it: nobody
+ * has to wait for that (`claimedContent`). One that takes another over declares what that one declares.
  */
-export function declaredContent(entry: Pick<LogEntry, 'commands' | 'says' | 'notes' | 'content' | 'takes'>, label: string): readonly string[] {
+export function declaredContent(entry: Pick<LogEntry, 'commands' | 'says' | 'content' | 'takes'>, label: string): readonly string[] {
   if (entry.takes !== null) return declaredContent(entry.takes.entry, label)
   if (label !== 'public') return entry.content
   const named = namedContent(entry)
@@ -364,7 +362,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         maxFuel: Math.max(1, ctx.meter.remaining),
         priority: options.localAuthor !== undefined && ctx.authorHex === options.localAuthor ? 'own' : 'ingest',
         // What another topic sent names only content that its program could read, or made
-        contentReads: { declared: [...declaredContent({ commands: ctx.updates, says: [], notes: [], content: ctx.content, takes: null }, ctx.label),
+        contentReads: { declared: [...declaredContent({ commands: ctx.updates, says: [], content: ctx.content, takes: null }, ctx.label),
           ...(ctx.from !== undefined ? contentResourceHashes([input ?? null]) : [])] },
       }
       const res = await options.sandbox.invoke(invocation)
@@ -423,7 +421,7 @@ export class BatchSource {
   #loaded: Promise<{ readonly BatchBinding: typeof BatchBinding; readonly modules: BatchModules }> | null = null
   constructor(readonly cas: ContentAddressedStore, readonly access: BatchAccess) {}
   load(): Promise<{ readonly BatchBinding: typeof BatchBinding; readonly modules: BatchModules }> {
-    this.#loaded ??= import('./batch-binding.js').then(({ BatchBinding, BatchModules }) => ({ BatchBinding, modules: new BatchModules(this.cas, this.access) }))
+    this.#loaded ??= Promise.all([import('./batch-binding.js'), this.access.topicsReady()]).then(([{ BatchBinding, BatchModules }]) => ({ BatchBinding, modules: new BatchModules(this.cas, this.access) }))
     this.#loaded.catch(() => { this.#loaded = null })
     return this.#loaded
   }
@@ -478,10 +476,8 @@ export class ModulePrograms {
   async missing(binding: BindRegister): Promise<readonly string[]> {
     const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])
     if (binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
-    for (const { program } of binding.migrations ?? []) {
-      refs.add(program.pkgRef)
-      if (program.testPkgRef) refs.add(program.testPkgRef)
-    }
+    const converter = binding.takes?.migrationProgram
+    for (const ref of [converter?.pkgRef, converter?.testPkgRef]) if (ref !== undefined) refs.add(ref)
     const absent: string[] = []
     for (const ref of refs) {
       const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(ref)

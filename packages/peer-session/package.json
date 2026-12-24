@@ -12,6 +12,7 @@
     "./webrtc": "./src/webrtc.ts",
     "./link-stream": "./src/link-stream.ts",
     "./passkey": "./src/passkey.ts",
+    "./short-number": "./src/short-number.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
     "./mirror": "./src/mirror.ts",

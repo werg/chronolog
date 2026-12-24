@@ -96,11 +96,11 @@ Tables can carry row-level write policies, and rows can be sealed to selected re
 
 **Permissions without a server.** Membership, grants and bindings are authority facts in the log, evaluated by one [Datalog authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
 
-**Encryption and blind hosting.** Private data is encrypted per **key group**, with numbered epochs: removing a reader rotates to a key they cannot open. Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
+**Encryption and blind hosting.** Private data is encrypted per **key group**: removing a reader starts a new key that they never get. Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
 
 **Checkpoints.** An owner or admin device publishes signed checkpoints of each domain as operations settle. A new reader checks the signature and the state root, then folds only the tail. Set `checkpoints: { trust: 'none' }` to replay from the start instead.
 
-**Verifiable results.** Because execution is deterministic, any output can be checked by computing it again. [Derivations](docs/DERIVATIONS.md) (builds, published sites, snapshots) travel through untrusted mirrors with signed claims that anyone can challenge. [Observations](docs/PAGE_OBSERVATIONS.md) share a result from one log with another, checked by replay or by a zero-knowledge proof. Logs can also [fork](docs/FORKS.md) and mount snapshots of other logs.
+**Verifiable results.** Because execution is deterministic, any output can be checked by computing it again. [Derivations](docs/DERIVATIONS.md) (builds, published sites, snapshots) travel through untrusted mirrors with signed claims that anyone can challenge. One log can [show](docs/SHOWN.md) another a row of its state, with a short proof that its signers signed it. Logs can also [fork](docs/FORKS.md) and mount snapshots of other logs.
 
 **Consensus engines.** Rust raft-rs and Malachite (Tendermint-family BFT) cores order domains whose order a committee agrees on, beside domains in authored order in the same log ([consensus engines](docs/CONSENSUS_ENGINES.md)).
 

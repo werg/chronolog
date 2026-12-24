@@ -84,14 +84,6 @@ export interface GivenRow {
   /** Who takes the row with this entry, so nobody took it before; null: nobody. */
   readonly taken: Path | null
 }
-/** A row that is taken with an entry, as the domain remembers it. */
-export interface TakenRow {
-  /** The source, `<log>/<domain>`: each has a map of marks of its own. */
-  readonly place: string
-  readonly mark: Uint8Array
-  /** Up to when it can be taken, if the row says so (`ends`): the mark may go after that. */
-  readonly ends: number | null
-}
 /** A shown part once it is checked: what a program goes by (`ctx.shown`). */
 export interface Given {
   readonly of: string | SourceOf | null

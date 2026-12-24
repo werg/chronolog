@@ -31,6 +31,7 @@ import {
   verifyLeanCertificate,
 } from './lean.js'
 import { ledgerPolicy, VERIFIED_LEDGER_TS } from './lean.fixture.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const VERIFIED_LEDGER_V2_TS = `
 //@ requires Number.isSafeInteger(state) && state >= 0
@@ -275,7 +276,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
     })
     const srcTreePriv2 = await putTreeDag(cas, { 'ledger.ts': VERIFIED_LEDGER_V2_TS }, 'private')
     const epochKey = new Uint8Array(32).fill(0x42)
-    const saltedSrc2 = await saltDerivationInput('src', srcTreePriv2.ref, { group: 'default', epoch: 0, epochKey })
+    const saltedSrc2 = await saltDerivationInput('src', srcTreePriv2.ref, { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey })
     // A private certificate can pin the opened tree (v1) or its authenticated commitment (v2).
     const policy2 = await ledgerPolicy(cas, ledgerExportV2, undefined, 'private')
     const { extracted: ext2, certRef: certRefPriv2 } = await buildProofCertBundle({
@@ -288,10 +289,10 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       partition: 'private',
     })
     expect(ext2.contractRef).toBe(ext1.contractRef)
-    const saltedContract = await saltDerivationInput('contract', ext1.contractRef, { group: 'default', epoch: 0, epochKey })
-    const saltedSrc1 = await saltDerivationInput('src', srcTreePriv1.ref, { group: 'default', epoch: 0, epochKey })
-    const saltedCert1 = await saltDerivationInput('cert', certRefPriv1, { group: 'default', epoch: 0, epochKey })
-    const saltedCert2 = await saltDerivationInput('cert', certRefPriv2, { group: 'default', epoch: 0, epochKey })
+    const saltedContract = await saltDerivationInput('contract', ext1.contractRef, { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey })
+    const saltedSrc1 = await saltDerivationInput('src', srcTreePriv1.ref, { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey })
+    const saltedCert1 = await saltDerivationInput('cert', certRefPriv1, { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey })
+    const saltedCert2 = await saltDerivationInput('cert', certRefPriv2, { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey })
 
     const drvPub1 = await putDerivationNode(cas, {
       format: 'chronolog-drv/v2',
@@ -324,7 +325,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
 
     const sandbox = new QuickJsSandbox()
     try {
-      const saltKeys = (group: string, epoch: number) => (group === 'default' && epoch === 0 ? epochKey : undefined)
+      const saltKeys = (group: string, epoch: string) => (group === 'default' && epoch === epochKeyCommitment(epochKey) ? epochKey : undefined)
       const runner = createLeanCertDerivationRunner({ precompiledKernel: precompiled })
       const ev1 = await evaluateDerivation({ drvRefOrHash: drvPub1.ref, cas, sandbox, partition: 'public', saltKeys, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
       const ev2 = await evaluateDerivation({ drvRefOrHash: drvPub2.ref, cas, sandbox, partition: 'public', saltKeys, runners: { 'wasi-cas-v1': { [NANODA_VERIFIER_REF]: runner } } })
@@ -345,7 +346,7 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
       const differentTree = await putTreeDag(cas, {
         'ledger.ts': VERIFIED_LEDGER_V2_TS, 'extra.ts': 'export const x = 1',
       }, 'private')
-      const differentSrc = await saltDerivationInput('src', differentTree.ref, { group: 'default', epoch: 0, epochKey })
+      const differentSrc = await saltDerivationInput('src', differentTree.ref, { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey })
       const mismatched = await putDerivationNode(cas, {
         ...drvPub2.derivation, inputs: [saltedCert2, saltedContract, differentSrc],
       })

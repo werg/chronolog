@@ -3,8 +3,6 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import {
   bytesToHex,
   concatBytes,
-  encodeCanonicalCbor,
-  integerMap,
   protocolInvariant,
   utf8,
 } from '@chronolog/protocol'
@@ -19,7 +17,6 @@ export const EPOCH_PAYLOAD_SALT_BYTES = 24
  * and the plaintext is framed by `padPlaintext`.
  */
 export interface EncryptedEpochPayload {
-  readonly epoch: bigint
   /** 24-byte HKDF salt. */
   readonly nonce: Uint8Array
   readonly ciphertext: Uint8Array
@@ -32,24 +29,16 @@ export interface EncryptEpochOptions {
 
 const EPOCH_KEY_COMMITMENT_PREFIX = utf8('chronolog/epoch-key-commitment/v2:')
 
-/** The log's public commitment to a 32-byte epoch key: hex SHA-256(`chronolog/epoch-key-commitment/v2:` || key). */
+/** The public commitment to a 32-byte epoch key, by which a log names the epoch: hex SHA-256(`chronolog/epoch-key-commitment/v2:` || key). */
 export function epochKeyCommitment(epochKey: Uint8Array): string {
   protocolInvariant(epochKey.length === 32, 'INVALID_KEY', 'Epoch key must contain 32 bytes')
   return bytesToHex(sha256(concatBytes(EPOCH_KEY_COMMITMENT_PREFIX, epochKey)))
 }
 
-function payloadAad(epoch: bigint, associatedData: Uint8Array): Uint8Array {
-  return encodeCanonicalCbor(integerMap([[0, 1n], [1, epoch], [2, associatedData]]))
-}
+const HKDF_SUBKEY_INFO = utf8('chronolog/hkdf-aes-256-gcm/v2')
 
-const HKDF_SUBKEY_INFO_PREFIX = utf8('chronolog/hkdf-aes-256-gcm/v1:')
-
-function deriveSubkeyAndIv(contentKey: Uint8Array, epoch: bigint, salt24: Uint8Array): { readonly key: Uint8Array; readonly iv: Uint8Array } {
-  const epBytes = utf8(epoch.toString(10))
-  const combinedInfo = new Uint8Array(HKDF_SUBKEY_INFO_PREFIX.length + epBytes.length)
-  combinedInfo.set(HKDF_SUBKEY_INFO_PREFIX, 0)
-  combinedInfo.set(epBytes, HKDF_SUBKEY_INFO_PREFIX.length)
-  const okm = hkdf(sha256, contentKey, salt24, combinedInfo, 44)
+function deriveSubkeyAndIv(contentKey: Uint8Array, salt24: Uint8Array): { readonly key: Uint8Array; readonly iv: Uint8Array } {
+  const okm = hkdf(sha256, contentKey, salt24, HKDF_SUBKEY_INFO, 44)
   return { key: okm.subarray(0, 32), iv: okm.subarray(32, 44) }
 }
 
@@ -91,7 +80,6 @@ export function unpadPlaintext(framed: Uint8Array): Uint8Array {
 
 export async function encryptEpochPayload(
   contentKey: Uint8Array,
-  epoch: bigint,
   plaintext: Uint8Array,
   associatedData: Uint8Array,
   explicitNonce?: Uint8Array,
@@ -105,17 +93,16 @@ export async function encryptEpochPayload(
   } else {
     nonce = globalThis.crypto.getRandomValues(new Uint8Array(EPOCH_PAYLOAD_SALT_BYTES))
   }
-  const aad = payloadAad(epoch, associatedData)
-  const { key: subkey, iv } = deriveSubkeyAndIv(contentKey, epoch, nonce)
+  const { key: subkey, iv } = deriveSubkeyAndIv(contentKey, nonce)
   const framed = padPlaintext(plaintext, options.paddingBucketBytes ?? 0)
   try {
     const cryptoKey = await globalThis.crypto.subtle.importKey('raw', source(subkey), 'AES-GCM', false, ['encrypt'])
     const ciphertext = new Uint8Array(await globalThis.crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: source(iv), additionalData: source(aad), tagLength: 128 },
+      { name: 'AES-GCM', iv: source(iv), additionalData: source(associatedData), tagLength: 128 },
       cryptoKey,
       source(framed),
     ))
-    return { epoch, nonce, ciphertext }
+    return { nonce, ciphertext }
   } finally {
     subkey.fill(0)
     iv.fill(0)
@@ -129,10 +116,9 @@ export async function decryptEpochPayload(
 ): Promise<Uint8Array> {
   protocolInvariant(contentKey.length === 32, 'INVALID_KEY', 'Epoch content key must contain 32 bytes')
   protocolInvariant(payload.nonce.length === EPOCH_PAYLOAD_SALT_BYTES, 'SCHEMA_INVALID', 'Epoch payload salt must contain 24 bytes')
-  const aad = payloadAad(payload.epoch, associatedData)
-  const { key: subkey, iv } = deriveSubkeyAndIv(contentKey, payload.epoch, payload.nonce)
+  const { key: subkey, iv } = deriveSubkeyAndIv(contentKey, payload.nonce)
   try {
-    return unpadPlaintext(await aesGcmOpen(subkey, iv, payload.ciphertext, aad, 'Epoch payload authentication failed'))
+    return unpadPlaintext(await aesGcmOpen(subkey, iv, payload.ciphertext, associatedData, 'Epoch payload authentication failed'))
   } finally {
     subkey.fill(0)
     iv.fill(0)

@@ -172,6 +172,7 @@ export class BatchBinding implements BatchDomainProgram {
     })().finally(() => { this.#readying = null }))
   }
 
+  get loaded(): boolean { return this.#ready !== undefined }
   /** Null: it can't run, on any device. */
   #now(): Ready | null {
     if (this.#ready === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_NOT_READY:${this.hash}` })

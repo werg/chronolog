@@ -22,6 +22,7 @@ import {
   accountSubject,
   directGrant,
   domainTarget,
+  fromOf,
   isOwnCohort,
   isSomebody,
   isUnboundedSubject,
@@ -73,7 +74,7 @@ export interface AuthorityFacts {
   membersOf(group: string): readonly Until[]
   /** `[group, until]` of the groups a member is in directly. */
   memberOf(member: string): readonly Until[]
-  /** `[cohort, until]` of the cohorts somebody is in by grants of their own or a list's (`isOwnCohort`). */
+  /** `[cohort, until]` of the cohorts somebody is in by grants of their own (`isOwnCohort`). */
   directOf(who: string): readonly Until[]
   /** `[who, until]` of those in such a cohort. */
   inDirect(cohort: string): readonly Until[]
@@ -90,6 +91,8 @@ export interface AuthorityFacts {
   isPrivateDomain(domain: string): boolean
   /** The grants of `subject` (a set of people) on `target` (`[role, until]`), for `explain`. */
   grantsOf(subject: string, target: string): readonly Until[]
+  /** Whether the log goes by another one that it calls `source`. */
+  goesBy(source: string): boolean
   /** The device subjects in a circle (`isCircle`), or undefined when there is none of that name. */
   circleOf(circle: string): readonly string[] | undefined
   /** `agent` when the account's issuer marks it an agent. */
@@ -130,7 +133,7 @@ export function cohortsOf(state: AuthorityFacts, subject: string): readonly Unti
   const kind = subjectKind(who)
   const out: Until[] = [[who, NEVER]]
   // What works for somebody has what it was given itself, and nothing for being signed in or on a list
-  if (state.worksFor(who) !== undefined) return [...out, ...state.directOf(who).filter(([c]) => directGrant(c) !== null), ...state.memberOf(who), [ANYONE, NEVER]]
+  if (state.worksFor(who) !== undefined) return [...out, ...state.directOf(who), ...state.memberOf(who), [ANYONE, NEVER]]
   if (kind === 'account') out.push([SIGNED_IN, NEVER], ...state.attestedGroupsOf(who.slice(5)))
   if (who === SIGNED_IN || (kind === 'account' && !namedOnPage(state, who))) out.push([UNNAMED, NEVER])
   // A keyring acts for no account, only as the page's keyrings of its scope
@@ -142,16 +145,13 @@ export function cohortsOf(state: AuthorityFacts, subject: string): readonly Unti
 }
 
 /**
- * Whether the page names `account`: a grant on the page itself, or a list's, gives it a role. Then it
+ * Whether the page names `account`: a grant to it on the page itself gives it a role. Then it
  * has that one there and not also what any account has there (`UNNAMED`). It goes by the grant, also past
  * its end: whoever was let in until Friday is no visitor from Saturday on, and no clock changes who is in
  * which cohort.
  */
 export function namedOnPage(state: AuthorityFacts, account: string): boolean {
-  return state.directOf(account).some(([cohort]) => {
-    const direct = directGrant(cohort)
-    return direct !== null ? direct.target === PAGE : state.grantsOf(cohort, PAGE).length > 0
-  })
+  return state.directOf(account).some(([cohort]) => directGrant(cohort)?.target === PAGE)
 }
 
 /** Whose grants on `target` count for `subject`: its own, but those to `@signed-in` on the page for `UNNAMED`. */
@@ -268,13 +268,23 @@ const lender = (state: AuthorityState, who: string | null): string | null | unde
 function lentUntil(state: AuthorityState, who: string, caps: readonly string[], target: string): number {
   const person = lender(state, actsAs(state, who))
   if (person === null || person === undefined || caps.some(cap => OWN_CAPABILITIES.has(cap))) return NOT_HELD
-  const best = (subject: string, cap: string): number => latest(cohortsOf(state, subject).map(([c, end]) => Math.min(end, cohortUntil(state, c, [cap], target))))
+  const best = (subject: string, cap: string): number => throughCohorts(state, subject, cap, target)
   const theirs = caps.reduce((until, cap) => Math.min(until, best(accountSubject(person), cap)), NEVER)
   if (targetKind(target) === 'keys') {
     const domains = state.domainsOf(targetName(target))
     if (domains.length > 0) return caps.join() !== 'read' ? NOT_HELD : domains.reduce((until, d) => Math.min(until, lentUntil(state, who, caps, domainTarget(d))), theirs)
   }
   return caps.reduce((until, cap) => Math.min(until, best(who, cap)), theirs)
+}
+
+/** Until when `subject` holds `cap` on `target` by the cohorts it is in. */
+const throughCohorts = (state: AuthorityState, subject: string, cap: string, target: string): number =>
+  latest(cohortsOf(state, subject).map(([c, end]) => Math.min(end, cohortUntil(state, c, [cap], target))))
+
+/** Until when `principal` holds `cap` on `target` (`NEVER`: no end), or `NOT_HELD`: `can` says yes exactly until then. Not for a circle's key. */
+export function rightUntil(state: AuthorityState, principal: string, cap: string, target: string): number {
+  const who = actsAs(state, principal)
+  return lender(state, who) !== undefined ? lentUntil(state, who!, [cap], target) : throughCohorts(state, principal, cap, target)
 }
 
 function explainPath(state: AuthorityState, principal: string, cap: string, target: string, at: number): { readonly subject: string; readonly target: string } | null {
@@ -439,7 +449,7 @@ export type GrantVerdict =
   }
 
 /** The domain whose privacy decides a target's content, when it has one. */
-function domainOf(state: AuthorityFacts, target: string): string | undefined {
+export function domainOf(state: AuthorityFacts, target: string): string | undefined {
   const kind = targetKind(target)
   if (kind === 'domain') return targetName(target)
   if (kind === 'topic') return state.domainOfTopic(targetName(target))
@@ -515,7 +525,7 @@ export function undominated(state: AuthorityState, author: string, subject: stri
 
 /**
  * The non-bricking probe: whether some live principal holds `govern` on the page with no expiry (a
- * device not revoked or banned, an account not banned, a group with such a member, or an unbounded
+ * device not revoked or banned, an account not banned, a group with such a member, an audience of a log this one goes by, or an unbounded
  * set), through grants and memberships that never expire. A change that leaves none is refused
  * unless `govern` is sealed; an expiring grant cannot brick the page later either.
  */
@@ -527,6 +537,9 @@ export function governable(state: AuthorityState): boolean {
     if (kind === 'account') return !state.isRevoked(subject) && !state.isBanned(subject)
     // Only an admitter adds keyrings: a scope none is left in governs nothing
     if (kind === 'keyring') return state.keyringsOf(subject.slice(8)).some(d => !state.isRevoked(d) && !state.isBanned(d))
+    // Who is in it now another log decides, and no change here is refused for that
+    const from = fromOf(subject)
+    if (from !== null) return state.goesBy(from.source)
     if (kind === 'group') return depth < MAX_GROUP_DEPTH && state.membersOf(subject).some(([m, until]) => until === NEVER && alive(m, depth + 1))
     if (isOwnCohort(subject)) return state.inDirect(subject).some(([who, until]) => until === NEVER && alive(who, depth))
     return kind !== null && isUnboundedSubject(subject)

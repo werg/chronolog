@@ -43,6 +43,9 @@ export function laneSegments(bindings: readonly BindingAt[]): readonly LaneSegme
   })
 }
 
+/** Up to when every date is decided once the entry at this place of the order is folded. */
+export const reachedBy = ({ floors, cuts }: Pick<LaneRecord, 'floors' | 'cuts'>, place: number): number => Math.min(floors[place]! - 1, cuts[place]!)
+
 /** A domain's decisions on its lanes. */
 export interface LaneRecord extends DomainDecisions {
   /** Every final fact past the base, in the order it folds. */

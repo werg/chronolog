@@ -1,10 +1,10 @@
 //! Lists and what changes them, read from bytes: the same forms as `isSignerList`, `isSignersNow`, `areSignerChanges` and `isSignersWord` in packages/authority.
 
 use crate::value::{from_hex, is_name, Item, Value};
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
+use alloc::{collections::BTreeMap, collections::BTreeSet, string::String, vec::Vec};
 use chronolog_signers::{
     hash::*, list_of, Change, Helpers, Id, List, Now, Proof, Quorum, Settings, Signer, Word,
-    MAX_CHANGES, MAX_HELPERS, MAX_SIGNERS, MAX_WEIGHT,
+    MAX_CHANGES, MAX_COUNTERS, MAX_HELPERS, MAX_SIGNERS, MAX_WEIGHT,
 };
 
 const MAX_WAIT_MS: u64 = 366 * 24 * 60 * 60 * 1000;
@@ -77,16 +77,27 @@ fn wait(item: &Item) -> Option<u64> {
     item.count().filter(|ms| *ms <= MAX_WAIT_MS)
 }
 
+/// Who counts the days: each once, in order.
+fn counting(item: &Item) -> Option<BTreeSet<Id>> {
+    let all = item.list().filter(|all| all.len() <= MAX_COUNTERS)?;
+    let ids = all.iter().map(Item::hex).collect::<Option<Vec<_>>>()?;
+    ids.windows(2)
+        .all(|two| two[0] < two[1])
+        .then(|| ids.into_iter().collect())
+}
+
 pub fn now(item: &Item) -> Option<Now> {
-    let [devices, sure, people, by, wait_ms, need] =
-        item.fields(["devices", "proofs", "helpers", "by", "waitMs", "need"])?;
+    let [devices, sure, people, by, wait_ms, need, handed] = item.fields([
+        "devices", "proofs", "helpers", "by", "waitMs", "need", "handed",
+    ])?;
     Some(Now {
         devices: by_id(devices, MAX_SIGNERS, |n| n.count())?,
         proofs: proofs(sure)?,
         helpers: helpers(people)?,
-        by: by.or_null(Item::hex)?,
+        by: counting(by)?,
         wait_ms: wait(wait_ms)?,
         need: need.or_null(|n| least(n, 1))?,
+        handed: by_id(handed, MAX_SIGNERS, |id| id.hex())?,
     })
 }
 
@@ -124,7 +135,7 @@ fn change(item: &Item) -> Option<Change> {
     }
     if let Some([by, wait_ms]) = item.fields(["by", "waitMs"]) {
         return Some(Change::Days {
-            by: by.or_null(Item::hex)?,
+            by: counting(by)?,
             wait_ms: wait(wait_ms)?,
         });
     }

@@ -80,14 +80,12 @@ export {
   composeSharedContentSources,
   parentLogSharedContentSource,
   createLogAuthorityCache,
-  activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
   createLog,
   createLogIdentity,
   deriveLogPrincipal,
   familyRootOf,
-  publishExportedView,
   buildLogGenesis,
   // Checkpoints: a domain's settled state, so readers start from it instead of the genesis
   encodeCheckpointBundle,
@@ -125,7 +123,8 @@ export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterm
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
-export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
+export { recoveryCode, RecoveryNumbers, recoveryTopic, type RecoveryNumber } from './log-recovery.js'
+export type { RecoveryGuardianSpec } from './recovery-shares.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
@@ -134,12 +133,6 @@ export {
   isMember,
   deviceSubjectOf,
   opensWrites,
-  // Delegated grants: a Home's delegation view, and what it gives on a log
-  delegationViewEntries,
-  delegationViewRoot,
-  parseDelegationViewEntries,
-  delegatedGrants,
-  type DelegationGrant,
   groupAdmits,
   parseBranchPolicy,
   type BranchPolicy,
@@ -243,7 +236,7 @@ export function openLogServiceHost(options: {
  * (an edge Worker before a page's Durable Object), and return receipts for the ones that verified.
  * The service's tier takes them (`acceptLogCallReceipts`) and does not check those signatures again;
  * every other rule it still checks itself. Only calls that carry entries are looked at
- * (`submitEntry`, `submitEntries`, `submitTogether`, `submitAuthorityEntry`), and nothing at all when the call carries
+ * (`submitEntries`, `submitTogether`, `selfAdmit`), and nothing at all when the call carries
  * more than `maxSignatures` signatures (default 1: one ML-DSA-65 check is about 4 ms of CPU, and an
  * edge tier may have a small CPU budget per request), so a large batch goes to the service unchecked.
  */
@@ -251,7 +244,7 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
   const max = options?.maxSignatures ?? 1
   const given: GivenEntry[] = []
   const item = (x: unknown) => { if ((x as GivenEntry | null)?.entry instanceof Uint8Array && Array.isArray((x as GivenEntry).keys)) given.push(x as GivenEntry) }
-  if (method === 'submitEntry' || method === 'submitAuthorityEntry') item(args[1])
+  if (method === 'selfAdmit') item(args[1])
   else if (method === 'submitEntries' || method === 'submitTogether') {
     const items = (args[1] as Record<string, unknown> | undefined)?.[method === 'submitEntries' ? 'items' : 'entries']
     if (!Array.isArray(items)) return []
@@ -1134,7 +1127,7 @@ export function connectLogService(
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
-    if (method === 'submitEntry' || method === 'submitEntries' || method === 'submitTogether' || method === 'submitAuthorityEntry') writes += 1
+    if (method === 'submitEntries' || method === 'submitTogether' || method === 'selfAdmit') writes += 1
     const options3 = args[3] as { reader?: unknown; have?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     // One that names what its asker has is for nobody else: no cache keeps it
@@ -1403,7 +1396,6 @@ export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
-export { type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
+export { evaluateLogAuthority } from './log-entries.js'
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
-export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'

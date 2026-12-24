@@ -27,6 +27,7 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
+  lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
   readonly keys: LogKeys
   readonly checkpointBases: Map<string, LogBase>
@@ -81,8 +82,10 @@ export interface LogSessionCheckpointsAccess {
   takeSigners(signers: LogSigners): void
   /** The votes dated up to `throughMs` that whoever starts there still needs. */
   votesBefore(domain: string, throughMs: number): EarlierVotes
+  /** The latest time up to `ms` that somebody can start `domain` from: any, or a closing where each topic is settled by itself. */
+  cutBy(domain: string, ms: number): number
   /** `LogSession.#caughtUp`. */
-  caughtUp(engine: DomainFoldEngine, domain: string, atMs: number): Promise<DomainFoldEngine>
+  caughtUp(engine: DomainFoldEngine, domain: string, throughMs: number, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, at: { readonly positionMs: number; readonly throughMs: number }, queries: readonly PictureQuestion[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
@@ -152,7 +155,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
       const { finalThroughMs, sequence: ordered } = session.finality(domain)
-      const throughMs = finalThroughMs === null ? null : Math.min(finalThroughMs, atMostMs)
+      const throughMs = finalThroughMs === null ? null : session.cutBy(domain, Math.min(finalThroughMs, atMostMs))
       // Before an ordered domain's first batch there is nothing to start from that the authority does not say
       if (throughMs === null || ordered?.height === 0 || !base || session.staleCheckpoints.has(domain)) return null
       const rows = session.settledHistory.get(domain) ?? []
@@ -161,7 +164,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (previous !== undefined && previous.throughMs >= throughMs) return null
       const log = session.logRows(domain, rows.length), { cut, positionMs } = standingAt(session.authorityView!, domain, throughMs, log), isPublic = domainLabel(spec) === 'public'
       if (cut.authorityMs > (session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
-      const engine = await session.caughtUp(base.engine, domain, positionMs)
+      const engine = await session.caughtUp(base.engine, domain, throughMs, positionMs)
       await engine.mergeAdds()
       const state = await session.states.saveWithContent(domain, engine.rows(), positionMs, log), parts = session.states.parts(domain)
       // The service must never see the parts of a private state open
@@ -314,7 +317,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   options?: {
     /**
      * Domains to start again from the checkpoint though they hold history: ones the service's
-     * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
+     * kept history moved past (`prunedBehind`), or whose state's content is gone (`lacksContent`). The checkpoint must reach past the domain's cursor;
      * the history before it is left behind (and this device no longer restores the service).
      */
     readonly rebase?: ReadonlySet<string>
@@ -335,7 +338,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       }
       const checked = await checkCovered(session, candidate), { throughMs } = checked.named.cut
       if (rebase.has(domain)) {
-        if (!session.prunedBehind.has(domain) || throughMs <= (session.checkpointBases.get(domain)?.cut.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+        if (!session.prunedBehind.has(domain) && !session.lacksContent(domain) || throughMs <= (session.checkpointBases.get(domain)?.cut.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
       } else if (session.checkpointBases.has(domain)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
       const base = await takeChecked(session, candidate, checked, session.baseSince(domain)), decided = ({ head }: LogEntry): boolean => head.at! <= base.throughMs
       if (rebase.has(domain)) {

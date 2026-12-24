@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { approvalOf, entryPart, sealEntries, entryId, entryRoot, type Entry, type EntryPart } from './entry.js'
-import { draftParts, readEntry, signDrafts } from './log-entry.js'
+import { draftParts, readEntry, readShownRequest, showRequest, signDrafts } from './log-entry.js'
 
 const id = (n: number) => new Uint8Array(32).fill(n)
 const head = { log: id(1), domain: 'app', by: id(2), at: 1_000 }, seed = id(3)
@@ -40,6 +40,19 @@ describe('what the parts of an entry say', () => {
   ])('says nothing but that it is wrong, with %s', (_, part) => {
     const other: EntryPart = part[0] === 'do/0' ? ['note/0', 'preview', 1] : ['do/0', 'notes', 'add', null]
     expect(readEntry(of(...(part[0] === 'entry' ? [part] : [other, part])))).toMatchObject({ wrong: part[0], commands: [], says: [], notes: [], request: { id: 'r-1' } })
+  })
+
+  it('its request alone, to whoever has nothing else of it', () => {
+    const { parts } = of(['do/0', 'notes', 'add', 1], ['note/0', 'guest_name', 'Ada'], ['note/1', 'credential', { who: 'ann' }]), asks = (ends: number | null): EntryPart[] => [['request', 'r-1', ends], ...parts.slice(1)]
+    const entry = { head, seed, parts: asks(5_000) }, own = entryId(head, entryRoot(seed, entry.parts)), shown = showRequest(entry, 'credential')
+    expect(readShownRequest(own, shown)).toMatchObject({ id: bytesToHex(own), by: bytesToHex(id(2)), head, request: { id: 'r-1', ends: 5_000 }, commands: [], notes: [{ relation: 'credential', value: { who: 'ann' } }] })
+    expect(readShownRequest(own, showRequest(entry, 'none'))).toMatchObject({ request: { id: 'r-1', ends: 5_000 }, notes: [] })
+    // Not of this entry, cut short, or nothing that counts once
+    expect(readShownRequest(id(7), shown)).toBeNull()
+    expect(readShownRequest(own, shown.slice(0, -1))).toBeNull()
+    for (const [with_, counts] of [[asks(null), true], [parts, false], [asks(999), false], [asks(40 * 86_400_000), false]] as const) {
+      expect(readShownRequest(entryId(head, entryRoot(seed, with_)), showRequest({ head, seed, parts: with_ }, 'credential')) !== null).toBe(counts)
+    }
   })
 
   it('that its author agreed to its commands, only if it names all of them, in their order', () => {

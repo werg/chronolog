@@ -2,7 +2,7 @@
  * An idle page costs the log service nothing. Members of a page with the peer mesh on, the default
  * settlement policy and default sync settings, each holding its one pushed stream (`watchSignals`, a
  * hibernating WebSocket in Tendriller, kept only for wake and rendezvous). Once the setup window has
- * closed (the owner's closing vote `slackMs` after the setup facts, and each member's one sync
+ * closed (the owner's closing vote `quietMs` after the setup facts, and each member's one sync
  * after it), minutes with nothing written or sent bring no request (relay frames and stream
  * upgrades included) and no read or write of the service's store. One write afterwards does reach
  * the service, so the meters count. Simulated time (fake timers).

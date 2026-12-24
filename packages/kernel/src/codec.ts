@@ -19,7 +19,7 @@ export interface UnifiedDerivationInputSalted {
   readonly salted: string
   readonly sealed: string
   readonly group: string
-  readonly epoch: number
+  readonly epoch: string
 }
 
 export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDerivationInputSalted

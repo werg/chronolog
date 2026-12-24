@@ -25,6 +25,7 @@
 import type { PrincipalId } from '@chronolog/canonical'
 import { backoffMs } from './backoff.js'
 import { votedOn } from './entry-log.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { hostFaultIn } from '@chronolog/crypto'
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
@@ -34,8 +35,6 @@ import { LOG_ALL_TOPICS, LOG_RTC_SIGNAL_TOPIC, signalMember, signalMemberDevice,
 import type { LogSession } from './log-session.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { ApplicationWorkerEndpoint } from './worker-transport.js'
-import type { ExportedViewCut } from './log-signatures.js'
-import type { ImportProofBundle } from './release-track.js'
 
 export const DEFAULT_MAX_NEIGHBOURS = 8
 export const DEFAULT_MAX_GROUP_NEIGHBOURS = 8
@@ -87,29 +86,6 @@ export interface LogPeersOptions {
   /** Redial backoff: `baseMs` doubling to `maxMs`, less up to a quarter at random (defaults 1 s, 60 s). */
   readonly retry?: { readonly baseMs?: number; readonly maxMs?: number }
 }
-
-/** A verified cross-log cut gossiped over a link (`import-cut`, docs/SOVEREIGN_UPDATES.md §5.5). */
-export interface LogImportCut {
-  readonly alias: string
-  readonly sourceLogId: string
-  readonly viewName: string
-  readonly cut: ExportedViewCut
-  readonly proofs?: ImportProofBundle
-}
-
-/**
- * What verifies and follows cross-log cuts (`ChannelFollowerPool`): attached to each link, it sends
- * the link the cuts it verified and takes the link's cuts, verifying each itself.
- */
-export interface LogImportCutSource {
-  attachPeerGossip(link: { readonly sendImportCut: (payload: LogImportCut) => void }, options?: { readonly alias?: string }): {
-    readonly onImportCut: (payload: LogImportCut) => Promise<number>
-    readonly broadcastCurrent: () => void
-    readonly detach: () => void
-  }
-}
-
-type LogImportCutBridge = ReturnType<LogImportCutSource['attachPeerGossip']>
 
 /** A link as the mesh holds it. */
 export interface LogPeerLinkConnection {
@@ -199,11 +175,12 @@ interface Link {
   readonly stop: AbortController
   readonly detach: () => void
   readonly accepted: boolean
-  /** The cut sources attached to this link (`gossipCuts`). */
-  readonly cuts: Map<LogImportCutSource, LogImportCutBridge>
   /** Since when this device no longer wants the link (null: wanted). */
   unwantedSince: number | null
 }
+
+/** How long a connection stays to tell a peer that it is out (`#letGo`). */
+const LAST_WORD_MS = 1_000
 
 /** The mesh behind `app.peers`. Its maps are keyed by member (`signalMember`: device and session). */
 export class LogPeerMesh {
@@ -229,8 +206,6 @@ export class LogPeerMesh {
   /** Members attached directly via out-of-band / serverless WebRTC handshakes (exempt from linger & capacity eviction). */
   readonly #manual = new Set<string>()
   readonly #listeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
-  /** Cut sources every link, open and later, gossips (`gossipCuts`). */
-  readonly #cutSources = new Map<LogImportCutSource, { readonly alias?: string }>()
   readonly #waiters = new Map<string, Set<{ resolve(link: LogPeerLinkConnection): void }>>()
   #inFlight = 0
   #reconcileQueued = false
@@ -289,32 +264,6 @@ export class LogPeerMesh {
       reached.add(link.peer)
     }
     return reached
-  }
-
-  /**
-   * Gossip `source`'s verified cross-log cuts (a `ChannelFollowerPool`) over every link, open and
-   * later, and hand it the cuts the links bring: it verifies each before taking it, so a peer can
-   * only speed a follower up, never mislead it. Returns the detach.
-   */
-  gossipCuts(source: LogImportCutSource, options: { readonly alias?: string } = {}): () => void {
-    if (this.#stop.signal.aborted || this.#cutSources.has(source)) return () => undefined
-    this.#cutSources.set(source, options)
-    for (const link of this.#links.values()) this.#bridgeCuts(link, source, options)
-    return () => {
-      if (!this.#cutSources.delete(source)) return
-      for (const link of this.#links.values()) {
-        link.cuts.get(source)?.detach()
-        link.cuts.delete(source)
-      }
-    }
-  }
-
-  #bridgeCuts(link: Link, source: LogImportCutSource, options: { readonly alias?: string }): void {
-    if (link.cuts.has(source)) return
-    let bridge: LogImportCutBridge
-    try { bridge = source.attachPeerGossip(link.facts, options) } catch { return }
-    link.cuts.set(source, bridge)
-    try { bridge.broadcastCurrent() } catch { /* The link closed */ }
   }
 
   /** Look again at who to link (the log's authority changed). */
@@ -556,7 +505,7 @@ export class LogPeerMesh {
     let recheck = Infinity
     for (const [peer, link] of [...this.#links]) {
       // The log no longer lets it read: drop the link at once
-      if (!this.#host.isReader(link.peer)) { this.#retire(peer, link); continue }
+      if (!this.#host.isReader(link.peer)) { this.#letGo(peer, link); continue }
       // A guest's sign-in ends with no authority change: look again then
       const until = this.#host.linkValidUntil?.(link.peer) ?? null
       if (until !== null && until >= now && Number.isFinite(until)) recheck = Math.min(recheck, until - now)
@@ -717,7 +666,6 @@ export class LogPeerMesh {
     const peer = signalMember(device, session)
     const stop = new AbortController()
     const signal = AbortSignal.any([stop.signal, connection.signal, this.#stop.signal])
-    const cuts = new Map<LogImportCutSource, LogImportCutBridge>()
     const facts = new PeerFactLink({
       session: host.session,
       lane: connection.facts,
@@ -727,12 +675,6 @@ export class LogPeerMesh {
       signal,
       peer: device,
       onPresence: frames => { for (const frame of frames) void host.signals.receiveFromLink(frame, device, session) },
-      // Each attached source verifies the cut itself; one it refuses is no violation (it may be older)
-      onImportCut: async payload => {
-        for (const bridge of [...cuts.values()]) {
-          try { await bridge.onImportCut(payload) } catch { /* The source's own failure */ }
-        }
-      },
       // A peer that sends invalid facts or breaks the protocol loses its link for a while: the hold
       // is taken with the penalty before the link is retired (`#closed` would otherwise hold it for
       // the first step of the backoff only, as the successful dial cleared its failures), and also
@@ -750,7 +692,7 @@ export class LogPeerMesh {
       session,
       trySend: async frame => frame.byteLength <= PEER_LIVE_MESSAGE_LIMITS.frameBytes && !signal.aborted && await connection.live.trySend(frame, { signal }),
     })
-    const link: Link = { peer: device, session, connection, facts, since: host.now(), stop, detach, accepted, cuts, unwantedSince: null }
+    const link: Link = { peer: device, session, connection, facts, since: host.now(), stop, detach, accepted, unwantedSince: null }
     this.#links.set(peer, link)
     // A guest linked for its sign-in's window: the link is looked at again when it ends
     const until = host.linkValidUntil?.(device) ?? null
@@ -764,7 +706,6 @@ export class LogPeerMesh {
     })()
     facts.start()
     facts.sendPresence(host.signals.presence.frames())
-    for (const [source, options] of this.#cutSources) this.#bridgeCuts(link, source, options)
     for (const key of [device, peer]) {
       for (const waiter of this.#waiters.get(key) ?? []) waiter.resolve(connection)
       this.#waiters.delete(key)
@@ -773,21 +714,38 @@ export class LogPeerMesh {
   }
 
   #retire(peer: string, link: Link): void {
-    link.stop.abort()
-    void link.connection.close().catch(() => undefined)
+    this.#end(link)
     this.#closed(peer, link)
   }
 
-  #closed(peer: string, link: Link): void {
+  #end(link: Link): void {
+    link.stop.abort()
+    void link.connection.close().catch(() => undefined)
+  }
+
+  /**
+   * End the link to a peer the log no longer lets read. It is no link of this device from now on; the connection stays for a moment, to
+   * tell the peer by which entry it is out: without a service nobody else would. An entry the service is still being asked about follows when it is given out.
+   */
+  #letGo(peer: string, link: Link): void {
+    const { session } = this.#host, tell = (): void => link.facts.sayLast(session.lastReadBy(link.peer))
+    if (session.lastReadBy(link.peer).length === 0) return this.#retire(peer, link)
+    tell()
+    const over = new AbortController(), quiet = session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && !this.#host.isReader(link.peer)) tell() })
+    const end = (): void => { over.abort(); clearTimeout(timer); quiet(); this.#end(link) }
+    const timer = setTimeout(end, LAST_WORD_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    for (const signal of [this.#stop.signal, this.#pauseStop.signal, link.connection.signal]) signal.addEventListener('abort', end, { once: true, signal: over.signal })
+    this.#closed(peer, link, false)
+  }
+
+  #closed(peer: string, link: Link, end = true): void {
     if (this.#links.get(peer) !== link) return
     this.#links.delete(peer)
     this.#accepted.delete(peer)
     this.#manual.delete(peer)
     link.detach()
-    for (const bridge of link.cuts.values()) bridge.detach()
-    link.cuts.clear()
-    link.stop.abort()
-    void link.connection.close().catch(() => undefined)
+    if (end) this.#end(link)
     if (!this.#stop.signal.aborted) {
       // Redial while still wanted, after a short jittered wait
       if (this.#wanted.has(peer)) this.#hold(peer)
@@ -811,11 +769,8 @@ export class LogPeerMesh {
     this.#links.clear()
     for (const [, link] of links) {
       link.detach()
-      for (const bridge of link.cuts.values()) bridge.detach()
-      link.cuts.clear()
       link.stop.abort()
     }
-    this.#cutSources.clear()
     await Promise.all(links.map(([, link]) => link.connection.close().catch(() => undefined)))
     this.#emit()
   }

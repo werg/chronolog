@@ -1,0 +1,196 @@
+import { bytesToHex, hexToBytes, principalIdSync } from '@chronolog/canonical'
+import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { decodeEntry, entryId, entryRoot, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
+import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
+import { MemoryBytesStore } from '@chronolog/records'
+import { Clock } from './committee-network.fixture.js'
+import { committeePolicy, resolveSettlement, type Stretch } from './log-anchors.js'
+import { groupsOf, oneGroup, type Groups } from './member-groups.js'
+import { signVote } from './own-votes.js'
+import { PlaceHistories, type Place } from './place-histories.js'
+import { PlaceVoter, type PlaceVoterTimes } from './place-voter.js'
+import type { MayComeNext, TopicEntry } from './topic-histories.js'
+import type { AgreeingVote } from './vote-agreements.js'
+import { agreeingOf, VoteBook, voteOf } from './vote-book.js'
+
+/** At the start of a closing's time. */
+export const GENESIS = 1_766_400_000_000
+const LOG_ID = new Uint8Array(32).fill(0xaa), DOMAIN = 'pay'
+export const TIMES: PlaceVoterTimes = { everyMs: 60_000, waitMs: 2_000, aheadMs: 5_000, unknownMs: 1_000, decidingMs: 300, exchangeMs: 400 }
+
+type Said = Parameters<typeof voteParts>[0]
+
+export class Device {
+  readonly seed: Uint8Array
+  readonly key: Uint8Array
+  readonly id: string
+  readonly principal: Uint8Array
+  book = new VoteBook()
+  agreeing: AgreeingVote[] = []
+  histories: PlaceHistories
+  voter: PlaceVoter | null = null
+  readonly entries = new Map<string, { readonly entry: TopicEntry; readonly sinceMs: number }>()
+  readonly votes = new Map<string, Uint8Array>()
+  readonly store = new MemoryBytesStore()
+  #kept = false
+  /** How far its clock is ahead, and whether it runs. */
+  aheadMs = 0
+  awake = true
+  /** Its last vote, and its last date. */
+  last: Uint8Array | null = null
+  lastMs = 0
+  /** When each entry was in or out here. */
+  readonly decided = new Map<string, { readonly is: 'in' | 'out'; readonly atMs: number }>()
+  constructor(readonly index: number, readonly net: PlaceNetwork) {
+    this.seed = new Uint8Array(32).fill(index + 1)
+    this.key = mldsa65PublicKeyFromSeedSync(this.seed)
+    this.principal = principalIdSync(this.key)
+    this.id = bytesToHex(this.principal)
+    this.histories = this.#read()
+  }
+  #read(): PlaceHistories { return new PlaceHistories({ times: this.net.times, startsMs: GENESIS, groupsAt: ms => this.net.groupsAt(ms), entryOf: id => this.entries.get(id)?.entry }) }
+  now = (): number => this.net.clock.now() + this.aheadMs
+
+  /** Sign a vote after its last one, or after `after`: a liar's other history. */
+  async sign(said: Said, after = this.last): Promise<{ readonly id: string; readonly bytes: Uint8Array }> {
+    const at = this.lastMs = Math.max(this.now(), this.lastMs + 1)
+    const head: EntryHead = { log: LOG_ID, domain: `votes/${DOMAIN}`, by: this.principal, at }, parts: EntryPart[] = [['after', after], ...voteParts(said)]
+    const { id, entry } = await signVote({ publicKey: this.key, signingSeed: this.seed }, head, parts)
+    this.last = id
+    this.net.count(said, entry.length)
+    return { id: bytesToHex(id), bytes: entry }
+  }
+  async vote(said: Said): Promise<{ readonly id: string }> {
+    const { id, bytes } = await this.sign(said)
+    this.take(bytes)
+    this.net.send(this, { vote: bytes })
+    return { id }
+  }
+  take(bytes: Uint8Array): void {
+    const entry = decodeEntry(bytes), raw = entryId(entry.head, entryRoot(entry.seed, entry.parts)), id = bytesToHex(raw)
+    if (this.votes.has(id)) return
+    this.votes.set(id, bytes)
+    const of = { id: raw, head: entry.head, parts: entry.parts }, steps = agreeingOf(of), vote = voteOf(of)
+    if (steps !== null) this.agreeing.push(steps)
+    if (vote !== null) this.book.add(vote)
+    this.read()
+  }
+  hold(entry: TopicEntry): void {
+    if (!this.entries.has(entry.id)) this.entries.set(entry.id, { entry, sinceMs: this.now() })
+    this.read()
+  }
+  read(): void {
+    this.histories.read(this.book, this.agreeing)
+    for (const { entry } of this.entries.values()) {
+      if (this.decided.has(entry.id)) continue
+      const is = this.histories.standing(entry)
+      if (is !== 'open') this.decided.set(entry.id, { is, atMs: this.net.clock.now() })
+    }
+  }
+  /** What somebody finds who starts at the closing `throughMs` with this device's later votes, and the earlier ones it is told to take along. */
+  startedAt(throughMs: number): PlaceHistories {
+    const from = new Set([...this.book.startAt(throughMs), ...this.histories.shows(throughMs)]), book = new VoteBook({ from: throughMs }), agreeing: AgreeingVote[] = []
+    for (const [id, bytes] of this.votes) {
+      const { head, parts } = decodeEntry(bytes)
+      if (head.at! <= throughMs && !from.has(id)) continue
+      const of = { id: hexToBytes(id), head, parts }, steps = agreeingOf(of), vote = voteOf(of)
+      if (steps !== null) agreeing.push(steps)
+      if (vote !== null) book.add(vote)
+    }
+    const histories = new PlaceHistories({ times: this.net.times, startsMs: throughMs + 1, groupsAt: ms => this.net.groupsAt(ms), entryOf: id => { const entry = this.entries.get(id)?.entry; return entry === undefined || entry.atMs <= throughMs ? undefined : entry } })
+    histories.read(book, agreeing)
+    return histories
+  }
+  /** Runs, or runs again from what it stored. */
+  start(): void {
+    this.histories = this.#read()
+    this.read()
+    let journal: Promise<ProtocolStepJournal> | null = null
+    const { net } = this
+    this.voter?.close()
+    this.voter = new PlaceVoter({
+      domain: DOMAIN, self: this.id, clock: { now: this.now, after: net.clock.after }, times: net.times, histories: this.histories, book: () => this.book,
+      held: () => [...this.entries.values()].filter(h => h.entry.atMs > this.histories.closedMs), entryOf: id => this.entries.get(id)?.entry,
+      mayComeNext: (e, place) => net.mayComeNext(e, place, this), groupsAt: ms => net.groupsAt(ms),
+      journal: () => journal ??= ProtocolStepJournal.open({ store: this.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(this.key), owner: `run ${net.runs++}`, ...this.#kept ? {} : { create: true } }).then(j => { this.#kept = true; return j }),
+      engine: net.engine, vote: said => this.vote(said), handOn: () => undefined, want: () => undefined,
+    })
+  }
+}
+
+/** Devices over a network that takes `delayMs` and loses what `cut` says. Votes are real entries. */
+export class PlaceNetwork {
+  readonly clock = new Clock()
+  readonly devices: Device[]
+  delayMs = (_from: Device, _to: Device): number => 100
+  cut = (_from: Device, _to: Device): boolean => false
+  mayComeNext: (entry: TopicEntry, place: Place, by: Device) => ReturnType<MayComeNext> = () => ({ waitMs: 0 })
+  runs = 0
+  readonly made = { votes: 0, bytes: 0, steps: 0, words: 0, closings: 0 }
+  #groups: readonly Groups[]
+  #entries = 0
+  constructor(readonly engine: () => Promise<ProtocolEngineFactory>, count: number, readonly liars: number, readonly times: PlaceVoterTimes = TIMES) {
+    this.clock.time = GENESIS
+    this.#groups = []
+    this.devices = Array.from({ length: count }, (_, i) => new Device(i, this))
+    this.voters([GENESIS, this.devices])
+  }
+  /** Who votes from when on, all together or in the groups that are given. A liar may be in each. */
+  voters(...from: (readonly [number, readonly Device[], (readonly (readonly Device[])[])?])[]): void {
+    this.#groups = from.map(([at, who, groups], i) => {
+      const stretch: Stretch = {
+        from: at, untilMs: (from[i + 1]?.[0] ?? Number.POSITIVE_INFINITY) - 1, policy: resolveSettlement(committeePolicy(who.map(d => bytesToHex(d.key)), 'majority', { equivocators: this.liars }))!,
+        voters: { from: at, signers: who.map(d => d.id).sort() },
+      }
+      return groups === undefined ? oneGroup(stretch) : groupsOf(stretch, bytesToHex(new Uint8Array(32).fill(i)), groups.map(g => ({ from: at, signers: g.map(d => d.id).sort(), liars: this.liars })))
+    })
+  }
+  groupsAt(ms: number): Groups | null { return this.#groups.find(s => s.from <= ms && ms <= s.untilMs) ?? null }
+  count({ places, agreements, closed }: Said, bytes: number): void {
+    this.made.votes++
+    this.made.bytes += bytes
+    this.made.steps += agreements?.length ?? 0
+    this.made.words += places?.length ?? 0
+    if (closed != null) this.made.closings++
+  }
+  send(from: Device, what: { readonly vote: Uint8Array } | { readonly entry: TopicEntry }, to: readonly Device[] = this.devices): void {
+    for (const other of to) if (other !== from && !this.cut(from, other)) this.clock.after(this.delayMs(from, other), () => {
+      if (!other.awake || this.cut(from, other)) return
+      if ('vote' in what) other.take(what.vote); else other.hold(what.entry)
+      void other.voter?.look()
+    })
+  }
+  /** Somebody at `by` writes an entry now, and it goes to all, or to `to`. */
+  write(by: Device, writes: readonly string[], over: Partial<TopicEntry> = {}, to?: readonly Device[]): TopicEntry {
+    const entry: TopicEntry = { id: (++this.#entries).toString(16).padStart(4, '0').repeat(16), atMs: by.now(), writes, ...over }
+    by.hold(entry)
+    void by.voter?.look()
+    this.send(by, { entry }, to)
+    return entry
+  }
+  /** The two come to hold the same. */
+  meet(a: Device, b: Device): void {
+    for (const [x, y] of [[a, b], [b, a]] as const) {
+      for (const { entry } of x.entries.values()) y.hold(entry)
+      for (const bytes of x.votes.values()) y.take(bytes)
+      void y.voter?.look()
+    }
+  }
+  start(...who: readonly Device[]): void { for (const d of who.length === 0 ? this.devices : who) d.start() }
+  async run(ms: number, done: () => boolean = () => false): Promise<void> {
+    const until = this.clock.time + ms
+    for (;;) {
+      for (const d of this.devices) if (d.awake) await d.voter?.settled()
+      if (done()) return
+      // Each looks when it said it would
+      const due = Math.min(...this.devices.map(d => d.awake ? (d.voter?.dueAt() ?? Number.POSITIVE_INFINITY) - d.aheadMs : Number.POSITIVE_INFINITY))
+      const timer = Math.min(...[...this.clock.timers].map(t => t.at))
+      if (Math.min(due, timer) > until) { this.clock.time = until; return }
+      if (timer <= due) { this.clock.next(until); continue }
+      this.clock.time = Math.max(this.clock.time, due)
+      for (const d of this.devices) if (d.awake && (d.voter?.dueAt() ?? Number.POSITIVE_INFINITY) - d.aheadMs <= this.clock.time) await d.voter!.look()
+    }
+  }
+  stop(): void { for (const d of this.devices) d.voter?.close() }
+}

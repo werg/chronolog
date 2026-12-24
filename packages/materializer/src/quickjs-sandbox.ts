@@ -30,6 +30,7 @@ import {
   createEmptyProllyTreeSync,
   getProllyEntrySync,
   getProllyRootInfoSync,
+  missingBesideSync,
   missingRangeValuesSync,
   mutateProllyTreeSync,
   rangeProllyEntriesSync,
@@ -1572,6 +1573,12 @@ export class QuickJsSandbox {
           throw absent
         },
       }))
+    /** A read or write of single keys lacks a node of the tree: with it come those beside it, and nothing that its values name. */
+    const tripBeside = (hash: string, parent?: string): never => {
+      const absent = new MissingContentNodesError(hash, missingBesideSync(cas, hash, parent, readPartition))
+      interruption ??= absent
+      throw absent
+    }
     /** Roots this invocation produced or read out of a tree: reachable from its output or state, never an input. */
     const producedRoots = new Set<string>()
     let stateRoots: ReadonlySet<string> | null = null
@@ -1589,7 +1596,11 @@ export class QuickJsSandbox {
     let configContent: ReadonlySet<string> | null = null
     /** Links of nodes this invocation read: reachable from content it was allowed to open. */
     const linkedContent = new Set<string>()
-    const contentAdmitted = (hash: string): boolean => {
+    /** What cells and answers of queries name. It may be read, but nobody made sure that it is there: a row can hold any text. */
+    const toldContent = new Set<string>()
+    const contentAdmitted = (hash: string): boolean => toldContent.has(hash) || contentThere(hash)
+    /** Content that everybody can get: the service has what a write declares, and what a state leads to. */
+    const contentThere = (hash: string): boolean => {
       if (contentScope === undefined || producedRoots.has(hash) || linkedContent.has(hash)) return true
       if ((declaredContent ??= new Set(contentScope.declared)).has(hash)) return true
       if ((stateContent ??= new Set(contentResourceHashes([input.state]))).has(hash)) return true
@@ -1600,8 +1611,8 @@ export class QuickJsSandbox {
       return readContent.has(hash) || (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
     }
     /** Before any read: content outside the scope ends the call, whatever this device holds. */
-    const admitContent = (hash: string): void => {
-      if (contentAdmitted(hash)) return
+    const admitContent = (hash: string, admitted = contentAdmitted): void => {
+      if (admitted(hash)) return
       stack.undeclaredContent ??= hash
       throw new Error(`CONTENT_UNDECLARED:${hash}`)
     }
@@ -1970,7 +1981,7 @@ export class QuickJsSandbox {
             const value = this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson)
             // Content references returned by a visible topic's query (e.g. chronolog/source treeRefs
             // stored inside SQLite) are reachable from that topic and readable through chronolog:cas.
-            if (contentScope !== undefined) for (const hash of contentResourceHashes([value])) linkedContent.add(hash)
+            if (contentScope !== undefined) for (const hash of contentResourceHashes([value])) toldContent.add(hash)
             return value
           } catch (err) {
             latchInterruption(err)
@@ -2270,10 +2281,10 @@ export class QuickJsSandbox {
                 for (const row of res.rows) {
                   for (const cell of row) {
                     if (typeof cell !== 'string') continue
-                    for (const hash of contentResourceHashes([cell])) linkedContent.add(hash)
+                    for (const hash of contentResourceHashes([cell])) toldContent.add(hash)
                     if (cell.startsWith('{') || cell.startsWith('[')) {
                       try {
-                        for (const hash of contentResourceHashes([JSON.parse(cell) as JsonValue])) linkedContent.add(hash)
+                        for (const hash of contentResourceHashes([JSON.parse(cell) as JsonValue])) toldContent.add(hash)
                       } catch { /* plain text, not JSON */ }
                     }
                   }
@@ -2453,7 +2464,7 @@ export class QuickJsSandbox {
               chargeBytes(keyBytes.byteLength)
               const val = metered.run(meterNodes, () => getProllyEntrySync(metered.cas, root, keyBytes, {
                 partition: readPartition,
-                onMissingCas: h => tripMissing(h, 'cas'),
+                onMissingCas: tripBeside,
               }))
               if (val === null) return ctx.newString('')
               chargeBytes(val.byteLength)
@@ -2474,7 +2485,10 @@ export class QuickJsSandbox {
                 if (op.type === 'delete') {
                   muts.push({ type: 'delete', key })
                 } else if (op.type === 'set' && typeof op.value === 'string') {
-                  muts.push({ type: 'set', key, value: utf8(op.value) })
+                  const value = utf8(op.value)
+                  // A map leads to what its values name, and no checkpoint comes about without all that a state leads to
+                  for (const hash of prollyValueLinks(value)) admitContent(hash, contentThere)
+                  muts.push({ type: 'set', key, value })
                 } else {
                   throw new Error('PROLLY_OP_INVALID')
                 }
@@ -2482,7 +2496,7 @@ export class QuickJsSandbox {
               const nextRoot = metered.run(meterNodes, () => mutateProllyTreeSync(metered.cas, root, muts, {
                 partition: writePartition,
                 readPartition,
-                onMissingCas: h => tripMissing(h, 'cas'),
+                onMissingCas: tripBeside,
               }))
               producedRoots.add(nextRoot)
               return ctx.newString(casRef(nextRoot))

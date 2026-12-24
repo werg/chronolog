@@ -25,7 +25,7 @@ async function counterPage(clock: { ms: number }) {
   const genesis = await createLog(service, {
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'] }],
-    finality: { signers: { roles: ['owner', 'admin'] }, slackMs: SLACK, intervalMs: 0 },
+    finality: { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })

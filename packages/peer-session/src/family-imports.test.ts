@@ -41,7 +41,7 @@ function anchoringHost() {
   const now = () => clock.t++
   const identity = createLogIdentity()
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
-  const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
+  const settlement = notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })
   /** List what the service holds of `logId`, let the window pass, and close it: what it holds is final. */
   const finalize = async (logId: string) => {
     await host.vote(logId)
@@ -375,10 +375,11 @@ describe('following a parent after the copy has written', () => {
     const family = w.session.familyFacts('board')
     expect(family).toHaveLength(1)
     // The copy's signer lists the admission and closes its window before the imports are sent
-    const submitAuthorityEntry = host.submitAuthorityEntry.bind(host)
+    const submitEntries = host.submitEntries.bind(host)
     let anchoredBetween = 0
-    host.submitAuthorityEntry = async (...args) => {
-      const res = await submitAuthorityEntry(...args)
+    host.submitEntries = async (...args) => {
+      const res = await submitEntries(...args)
+      if (args[1].domain !== 'authority') return res
       await host.vote(childGenesis.logId)
       clock.t += SLACK + 1
       await host.vote(childGenesis.logId)
@@ -386,7 +387,7 @@ describe('following a parent after the copy has written', () => {
       return res
     }
     const kept = await child.session.importFamilyFacts('board', family, { admitAuthors: 'writer' })
-    host.submitAuthorityEntry = submitAuthorityEntry
+    host.submitEntries = submitEntries
     expect(anchoredBetween).toBe(1)
     expect(kept).toMatchObject([{ factId: family[0]!.said.id, ok: true, known: false }])
     await settleBoth()

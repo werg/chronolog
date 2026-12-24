@@ -1,15 +1,13 @@
-import { briefCut, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
-import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN, createAuthorityEntry, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { PublishedExportView, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, EntryReceipt } from './log-session-types.js'
+import type { DomainLogGenesis, CreateDomainLogOptions, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
-import type { LogServiceApi, ExportedViewBody } from './log-service-runtime.js'
+import type { LogServiceApi } from './log-service-runtime.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
 
 async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {
@@ -21,9 +19,10 @@ async function settleAuthority(
   logId: string,
   { entry, keys }: AuthoredEntry,
   lockboxes?: readonly GroupLockbox[],
-): Promise<AuthorityFactResult & { readonly ok: true }> {
-  const res = await service.submitAuthorityEntry(logId, { entry, keys }, lockboxes !== undefined ? { lockboxes } : undefined)
-  if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+): Promise<{ readonly entry: EntryReceipt }> {
+  const [res] = await service.submitEntries(logId, { domain: AUTHORITY_DOMAIN, items: [{ entry, keys, ...(lockboxes !== undefined ? { lockboxes } : {}) }] })
+  if (res === undefined) throw new Error('ENTRY_INVALID: the service gave no answer for it')
+  if (!res.ok) throw new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`)
   return res
 }
 
@@ -35,7 +34,7 @@ async function settleAuthority(
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'signals', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
-  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track', 'signers',
+  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
 const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'voterId'])
@@ -84,7 +83,6 @@ export function buildLogGenesis(
   // As every device reads it, its fields in the same order: what is derived from it is the same bytes on all of them
   const genesis = readGenesis(genesisBytes(body))
   const initial: AuthorityAssertion[] = [
-    ...(options.track && options.track !== 'none' ? [{ relation: 'track' as const, id: 'main', rule: defaultTrackRule(options.track) }] : []),
     ...(options.initialAuthority ?? []),
     ...(options.initialGroups ?? []).map(g => ({ relation: 'group_epoch' as const, ...g })),
   ]
@@ -187,7 +185,7 @@ export async function rotateGroupEpoch(
   logId: string,
   params: {
     readonly rotator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    /** The epoch to start (`groupEpoch(group, newKey, epoch, pseudonyms)`). */
+    /** The epoch to start (`groupEpoch(group, newKey, pseudonyms, before)`). */
     readonly next: GroupEpochSpec
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
@@ -203,7 +201,7 @@ export async function rotateGroupEpoch(
 
 /**
  * Remove a device and start the group's next epoch in one signed authority fact, so the removal
- * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`),.
+ * and the rotation settle together. Writes under earlier epochs stop.
  */
 export async function removeDeviceAndRotateGroup(
   service: LogServiceApi,
@@ -232,7 +230,7 @@ export async function addGroupPseudonyms(
   params: {
     readonly admitter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     readonly group: string
-    readonly epoch: number
+    readonly epoch: string
     readonly pseudonyms: readonly Uint8Array[]
     readonly lockboxes?: readonly GroupLockbox[]
     readonly authorTimeMs?: number
@@ -253,72 +251,4 @@ export async function addGroupPseudonyms(
   })
   const res = await settleAuthority(service, logId, authored, params.lockboxes)
   return { authorityTimeMs: res.entry.at }
-}
-
-/**
- * Import view `viewName` of `sourceLogId` under `alias` (declaring needs `bind` and the source
- * genesis), or move the import to a later cut (needs `read`), as a signed `import`.
- */
-export async function activateForeignImport(
-  service: LogServiceApi,
-  targetLogId: string,
-  params: {
-    readonly activator: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    readonly alias: string
-    readonly sourceLogId: string
-    readonly viewName: string
-    /** The source log's genesis (`genesisOf(sourceLogId)`); required to declare the import. */
-    readonly sourceGenesis?: DomainLogGenesis
-    readonly cut: ExportedViewCut
-    /**
-     * The import as the log holds it (`registers.imports`), null for the entry that declares it. The entry
-     * brings only the signers' steps past it (`briefCut`).
-     */
-    readonly held: ImportRegister | null
-    /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
-    readonly grants?: DelegationViewChanges
-    /** Selective Prolly inclusion/range proof bundle (`chronolog-release-view/v1`). */
-    readonly proofs?: ImportProofBundle
-    readonly authorTimeMs?: number
-  },
-): Promise<EntryReceipt> {
-  const signers = importSigners({ imports: new Map(params.held === null ? [] : [[params.alias, params.held]]) }, params, params.sourceGenesis)
-  const authored = createAuthorityEntry({
-    logId: targetLogId,
-    author: params.activator,
-    authorTimeMs: await authorTimeOf(service, params.authorTimeMs),
-    assertions: [
-      {
-        relation: 'import',
-        alias: params.alias,
-        sourceLogId: params.sourceLogId,
-        viewName: params.viewName,
-        ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis } : {}),
-        cut: signers === undefined ? params.cut : briefCut(params.cut, signers),
-        ...(params.grants !== undefined ? { grants: params.grants } : {}),
-        ...(params.proofs !== undefined ? { proofs: params.proofs } : {}),
-      },
-    ],
-  })
-  const res = await settleAuthority(service, targetLogId, authored)
-  return res.entry
-}
-
-/**
- * Publish an exported view as the log's creator: the service computes the root the body describes
- * (`draftExportedView`), the creator signs the cut over it, and the service stores the signed cut.
- * Importers trust only cuts the source's creator signed.
- */
-export async function publishExportedView(
-  service: LogServiceApi,
-  logId: string,
-  creator: { readonly publicKey: Uint8Array; readonly publicKeyHex: string; readonly signingSeed: Uint8Array },
-  body: ExportedViewBody,
-  options: { readonly nowMs?: () => number } = {},
-): Promise<PublishedExportView> {
-  const now = async () => options.nowMs?.() ?? (await service.info()).nowMs
-  const draft = await service.draftExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body, signer: creator, issuedAtMs: await now() }))
-  const cutTimeMs = await now()
-  const cut = signExportedViewCut(creator, { logId, domain: body.domain, viewName: body.viewName, cutTimeMs, viewRoot: draft.viewRoot })
-  return service.publishExportedView(logId, signHostRequest({ logId, to: service.address, action: 'publish_export', body: { ...body, cut }, signer: creator, issuedAtMs: await now() }))
 }

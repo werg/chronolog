@@ -80,21 +80,27 @@ describe('Layer 3 — same-fact attestation isolation', () => {
           };
         ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
-      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      const store = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store })
       const genesis = await createLog(host, { creator: owner, domains: [
         { domain: 'public', isDefaultDomain: true, topics: ['public'] },
         { domain: 'private', privacy: { content: { group } }, isDefaultDomain: false, topics: ['private'] },
       ], initialGroups: [groupEpoch(group, key)] })
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
-      await writer.bootFromHost(); writer.setGroupKey(group, 1, key)
+      await writer.bootFromHost(); writer.setGroupKey(group, key)
       for (const domain of privateFirst ? ['private', 'public'] : ['public', 'private']) {
         expect((await writer.bindTopic({ domain, topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
         const written = await writer.authorCommand({ domain, topic: domain, command: 'run', input: {}, attest: true })
         expect(written.provisionalOutcome?.status).toBe('accepted')
-        expect(claimsIn(written.entry)).toHaveLength(domain === 'public' ? 1 : 0)
+        const claims = claimsIn(written.entry)
+        expect(claims).toHaveLength(1)
+        expect('sealed' in (claims[0]!.context as object)).toBe(domain === 'private')
+        // Whoever can't read the domain, the service for one, sees nothing of what was run there
+        await writer.syncWithHost()
+        const kept = await Promise.all((await store.keys()).map(async key => Buffer.from((await store.get(key))!).toString('hex')))
+        const drv = claims[0]!.derivationHash
+        expect(kept.some(value => value.includes(drv) || value.includes(Buffer.from(drv).toString('hex')))).toBe(domain === 'public')
       }
       expect(await writer.query('public', 'public', null)).toEqual({ exitCode: 0 })
-      // Private domains execute derivations locally into `'private'` CAS without emitting unsealed public claims
       expect(await writer.query('private', 'private', null)).toEqual({ exitCode: 0 })
     } finally { sandbox.dispose() }
   })

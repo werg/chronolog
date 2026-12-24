@@ -1,6 +1,7 @@
 import { ApplicationContent, type ContentAuthority } from './content.js'
 import { createSigningIdentity } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
+import { epochKeyCommitment } from '@chronolog/crypto'
 import { generateEpochKey } from './log-session-identity.js'
 
 export async function contentFixture(count = 2) {
@@ -10,12 +11,13 @@ export async function contentFixture(count = 2) {
     applicationId: 'aa'.repeat(32),
     epochKey: generateEpochKey(),
   }
+  const named = epochKeyCommitment(fixture.epochKey)
   const readers = new Set(fixture.identities.map(i => i.publicKey))
   const authorities: ContentAuthority[] = fixture.identities.map(() => ({
     applicationId: fixture.applicationId,
     isReader: (pk: string) => readers.has(pk),
-    currentEpoch: () => 0,
-    epochKey: (epoch: number) => (epoch === 0 ? fixture.epochKey : null),
+    currentEpoch: () => named,
+    epochKey: (epoch: string) => (epoch === named ? fixture.epochKey : null),
   }))
   const contents = fixture.stores.map((store, index) => new ApplicationContent({
     store,

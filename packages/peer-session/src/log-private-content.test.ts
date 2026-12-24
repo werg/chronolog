@@ -10,7 +10,7 @@ import { notaryPolicy } from './log-anchors.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 })
 
 /**
  * Content a write brings in on a private page: the sealed fact declares, in clear on its envelope,
@@ -37,7 +37,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   await bind(setup, setupCas)
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    app.session.setGroupKey(group, 1, key)
+    app.session.setGroupKey(group, key)
     await app.sync()
     return app
   }
