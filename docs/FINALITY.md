@@ -378,53 +378,28 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 
 ### Members who validate while present
 
-With `signers: { keys, present: { oneLiarIn } }` whoever holds `anchor` on the page votes while they are there, one key a person
-(`member-presence.ts`). A person is an account: a device that belongs to none never votes, or somebody with many of them would count as many people. `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
-with the same number: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
+With `signers: { keys, present: { oneLiarIn, groups } }` whoever holds `anchor` on the page may validate while they are there, one key a person
+(`member-draw.ts`). A person is an account: a device that belongs to none never votes, or somebody with many of them would count as many people. `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
+with the same `oneLiarIn`: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
 
 Who votes stays the same for a period of an hour and is fixed five minutes before it begins.
 
-1. **The call,** a minute before that. Whoever is there closes the authority's votes through this time, as a voter does anyway. One who may vote and
-   doesn't yet gives this one vote and no other. That is all that anybody does to be there, and nobody can do it for somebody else.
-2. **The entry.** From ten seconds after the call on one of those who vote now writes `present`: from when, who comes and who goes. The first in turn does it, and the
-   next one five seconds later if no right one has come; each period another one begins. Where nobody comes or goes nothing is written.
-3. **The voters judge it.** They list it only if they heard everybody who comes, and if nobody is left out whom they heard more than two seconds before its date.
-   So as long as no more lie than reckoned with, nobody who was there is kept out, and nobody who wasn't is brought in. An entry that isn't right falls away
-   like any other that voters didn't list. It gets in nobody's way: the last one dated in time counts.
+1. **Standing.** A device that would validate says so once (`stands`), with the first number of a hash chain that has one for each hour of about a year. It works the numbers out of its key and keeps nothing.
+   It counts from the first call on that is at least a minute away. With `validates: false`, or `validate(false)` in an application, a device neither stands nor answers.
+2. **The draw.** Each person's own hash with the seed of the period says where they are, between 0 and 1. The lowest are asked, about 2,048 people, or all while there are no more.
+3. **The call,** a minute before the voters are fixed. Whoever is asked and there shows their number for the period. It goes over links to those who vote now (`here`), and through the service's relay where no link leads to one. It proves
+   itself, so there is no signature and no vote.
+4. **The entry.** From ten seconds after the call on one of those who vote now writes `present`: a bit for each device asked, and the numbers of 16 *openers* and of those whose last number in the log is four days old. The first in turn does it, and the
+   next one five seconds later if no right one has come. With fewer than 16 enrolled there is one only where somebody comes or goes.
+5. **The voters judge it.** They list it only if they heard everybody who is there by it, and if nobody is left out whom they heard more than two seconds before its date.
+   An entry that isn't right falls away like any other that voters didn't list. The last one dated in time counts.
+6. **Groups** (`group-size.ts`). The part that was asked is cut into equal pieces, as many as can be with at least 100 people there in each and six times as many as may lie in it. The first piece decides the authority, and the first `groups` pieces share out the topics
+   of domains that settle their [histories by topic](#histories-by-topic) (absent: one). All others rest this hour.
+7. **The next seed** is the hash of the last one and of the openers' numbers. Nobody has a grip on it: a chain takes part only once three more seeds were made after it began (`AGED`), people are drawn and not keys, and whoever stays away moves nobody else.
+   Openers who keep their number back can choose between a few seeds, and the pieces are large enough for that.
 
-How many may lie (`L`) is one in `oneLiarIn` of all enrolled, and at least one from four on, since those who lie may always be awake. More than `3 L` must be there;
-if fewer would be, those of the period before go on, as they do when no entry becomes final. So the smaller part of a split network never goes on by itself with a few.
-A segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than `(n + L) / 2` of them.
-Whoever loses `anchor` stops counting at once, but still weighs in what a decision takes until the period ends.
-
-A device need not vote. With `validates: false`, or `validate(false)` in an application, it doesn't answer the next call and is no voter from the next period on. It reads, writes and pays as always.
-An app may decide that by its battery and connection. The call is asked of a device again as soon as that is switched on.
-
-Somebody who comes in the middle of a period reads, writes and pays as always, and votes from the next one on. Somebody who leaves without a word is waited for until
-the period ends. Everybody enrolled who is there gives two or three votes an hour even if nothing else happens, and they reach everybody: at the call, and once the next voters are fixed (and drawn).
-The second closes the authority through that time, so the first entry of a period waits for nothing.
-
-#### Groups
-
-In a domain that settles its [histories by topic](#histories-by-topic) the voters of a period are drawn into groups once they are enough (`member-groups.ts`).
-Each group decides some of the topics, alone: it names, closes and settles them, and no word of anybody else counts there. The authority is always decided by all.
-How many groups there are follows from how many voters there are and from `L` (`group-size.ts`): each has less than a fifth of liars, and one with more comes up less than once in a million years,
-as calculated for hourly draws. It takes 469 voters for two groups with one liar in ten, and 115 with one in twenty. 5,000 are nine groups, or 24. While they are fewer all decide together.
-
-**Everything counts and draws people, not keys** (`SignerSegment.people`). Somebody has one vote, however many devices they have, and what works for them has none.
-
-1. **A chain for each voter.** Once there are enough for groups, every voter begins one with `opens`: the first number of a hash chain, with one more for each hour of about a year.
-   So all its numbers are settled before anybody can know what they will draw. A device works its numbers out of its key and keeps nothing. A chain takes part from the third hour after its first on (`AGED`).
-2. **Eight say their next number,** in the minute after the voters of the next period are fixed. Who they are the last seed draws. They wait until the authority is final up to when those
-   are fixed, so no entry can change them any more: whoever knew the numbers could pick those people by them. In the first hour of a row 64 do, since the seed that they are drawn by has been known for long.
-3. **The hash of the last seed and of the numbers that are in is the next seed.** A liar can only keep its number back, so eight of them choose between 256 seeds at most, and the size of the groups
-   reckons with that. Each person's own hash with the seed says which group they are in, and each topic's which group decides it. So whoever stays away moves nobody else.
-4. **Groups are drawn only by a seed that has three before it, hour by hour.** An hour in which nobody says a number begins that anew, and until then all decide everything together. That is slower,
-   and never less safe.
-
-**If all eight openers ever lie,** they know the next seed an hour before the others. That gives them nothing they could use: other keys draw the same people, a new chain is too young, and nobody can
-move the others. The next eight are again anybody. To begin chains that suit them they would have to be all of the openers four times in a row. With one liar in five that happens less than once in ten
-thousand million years, and with one in ten it is far rarer still (calculated).
+How many may lie (`L`) is one in `oneLiarIn` of all enrolled: whoever stands and was there in the last seven days. At least one from four on. More than `3 L` must be there; if fewer are, those of the period before go on. So the smaller part of a split network never goes on by itself with a few.
+A segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than `(n + L) / 2` of them. Whoever loses `anchor` stops counting at once, but still weighs in what a decision takes until the period ends.
 
 A topic passes to another group only at the end of a period. That is a closing, and what stands for the history up to it is made of the time alone, so the next group needs nothing from the one before
 but that it closed. What one of them left open is settled by it also after its period has ended, beside what comes next. An entry in topics of several groups is decided by each for its own, in turns, as always.
@@ -440,12 +415,14 @@ own signature. Everybody who reads the authority sees by this how many other dom
 Nearly all of a vote is its signature. Where at least 16 vote together, a tag of 16 bytes for each recipient stands in its place, made
 with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown. All of it is in public domains that settle each topic by itself.
 
-- **Only votes that do nothing but name what comes next** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. Everything else a voter says
-  is signed at once: closings, steps on a settlement, roots, presence.
-- **One signature stands for all before it**, as in every chain of votes. So the next closing makes a whole minute of them good for anybody. A voter signs its last vote earlier where a settlement
-  begins, since a proposal names only votes that everybody can check, and where somebody waits for an entry (`askClosing`) who isn't in the group.
+- **Votes that name what comes next, and closings,** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. The same goes for a vote on the authority that only moves its time on.
+  Signed at once are the steps on a settlement, roots, what a vote on the authority lists, the answer to the call, and the first closing at or after the end of a period.
+- **One signature stands for all before it**, as in every chain of votes. So once an hour a signature makes the whole hour good for anybody. A voter signs its last vote earlier where a settlement
+  begins, since a proposal names only votes that everybody can check, when its tab is hidden or closes, and for two seconds where somebody asks (`askClosing`) who isn't in the group: a payer who doesn't vote, or a device that
+  starts from a checkpoint. Nobody else needs those signatures in between: a device that only reads learns what is final within the hour, and at once when it asks.
 - **Nobody is offered a vote that no signature stands for** (`KeptEntry.tagged`), neither the service nor a device outside the group. Those in the group aren't sent it a second time when it is signed for, and ask for one
-  that they miss.
+  that they miss. When two voters link they tell each other their last votes by tag, so whoever was away for a while finds what it missed (`TagLink.sendLast`). Whom no link leads to hears it through the relay.
+- **A voter that comes back, or starts from its store,** says its last vote again to those who were away, by tag.
 
 - **The key of a pair** (`pair-keys.ts`) comes out of two boxes: each of the two makes one for the other's wrap key, which the authority names (ML-KEM-768). Only the holder of a wrap key learns what is
   in a box for it, so nothing here is signed. A box that somebody else sends in another's name leads to a key that neither uses, since both show each other that they have the same one. A device keeps the key,

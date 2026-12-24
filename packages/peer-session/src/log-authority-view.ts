@@ -3,7 +3,7 @@ import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import { presentSegment } from './member-presence.js'
+import type { VotersThen } from './voting-periods.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
@@ -42,8 +42,6 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
 import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
-import { DRAW_MS } from './periods.js'
-import { mayDraw, seedOf } from './member-draw.js'
 import { holdsFromMs, VOTING_PERIODS } from './periods.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -395,7 +393,7 @@ export class LogAuthorityView {
    */
   signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number, ends: readonly NamedEnd[] = []): SignerSegment[] {
     const { roles, keys } = policy
-    if (policy.oneLiarIn !== null) return this.#presentSegments(policy, policy.oneLiarIn, from)
+    if (policy.oneLiarIn !== null) return this.#presentSegments(policy, from)
     if (roles.length === 0) return staticSignerSegments(policy)
     // Who signs for a time is decided by the state before it
     if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
@@ -423,45 +421,36 @@ export class LogAuthorityView {
   }
 
   /**
-   * Those who are there, period after period. One who may vote no more is stopped at once and is among them until the period ends: their votes count
+   * Those who decide the authority because they are there, period after period: the first of the groups drawn. One who may vote no more is stopped at once and is among them until the period ends: their votes count
    * for nothing, and what a decision takes stays the same. So nobody comes to decide alone by stopping others.
    */
-  #presentSegments(policy: Pick<ResolvedSettlement, 'keys'>, oneLiarIn: number, from: number): SignerSegment[] {
+  #presentSegments(policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, from: number): SignerSegment[] {
     if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
     const genesis = authorityGenesisOf(this.#genesis), start = this.#startRegisters(), startMs = Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0
-    const voters = [votersFrom(start, policy, startMs), ...start.voters.filter(v => v.from > startMs)], stops: { signer: string; fromMs: number; untilMs?: number }[] = []
+    const voters = [votersFrom(start, policy, startMs), ...start.validators.voters.filter(v => v.from > startMs)], stops: { signer: string; fromMs: number; untilMs?: number }[] = []
     const look = (regs: AuthorityRegisters, atMs: number): void => {
-      for (const v of regs.voters) {
+      for (const v of regs.validators.voters) {
         if (v.from > voters.at(-1)!.from) voters.push(v)
         else if (v.from === voters.at(-1)!.from) voters[voters.length - 1] = v
       }
-      for (const signer of new Set(voters.flatMap(v => v.keys))) {
+      for (const signer of new Set(voters.flatMap(v => v.groups[0]!))) {
         const open = stops.find(s => s.signer === signer && s.untilMs === undefined), may = !stopsVoting(genesis, regs, signer, atMs)
         if (may && open !== undefined) open.untilMs = atMs + 1
         else if (!may && open === undefined) stops.push({ signer, fromMs: atMs + 1 })
       }
     }
     for (const [ms, regs] of this.#snapshots()) look(regs, ms)
-    const [first, ...rest] = voters.map(v => presentSegment(v, oneLiarIn))
+    const [first, ...rest] = voters.map(({ from: since, groups, liars }) => ({ from: since, signers: groups[0]!, liars }))
     return withStops([{ ...first!, from: Number.NEGATIVE_INFINITY }, ...rest], stops)
   }
 
-  /** Who votes from `ms` on, as far as the authority says it at `asOfMs`. */
-  /**
-   * What the voters of the period from `from` on, fixed at `asOfMs`, are drawn into groups by (member-groups.ts); none: they decide together.
-   * 'later' while the authority, final up to `finalMs`, may still say it.
-   */
-  drawnBy(voters: Omit<SignerSegment, 'from'>, from: number, asOfMs: number, finalMs: number): { readonly seed?: string } | 'later' {
-    if (!mayDraw(this.registersAt(asOfMs), { ...voters, from }, VOTING_PERIODS)) return {}
-    const drawnMs = asOfMs + DRAW_MS
-    if (finalMs < drawnMs) return 'later'
-    const seed = seedOf(this.registersAt(drawnMs), from)
-    return seed === undefined ? {} : { seed }
-  }
-  presentVoters(policy: Pick<ResolvedSettlement, 'keys'>, oneLiarIn: number, ms: number, asOfMs: number): SignerSegment {
-    const regs = this.registersAt(asOfMs), genesis = authorityGenesisOf(this.#genesis), voters = presentSegment(votersFrom(regs, policy, ms), oneLiarIn)
-    const stopped = voters.signers.filter(key => stopsVoting(genesis, regs, key, asOfMs))
-    return stopped.length === 0 ? voters : { ...voters, stopped }
+  /** Who votes from `ms` on where members do while they are there, in their groups, as far as the authority says it at `asOfMs`. */
+  presentVoters(policy: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, ms: number, asOfMs: number): Omit<VotersThen, 'policy'> {
+    const regs = this.registersAt(asOfMs), genesis = authorityGenesisOf(this.#genesis), { groups, liars, seed } = votersFrom(regs, policy, ms)
+    return { seed, groups: groups.map(signers => {
+      const stopped = signers.filter(key => stopsVoting(genesis, regs, key, asOfMs))
+      return { signers, liars, ...stopped.length === 0 ? {} : { stopped } }
+    }) }
   }
 
   get latestTimeMs(): number { return this.#timeline?.latestTimeMs ?? this.#base?.throughMs ?? 0 }

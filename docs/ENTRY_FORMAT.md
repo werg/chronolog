@@ -676,8 +676,8 @@ enters it in the authority first.
 | `signers_ask` | `changes`, `step` { `number`, `hash` } |
 | `signers_say` | `ask`, `word`, `step` |
 | `refresh` | `people`. The first one also says that other logs go by this one |
-| `present` | `from`, `came`, `gone` (two sets of key ids) |
-| `opens` | `from`, `number` (32 bytes) |
+| `stands` | `from`, `number` (32 bytes) |
+| `present` | `from`, `there` (a bit for each device asked, by the order of their ids, the lowest bit first), `numbers` (32 bytes each) |
 | `seat_secret` | `changing`, `lasting?` |
 | `new_seat` | `who` |
 | `withdraw`, `hide` | `domain`, `entries`; `withdraw` may have `sealings` and `requests` (§3), `hide` has `height` |

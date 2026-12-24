@@ -8,7 +8,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './clock.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
-import type { OwnVotes, OwnVote, OwnVotesHost, SayVote } from './own-votes.js'
+import type { Bare, OwnVotes, OwnVote, OwnVotesHost, SayVote } from './own-votes.js'
 import type { AgreeingVote } from './vote-agreements.js'
 import { agreeingOf, VoteBook, voteOf } from './vote-book.js'
 import type { VoteEvidence } from './vote-decision.js'
@@ -27,8 +27,6 @@ export interface SessionVotesHost {
   give(domain: string, entry: Uint8Array, id: string): Promise<void>
   /** Whether no signature stands for a vote held here yet. */
   onlyTagged(domain: string, copy: string): boolean
-  /** Whether a vote that only names what comes next may go out by tag now (`OwnVotesHost.tags`). */
-  byTag(domain: string): boolean
   /** Null where this device can't read the domain. It then votes openly: it only knows what everybody may see. */
   seal(domain: string, contents: Uint8Array, id: Uint8Array): Promise<EntrySealing | null>
   under(domain: string): StepName
@@ -97,7 +95,7 @@ export class SessionVotes {
   get votes(): boolean { return this.#error === null && this.#host.clock.now() >= this.#leftUntil }
 
   /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, another session votes for this key, this key votes no more (`error`), or the clock is behind its last vote. */
-  async vote(domain: string, say: SayVote, bare = false): Promise<OwnVote | null> {
+  async vote(domain: string, say: SayVote, bare?: Bare): Promise<OwnVote | null> {
     if (!this.votes) return null
     try {
       return await (await this.#ownVotes(domain)).vote(say, bare)
@@ -177,7 +175,6 @@ export class SessionVotes {
       give: ({ entry, id }) => this.#host.give(domain, entry, id),
       seal: (contents, head, root) => host.seal(domain, contents, entryId(head, root)),
       under: () => this.#host.under(domain),
-      tags: () => this.#host.byTag(domain),
     }
   }
 

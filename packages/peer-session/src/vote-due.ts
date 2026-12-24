@@ -30,6 +30,8 @@ export interface OpenDate {
   readonly asked?: boolean
   /** How long after its last vote it votes for that at the soonest, by the domain where they wait (`askedPause`). Without it `quietMs`. */
   readonly pauseMs?: number
+  /** Only those who vote here go by it that this is closed: a vote that does nothing else needs no signature yet (docs/FINALITY.md, "Votes by tag"). */
+  readonly byTag?: boolean
 }
 
 /**

@@ -19,11 +19,11 @@ const START = 1_766_400_000_000
 type Identity = ReturnType<typeof createLogIdentity>
 export interface Device { readonly identity: Identity; readonly store: MemoryBytesStore; session: LogSession; readonly stops: Map<Device, () => void> }
 
-export async function linkedSessions(n: number, others = 0, linked: (a: number, b: number) => boolean = () => true, options: Pick<LogSessionOptions, 'validates' | 'tagsFrom'> = {}) {
+export async function linkedSessions(n: number, others = 0, linked: (a: number, b: number) => boolean = () => true, options: Pick<LogSessionOptions, 'validates' | 'tagsFrom'> = {}, topics: readonly string[] = ['one', 'two']) {
   const clock = { t: START }, owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()).sort((a, b) => (a.id < b.id ? -1 : 1)), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t,
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['one', 'two'], finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
+    domains: [{ domain: 'notes', isDefaultDomain: true, topics, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
     initialAuthority: k.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'writer', `voter-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
     finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
   })
@@ -79,7 +79,7 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
     throw new Error(`not in ${turns} turns: ${JSON.stringify(devices.map(({ session: s }) => [s.finality('authority').finalThroughMs, s.finality('notes').finalThroughMs, s.votingError]))}`)
   }
   const cost = (t: PeerFactMessage['t']) => sent.filter(m => m.message.t === t)
-  return { clock, devices, open, link, quiet, until, sent, cost }
+  return { clock, owner, entries, devices, open, link, quiet, until, sent, cost }
 }
 export const write = async (d: Device, topic: string, text: string): Promise<string> => (await d.session.authorCommand({ domain: 'notes', topic, command: 'add', input: text })).factId
 /** Whether `ids` came so far with all of them; what is final was accepted. */

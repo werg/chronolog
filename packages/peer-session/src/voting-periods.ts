@@ -7,14 +7,15 @@
  * Where nobody could vote by what it says then, or fewer are present than it takes for the liars reckoned with, those of the period before go on.
  */
 import { segmentWeight, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
-import { groupsOf, oneGroup, type Groups } from './member-groups.js'
+import { groupsOf, type Groups } from './member-groups.js'
 import { votersFixedMs, type PeriodTimes } from './periods.js'
 
 export interface VotersThen {
   readonly policy: ResolvedSettlement
-  readonly voters: Omit<SignerSegment<string>, 'from'>
-  /** What they are drawn into groups by (member-groups.ts); left out where all of them decide everything. */
-  readonly seed?: string
+  /** The groups they are drawn into (member-groups.ts); one where all of them decide everything. */
+  readonly groups: readonly Omit<SignerSegment<string>, 'from'>[]
+  /** What says which group decides about a topic. */
+  readonly seed: string
 }
 
 export interface VotingPeriodsHost {
@@ -24,8 +25,8 @@ export interface VotingPeriodsHost {
   readonly times: PeriodTimes
   /** Through which time the authority is final here. */
   authorityFinalMs(): number
-  /** Whom the authority names at `ms`, or null where no votes decide the domain then or this device's authority starts later. 'later': how they are drawn isn't known yet. */
-  votersAt(ms: number): VotersThen | null | 'later'
+  /** Whom the authority names at `ms`, or null where no votes decide the domain then or this device's authority starts later. */
+  votersAt(ms: number): VotersThen | null
 }
 
 export class VotingPeriods {
@@ -44,15 +45,14 @@ export class VotingPeriods {
       const from = Math.max(genesisMs, (first + i) * periodMs), asOf = votersFixedMs(times, genesisMs, from)
       if (asOf > genesisMs && this.#host.authorityFinalMs() < asOf) return null
       const now = this.#host.votersAt(asOf), before = this.#known[i - 1]?.now
-      if (now === 'later') return null
       const named = now !== null && able(now) ? now : before
       if (named === undefined) return null
-      const stretch = { from, untilMs: (first + i + 1) * periodMs - 1, policy: named.policy, voters: { ...named.voters, from } }
-      this.#known.push({ now: named, groups: named.seed === undefined ? oneGroup(stretch) : groupsOf(stretch, named.seed) })
+      const stretch = { from, untilMs: (first + i + 1) * periodMs - 1, policy: named.policy }
+      this.#known.push({ now: named, groups: groupsOf(stretch, named.seed, named.groups.map(voters => ({ ...voters, from }))) })
     }
     return this.#known[index]?.groups ?? null
   }
 }
 
 /** How many may lie follows from who votes, unless a list of those present says it for all who are enrolled. */
-const able = ({ voters }: VotersThen): boolean => voters.signers.length > 0 && (voters.liars === undefined || segmentWeight({ ...voters, from: 0 }) > 3 * voters.liars)
+const able = ({ groups }: VotersThen): boolean => groups.every(voters => voters.signers.length > 0 && (voters.liars === undefined || segmentWeight({ ...voters, from: 0 }) > 3 * voters.liars))

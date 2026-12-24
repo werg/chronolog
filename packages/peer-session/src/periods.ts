@@ -1,6 +1,6 @@
 import type { ResolvedSettlement } from './log-anchors.js'
 
-/** The periods for which those who vote are fixed, and what comes before each of them (voting-periods.ts, member-presence.ts, member-groups.ts). */
+/** The periods for which those who vote are fixed, and what comes before each of them (voting-periods.ts, member-draw.ts). */
 export interface PeriodTimes {
   readonly periodMs: number
   /** How long before a period begins its voters are fixed: by then everybody has to hold the authority's entries up to that time. */
@@ -16,13 +16,13 @@ export const holdsFromMs = ({ periodMs, noticeMs }: PeriodTimes, saidMs: number)
 
 /** How long before the voters of a period are fixed everybody who is there says so. In between the entry is written. */
 export const CALL_MS = 60_000
-/** The first period whose voters aren't fixed yet at `ms`, and when those who are there for it say so. */
-export function nextCall({ periodMs, noticeMs }: PeriodTimes, ms: number): { readonly from: number; readonly callMs: number; readonly fixedMs: number } {
-  const from = Math.ceil((ms + noticeMs) / periodMs) * periodMs
-  return { from, callMs: from - noticeMs - CALL_MS, fixedMs: from - noticeMs }
+/** How long before the call whoever would validate has to have said so, to be asked: by the call everybody has to know the same ones. */
+const STANDS_MS = 60_000
+/** The first period whose voters aren't fixed yet at `ms`: until when somebody has to stand for it, when those who are there show it, and when it is fixed. */
+export function nextCall({ periodMs, noticeMs }: PeriodTimes, ms: number): { readonly from: number; readonly standsMs: number; readonly callMs: number; readonly fixedMs: number } {
+  const from = Math.ceil((ms + noticeMs) / periodMs) * periodMs, fixedMs = from - noticeMs, callMs = fixedMs - CALL_MS
+  return { from, standsMs: callMs - STANDS_MS, callMs, fixedMs }
 }
-/** How long after the voters of a period are fixed the openers say their numbers. */
-export const DRAW_MS = 60_000
 
 /** A closing every `everyMs`. Voters name what is dated before one until `waitMs` after it. */
 export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number }
@@ -30,8 +30,12 @@ export interface PlaceTimes { readonly everyMs: number; readonly waitMs: number 
 export const closingFrom = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.ceil((ms + 1) / everyMs) * everyMs - 1
 export const closingUpTo = ({ everyMs }: Pick<PlaceTimes, 'everyMs'>, ms: number): number => Math.floor((ms + 1) / everyMs) * everyMs - 1
 
-/** Through what times the authority has to be final for a topic's entry dated `ms` to be settled for good: when the voters of its period are fixed and drawn, and the closing it falls under. */
-export const settlingTimes = ({ closingEveryMs, oneLiarIn }: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'>, genesisMs: number, ms: number): readonly number[] => {
-  const fixedMs = votersFixedMs(VOTING_PERIODS, genesisMs, ms)
-  return [fixedMs, ...oneLiarIn === null ? [] : [fixedMs + DRAW_MS], closingFrom({ everyMs: closingEveryMs! }, ms)]
-}
+/** Through what times the authority has to be final for a topic's entry dated `ms` to be settled for good: when the voters of its period are fixed, and the closing it falls under. */
+export const settlingTimes = ({ closingEveryMs }: Pick<ResolvedSettlement, 'closingEveryMs'>, genesisMs: number, ms: number): readonly number[] =>
+  [votersFixedMs(VOTING_PERIODS, genesisMs, ms), closingFrom({ everyMs: closingEveryMs! }, ms)]
+
+/**
+ * Whether a voter that had closed `fromMs` and now closes `toMs` comes past the end of a period. Such a vote is signed, for all who don't vote there: one signature
+ * stands for all that it said before (docs/FINALITY.md, "Votes by tag").
+ */
+export const endsPeriod = ({ periodMs }: PeriodTimes, fromMs: number, toMs: number): boolean => Math.floor((toMs + 1) / periodMs) > Math.floor((fromMs + 1) / periodMs)

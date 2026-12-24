@@ -1,56 +1,52 @@
 /**
- * Into how many groups the members present are drawn (member-groups.ts). Integers only, so that every replica comes to the same.
+ * Into how many pieces the members who were asked are cut (member-draw.ts), and how many liars each reckons with. Integers only, so that every replica comes to the same.
  */
 
-/** Of how many in a group fewer than one may lie, so that the honest alone make an entry final (`placeWeight`). */
-export const SHARE = 5
-/** Between how many seeds the openers can choose at most, if all of them lie. */
-const CHOICES = 2n ** 8n
-/** With hourly periods and the worst choice of seeds each time, a group has more liars than it reckons with less than once in a million years. */
-const PERIODS_PER_BAD_GROUP = 1_000_000n * 8_766n * CHOICES
+/** So many times as many as may lie have to be in a piece: then those who are honest make an entry final in one exchange (`placeWeight`), even where about a sixth of them went away. */
+const ROOM = 6
+/** Fewer than so many in a piece are too easily bribed, and too often too few by chance. */
+const LEAST = 100
+/** Between how many draws somebody can choose in a period, at most: by numbers kept back, and by staying away so that there are more pieces, or fewer (member-draw.ts). */
+const CHOICES = 2n ** 12n
+/** With hourly periods and the worst choice each time, a piece has more liars than it reckons with less than once in a million years. */
+const PERIODS_PER_BAD_PIECE = 1_000_000n * 8_766n * CHOICES
 
 /**
- * How likely it is, times `2 ** bits`, that `k` of `n` fall into one of `count` groups, for k = 0 … n: each member falls by itself. Never less than it is.
- * The first is the smallest, about `2 ** (-2 * n / count)` at least, and `bits` have to be well more than that takes.
+ * How many of `liars` people a part that everybody falls into by itself, with a chance of `num` in `den`, has at most: more in one of `parts` such parts less than once in
+ * `PERIODS_PER_BAD_PIECE`. Rounded up all along, so that it is never too few.
  */
-function* fallInto(n: number, count: number, bits: bigint): Generator<bigint> {
-  const others = BigInt(count - 1)
-  // ((count - 1) / count) ** n, in exact numbers but for the last step
-  let p = ((others ** BigInt(n) << bits) + BigInt(count) ** BigInt(n) - 1n) / BigInt(count) ** BigInt(n)
-  for (let k = 0; ; k++) {
-    yield p
-    if (k === n) return
-    const under = BigInt(k + 1) * others
-    p = (p * BigInt(n - k) + under - 1n) / under
+export function mostLiars(liars: number, num: number, den: number, parts = 1): number {
+  if (liars === 0 || num >= den) return liars
+  const of = `${liars}/${num}/${den}/${parts}`, known = MOST.get(of)
+  if (known !== undefined) return known
+  const p = BigInt(num), q = BigInt(den - num), n = BigInt(liars)
+  // The first is the smallest before the middle, about e ** (-n * num / den): the numbers have twice that many bits more than the end needs
+  const bits = BigInt(Math.ceil(4 * liars * num / den) + 192), one = 1n << bits
+  const chances: bigint[] = []
+  let chance = (q ** n * one) / BigInt(den) ** n + 1n
+  for (let k = 0n; ; k++) {
+    chances.push(chance)
+    if (k === n) break
+    const under = (k + 1n) * q
+    chance = (chance * (n - k) * p + under - 1n) / under
   }
+  let more = 0n, most = liars
+  while (most > 0) {
+    more += chances[most]!
+    if (more * BigInt(parts) * PERIODS_PER_BAD_PIECE > one) break
+    most--
+  }
+  if (MOST.size > 1_000) MOST.clear()
+  MOST.set(of, most)
+  return most
 }
+const MOST = new Map<string, number>()
 
-/** Whether `count` groups that `present` members fall into, of whom `liars` lie, are all sound often enough. */
-function sound(present: number, liars: number, count: number): boolean {
-  const honest = present - liars, bits = BigInt(4 * Math.ceil(present / count) + 128), ways = fallInto(honest, count, bits)
-  // A group is not if a fifth or more of it lie: with x liars it has 4 * x honest ones at most. One that nobody is in isn't either
-  let few = 0n, next = 0, bad = 0n, x = 0
-  for (const p of fallInto(liars, count, bits)) {
-    for (; next <= Math.min(honest, (SHARE - 1) * x); next++) few += ways.next().value as bigint
-    bad += p * few
-    x++
+/** How many pieces, and how many liars each reckons with, where `there` people came of those asked: `num` in `den` of all, among whom `liars` lie. */
+export function piecesOf(there: number, liars: number, num: number, den: number): { readonly pieces: number; readonly liars: number } {
+  for (let pieces = Math.floor(there / LEAST); pieces > 1; pieces--) {
+    const each = mostLiars(liars, num, den * pieces, pieces)
+    if (there >= ROOM * each * pieces) return { pieces, liars: each }
   }
-  return bad * BigInt(count) * PERIODS_PER_BAD_GROUP <= 1n << 2n * bits
-}
-
-const COUNTS = new Map<string, number>()
-/** Into how many groups `present` members are drawn when `liars` of them may lie. */
-export function groupCount(present: number, liars: number): number {
-  const of = `${present}/${liars}`, known = COUNTS.get(of) ?? countGroups(present, liars)
-  if (COUNTS.size > 1_000) COUNTS.clear()
-  COUNTS.set(of, known)
-  return known
-}
-function countGroups(present: number, liars: number): number {
-  let low = 1, high = Math.max(1, Math.floor(present / (SHARE + 1)))
-  while (low < high) {
-    const mid = Math.ceil((low + high) / 2)
-    if (sound(present, Math.min(liars, present), mid)) low = mid; else high = mid - 1
-  }
-  return low
+  return { pieces: 1, liars: mostLiars(liars, num, den) }
 }
