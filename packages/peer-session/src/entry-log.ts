@@ -506,8 +506,8 @@ export class EntryLogs {
     const groupKey = this.#keysOf(record, source !== 'store'), keyOf = keysBeside(keys, this.#host.keyOf)
     const coming: { readonly one: IncomingEntry; readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly checks: Checks | 'stored' }[] = []
     let rejected = 0, broken = 0
-    const holdHere = async (row: StoredLogEntry, kept: KeptEntry, outer: OuterEntry, opened: Exclude<Awaited<ReturnType<typeof openEntry>>, string>, stored: boolean, waited: boolean): Promise<void> => {
-      const { copy } = row, entry = 'entry' in opened ? opened.entry : null
+    const holdHere = async (row: StoredLogEntry, kept: KeptEntry, outer: OuterEntry, opened: InnerEntry | 'locked', stored: boolean, waited: boolean): Promise<void> => {
+      const { copy } = row, entry = opened === 'locked' ? null : opened.entry
       if (entry !== null) await this.#host.ready([entry])
       this.#waiting.delete(copy)
       this.#letGo.delete(copy)
