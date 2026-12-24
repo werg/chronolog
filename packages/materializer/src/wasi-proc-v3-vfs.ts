@@ -86,7 +86,9 @@ export function stageDriveFiles(
     }
     const scope = scopes?.filter(r => r !== '/' && path.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]
     const key = scope ?? '/'
-    groups.set(key, [...(groups.get(key) ?? []), [path, staged.ref, size]])
+    const group = groups.get(key)
+    if (group === undefined) groups.set(key, [[path, staged.ref, size]])
+    else group.push([path, staged.ref, size])
   }
   const trees: DriveTree[] = []
   for (const group of groups.values()) {
