@@ -3,8 +3,13 @@
   "toolchain": "1.94.1",
   "target": "wasm32-unknown-unknown",
   "sources": [
+    "rust/core/Cargo.lock",
     "rust/core/Cargo.toml",
+    "rust/core/finality-verifiers/Cargo.toml",
+    "rust/core/finality-verifiers/src/lib.rs",
+    "rust/core/finality-verifiers/src/sequence.rs",
     "rust/core/tree/Cargo.toml",
+    "rust/core/tree/src/allowance.rs",
     "rust/core/tree/src/cbor.rs",
     "rust/core/tree/src/dense.rs",
     "rust/core/tree/src/hash.rs",
@@ -14,25 +19,21 @@
     "rust/core/tree/src/nodes.rs",
     "rust/core/tree/src/seat.rs",
     "rust/core/tree/src/store.rs",
-    "rust/core/tree/src/witness.rs",
-    "rust/finality-verifiers/Cargo.lock",
-    "rust/finality-verifiers/Cargo.toml",
-    "rust/finality-verifiers/src/lib.rs",
-    "rust/finality-verifiers/src/sequence.rs"
+    "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "0997062a1b8073cb3a9fb7aa7863d07ad3a5949da667e09b1d589a8c70946840",
+  "sourceSha256": "399685aff61f4e371737966ac75dfbab6bf5a26974f83f6ff69e227c78e3b604",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
-      "bytes": 86406,
-      "wasmSha256": "7f8cbe9648c95cd298b20ccf4525109b4b2767614a685c9c4cfb6213957cd150",
-      "ref": "cas:sha256-84ccda87193065b8815d5498ad7c67962aefe540ce98a44e5abf38e15d75e21b"
+      "bytes": 86422,
+      "wasmSha256": "602e83604dd268f73c194b134cf830238c23f46fab4ccedc96696fb392e26196",
+      "ref": "cas:sha256-ee300263b677e81be7fb7267c1523302c7f828705208f73d2fa100c134b604d3"
     },
     "chronolog/finality/sequence": {
       "file": "packages/peer-session/wasm/finality-sequence.wasm",
-      "bytes": 128414,
-      "wasmSha256": "518fea1c8dc8c8a56f1f121d9211a8ccf601b0315047101472d26626052ab404",
-      "ref": "cas:sha256-96e24cabd90275fef39f6b9910530a1921b4a1f914ed3a4c08bbc0c4b7af7997"
+      "bytes": 128430,
+      "wasmSha256": "50d2541d6cba5a3d71f95943e28a6460928b8c90a3c89bd5501f772c15aadc63",
+      "ref": "cas:sha256-14b079add4e966662e1f4f811b3f65eb3074f0a2edbebae9c0183f7845146abd"
     }
   }
 }

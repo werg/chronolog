@@ -1,7 +1,7 @@
 /**
  * The finality verifier call in bytes (docs/SOVEREIGN_DOMAINS.md §3): what the runtime hands a
  * pinned verifier program and what it answers. The layout is specified in
- * `rust/finality-verifiers/src/lib.rs`; every verifier shares this envelope and puts its own
+ * `rust/core/finality-verifiers/src/lib.rs`; every verifier shares this envelope and puts its own
  * state, evidence, context and decision extra inside it.
  *
  * Times are integers; -Infinity and +Infinity travel as `i64::MIN` and `i64::MAX`. Ids are 32

@@ -1,7 +1,7 @@
 /**
  * `chronolog/finality/anchor-quorum`, the standard program that decides a domain by its votes
  * (docs/SOVEREIGN_DOMAINS.md §3): its bytes, and its jet. What goes in and out is in
- * `vote-decision.ts`, byte for byte as `rust/finality-verifiers` reads and writes it.
+ * `vote-decision.ts`, byte for byte as `rust/core/finality-verifiers` reads and writes it.
  */
 import { fromBase64 } from '@chronolog/canonical'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'

@@ -36,10 +36,12 @@ fn key(n: usize) -> Vec<u8> {
     k
 }
 
+/// A node's bytes, and the content hashes of the nodes that it names.
+type Kept = (Vec<u8>, Vec<[u8; 32]>);
 /// Somebody who keeps nodes by content hash, and hands them out by the ways a module names them.
 #[derive(Default)]
 struct Shelf {
-    nodes: HashMap<[u8; 32], (Vec<u8>, Vec<[u8; 32]>)>,
+    nodes: HashMap<[u8; 32], Kept>,
     digests: HashMap<[u8; 32], Digest>,
 }
 /// What the shelf knows of one instance: which node each digest was.
@@ -753,7 +755,7 @@ fn a_state_with_nodes_of_its_own_is_read_from_the_one_it_stands_in() {
                 for n in [0, random.below(names.len())] {
                     let inside = [&names[n][..], &[layout::text(NAMES[0])]].concat();
                     for (step, row) in topics[n].0.maps[0].iter().take(5) {
-                        let path = [&inside[..], &[step.clone()]].concat();
+                        let path = [&inside[..], std::slice::from_ref(step)].concat();
                         let there = instance.with(&shelf, |store, nodes| match store.get(whole, &path)? {
                             crate::Answer::Value(_, value) => Ok(value.to_vec()),
                             _ => Ok(bytes(&nodes.long(store, whole, &path)?)),
