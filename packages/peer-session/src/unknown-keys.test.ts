@@ -203,17 +203,18 @@ it('in a private domain nobody is tried: whoever reads it and may not write ther
 }, 120_000)
 
 it('a member that names junk in its batch gets no more of it in than one sender may, and what another member names is looked at all the same', async () => {
-  const members = [1, 2, 3].map(() => createLogIdentity()), { owner, session } = await setUp({ factFuel: 20_000, members })
+  const members = [1, 2, 3].map(() => createLogIdentity()), { owner, session, clock } = await setUp({ factFuel: 20_000, members })
   const judge = await session(owner), other = await session(members[0]!), junk = await session(createLogIdentity(), null), payer = await session(createLogIdentity(), null)
   for (const s of [junk, payer]) await reconcilePeerSessions(judge, s)
   const ids: string[] = [], known = (some: readonly string[]) => some.filter(id => judge.knownFact(DOMAIN, id) !== undefined)
   for (let i = 0; i < JUNK; i++) ids.push((await send(junk, pay('nobody', 'p5', 2_000 + i))).factId)
-  // DBG
   const last = (await send(junk, pay('nobody', 'p6', 5_000))).factId
   // A batch that is in order but for what it names
   await send(payer, pay('p1', 'p2', 30))
+  for (const s of [other, judge]) await reconcilePeerSessions(payer, s)
+  // Payments go by an authority that is final around their time
+  clock.ahead += 200
   for (const s of [judge, other]) await s.syncWithHost()
-  await reconcilePeerSessions(payer, other)
   const side = judge.sequenceHost(DOMAIN), batch = other.sequenceHost(DOMAIN).propose(side.chain())
   if (batch === null || batch === 'app-state') throw new Error('no batch')
   const naming = (some: readonly string[], by: string) => side.validate({ ...batch, ids: some }, side.chain(), false, by)
