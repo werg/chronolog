@@ -49,7 +49,7 @@ export interface PlacesNow {
   readonly times: Pick<PlaceVoterTimes, 'everyMs' | 'waitMs' | 'aheadMs'>
   /** Through which time the authority is final here: nothing in the domain is final past that. */
   readonly authorityFinalMs: number
-  votersAt(ms: number): VotersThen | null | 'later'
+  votersAt(ms: number): VotersThen | null
   readonly facts: readonly HeldFact[]
   /** An entry held, with the topics it writes. One that writes none has no place anywhere, and is out. */
   entryOf(id: string): UsedEntry | undefined

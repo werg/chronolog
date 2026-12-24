@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, principalOf, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry } from './datalog-authority.js'
@@ -10,7 +10,8 @@ import { encodeCheckpointBundle } from './log-session-checkpoint-format.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import { loadCommitteeEngine } from './native.js'
-import { ANSWER_MS } from './member-presence.js'
+import { ANSWER_MS } from './member-call.js'
+import { askedAt, liarsAmong, presenceOf } from './member-draw.js'
 import { CALL_MS, VOTING_PERIODS } from './periods.js'
 import { giveVotes } from './votes.fixture.js'
 
@@ -177,9 +178,8 @@ describe('a log whose members vote while they are there', () => {
     for (const s of all) {
       const now = s.authority!.signerSegments(s.finality(AUTHORITY_DOMAIN).policy!, Number.NEGATIVE_INFINITY).at(-1)!
       expect([now.from, now.signers.length, now.liars]).toEqual([NEXT, 6, 1])
-      expect([...now.people!].sort()).toEqual(k.map((_, i) => `acct:person-${i}`))
       expect(now.signers.filter(id => !ids.includes(id) && id !== second.id)).toEqual([])
-      expect(s.authority!.latest().registers.voters.at(-1)!.enrolled).toBe(7)
+      expect(new Set([...s.authority!.latest().registers.validators.standing.values()].map(d => d.person))).toEqual(new Set(k.map((_, i) => `acct:person-${i}`)))
     }
     // Who works for somebody isn't even asked
     for (const w of all.slice(-3)) expect([w.votesOn(AUTHORITY_DOMAIN).filter(v => v.by === w.identity.id).length, w.signsFinality]).toEqual([0, false])
@@ -202,14 +202,14 @@ describe('a log whose members vote while they are there', () => {
   it('writes nothing where the same ones are there, and asks nobody to do anything until the next call', async () => {
     const { clock, ids, sessions } = await world(4)
     await run(clock, sessions, CALL - 1_000, HOUR / 4)
-    // All that wakes a quiet device is the call
-    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL + 500))
+    // All that wakes a quiet device is the call, and closing the time by which somebody has to stand for it
+    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL))
     await settle(clock, sessions)
     for (const s of sessions) {
       expect(presentEntries(s)).toEqual([])
       expect(votersAt(s, NEXT)).toEqual([...ids].sort())
     }
-    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL + HOUR + 500))
+    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL - 60_000 + HOUR + 500))
   }, 60_000)
 
   it('does not list an entry that leaves out somebody who is there, and settles it rightly all the same', async () => {
@@ -217,7 +217,9 @@ describe('a log whose members vote while they are there', () => {
     await run(clock, sessions, CALL - 1_000, HOUR / 4)
     await run(clock, sessions, CALL + ANSWER_MS - 1_000)
     clock.t = CALL + ANSWER_MS
-    expect(await liar!.submitAuthority([{ relation: 'present', from: NEXT, came: [], gone: [out] }])).toMatchObject({ ok: true })
+    const { validators } = liar!.authority!.latest().registers, now = { from: Number.NEGATIVE_INFINITY, seed: '', groups: [[...ids].sort()], liars: liarsAmong(10, 5) }
+    const said = presenceOf(askedAt(validators, now, NEXT, HOUR), new Map(ids.filter(id => id !== out).map(id => [id, ''])), HOUR)
+    expect(await liar!.submitAuthority([{ relation: 'present', ...said }])).toMatchObject({ ok: true })
     await gossip(sessions)
     await settle(clock, sessions)
     for (const s of honest) {
@@ -237,13 +239,13 @@ describe('a log whose members vote while they are there', () => {
   }, 60_000)
 
   it('refuses one who does not vote, another time and a policy that the authority does not have', async () => {
-    const { clock, ids, sessions } = await world(5, 4), [voter, , , , waiting] = sessions
-    const say = (s: LogSession, change: object = {}) => s.submitAuthority([{ relation: 'present', from: NEXT, came: [], gone: [ids[0]!], ...change }])
+    const { clock, sessions } = await world(5, 4), [voter, , , , waiting] = sessions
+    const say = (s: LogSession, change: object = {}) => s.submitAuthority([{ relation: 'present', from: NEXT, there: new Uint8Array(1), numbers: new Uint8Array(), ...change }])
     expect(await say(voter!)).toMatchObject({ ok: false, code: 'AUTHORITY_PRESENT' })
     clock.t = CALL + ANSWER_MS
     expect(await say(waiting!)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(await say(voter!, { from: NEXT + HOUR })).toMatchObject({ ok: false, code: 'AUTHORITY_PRESENT' })
-    expect(await say(voter!, { came: [principalOf(createLogIdentity().publicKeyHex)], gone: [] })).toMatchObject({ ok: false, code: 'AUTHORITY_PRESENT' })
+    expect(await say(voter!, { numbers: new Uint8Array(32) })).toMatchObject({ ok: false, code: 'AUTHORITY_PRESENT' })
     const creator = createLogIdentity()
     expect(() => buildLogGenesis({ creator, creatorAccountId: 'a', createdAtMs: START, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['one'], finality: { signers: { keys: [creator.id], present: { oneLiarIn: 10 } } } }] })).toThrow(/while they are there only where they do so/u)
   })

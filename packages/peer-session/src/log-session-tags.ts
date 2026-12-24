@@ -17,6 +17,10 @@ export interface TaggedVote { readonly domain: string; readonly entry: Uint8Arra
 export interface PairHalf extends PairMessage { readonly from: PrincipalId; readonly to: PrincipalId }
 /** The last vote of `from` that only tags show, for one who was away, with the tag for them; null where there is none. `waits`: `from` wants to hear the same from the other. */
 export interface LastVote { readonly domain: string; readonly from: PrincipalId; readonly to: PrincipalId; readonly last: { readonly copy: Uint8Array; readonly tag: Uint8Array } | null; readonly waits: boolean }
+/** Who said at the call for the period from `from` on that they are there: devices with their numbers (`SessionPresence`). */
+export interface SaidHere { readonly from: number; readonly said: Uint8Array }
+/** The same for one voter, over the relay. */
+export interface HereMail extends SaidHere { readonly to: PrincipalId }
 /** Some who decide together, and what the votes among them have to weigh for that. */
 export interface TagGroup { readonly voters: SignerSegment<string>; readonly enough: number }
 /** The groups of a domain that this device votes in: those it may still say something in, and all it knows, those of the next period too. */
@@ -27,6 +31,7 @@ export interface TagLink {
   sendTagged(vote: TaggedVote): void
   sendPair(half: PairHalf): void
   sendLast(last: LastVote): void
+  sendHere(here: SaidHere): void
   /** Ask the device there for votes by their copies. */
   want(domain: string, copies: readonly string[]): void
 }
@@ -59,6 +64,8 @@ export interface SessionTagsHost extends Omit<PairKeysHost, 'wrapKeyOf'> {
   groups(domain: string): TagGroups | null
   /** From how many voters on a group's votes go by tag. */
   readonly tagsFrom?: number | undefined
+  /** The relay brought who is there. */
+  here(from: object, said: SaidHere): void
   /** Everybody who votes on something in this log, now or soon: nothing is passed on for others. */
   voters(): ReadonlySet<PrincipalId>
   /** The domains there may be something to decide in. */
@@ -129,7 +136,7 @@ export class SessionTags {
 
   /** What the relay brought, all of it for this device. */
   async receiveMail(from: TagRelay, mail: readonly TagMail[]): Promise<void> {
-    for (const one of mail) if ('tags' in one) this.receive(from, one); else if ('box' in one) await this.receiveHalf(from, one); else await this.receiveLast(from, one)
+    for (const one of mail) if ('said' in one) this.#host.here(from, one); else if ('tags' in one) this.receive(from, one); else if ('box' in one) await this.receiveHalf(from, one); else await this.receiveLast(from, one)
   }
 
   /** A vote a link brought: for this device, for others, or both. */

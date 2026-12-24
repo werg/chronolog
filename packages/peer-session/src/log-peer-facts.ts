@@ -169,6 +169,7 @@ export type PeerFactMessage =
   /** A vote on `d` with tags for some of its voters in place of a signature (`TaggedVote`). */
   | { readonly t: 'tagged'; readonly d: string; readonly entry: Uint8Array; readonly tags: Uint8Array }
   /** The last vote on `d` of `from` that only tags show, for `to` (`LastVote`). */
+  | { readonly t: 'here'; readonly from: number; readonly said: Uint8Array }
   | { readonly t: 'last'; readonly d: string; readonly from: PrincipalId; readonly to: PrincipalId; readonly last: { readonly copy: Uint8Array; readonly tag: Uint8Array } | null; readonly waits: boolean }
   /** Half of the key that two voters tag their votes with, on its way from one to the other (`PairHalf`). */
   | ({ readonly t: 'pair' } & PairHalf)
@@ -282,6 +283,11 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       const { from, to, box, confirms, waits } = value
       if (!isPrincipalId(from) || !isPrincipalId(to) || !(box instanceof Uint8Array) || !(confirms === null || confirms instanceof Uint8Array) || typeof waits !== 'boolean') fail('PEER_FACT_PAIR_INVALID')
       return { t: 'pair', from, to, box, confirms, waits }
+    }
+    case 'here': {
+      const { from, said } = value
+      if (!Number.isSafeInteger(from) || !(said instanceof Uint8Array)) fail('PEER_FACT_HERE_INVALID')
+      return { t: 'here', from: from as number, said }
     }
     case 'last': {
       const d = domain(), { from, to, last, waits } = value
@@ -797,9 +803,10 @@ export class PeerFactLink {
       peer, sendTagged: ({ domain, entry, tags }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'tagged', d: domain, entry, tags }) },
       sendPair: half => { if (!this.#closed) this.#send({ t: 'pair', ...half }) },
       sendLast: ({ domain, ...said }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'last', d: domain, ...said }) },
+      sendHere: here => { if (!this.#closed) this.#send({ t: 'here', ...here }) },
       want: (domain, copies) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'want', d: domain, s: 'v', ids: [...copies] }) },
     }
-    if (tags !== null) this.#o.session.tagLinks.add(tags)
+    if (tags !== null) { this.#o.session.tagLinks.add(tags); this.#o.session.hereLinks?.tell() }
     const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
@@ -1434,6 +1441,9 @@ export class PeerFactLink {
         return
       case 'pair':
         if (this.#tags !== null) await session.tags?.receiveHalf(this.#tags, message)
+        return
+      case 'here':
+        if (this.#tags !== null) session.hereLinks?.take(this.#tags, message.from, message.said)
         return
       case 'last':
         if (this.#tags !== null && this.#accepts(message.d)) await session.tags?.receiveLast(this.#tags, { domain: message.d, from: message.from, to: message.to, last: message.last, waits: message.waits })

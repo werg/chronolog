@@ -90,8 +90,8 @@ import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materialize
 import type { SourceRecord } from '@chronolog/state-tree/shown'
 import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
-import { afterOpening, type Draws } from './member-draw.js'
-import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
+import { afterPresence, afterStanding, liarsAmong, NO_SEED, type MemberRules, type Presence, type PresentVoters, type Validators } from './member-draw.js'
+import { ANSWER_MS } from './member-call.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
 export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_TOPICS, canonicalOrgGroups, deviceSubjectOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, parseGuestLimits, parseHistoryRetention, parseQuorum, principalOfSubject, validDisplayName, validOrgGroups, validSeal } from './authority-values.js'
@@ -760,10 +760,10 @@ export type AuthorityAssertion =
    * Digests of the secrets that the devices of the author's person hold (`memberChanging`, `memberLasting`). The one that stays
    * comes with a seat's first and with no later one. A join names both, and they count only where the seat has none.
    */
-  /** Who comes and who goes among those who vote in the next period (member-presence.ts). Only who votes now says it. */
-  | ({ readonly relation: 'present' } & PresenceChange)
-  /** The author's number for the period from `from` on (member-groups.ts): the one that begins its chain, or, of whoever is drawn to say it, the next one. */
-  | { readonly relation: 'opens'; readonly from: number; readonly number: string }
+  /** The author's device would validate from the period `from` on (member-draw.ts): the number its chain begins with. */
+  | { readonly relation: 'stands'; readonly from: number; readonly number: string }
+  /** Who was there at the call for the period from `from` on, and so votes in it. Only who votes now says it. */
+  | ({ readonly relation: 'present' } & Presence)
   | { readonly relation: 'seat_secret'; readonly changingHex: string; readonly lastingHex: string | null }
   /**
    * Give a person (`acct:<id>`, or a key without an account) a seat as if they were new here, because they lost the secret that
@@ -1682,11 +1682,11 @@ export interface AuthorityRegistersRecord {
   readonly historyRetention: HistoryRetention | null
   /** When somebody last asked for seats as they are then (`refresh`), in ms: other logs go by this one, and its signers sign for them. 0: nobody ever did. */
   readonly askedMs: number
-  /** Who votes while they are there: those of now, and those of the next period once they are settled (`present`). Empty: whom the policy names. */
-  readonly voters: readonly PresentVoters[]
-  /** By member, the number of its chain that was said last (`opens`), and the draw that is on or was the last. */
-  readonly chains: Draws['chains']
-  readonly draw: Draws['draw']
+  /**
+   * Who would validate (`stands`), what draws those of the next period, and who votes: those of now, and those of the next period once that is settled
+   * (`present`). No voters: whom the policy names.
+   */
+  readonly validators: Validators
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -1960,13 +1960,13 @@ export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, pri
   return caps.includes('anchor') && roles.some(r => STANDARD_ROLES.find(d => d.name === r)?.caps.every(c => caps.includes(c)) ?? false)
 }
 
-/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. What works for somebody never holds it. */
-export function enrolledIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, at: number = regs.timeMs): Enrolled {
-  return new Map([...authorityPrincipals(regs)].flatMap(key => {
-    const account = regs.accounts.get(key)
-    return account !== undefined && capable(genesis, regs, key, 'anchor', PAGE, at) ? [[key, accountSubject(account)] as const] : []
-  }))
+/** The person for whom `key` may validate where members vote while they are there: it holds `anchor` on the page and has an account. What works for somebody never holds it. */
+export function validatesFor(genesis: AuthorityGenesis, regs: AuthorityRegisters, key: PrincipalId, at: number): string | null {
+  const account = regs.accounts.get(key)
+  return account !== undefined && capable(genesis, regs, key, 'anchor', PAGE, at) ? accountSubject(account) : null
 }
+/** What a policy says about them. */
+export const rulesOf = ({ oneLiarIn, groups }: Pick<ResolvedSettlement, 'oneLiarIn' | 'groups'>): MemberRules => ({ oneLiarIn: oneLiarIn!, groups, periodMs: VOTING_PERIODS.periodMs })
 
 /**
  * Whether the votes of one who votes while they are there no longer count: the page removed the key, or it may not vote any more. The first voters are named by
@@ -1976,8 +1976,8 @@ export const stopsVoting = (genesis: AuthorityGenesis, regs: AuthorityRegisters,
   !capable(genesis, regs, key, 'anchor', PAGE, at) && (regs.revoked.has(key) || authorityPrincipals(regs).has(key))
 
 /** Who votes from `ms` on as far as `regs` say, where the log's authority goes by those who are there. */
-export function votersFrom(regs: Pick<AuthorityRegisters, 'voters'>, { keys }: Pick<ResolvedSettlement, 'keys'>, ms: number): PresentVoters {
-  return regs.voters.findLast(v => v.from <= ms) ?? { from: Number.NEGATIVE_INFINITY, keys: [...keys].sort(), enrolled: keys.length }
+export function votersFrom({ validators }: Pick<AuthorityRegisters, 'validators'>, { keys, oneLiarIn }: Pick<ResolvedSettlement, 'keys' | 'oneLiarIn'>, ms: number): PresentVoters {
+  return validators.voters.findLast(v => v.from <= ms) ?? { from: Number.NEGATIVE_INFINITY, seed: NO_SEED, groups: [[...keys].sort()], liars: liarsAmong(oneLiarIn!, keys.length) }
 }
 
 /** Whether `principal` holds `cap` on some target at `at` (any grant to a subject it acts as). */
@@ -2336,10 +2336,7 @@ export class AuthorityRegisters {
   /** When somebody last asked for seats as they are then (`refresh`); 0: no other log goes by this one. */
   askedMs = 0
   /** Who votes while they are there (`present`), the last two. */
-  voters: readonly PresentVoters[] = []
-  /** The numbers that draw the voters into groups (`opens`). */
-  chains: Draws['chains'] = new Map()
-  draw: Draws['draw'] = null
+  validators: Validators = { standing: new Map(), draw: null, voters: [] }
   /** Banned guest keys and accounts (`ban`: `pid:<key id>` or `acct:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -2481,9 +2478,7 @@ export class AuthorityRegisters {
     this.recoveryRequests = cloneMap(src.recoveryRequests)
     this.historyRetention = src.historyRetention
     this.askedMs = src.askedMs
-    this.voters = src.voters
-    this.chains = src.chains
-    this.draw = src.draw
+    this.validators = src.validators
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneMap(src.withdrawn)
     this.withdrawnCopies = cloneSet(src.withdrawnCopies)
@@ -2625,9 +2620,7 @@ export class AuthorityRegisters {
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
       askedMs: this.askedMs,
-      voters: this.voters,
-      chains: this.chains,
-      draw: this.draw,
+      validators: this.validators,
       banned: this.banned,
       withdrawn: this.withdrawn,
       withdrawnCopies: this.withdrawnCopies,
@@ -2696,9 +2689,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
     r.askedMs = record.askedMs
-    r.voters = record.voters
-    r.chains = record.chains
-    r.draw = record.draw
+    r.validators = record.validators
     for (const v of record.banned) r.banned.add(v)
     for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
     for (const v of record.withdrawnCopies) r.withdrawnCopies.add(v)
@@ -2957,7 +2948,7 @@ export type AuthorityRejection =
   /** Not who votes next: at another time, settled already, or it can't be (`present`). */
   | 'AUTHORITY_PRESENT'
   /** A number that isn't its author's to say, or not now (`opens`). */
-  | 'AUTHORITY_OPENS'
+  | 'AUTHORITY_STANDS'
   | SignersRefusal['code']
   /** Only a step of who signs does this (`signers_ask`). */
   | 'SIGNERS_BY_STEP'
@@ -4803,26 +4794,23 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           next.askedMs = nowMs
           break
         }
-        case 'present': {
-          const policy = settlementOf(domainFinalityAt(next, AUTHORITY_DOMAIN, nowMs) ?? { policy: 'none' }), { from, callMs, fixedMs } = nextCall(VOTING_PERIODS, nowMs)
+        case 'stands': case 'present': {
+          const policy = settlementOf(domainFinalityAt(next, AUTHORITY_DOMAIN, nowMs) ?? { policy: 'none' }), { from, callMs, standsMs, fixedMs } = nextCall(VOTING_PERIODS, nowMs), { periodMs } = VOTING_PERIODS
           if (policy === null || policy.oneLiarIn === null) return reject('AUTHORITY_MALFORMED', 'whoever is named here votes')
-          if (a.from !== from || nowMs < callMs + ANSWER_MS || nowMs > fixedMs) return reject('AUTHORITY_PRESENT', 'the voters of the next period are settled between the call and the time that fixes them')
-          const now = votersFrom(next, policy, nowMs), enrolled = enrolledIn(genesis, next, nowMs)
-          if (!now.keys.includes(author) || !enrolled.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'whoever votes now says who votes next')
-          const after = afterChange(now, a, enrolled, policy.oneLiarIn)
-          if (typeof after === 'string') return reject('AUTHORITY_PRESENT', after)
-          next.voters = [...next.voters.filter(v => v.from === now.from), after]
-          break
-        }
-        case 'opens': {
-          const policy = settlementOf(domainFinalityAt(next, AUTHORITY_DOMAIN, nowMs) ?? { policy: 'none' })
-          if (policy === null || policy.oneLiarIn === null) return reject('AUTHORITY_MALFORMED', 'whoever is named here votes')
+          if (a.relation === 'stands') {
+            const person = validatesFor(genesis, next, author, nowMs)
+            if (person === null) return reject('AUTHORITY_UNAUTHORIZED', 'whoever may validate says so, with a device of an account')
+            const after = afterStanding(next.validators, author, person, a, nowMs < standsMs ? from : from + periodMs, periodMs)
+            if (typeof after === 'string') return reject('AUTHORITY_STANDS', after)
+            next.validators = after
+            break
+          }
+          if (a.from !== from || nowMs < callMs + ANSWER_MS || nowMs > fixedMs) return reject('AUTHORITY_PRESENT', 'who votes in the next period is settled between the call and the time that fixes it')
           const now = votersFrom(next, policy, nowMs)
-          if (!now.keys.includes(author) || !capable(genesis, next, author, 'anchor', PAGE, nowMs)) return reject('AUTHORITY_UNAUTHORIZED', 'whoever votes now draws who votes next')
-          const after = afterOpening(next, author, a, presentSegment(now, policy.oneLiarIn), nowMs, VOTING_PERIODS)
-          if (typeof after === 'string') return reject('AUTHORITY_OPENS', after)
-          next.chains = after.chains
-          next.draw = after.draw
+          if (!now.groups[0]!.includes(author) || !capable(genesis, next, author, 'anchor', PAGE, nowMs)) return reject('AUTHORITY_UNAUTHORIZED', 'whoever votes now says who votes next')
+          const after = afterPresence(next.validators, now, a, (key, person) => validatesFor(genesis, next, key, nowMs) === person, rulesOf(policy))
+          if (typeof after === 'string') return reject('AUTHORITY_PRESENT', after)
+          next.validators = after
           break
         }
         case 'seat_secret': {

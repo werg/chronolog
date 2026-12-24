@@ -19,7 +19,7 @@ function mesh(group: readonly LogPrincipalIdentity[], fanout: number, stores = g
   const all = group.map((identity, i) => new SessionTags({
     logId: LOG, identity, store: stores[i]!, now: () => clock.t, wrapKeyOf: id => wrap.get(id), groups: domain => (domain === PAY ? { open: [everybody], all: [everybody] } : null), tagsFrom: 4, voters: () => ids, last: () => lasts.get(identity.id) ?? null, show: async () => undefined,
     named: async (_domain, copy, by) => { named[i]!.push(`${by.slice(0, 8)}/${copy.slice(0, 8)}`); return false },
-    take: async (domain, votes) => { got[i]!.push(...votes.map(entry => `${domain}/${bytesToHex(entry).slice(-16)}`)) }, domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links[i]!, relay: () => null,
+    take: async (domain, votes) => { got[i]!.push(...votes.map(entry => `${domain}/${bytesToHex(entry).slice(-16)}`)) }, domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links[i]!, relay: () => null, here: () => undefined,
   }))
   const ends = new Map<string, ReturnType<typeof link>>()
   /** What `a` says to `b`. */
@@ -28,6 +28,7 @@ function mesh(group: readonly LogPrincipalIdentity[], fanout: number, stores = g
     sendTagged: vote => { cost.votes++; cost.voteBytes += vote.entry.length + vote.tags.length; queue.push(() => { all[b]!.receive(ends.get(`${b}/${a}`)!, vote) }) },
     sendPair: half => { cost.halves++; cost.halfBytes += half.box.length + 80; queue.push(() => all[b]!.receiveHalf(ends.get(`${b}/${a}`)!, half)) },
     sendLast: last => { cost.lasts++; queue.push(() => all[b]!.receiveLast(ends.get(`${b}/${a}`)!, last)) },
+    sendHere: () => undefined,
     want: (_domain, copies) => { wants.push(...copies.map(copy => `${a}>${b}/${copy.slice(0, 8)}`)) },
   })
   for (const [a, p] of group.entries()) for (const id of wantedNeighbours(p.id, ids, fanout)) { const b = group.findIndex(q => q.id === id), one = link(a, b); ends.set(`${a}/${b}`, one); links[a]!.push(one) }

@@ -85,7 +85,7 @@ import { bringsSource, entryCopy, commandIdOf, prewarmSignatures, readShownReque
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { ASKED_ANEW_MS, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { openEnds } from './authority-ends.js'
@@ -767,8 +767,8 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
 
 /** What a voter may list (`#votable`): the entry, or what is seen of one that this device can't open. */
 interface Votable { readonly copy: string; readonly t: number; readonly last: number; readonly at: number | null; readonly entry: LogEntry | SealedCopy }
-/** The policy a device votes under, and until when: +Infinity while it is a signer. `here`: it says only that it is there. */
-interface Voting { readonly policy: ResolvedSettlement; readonly until: number; readonly here?: boolean }
+/** The policy a device votes under, and until when: +Infinity while it is a signer. */
+interface Voting { readonly policy: ResolvedSettlement; readonly until: number }
 interface VotingDuty extends Voting { readonly domain: string }
 
 /** Uncommitted public commands. A scheduling hint only, never a proof or an entry. */
@@ -1663,18 +1663,18 @@ export class LogSession {
         last: domain => { const tip = this.#votes.isBare(domain) ? this.#votes.held(domain)?.tip(this.identity.id) : undefined; return tip === undefined ? null : bytesToHex(entryCopy(hexToBytes(tip.id), null)) },
         show: async domain => { await this.#votes.show(domain); voting.given() },
         named: (domain, copy, by) => this.#withPeerVotes(domain, () => this.#entries.named(votesDomain(domain), copy, by)),
+        here: (from, { from: period, said }) => { this.#presence()?.take(from, period, said) },
         take: (domain, votes) => this.#takePeerVotes(domain, votes.map(entry => ({ entry, tagged: true as const }))),
         vote: (domain, copy) => this.#entries.entry(votesDomain(domain), copy), bytes: (domain, copy) => this.#entries.row(votesDomain(domain), copy)?.entry,
       },
       presence: {
-        logId: this.logId, identity: this.identity, now: () => this.#now(), validates: () => this.validates, book: () => this.#votes.book(AUTHORITY_DOMAIN),
+        logId: this.logId, identity: this.identity, now: () => this.#now(), validates: () => this.validates, links: () => this.tagLinks, relay: () => this.tagRelay,
         authority: () => { const view = this.#authorityView, genesis = this.#genesis, policy = this.#settlement(AUTHORITY_DOMAIN); return view === null || genesis === null || policy === null ? null : { view, genesis, policy } },
-        finalThroughMs: () => this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY,
         submit: assertions => this.submitAuthority(assertions),
       },
       ready: domains => this.#whileOpen(() => this.#refold(domains)),
     })
-    this.#entries.on((domain, votes) => { const on = votedOn(domain)!; if (this.#votes.take(on, votes)) { if (on === AUTHORITY_DOMAIN) this.#presence()?.hear(new Set(votes.map(({ head }) => bytesToHex(head.by)))); this.#votesMoved.add(on); this.#compareSoon(); this.#votesForCheckpoint(on) } })
+    this.#entries.on((domain, votes) => { const on = votedOn(domain)!; if (this.#votes.take(on, votes)) { this.#votesMoved.add(on); this.#compareSoon(); this.#votesForCheckpoint(on) } })
     this.seatSecrets = new SeatSecrets({
       logId: options.logId, identity: options.identity, store: this.#store,
       registers: () => this.#authorityView?.latest().registers,
@@ -8055,13 +8055,9 @@ export class LogSession {
         const policy = policyAt(ms)
         // By their roles nobody can tell who voted before the state this device's authority starts from: then it goes on with the next period
         if (policy === null || policy.closingEveryMs === null || (policy.roles.length > 0 && view !== null && ms <= view.startsAtMs)) return null
-        if (policy.oneLiarIn !== null && view !== null) {
-          if (ms < view.startsAtMs) return null
-          const from = holdsFromMs(VOTING_PERIODS, ms), voters = view.presentVoters(policy, policy.oneLiarIn, from, ms), drawn = view.drawnBy(voters, from, ms, this.#authorityFinal(authority))
-          return drawn === 'later' ? drawn : { policy, voters, ...drawn }
-        }
+        if (policy.oneLiarIn !== null && view !== null) return ms < view.startsAtMs ? null : { policy, ...view.presentVoters(policy, holdsFromMs(VOTING_PERIODS, ms), ms) }
         const voters = (view?.signerSegments(policy, ms) ?? staticSignerSegments(policy)).findLast(s => s.from <= ms)
-        return voters === undefined ? null : { policy, voters }
+        return voters === undefined ? null : { policy, groups: [voters], seed: '' }
       },
       entryOf: id => { const entry = known?.get(id); return entry === undefined ? undefined : this.#topicEntry(domain, entry) },
       mayComeNext: ({ id }, { last }) => {
@@ -10016,14 +10012,13 @@ export class LogSession {
       const until = Math.min(this.#signsUntil(domain, policy), i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY)
       if (until >= bindings[i]!.from && closed < until) return { policy, until }
     }
-    // Whoever may vote while they are there says so, to vote from the next period on
-    const call = domain === AUTHORITY_DOMAIN ? this.#call() : null
-    return call === null || !this.validates || closed >= call.callMs || !capable(call.genesis, call.registers, this.identity.id, 'anchor', undefined, this.#now()) ? null : { policy: call.policy, until: call.callMs, here: true }
+    return null
   }
 
   /** Those who vote while they are there (member-presence.ts); null where nobody does, or until the code for it is here. */
   #presence(): SessionPresence | null { return this.#settlement(AUTHORITY_DOMAIN)?.oneLiarIn == null ? null : this.#members.for(AUTHORITY_DOMAIN)?.presence ?? null }
-  #call() { return this.#presence()?.call() ?? null }
+  /** Who said to this device at the last call that they are there (`SessionPresence.take`): a link brought it. Null where nobody asks, or until the code for it is here. */
+  get hereLinks(): Pick<SessionPresence, 'take' | 'tell'> | null { return this.#presence() }
 
   /** Whether `id` votes on `domain` now, or this device still owes it votes: it is given the domain's entries for that, also where it can't open them. */
   votesOnDomain(domain: string, id: PrincipalId = this.identity.id): boolean {
@@ -10155,8 +10150,7 @@ export class LogSession {
    * What this device hasn't closed of `domain` as its voter. The authority is closed past the entries of every domain, since no domain is final
    * further than it is. `until`: a voter that is none any more closes the time it was one for.
    */
-  #openDates({ domain, policy, until, here = false }: VotingDuty): OpenDate[] {
-    if (here) return [{ t: until, knownMs: until, unlisted: false, asked: true }]
+  #openDates({ domain, policy, until }: VotingDuty): OpenDate[] {
     const { intervalMs } = policy, pause = (d: string) => ({ pauseMs: askedPause(policy, this.#rushes.get(d)) })
     const asks = (d: string) => this.#asks.get(d) ?? [], asked = (d: string, t: number) => asks(d).some(a => a.throughMs === t)
     const closed = this.#closedHere(domain), open: OpenDate[] = [], since = (d: string, id: string): number => this.#knownSince.get(d)?.get(id) ?? Number.NEGATIVE_INFINITY
@@ -10209,12 +10203,12 @@ export class LogSession {
    * all it ever will that is dated up to `through`. Null where it has nothing to say. More than one vote holds goes on in the
    * next, and only the last one closes.
    */
-  #say(domain: string, { here = false }: VotingDuty, through: number, atMs: number): Partial<Vote> | null {
+  #say(domain: string, through: number, atMs: number): Partial<Vote> | null {
     const book = this.#votes.book(domain), closed = this.#closedHere(domain)
     const list: { readonly copy: string; readonly t: number; readonly at: number | null }[] = []
     // A listing says nothing about a date later than its vote: before a hidden one is closed over, it is listed again
     const again: { readonly copy: string; readonly t: number; readonly at: null }[] = []
-    for (const one of here ? [] : this.#votable(domain, atMs)) {
+    for (const one of this.#votable(domain, atMs)) {
       const { copy, t, last, at } = one
       // What it has closed it can't list any more. Until then it accepts, also as a signer who was away
       // One dated ahead of its clock waits: a vote counts for nothing dated later than itself
@@ -10266,7 +10260,7 @@ export class LogSession {
       }
       // One signature for all of them: the vote on the authority names the others (`Vote.signs`)
       const others = due.filter(({ domain }) => domain !== AUTHORITY_DOMAIN), together = due.length > 1 && duties[0]?.domain === AUTHORITY_DOMAIN
-      const say = (duty: VotingDuty) => (atMs: number) => this.#say(duty.domain, duty, closesThrough(duty.policy, this.#openDates(duty), atMs), atMs)
+      const say = (duty: VotingDuty) => (atMs: number) => this.#say(duty.domain, closesThrough(duty.policy, this.#openDates(duty), atMs), atMs)
       const all = async (domain: string, say: (atMs: number) => Partial<Vote> | null, bare: Bare = () => false) => {
         for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
           const vote = await this.#votes.vote(domain, say, bare)
@@ -10329,7 +10323,7 @@ export class LogSession {
   /** Whether a vote on the authority may go without its signature: one that only moves its time on for closings of topics, within a period. Whatever is written there, and who is there, everybody has to hear. */
   #authorityByTag(duty: VotingDuty, { list = [], closed = null }: Partial<Vote>): boolean {
     const closedMs = this.#closedHere(AUTHORITY_DOMAIN)
-    return duty.here !== true && list.length === 0 && closed !== null && !endsPeriod(VOTING_PERIODS, closedMs, closed) &&
+    return list.length === 0 && closed !== null && !endsPeriod(VOTING_PERIODS, closedMs, closed) &&
       this.#openDates(duty).every(({ t, byTag }) => byTag === true || t > closed || t <= closedMs) && this.#members.on?.tags.byTag(AUTHORITY_DOMAIN) === true
   }
 

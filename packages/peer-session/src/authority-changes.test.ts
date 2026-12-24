@@ -11,7 +11,7 @@ import {
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
 import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
-import { ANSWER_MS } from './member-presence.js'
+import { ANSWER_MS } from './member-call.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
 import { RECOVERY_COMMITMENTS } from './log-recovery.js'
@@ -218,13 +218,13 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
       const verifier = anchorBinding({ signers: { keys: [owner.id], present: { oneLiarIn: 10 } } })
       log.as(regs => regs.domainFinality.set(AUTHORITY_DOMAIN, [{ ...regs.domainFinality.get(AUTHORITY_DOMAIN)![0]!, verifier }]))
       log.time = nextCall(VOTING_PERIODS, log.time).callMs + ANSWER_MS
-    }, log => by(owner, { relation: 'present', from: nextCall(VOTING_PERIODS, log.time).from, came: [second.id], gone: [] })(log)),
+    }, log => by(owner, { relation: 'present', from: nextCall(VOTING_PERIODS, log.time).from, there: new Uint8Array(), numbers: new Uint8Array() })(log)),
   },
-  opens: {
+  stands: {
     atOnce: after(log => {
       const verifier = anchorBinding({ signers: { keys: [owner.id], present: { oneLiarIn: 10 } } })
       log.as(regs => regs.domainFinality.set(AUTHORITY_DOMAIN, [{ ...regs.domainFinality.get(AUTHORITY_DOMAIN)![0]!, verifier }]))
-    }, log => by(owner, { relation: 'opens', from: nextCall(VOTING_PERIODS, log.time).from, number: 'ab'.repeat(32) })(log)),
+    }, log => by(owner, { relation: 'stands', from: nextCall(VOTING_PERIODS, log.time).from, number: 'ab'.repeat(32) })(log)),
   },
   redeem: { atOnce: after(log => log.act(owner, [invite('writer')]), redeem) },
   propose: { atOnce: after(byQuorum, by(owner, proposal)) },

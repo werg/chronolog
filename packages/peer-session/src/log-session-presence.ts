@@ -1,22 +1,27 @@
 /**
- * Members who vote while they are there, in a session (member-presence.ts): what this device heard at the call, and what it writes itself, who
- * votes next and its numbers for the draw (member-draw.ts).
+ * Members who validate while they are there, in a session (member-draw.ts): this device says that it would, shows its number at the call, passes on those of others, and
+ * writes who was there when it is its turn.
+ *
+ * The numbers go from device to device over links, to whoever votes now, and over the service's relay where no link leads to one of those. Each proves itself, so
+ * nobody has to be trusted on the way.
  */
-import type { PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { LogEntry } from '@chronolog/kernel'
-import { assertionOf, capable, enrolledIn, votersFrom, type AuthorityAssertion } from './datalog-authority.js'
-import { groupCount } from './group-size.js'
+import { assertionOf, rulesOf, validatesFor, votersFrom, type AuthorityAssertion } from './datalog-authority.js'
 import type { ResolvedSettlement } from './log-anchors.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { changeOf, rightly, turnMs, TURN_MS } from './member-call.js'
-import { CHAIN, openersAt } from './member-draw.js'
-import { ownNumber } from './member-groups.js'
-import { presentSegment, type PresenceChange } from './member-presence.js'
-import { DRAW_MS, nextCall, VOTING_PERIODS } from './periods.js'
-import type { VoteBook } from './vote-book.js'
+import { presenceDue, rightly, turnMs, TURN_MS } from './member-call.js'
+import { askedAt, CHAIN, isNumber, ownNumber, type Asked, type Presence } from './member-draw.js'
+import { nextCall, VOTING_PERIODS } from './periods.js'
+import type { TagLink, TagRelay } from './log-session-tags.js'
 import type { OpenDate } from './vote-due.js'
+
+/** One device's number: its id, and the number. */
+const ONE = 64
+/** To so many voters the relay takes a number at once, where no link leads to one: one of them who is honest passes it on. */
+const RELAYED = 8
 
 export interface SessionPresenceHost {
   readonly logId: string
@@ -26,132 +31,156 @@ export interface SessionPresenceHost {
   validates(): boolean
   /** The authority as it stands, and the policy that asks for those who are there; null where none does. */
   authority(): { readonly view: LogAuthorityView; readonly genesis: DomainLogGenesis; readonly policy: ResolvedSettlement } | null
-  /** The votes on the authority. */
-  book(): VoteBook
-  /** Through which time the authority is final here. */
-  finalThroughMs(): number
+  /** The links there are now. */
+  links(): Iterable<TagLink>
+  relay(): TagRelay | null
   submit(assertions: AuthorityAssertion[]): Promise<unknown>
 }
 
 export class SessionPresence {
   readonly #host: SessionPresenceHost
-  /** Who said at the last call that they are there, and when this device first heard it. */
-  #heard = { callMs: Number.NEGATIVE_INFINITY, at: new Map<string, number>() }
-  #presentWriting = false
-  #opensWriting = false
-  /** After one that didn't get through. */
-  #opensAgainMs = Number.NEGATIVE_INFINITY
-  /** When it looks again, once it found that nothing changes or that it couldn't be written. */
+  /** The numbers shown for the period from `from` on, and when this device first heard each. */
+  #heard = { from: Number.NEGATIVE_INFINITY, numbers: new Map<PrincipalId, string>(), at: new Map<string, number>() }
+  /** What each link has brought or been given of these. */
+  #given = new WeakMap<object, Set<string>>()
+  #relayed = false
+  #writing = false
+  /** When it looks again, once it found that nothing changes or that an entry couldn't be written. */
   #presentAgainMs = Number.NEGATIVE_INFINITY
+  #standsAgainMs = Number.NEGATIVE_INFINITY
 
-  constructor(host: SessionPresenceHost) {
-    this.#host = host
-    this.hear(host.book().voters())
-  }
+  constructor(host: SessionPresenceHost) { this.#host = host }
 
-  /** The next time that whoever is there says so, and where things stand; null where nobody asks for that. */
+  /** The next call, and where things stand; null where nobody is asked. */
   call() {
     const on = this.#host.authority()
     if (on === null || on.policy.oneLiarIn === null) return null
-    const { view, genesis, policy } = on, nowMs = this.#host.now(), at = nextCall(VOTING_PERIODS, nowMs)
+    const { view, policy } = on, nowMs = this.#host.now(), at = nextCall(VOTING_PERIODS, nowMs)
     // Nobody could answer before there was a log
-    if (at.callMs < genesis.createdAtMs) return null
-    const { registers } = view.latest()
-    return { ...at, policy, oneLiarIn: on.policy.oneLiarIn, genesis: authorityGenesisOf(genesis), view, registers, voters: votersFrom(registers, policy, nowMs) }
+    if (at.callMs < on.genesis.createdAtMs) return null
+    const { registers } = view.latest(), voters = votersFrom(registers, policy, nowMs)
+    return { ...at, policy, genesis: authorityGenesisOf(on.genesis), view, registers, voters, asked: askedAt(registers.validators, voters, at.from, VOTING_PERIODS.periodMs) }
   }
 
-  /**
-   * Through what times the voters close the authority though nothing is dated there: whoever is there says so by it. And once the voters of the next period are fixed and drawn
-   * nobody changes them any more, so the first entry of that period doesn't wait for the authority, and no number is said that somebody could still go by.
-   * Whoever leaves closes nothing between the call and when the voters are fixed.
-   */
+  /** Through what times the voters close the authority though nothing is dated there: whom the call asks has to be settled before it, and who votes before the period begins. */
   openDates(): OpenDate[] {
     const call = this.call(), on = this.#host.authority()
     if (call === null || on === null) return []
-    const { signers, liars } = presentSegment(call.voters, call.oneLiarIn), fixedMs = call.fixedMs - VOTING_PERIODS.periodMs, stays = this.#host.validates()
-    const times = [fixedMs, ...groupCount(signers.length, liars!) === 1 ? [] : [fixedMs + DRAW_MS], ...stays ? [call.callMs] : []].filter(t => t >= on.genesis.createdAtMs)
-    return [
-      ...times.map(t => ({ t, knownMs: t, unlisted: false, asked: true })),
-      ...stays || this.#host.now() < call.callMs ? [] : [{ t: call.callMs, knownMs: call.callMs, unlisted: false, holdsMs: call.fixedMs + 1 }],
-    ]
+    return [call.fixedMs - VOTING_PERIODS.periodMs, call.standsMs].filter(t => t >= on.genesis.createdAtMs).map(t => ({ t, knownMs: t, unlisted: false, asked: true, byTag: true }))
   }
 
-  /** Votes of these came. */
-  hear(voters: Iterable<string>): void {
-    const nowMs = this.#host.now(), { callMs } = nextCall(VOTING_PERIODS, nowMs), book = this.#host.book()
-    for (const by of voters) {
-      if (book.closedThrough(by) < callMs) continue
-      if (this.#heard.callMs !== callMs) this.#heard = { callMs, at: new Map() }
-      if (!this.#heard.at.has(by)) this.#heard.at.set(by, nowMs)
+  /** What one of the links, or the relay, brought: devices with their numbers, `ONE` bytes each. What is new and right goes on to others. */
+  take(link: object, from: number, said: Uint8Array): void {
+    const call = this.call()
+    if (call?.from !== from || said.length % ONE !== 0 || said.length > ONE * 2 * call.asked.devices.length || this.#host.now() < call.callMs) return
+    const asked = new Map(call.asked.devices.map(d => [d.key, d])), given = this.#givenTo(link, from)
+    let fresh = false
+    for (let at = 0; at < said.length; at += ONE) {
+      const key = bytesToHex(said.subarray(at, at + 32)) as PrincipalId, number = bytesToHex(said.subarray(at + 32, at + ONE)), device = asked.get(key)
+      if (device === undefined || this.#heard.numbers.has(key) || !isNumber(device, number, from, VOTING_PERIODS.periodMs)) continue
+      this.#hear(from, key, number)
+      given.add(key)
+      fresh = true
     }
+    if (fresh) this.tell()
+  }
+  #hear(from: number, key: PrincipalId, number: string): void {
+    this.#at(from).numbers.set(key, number)
+    this.#heard.at.set(key, this.#host.now())
+  }
+  #at(from: number) {
+    if (this.#heard.from !== from) { this.#heard = { from, numbers: new Map(), at: new Map() }; this.#given = new WeakMap(); this.#relayed = false }
+    return this.#heard
+  }
+  #givenTo(link: object, from: number): Set<string> {
+    this.#at(from)
+    let given = this.#given.get(link)
+    if (given === undefined) this.#given.set(link, given = new Set())
+    return given
   }
 
-  /** Whether an entry of the authority says rightly who votes next, as far as this device heard them; null where it doesn't speak of that. */
+  /** Give the voters linked here what they haven't got of it. Where none is, everybody linked passes it on, and the relay takes this device's own. */
+  tell(): void {
+    const call = this.call()
+    if (call === null || this.#heard.from !== call.from || this.#heard.numbers.size === 0) return
+    const voters = new Set(call.voters.groups[0]), all = [...this.#host.links()], linked = all.filter(({ peer }) => voters.has(peer)), { id } = this.#host.identity
+    for (const link of linked.length > 0 || voters.has(id) ? linked : all) {
+      const given = this.#givenTo(link, call.from), rest = [...this.#heard.numbers].filter(([key]) => !given.has(key))
+      if (rest.length === 0) continue
+      for (const [key] of rest) given.add(key)
+      link.sendHere({ from: call.from, said: concatBytes(...rest.flatMap(([key, number]) => [hexToBytes(key), hexToBytes(number)])) })
+    }
+    const own = this.#heard.numbers.get(id), relay = linked.length > 0 || own === undefined || this.#relayed ? null : this.#host.relay()
+    const there = relay === null ? [] : [...relay.online()].filter(key => key !== id && voters.has(key)).slice(0, RELAYED)
+    if (there.length === 0) return
+    this.#relayed = true
+    relay!.send(there.map(to => ({ to, from: call.from, said: concatBytes(hexToBytes(id), hexToBytes(own!)) })))
+  }
+
+  /** Whether an entry of the authority says rightly who was there, as far as this device heard them; null where it doesn't speak of that. */
   rightly(entry: LogEntry): { readonly from: number; readonly rightly: boolean } | null {
-    const change = entry.says.map(assertionOf).find((a): a is { readonly relation: 'present' } & PresenceChange => a?.relation === 'present')
-    if (change === undefined) return null
+    const said = entry.says.map(assertionOf).find((a): a is { readonly relation: 'present' } & Presence => a?.relation === 'present')
+    if (said === undefined) return null
     const on = this.#host.authority(), atMs = entry.head.at!, { from, callMs } = nextCall(VOTING_PERIODS, atMs), heard = this.#heard
-    if (on === null || on.policy.oneLiarIn === null || change.from !== from || heard.callMs !== callMs || callMs < on.genesis.createdAtMs || atMs <= on.view.startsAtMs) return { from: change.from, rightly: false }
-    const registers = on.view.registersAt(atMs)
-    return { from, rightly: rightly(votersFrom(registers, on.policy, atMs), change, atMs, enrolledIn(authorityGenesisOf(on.genesis), registers, atMs), key => heard.at.get(key)) }
+    if (on === null || on.policy.oneLiarIn === null || said.from !== from || heard.from !== from || callMs < on.genesis.createdAtMs || atMs <= on.view.startsAtMs) return { from: said.from, rightly: false }
+    const before = on.view.registersAt(atMs - 1), asked: Asked = askedAt(before.validators, votersFrom(before, on.policy, atMs), from, VOTING_PERIODS.periodMs)
+    return { from, rightly: rightly(asked, said, atMs, key => heard.at.get(key)) }
   }
 
-  /** When this device next has to write something, or null. */
+  /** When this device next has to do something, or null. */
   dueAt(): number | null {
-    const due = Math.min(this.#presentDueAt() ?? Number.POSITIVE_INFINITY, this.#opensDue()?.atMs ?? Number.POSITIVE_INFINITY)
+    const call = this.call()
+    if (call === null) return null
+    const due = Math.min(this.#answers(call) ? call.callMs : Number.POSITIVE_INFINITY, this.#presentDueAt() ?? Number.POSITIVE_INFINITY, this.#stands(call) ? Math.max(this.#host.now(), this.#standsAgainMs) : Number.POSITIVE_INFINITY)
     return Number.isFinite(due) ? due : null
   }
+  /** Do what is due. */
+  async look(): Promise<void> {
+    const call = this.call(), nowMs = this.#host.now(), { logId, identity } = this.#host, { periodMs } = VOTING_PERIODS
+    if (call === null) return
+    if (nowMs >= call.callMs) {
+      const own = this.#answers(call) ? call.registers.validators.standing.get(identity.id) : undefined
+      if (own !== undefined) this.#hear(call.from, identity.id, ownNumber(identity.signingSeed, logId, own.first, call.from, periodMs))
+      this.tell()
+    }
+    if (this.#writing) return
+    this.#writing = true
+    try {
+      if (this.#stands(call) && nowMs >= this.#standsAgainMs) {
+        this.#standsAgainMs = nowMs + TURN_MS
+        const from = nowMs < call.standsMs ? call.from : call.from + periodMs
+        await this.#host.submit([{ relation: 'stands', from, number: ownNumber(identity.signingSeed, logId, from, from, periodMs) }])
+      }
+      await this.#writePresent()
+    } finally { this.#writing = false }
+  }
 
-  /** Write what is due. */
-  async look(): Promise<void> { await Promise.allSettled([this.#writePresent(), this.#writeOpens()]) }
+  /** Whether this device has a number to show at the call that it hasn't shown yet. */
+  #answers(call: NonNullable<ReturnType<SessionPresence['call']>>): boolean {
+    const { id } = this.#host.identity
+    return this.#host.validates() && call.asked.devices.some(d => d.key === id) && !(this.#heard.from === call.from && this.#heard.numbers.has(id))
+  }
+  /** Whether this device would validate and hasn't said so, or its chain has come to its end. */
+  #stands({ genesis, registers, from }: NonNullable<ReturnType<SessionPresence['call']>>): boolean {
+    const { id } = this.#host.identity, known = registers.validators.standing.get(id)
+    return this.#host.validates() && (known === undefined || from > known.first + CHAIN * VOTING_PERIODS.periodMs) && validatesFor(genesis, registers, id, this.#host.now()) !== null
+  }
 
-  /** When this device next has to write who votes in the next period, or null: another one does, or it is written. */
+  /** When this device next has to write who was there, or null: another one does, or it is written. */
   #presentDueAt(): number | null {
     const call = this.call(), dueMs = call === null ? null : turnMs(call.voters, this.#host.identity.id, call, VOTING_PERIODS)
-    if (call === null || dueMs === null || this.#presentWriting || (this.#host.now() >= dueMs && [...call.view.entries().values()].some(entry => {
+    if (call === null || dueMs === null || (this.#host.now() >= dueMs && [...call.view.entries().values()].some(entry => {
       const said = entry.head.at! > call.callMs ? this.rightly(entry) : null
       return said?.from === call.from && said.rightly
     }))) return null
     return Math.max(dueMs, this.#presentAgainMs)
   }
-
-  /**
-   * The number that this device says next (member-draw.ts), and when: the one its chain begins with, as soon as there are enough voters for groups, or the next one where
-   * it is drawn. That one it says only once the authority is final up to when they are fixed, for whoever knows the numbers could pick those people.
-   */
-  #opensDue(): { readonly from: number; readonly first: number; readonly atMs: number } | null {
-    const call = this.call(), me = this.#host.identity.id
-    if (call === null || !call.voters.keys.includes(me) || this.#opensWriting) return null
-    const nowMs = this.#host.now(), { registers } = call, voters = presentSegment(call.voters, call.oneLiarIn), known = registers.chains.get(me), { periodMs, noticeMs } = VOTING_PERIODS
-    if (groupCount(voters.signers.length, voters.liars!) === 1 || !capable(call.genesis, registers, me, 'anchor', undefined, nowMs)) return null
-    if (known === undefined || call.from > known.first + CHAIN * periodMs) return !this.#host.validates() ? null : { from: call.from, first: call.from, atMs: Math.max(nowMs, this.#opensAgainMs) }
-    // Those of the period before the call's while there is time, or else, once its voters are fixed, those of the call's own
-    for (const from of [call.from - periodMs, call.from]) {
-      const fixedMs = from - noticeMs, atMs = Math.max(fixedMs + 1, this.#opensAgainMs)
-      if (this.#host.finalThroughMs() < fixedMs) continue
-      if (nowMs <= fixedMs + DRAW_MS && atMs <= fixedMs + DRAW_MS && known.from < from && openersAt(registers, voters, from, VOTING_PERIODS).includes(me)) return { from, first: known.first, atMs }
-    }
-    return null
-  }
-  async #writeOpens(): Promise<void> {
-    const due = this.#opensDue(), nowMs = this.#host.now(), { logId, identity } = this.#host
-    if (due === null || nowMs < due.atMs) return
-    this.#opensWriting = true
-    this.#opensAgainMs = nowMs + TURN_MS
-    try {
-      await this.#host.submit([{ relation: 'opens', from: due.from, number: ownNumber(identity.signingSeed, logId, due, VOTING_PERIODS) }])
-    } finally { this.#opensWriting = false }
-  }
-  /** Write who comes and who goes with the next period, if it is this device's turn (`turnMs`). */
   async #writePresent(): Promise<void> {
     const dueMs = this.#presentDueAt(), nowMs = this.#host.now(), call = this.call()
     if (dueMs === null || call === null || nowMs < dueMs || nowMs > call.fixedMs) return
-    this.#presentWriting = true
     this.#presentAgainMs = nowMs + TURN_MS
-    try {
-      const heard = this.#heard.callMs === call.callMs ? this.#heard.at : new Map<string, number>()
-      const change = changeOf(call.voters, call.from, enrolledIn(call.genesis, call.registers, nowMs), call.oneLiarIn, key => heard.has(key))
-      if (change !== null) await this.#host.submit([{ relation: 'present', ...change }])
-    } finally { this.#presentWriting = false }
+    const { registers, voters, genesis, from, policy } = call, numbers = this.#heard.from === from ? this.#heard.numbers : new Map<string, string>()
+    const said = presenceDue(registers.validators, voters, from, numbers, (key, person) => validatesFor(genesis, registers, key, nowMs) === person, rulesOf(policy))
+    if (said !== null) await this.#host.submit([{ relation: 'present', ...said }])
   }
 }

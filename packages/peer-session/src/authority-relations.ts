@@ -39,8 +39,8 @@ export const MAX_WITHDRAW_FACTS = 256
 export const MAX_WITHDRAWN_SEALINGS = 16
 /** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
 export const MAX_REFRESH = 256
-/** How many can come, and how many go, in one `present`. */
-const MAX_PRESENT = 4_096
+/** What one `present` says of those asked, a bit for each device, and the numbers of some. */
+const MAX_THERE = 4_096, MAX_NUMBERS = 262_144
 const MAX_AUDIENCE_CAPS = 8
 /** Topics and branches one `approval` names at most. */
 const MAX_GUARDED = 64
@@ -77,6 +77,8 @@ const bytes = (length?: number): Kind<string> => ({
   read: v => (v instanceof Uint8Array && (length === undefined ? v.length > 0 : v.length === length) ? bytesToHex(v) : undefined),
 })
 const hash = bytes(32)
+/** Bytes that stay bytes, `most` of them. */
+const raw = (most: number): Kind<Uint8Array> => ({ write: v => v, read: v => v instanceof Uint8Array && v.length <= most ? v : undefined })
 /** A whole key, as `[scheme, bytes]`. */
 const wholeKey: Kind<string> = {
   write: v => [KEY_SCHEME, hexToBytes(v)],
@@ -310,8 +312,8 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   signers_ask: record({ changes: must('changes', of(areSignerChanges)), step: must('step', step) }),
   signers_say: record({ ask: must('ask', hash), word: must('word', of(isSignersWord)), step: must('step', step) }),
   refresh: record({ people: must('people', set(subject(isSomebody), MAX_REFRESH)) }),
-  present: record({ from: must('from', time), came: must('came', set(member, MAX_PRESENT)), gone: must('gone', set(member, MAX_PRESENT)) }),
-  opens: record({ from: must('from', time), number: must('number', hash) }),
+  stands: record({ from: must('from', time), number: must('number', hash) }),
+  present: record({ from: must('from', time), there: must('there', raw(MAX_THERE)), numbers: must('numbers', raw(MAX_NUMBERS)) }),
   seat_secret: record({ changingHex: must('changing', hash), lastingHex: orNull('lasting', hash) }),
   new_seat: record({ person: must('who', subject(isSomebody)) }),
   withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)), sealings: may('sealings', withdrawnSealings), requests: may('requests', withdrawnRequests) },

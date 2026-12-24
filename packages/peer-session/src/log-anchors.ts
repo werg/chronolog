@@ -42,10 +42,11 @@ export type SettlementPolicy =
         readonly roleWeight?: number
         readonly keys?: readonly SettlementKey[]
         /**
-         * Whoever holds `anchor` on the page votes while they are there, one key a person, and `keys` are those who vote until that is settled for
-         * the first time (docs/FINALITY.md#members-who-validate-while-present). One in `oneLiarIn` of them may lie. The authority's policy has it too.
+         * Whoever holds `anchor` on the page and says that they would validate votes while they are there, one key a person, if they are drawn. `keys` are those who vote until that is settled for
+         * the first time (docs/FINALITY.md#members-who-validate-while-present). One in `oneLiarIn` of those who would may lie. `groups` of those drawn share the topics out among
+         * themselves (absent: one decides all). The authority's policy has the same.
          */
-        readonly present?: { readonly oneLiarIn: number }
+        readonly present?: { readonly oneLiarIn: number; readonly groups?: number }
       }
       readonly quorum?: SettlementQuorum
       /** Once a signer has heard of nothing new for this long, it closes the time up to the last entry it heard of: what is dated earlier and comes later is late. */
@@ -92,6 +93,8 @@ export interface ResolvedSettlement {
   readonly roleWeight: number
   /** Members vote while they are there, and one in so many may lie; null: whoever is named votes. */
   readonly oneLiarIn: number | null
+  /** How many groups of those share the topics out, at most. */
+  readonly groups: number
   readonly quorum: SettlementQuorum
   readonly quietMs: number
   readonly intervalMs: number
@@ -112,6 +115,8 @@ export const DEFAULT_SETTLEMENT = Object.freeze({
 /** Those who are there have to say so and agree on it within minutes. */
 const BY_PRESENCE = { maxFutureSkewMs: 5_000 }
 const MAX_PRESENCE_QUIET_MS = 5_000
+/** Groups that decide side by side. */
+const MAX_GROUPS = 64
 /** Here `quietMs` is how long after a closing voters still name what is dated before it. */
 const BY_TOPIC = { quietMs: 2_000, closingEveryMs: 60_000, maxFutureSkewMs: 5_000 }
 
@@ -180,7 +185,8 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   if (roles.length === 0 && keys.length === 0) return 'at least one signer role or key'
   const { present } = policy.signers
   if (present !== undefined) {
-    if (typeof present !== 'object' || present === null || Object.keys(present).join() !== 'oneLiarIn' || !Number.isSafeInteger(present.oneLiarIn) || present.oneLiarIn < 4) return 'present is { oneLiarIn }, an integer of at least 4: fewer than a third may lie'
+    if (typeof present !== 'object' || present === null || Object.keys(present).some(k => k !== 'oneLiarIn' && k !== 'groups') || !Number.isSafeInteger(present.oneLiarIn) || present.oneLiarIn < 4) return 'present is { oneLiarIn, groups }, with oneLiarIn an integer of at least 4: fewer than a third may lie'
+    if (present.groups !== undefined && (!Number.isSafeInteger(present.groups) || present.groups < 1 || present.groups > MAX_GROUPS)) return `groups must be an integer from 1 to ${MAX_GROUPS}`
     if (roles.length > 0 || named.some(k => k.weight !== 1)) return 'with present, every person has one vote, and keys are the first of them'
     if (policy.equivocators !== undefined) return 'with present, oneLiarIn says how many may lie'
     if (policy.quietMs !== undefined && policy.quietMs > MAX_PRESENCE_QUIET_MS) return `with present, quietMs is at most ${MAX_PRESENCE_QUIET_MS}`
@@ -211,6 +217,7 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
     weights: new Map(named.map(k => [k.key, k.weight])),
     roleWeight: p.signers.roleWeight ?? 1,
     oneLiarIn: present?.oneLiarIn ?? null,
+    groups: present?.groups ?? 1,
     quorum: p.quorum ?? 'majority',
     quietMs: p.quietMs ?? usual.quietMs,
     intervalMs: p.intervalMs ?? usual.intervalMs,
@@ -266,8 +273,6 @@ export interface HeldFact {
 export interface SignerSegment<Id extends string = PrincipalId> {
   readonly from: number
   readonly signers: readonly Id[]
-  /** Whose vote each of them gives, in `signers` order, where a person may come to vote with another key. What is drawn goes by these. */
-  readonly people?: readonly string[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
   /** The weight that may lie among these signers, where it follows from more than the policy (members who vote while they are there: a share of all enrolled, member-presence.ts). */

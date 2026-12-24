@@ -4,7 +4,7 @@ import { VotingPeriods, type VotersThen } from './voting-periods.js'
 
 const HOUR = 3_600_000, START = 1_766_401_200_000 + 20 * 60_000, times = { periodMs: HOUR, noticeMs: 300_000 }
 const ids = (...n: number[]) => n.map(i => i.toString(16).padStart(64, '0'))
-const voters = (who: readonly string[], liars = 0): VotersThen => ({ policy: resolveSettlement(committeePolicy(who, 'majority', { equivocators: liars }))!, voters: { signers: who } })
+const voters = (who: readonly string[], liars = 0): VotersThen => ({ policy: resolveSettlement(committeePolicy(who, 'majority', { equivocators: liars }))!, groups: [{ signers: who }], seed: '' })
 
 describe('who votes in a period', () => {
   const firstHour = START - 20 * 60_000
@@ -38,8 +38,8 @@ describe('who votes in a period', () => {
   })
   it('stays as it was where nobody could vote, or too few for those that may lie', () => {
     const second = firstHour + HOUR, at = (then: VotersThen | null) => log([[START, voters(ids(1, 2, 3, 4), 1)], [START + 1, then]], { ms: Number.POSITIVE_INFINITY }).at(second)?.voters.signers
-    expect([at(null), at({ ...voters(ids(1)), voters: { signers: [] } })]).toEqual([ids(1, 2, 3, 4), ids(1, 2, 3, 4)])
-    expect(at({ ...voters(ids(5, 6, 7), 1), voters: { signers: ids(5, 6, 7), liars: 1 } })).toEqual(ids(1, 2, 3, 4))
+    expect([at(null), at({ ...voters(ids(1)), groups: [{ signers: [] }], seed: '' })]).toEqual([ids(1, 2, 3, 4), ids(1, 2, 3, 4)])
+    expect(at({ ...voters(ids(5, 6, 7), 1), groups: [{ signers: ids(5, 6, 7), liars: 1 }], seed: '' })).toEqual(ids(1, 2, 3, 4))
     expect(at(voters(ids(5, 6, 7, 8), 1))).toEqual(ids(5, 6, 7, 8))
     // A log that grows: of three none may lie, and that is no reason to leave it to one
     expect(at(voters(ids(5, 6, 7), 1))).toEqual(ids(5, 6, 7))

@@ -1,33 +1,34 @@
-/** What a device does at the call for those who validate while they are there (member-presence.ts): who writes the entry about it, what it says, and who lists it. */
+/** What a device does at the call for those who validate while they are there (member-draw.ts): who writes the entry about it, when there is one, and who lists it. */
 import type { PrincipalId } from '@chronolog/canonical'
-import { afterChange, ANSWER_MS, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
+import { afterPresence, askedAt, OPENERS, presenceOf, thereOf, type Asked, type MemberRules, type Validators, type Presence, type PresentVoters } from './member-draw.js'
 import type { PeriodTimes } from './periods.js'
 
+/** So long after the call the entry is dated at the earliest: by then whoever is there has said so, and that went around. */
+export const ANSWER_MS = 10_000
 /** Whom a voter heard no longer than this before the entry's date may be missing in it: they may not have reached its author. */
 export const HEARD_MS = 2_000
 /** The first voter in turn writes the entry `ANSWER_MS` after the call, and each next one so much later if there is no right one yet. */
 export const TURN_MS = 5_000
 
 /** When the voter `me` writes the entry, if there is no right one by then; null for one that doesn't vote now. Another one begins every period. */
-export function turnMs({ keys }: Pick<PresentVoters, 'keys'>, me: PrincipalId, { from, callMs, fixedMs }: { readonly from: number; readonly callMs: number; readonly fixedMs: number }, { periodMs }: PeriodTimes): number | null {
-  const i = keys.indexOf(me), n = keys.length, ms = callMs + ANSWER_MS + ((i - from / periodMs) % n + n) % n * TURN_MS
+export function turnMs({ groups }: Pick<PresentVoters, 'groups'>, me: PrincipalId, { from, callMs, fixedMs }: { readonly from: number; readonly callMs: number; readonly fixedMs: number }, { periodMs }: PeriodTimes): number | null {
+  const keys = groups[0]!, i = keys.indexOf(me), n = keys.length, ms = callMs + ANSWER_MS + ((i - from / periodMs) % n + n) % n * TURN_MS
   return i < 0 || ms > fixedMs ? null : ms
 }
 
-/** What to write by whom this device has `heard`; null where nothing changes, or it couldn't be. A person goes on with the key they vote with. */
-export function changeOf(before: PresentVoters, from: number, enrolled: Enrolled, oneLiarIn: number, heard: (key: PrincipalId) => boolean): PresenceChange | null {
-  const had = new Set(before.keys), chosen = new Map<string, PrincipalId>()
-  for (const [key, person] of [...enrolled].sort(([a], [b]) => Number(had.has(b)) - Number(had.has(a)) || (a < b ? -1 : 1))) if (!chosen.has(person) && heard(key)) chosen.set(person, key)
-  const now = new Set(chosen.values()), change = { from, came: [...now].filter(key => !had.has(key)).sort(), gone: before.keys.filter(key => !now.has(key)) }
-  return typeof afterChange(before, change, enrolled, oneLiarIn) === 'string' ? null : change
+/** What to write where the devices in `numbers` showed theirs; null where nothing would change. With enough for a draw there is a new seed every period. */
+export function presenceDue(validators: Validators, now: PresentVoters, from: number, numbers: ReadonlyMap<string, string>, may: (key: PrincipalId, person: string) => boolean, rules: MemberRules): Presence | null {
+  const asked = askedAt(validators, now, from, rules.periodMs), said = presenceOf(asked, numbers, rules.periodMs), after = afterPresence(validators, now, said, may, rules)
+  if (typeof after === 'string') return null
+  const next = after.voters.at(-1), keys = (v: PresentVoters | undefined) => v?.groups.flat().join()
+  return asked.enrolled >= OPENERS || said.numbers.length > 0 || (next?.from === from && (keys(next) !== keys(now) || next.liars !== now.liars)) ? said : null
 }
 
 /**
- * Whether a voter lists the entry with this change: whoever comes has said that they are there, and nobody goes, or is left out, whom this
- * voter heard longer than `HEARD_MS` before the entry's date. `heardMs`: when it first heard that; undefined: not yet.
+ * Whether a voter lists the entry: whoever is there by it has shown this voter their number, and nobody is left out whom this voter heard longer than `HEARD_MS` before
+ * the entry's date. `heardMs`: when it first heard that; undefined: not yet.
  */
-export function rightly(before: PresentVoters, { came, gone }: PresenceChange, atMs: number, enrolled: Enrolled, heardMs: (key: PrincipalId) => number | undefined): boolean {
-  if (came.some(key => heardMs(key) === undefined)) return false
-  const leave = new Set(gone), there = new Set([...before.keys.filter(key => !leave.has(key)), ...came].map(key => enrolled.get(key)))
-  return [...enrolled].every(([key, person]) => there.has(person) || (heardMs(key) ?? Number.POSITIVE_INFINITY) > atMs - HEARD_MS)
+export function rightly(asked: Asked, said: Presence, atMs: number, heardMs: (key: PrincipalId) => number | undefined): boolean {
+  const there = new Set(thereOf(asked, said)?.map(d => d.key))
+  return asked.devices.every(({ key }) => { const ms = heardMs(key); return there.has(key) ? ms !== undefined : ms === undefined || ms > atMs - HEARD_MS })
 }
