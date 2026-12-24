@@ -22,6 +22,25 @@ Emitted code, from `npx tsx bench/pausing/pass.ts`; ranges are the best of sever
 work. In the loop with a call through the table the pass is slower than metering alone. It is not the handler and not the
 depth check (without either it takes as long); the cause is not known.
 
+The same programs in the browsers (`npx tsx bench/pausing/browsers.ts`), in ms, the best of eight runs, all on one rented
+machine. The results and the fuel are the same in all forms, also when a program is stopped nine times and goes on in a fresh
+instance each time:
+
+| | | metered only | Asyncify, page checks | the pass, page checks | the pass without | in ten slices, without |
+|---|---|---|---|---|---|---|
+| Chromium 158 | nested calls | 44 | 150 | 32 | 25 | 31 |
+| | loads and stores | 55 | 268 | 137 | 78 | 98 |
+| | tight loop | 72 | 191 | 73 | 72 | 94 |
+| | table call | 182 | 486 | 343 | 153 | 338 |
+| Firefox 159 | nested calls | 46 | 191 | 66 | 66 | 75 |
+| | loads and stores | 62 | 270 | 190 | 86 | 153 |
+| | tight loop | 164 | 691 | 181 | 145 | 188 |
+| | table call | 372 | 619 | 424 | 279 | 359 |
+| WebKit 27.2 | nested calls | 49 | 224 | 52 | 30 | 75 |
+| | loads and stores | 45 | 136 | 66 | 37 | 78 |
+| | tight loop | 72 | 215 | 138 | 72 | 152 |
+| | table call | 105 | 247 | 163 | 100 | 243 |
+
 CPython again, all three forms on one rented machine that was busy with other jobs, so only the relations count:
 
 | | metered | Asyncify, `io+fuel` | the pass |
@@ -243,7 +262,7 @@ optimizer.
 
 ## Open
 
-- Safari and Firefox: measured only in V8 so far.
+- CPython in Firefox and Safari: only the small programs are measured there.
 - The table call loop, where the pass is a fifth slower than metering alone (105 ms against 84 for 30 million rounds).
 - The cost of the fuel store before a load or store. It is there only for the exact fuel of a program that traps.
 - A program whose pages are all there needs no page checks. Asyncify's programs have a stripped copy for that; here it

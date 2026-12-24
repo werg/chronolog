@@ -25,6 +25,14 @@ export type PausingOutcome =
   | { readonly status: 'stopped'; readonly state: PausedState }
   | { readonly status: 'trapped' | 'fuel_exhausted' | 'stack_exhausted' }
 
+const same = (a: Uint8Array, b: Uint8Array): boolean => a.every((v, i) => v === b[i])
+const concat = (parts: readonly Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) { out.set(p, at); at += p.length }
+  return out
+}
+
 const PAGE = 4096
 /** The pages of a program made with page checks: all absent at first, and garbage until the program asks for them. */
 class LazyPages {
@@ -60,7 +68,7 @@ class LazyPages {
     const each = (f: (page: number, at: number) => void): void => { for (let page = 0; page < pages; page++) if (this.#absent[page] !== 0) f(page, page * PAGE) }
     each((_, at) => { bytes.set(this.image.subarray(at, at + PAGE), at) })
     try { return call() } finally {
-      each((page, at) => { if (Buffer.compare(bytes.subarray(at, at + PAGE), this.image.subarray(at, at + PAGE)) === 0) bytes.fill(0xa5, at, at + PAGE); else this.#absent[page] = 0 })
+      each((page, at) => { if (same(bytes.subarray(at, at + PAGE), this.image.subarray(at, at + PAGE))) bytes.fill(0xa5, at, at + PAGE); else this.#absent[page] = 0 })
       for (let page = -1; page < pages; page++) this.#mark(page)
     }
   }
@@ -207,7 +215,7 @@ export class PausingRunner {
       if (error instanceof Exception && error.is(e[PAUSE_TAG])) {
         // Left over from the last host call. The frames say how deep the program is, from where its entry was called: here from nowhere
         global(WASM_DEPTH_GLOBAL_EXPORT).value = 0
-        const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined, frames = Buffer.concat([...aside].reverse().map(f => f.bytes))
+        const memory = e[PAUSE_MEMORY] as WebAssembly.Memory | undefined, frames = concat([...aside].reverse().map(f => f.bytes))
         return { status: 'stopped', state: {
           entry, memory: memory === undefined ? new Uint8Array(0) : new Uint8Array(memory.buffer).slice(),
           globals: this.program.globals.map(({ index, type }) => type === F32 || type === F64
