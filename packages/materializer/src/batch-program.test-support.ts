@@ -1,5 +1,5 @@
 /** The batch program of the tests (rust/batch-fixture), what one can ask it, and a store that notices what is missing. Runs in Node and in browsers. */
-import { bytesToHex, encodeCanonicalCbor, hexToBytes, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { computeCasHash, type CasNode } from '@chronolog/records'
 import {
   loadBatchProgram, type BatchBound, type BatchContext, type BatchFact, type BatchHost, type BatchKey, type BatchLimits, type BatchNode, type BatchProgram, type BatchRefused, type BatchResult,
@@ -27,19 +27,22 @@ export const put = (name: string, value: string): Uint8Array => of('put', key(na
 export const empty = of('empty')
 /** Read the row that this row names. */
 export const chase = (name: Uint8Array): Uint8Array => of('chase', name)
-export const signed = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): Uint8Array => of('signed', publicKey, message, signature)
-/** `row`: one it names, for a log that takes only facts with a topic. */
+/** `by`: the id of a key. `row`: one it names, for a log that takes only facts with a topic. */
+export const signed = (by: Uint8Array, message: Uint8Array, signature: Uint8Array, row?: string): Uint8Array => of('signed', by, message, signature, ...(row === undefined ? [] : [key(row)]))
+/** The same, and `bound` keeps quiet about `by`. */
+export const unnamed = (by: Uint8Array, message: Uint8Array, signature: Uint8Array, row?: string): Uint8Array => of('unnamed', by, message, signature, ...(row === undefined ? [] : [key(row)]))
 /** Ask `program`, or without `gives` by its hash alone. */
 export const asking = (program: Uint8Array, message: Uint8Array, instructions: number, gives = true, hash = computeCasHash(program)): Uint8Array =>
   of('ask', hexToBytes(hash), message, BigInt(instructions), gives ? program : NONE)
-export const judged = (module: Uint8Array, message: Uint8Array, row?: string): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row)]))
+/** `signers`: whose signatures the step holds, as `bound` says it then. */
+export const judged = (module: Uint8Array, message: Uint8Array, row?: string, ...signers: readonly Uint8Array[]): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row), ...signers]))
 /** Accepted up to this time. */
 export const until = (ms: number): Uint8Array => of('until', BigInt(ms))
 /** Like `pay`, without looking at what the other has. */
 export const give = (from: string, to: string, amount: number): Uint8Array => of('give', key(from), key(to), BigInt(amount))
 /** An entry of its own, and its seal. */
 export const own = (by: Uint8Array, datedMs: number, after: Uint8Array = NONE): Uint8Array => of('own', by, BigInt(datedMs), after)
-export const seal = (publicKey: Uint8Array, signature: Uint8Array): Uint8Array<ArrayBuffer> => new Uint8Array(of(publicKey, signature))
+export const seal = (signer: Uint8Array, signature: Uint8Array): Uint8Array<ArrayBuffer> => new Uint8Array(of(signer, signature))
 /** Work of about a thousand instructions a unit, of which it admits to `says` units of fuel at 2,000 each. */
 export const spin = (says: number, units: number): Uint8Array => of('spin', BigInt(says), BigInt(units))
 /** So many steps through 64 MiB in an order that no cache foresees. */
@@ -88,6 +91,8 @@ export class Store implements BatchHost {
   /** Held somewhere, and not here. */
   readonly away = new Set<string>()
   readonly programs = new Map<string, BatchProgram>()
+  /** Whole keys, by the hex of their ids. */
+  readonly keys = new Map<string, Uint8Array>()
   /** What each part was called when it was made. */
   readonly names = new Set<string>()
   reads = 0
@@ -96,6 +101,13 @@ export class Store implements BatchHost {
     if (this.away.has(part.hash)) return null
     if (!this.names.has(partName(topic, part))) throw new Error(`nobody made ${partName(topic, part)}`)
     return this.nodes.get(part.hash) ?? null
+  }
+  key(by: Uint8Array): Uint8Array | null { return this.keys.get(bytesToHex(by)) ?? null }
+  /** From now on it has this key. Its id. */
+  meets(publicKey: Uint8Array): Uint8Array {
+    const id = principalIdSync(publicKey)
+    this.keys.set(bytesToHex(id), publicKey)
+    return id
   }
   program(module: string): BatchProgram {
     const program = this.programs.get(module)
@@ -121,6 +133,7 @@ export class Store implements BatchHost {
     const out = new Store()
     for (const [hash, node] of this.nodes) out.nodes.set(hash, node)
     for (const name of this.names) out.names.add(name)
+    for (const [id, key] of this.keys) out.keys.set(id, key)
     for (const [module, program] of this.programs) out.programs.set(module, program)
     return out
   }

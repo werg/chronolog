@@ -27,7 +27,7 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
- *   `ramRoot` + `checkpointRoot`; what a step writes is applied to its topics with it (`appliesOf`).
+ *   `ramRoot` + `checkpointRoot`; what a step writes is applied to its topics with it (`applies`).
  * - O(1) CoW `fork` cloning a child PID sharing `checkpointRoot` & `ramRoot` with zero bytes copied.
  * - Optional `spawn` `packages` (name -> content ref): mounted read-only at `/pkg/<name>` over the
  *   descriptor's own, as for a one-shot run. They are part of the process (`stateRoot`) and of
@@ -117,14 +117,13 @@ function withMode(tty, mode) {
     ...(tty.blockingStdin === false ? { blockingStdin: false } : {}) });
 }
 
-function normalizeState(state, tx) {
+function normalizeState(state) {
   if (!state || typeof state !== 'object' || state.format !== PROC_TREE_FORMAT) {
     return {
       format: PROC_TREE_FORMAT,
       drive: 'vfs',
       procs: {},
       order: [],
-      driveOutput: null,
     };
   }
   return {
@@ -132,8 +131,6 @@ function normalizeState(state, tx) {
     drive: typeof state.drive === 'string' ? state.drive : 'vfs',
     procs: { ...(state.procs || {}) },
     order: Array.isArray(state.order) ? state.order.slice() : [],
-    driveOutput: tx && ofPart(state.driveOutput, tx) ? state.driveOutput : null,
-    ...(tx && ofPart(state.staged, tx) ? { staged: state.staged } : {}),
     // Only a tree with pipes between processes keeps them.
     ...(state.pipes && typeof state.pipes === 'object' && Object.keys(state.pipes).length > 0 ? { pipes: { ...state.pipes } } : {}),
   };
@@ -286,39 +283,19 @@ function canStageDriveCommand(c, allowed) {
         (allowed === undefined || allowed.some(prefix => '/mnt' + path === prefix || ('/mnt' + path).startsWith(prefix + '/')))));
 }
 
-// What processes wrote in this part of the operation, the files for the drive and the commands for
-// other topics: the runs of one part add up, in order, and the next part starts with none.
-const partOf = tx => ({ opId: tx.opId, part: tx.updateIndex ?? 0 });
-const ofPart = (output, tx) => !!output && output.opId === tx.opId && output.part === (tx.updateIndex ?? 0);
+/** Where a part keeps what its processes wrote, topic by topic, until it returns it as `applies`. The state never holds it. */
+const SENT = Symbol('sent');
 
-function stageWrites(cur, ran, tx) {
-  const topics = ran.proc.capabilities?.topicWrites;
-  if (ran.driveCommands.length > 0) {
-    cur.driveOutput = { ...partOf(tx), commands: [...(cur.driveOutput?.commands ?? []), ...ran.driveCommands], ...(topics ? { topics } : {}) };
-  }
-  if (ran.writes) {
-    // A topic may have any name, `__proto__` too.
-    const merged = new Map(Object.entries(cur.staged?.topics ?? {}));
-    for (const [topic, list] of Object.entries(ran.writes)) merged.set(topic, [...(merged.get(topic) ?? []), ...list]);
-    cur.staged = { ...partOf(tx), topics: Object.fromEntries(merged) };
-  }
+function send(cur, topic, commands) {
+  if (commands.length === 0) return;
+  cur[SENT] ??= new Map();
+  cur[SENT].set(topic, [...(cur[SENT].get(topic) ?? []), ...commands]);
 }
 
-// The topics that take what processes wrote in this part: the drive, and each they sent commands.
-// The fold runs their `applyFrom` right after the part (docs/PARALLEL_FOLDS.md), and one that
-// refuses, or that the writer may not write to, refuses it. A program that runs processes with
-// `procTreeComponent` returns them as its `applies`.
-export function appliesOf(state, tx) {
-  const topics = ofPart(state?.staged, tx) ? Object.keys(state.staged.topics).filter(t => state.staged.topics[t].length > 0) : [];
-  return (ofPart(state?.driveOutput, tx) ? [state.drive, ...topics] : topics).sort();
+function sendWrites(cur, ran) {
+  send(cur, cur.drive, ran.driveCommands);
+  for (const [topic, commands] of Object.entries(ran.writes ?? {})) send(cur, topic, commands);
 }
-
-// Whether a later part applies from this tree itself, which would apply what the fold applies again.
-const appliesItself = tx => {
-  const self = tx.updates?.[tx.updateIndex]?.topic;
-  return self !== undefined && tx.updates.slice(tx.updateIndex + 1).some(u =>
-    (u?.input?.command ?? u?.input?.action) === 'applyFrom' && (u.input.arguments ?? u.input).topic === self);
-};
 
 function computeProcRoot(p) {
   return sha256(JSON.stringify({
@@ -500,9 +477,9 @@ function shownBy(out) {
 // the last step of the fact whose text was cut, `stdoutDeltaBytes` the length of all the fact showed.
 function showing(proc, shown, tx) {
   const { stdoutDelta: text, stdoutDeltaBytes: bytes, stdoutDeltaRef: blob, ...rest } = proc;
-  const before = proc.deltaOp === tx.opId ? { text, bytes, ref: blob } : { text: '' };
+  const fact = tx.factId ?? tx.opId, before = proc.deltaFact === fact ? { text, bytes, ref: blob } : { text: '' };
   const ref = shown.ref ?? before.ref;
-  return { ...rest, stdoutDelta: before.text + shown.text, deltaOp: tx.opId,
+  return { ...rest, stdoutDelta: before.text + shown.text, deltaFact: fact,
     ...(ref === undefined ? {} : { stdoutDeltaRef: ref,
       stdoutDeltaBytes: (before.bytes ?? utf8Length(before.text)) + (shown.bytes ?? utf8Length(shown.text)) }) };
 }
@@ -678,7 +655,7 @@ function runAndSettle(cur, proc, tx, ctx, opts, events, chain) {
   }
   cur.procs[proc.pid] = ran.proc;
   events.push(ran.event);
-  stageWrites(cur, ran, tx);
+  sendWrites(cur, ran);
   return afterQuantum(cur, ran, tx, ctx, events, chain);
 }
 
@@ -1128,7 +1105,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   if (!Array.isArray(driveCommands) || !driveCommands.every(c => canStageDriveCommand(c, capabilities.vfsAllow))) {
     return { ok: false, code: 'proc:path_denied' };
   }
-  if (out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) {
+  if ((out.writes && Object.keys(out.writes).some(topic => !capabilities.topicWrites?.includes(topic))) ||
+      (driveCommands.length > 0 && capabilities.topicWrites && !capabilities.topicWrites.includes(cur.drive))) {
     return { ok: false, code: 'proc:topic_denied' };
   }
 
@@ -1209,16 +1187,18 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
 export const procTreeComponent = {
   reduce(state, tx, ctx) {
     const out = procTreeComponent.run(state, tx, ctx);
-    const applies = out.ok === true ? appliesOf(out.state, tx) : [];
-    return applies.length > 0 ? { ...out, applies } : out;
+    const sent = out.ok === true ? out.state?.[SENT] : undefined;
+    if (sent === undefined) return out;
+    delete out.state[SENT];
+    // The fold hands them on right after this part (docs/PARALLEL_FOLDS.md); a topic that refuses, or that the writer may not write to, refuses it
+    return { ...out, applies: [...sent.keys()].sort().map(topic => ({ topic, commands: sent.get(topic) })) };
   },
 
   run(state, tx, ctx) {
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const action = typeof input.action === 'string' ? input.action : 'step';
-    if (appliesItself(tx)) return { ok: false, code: 'proc:applies_itself' };
-    const cur = normalizeState(state, tx);
+    const cur = normalizeState(state);
     const nowMs = Number(tx.authorTimestampMs || 0);
 
     if (action === 'spawn') {
@@ -1331,7 +1311,7 @@ export const procTreeComponent = {
         if (!ran.ok) return ran;
         proc = ran.proc;
         events.push(ran.event);
-        stageWrites(cur, ran, tx);
+        sendWrites(cur, ran);
       }
 
       if (parentPid !== null) {

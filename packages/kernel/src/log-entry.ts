@@ -1,5 +1,5 @@
 import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
-import { approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+import { approvalOf, commandId, commandsBase, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
 import { readShown, shownFits, shownPart, type ShownRows } from './shown.js'
 
 /** One command of an entry (`do/n`). */
@@ -41,6 +41,8 @@ export interface LogEntry {
   readonly approved: boolean
   /** Those who sign along, ascending. */
   readonly along: readonly Uint8Array[]
+  /** Whose signatures its programs check beside its author's, by the ids of their keys, ascending. The log looks at none of them, and has all their keys before it takes the entry. */
+  readonly signers: readonly Uint8Array[]
   /** The family's root log, in hex, if its other logs may take the entry over. */
   readonly family: string | null
   /** An entry of another log of the family that this one takes over. Its own seal is the session's to check. */
@@ -51,6 +53,7 @@ export interface LogEntry {
 
 export const MAX_ENTRY_CONTENT = 256
 export const MAX_ENTRY_EXPECTATIONS = 64
+export const MAX_ENTRY_SIGNERS = 512
 
 class WrongValue extends Error {}
 const must = (holds: boolean): void => { if (!holds) throw new WrongValue() }
@@ -105,8 +108,8 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
   const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
-  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], shown: [], approved: false, along: [], family: null, takes: null }
-  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
+  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], shown: [], approved: false, along: [], signers: [], family: null, takes: null }
+  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], signers: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
   const shown: ShownRows[] = []
   if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
   if (!shownFits(parts)) return { ...base, ...nothing, wrong: 'shown' }
@@ -125,6 +128,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
         approved = true
       }
       else if (name === 'with') along = digestsOf(part, MAX_ENTRY_CONTENT)
+      else if (name === 'signers') signers = digestsOf(part, MAX_ENTRY_SIGNERS)
       else if (name === 'family') { const [root] = only(part, 1); must(isDigest(root)); family = bytesToHex(root as Uint8Array) }
       else if (name === 'after') { const [before] = only(part, 1); must(before === null || isDigest(before)) }
       else if (name === 'entry') takes = takenOf(part, parts)
@@ -133,7 +137,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       return { ...base, ...nothing, wrong: name }
     }
   }
-  return { ...base, commands, says, notes, expects, content, shown, approved, along, family, takes, wrong: null }
+  return { ...base, commands, says, notes, expects, content, shown, approved, along, signers, family, takes, wrong: null }
 }
 
 /** What an author wants an entry to say. */
@@ -150,6 +154,8 @@ export interface EntryDraft {
   /** Its author was shown its commands and agreed to them. Never set for what a page alone asked for. */
   readonly approved?: boolean
   readonly along?: readonly Uint8Array[]
+  /** In any order. */
+  readonly signers?: readonly Uint8Array[]
   readonly family?: string | null
   /** The id of the author's entry before this one. */
   readonly after?: Uint8Array | null
@@ -164,6 +170,21 @@ export function writingOf(entry: LogEntry): LogEntry {
   return taken === undefined ? entry : { ...taken, head: { ...taken.head, log: entry.head.log, at: entry.head.at }, family: null }
 }
 
+const BASES = new WeakMap<LogEntry, Uint8Array>()
+
+/**
+ * `tx.opId` of an entry's command, or of the one it sent on at the further places. An entry that was taken over has those of the
+ * log it was written in. The fuel its author gives is no part of it: a write that ran out may come again with more.
+ */
+export function commandIdOf(entry: LogEntry, ...place: readonly number[]): string {
+  const written = entry.takes?.entry ?? entry
+  let base = BASES.get(written)
+  if (base === undefined) {
+    BASES.set(written, base = commandsBase(written.head, written.request!, written.commands.map(c => [c.topic, c.command, c.input])))
+  }
+  return commandId(base, place)
+}
+
 /** The parts that say it, in an entry with this seed. */
 export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
   const { request = { id: bytesToHex(random()) } } = draft, content = [...new Set(draft.content ?? [])].sort()
@@ -176,6 +197,7 @@ export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
     ...(draft.shown ?? []).map((s, i) => shownPart(i, s)),
     ...((draft.expects?.length ?? 0) > 0 ? [['expects', draft.expects!.map(e => [e.topic, e.entry === null ? null : hexToBytes(e.entry)])] as const] : []),
     ...((draft.along?.length ?? 0) > 0 ? [['with', [...draft.along!].sort(compareBytes)] as const] : []),
+    ...((draft.signers?.length ?? 0) > 0 ? [['signers', [...draft.signers!].sort(compareBytes)] as const] : []),
     ...(draft.takes !== undefined ? [entryPart(draft.takes)] : []),
     ...(typeof draft.family === 'string' ? [['family', hexToBytes(draft.family)] as const] : []),
     ...(draft.after !== undefined ? [['after', draft.after] as const] : []),
