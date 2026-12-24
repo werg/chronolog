@@ -2818,12 +2818,13 @@ function buildQuantumWasiHost(init: {
       }
       if (entry?.kind === 'chronolog' && entry.http !== undefined && entry.offset >= fdSize(entry)) {
         // An HTTP call waits, like `await_http`, until the owner's receipt is delivered.
-        const receipt = takeHttpReceipt(entry.http.id as string)
+        const receipt = httpReceipt(entry.http.id as string)
         if (receipt === null) {
           httpRequest = { ...entry.http, id: entry.http.id as string }
           return 6 // AGAIN: the process suspends at its next poll point with waitReason http:<id>
         }
         const { data, body } = chronologDeviceHttpAnswer(receipt, openHttpBody, wholeBlob, bytes => bytesToHex(sha256Sync(bytes)))
+        takeHttpReceipt(entry.http.id as string)
         entry.data = data
         if (body !== undefined) entry.content = PagedFile.over(body, pageStore)
         entry.offset = 0
@@ -2832,12 +2833,15 @@ function buildQuantumWasiHost(init: {
       if (entry === undefined || (entry.kind !== 'file' && entry.kind !== 'chronolog')) return 8
       const { parts, total } = guest.pieces(iovsPtr, iovsLen, Math.max(0, fdSize(entry) - entry.offset), pay)
       chargeCall(total)
+      // The position moves once all is read: a call that lacks content is made again
+      let at = entry.offset
       for (const part of parts) {
-        const head = entry.data.subarray(entry.offset, entry.offset + part.byteLength)
+        const head = entry.data.subarray(at, at + part.byteLength)
         part.set(head)
-        entry.content?.readInto(entry.offset + head.byteLength - entry.data.byteLength, part.subarray(head.byteLength))
-        entry.offset += part.byteLength
+        entry.content?.readInto(at + head.byteLength - entry.data.byteLength, part.subarray(head.byteLength))
+        at += part.byteLength
       }
+      entry.offset = at
       dv().setUint32(nreadPtr >>> 0, total, true)
       return 0
     },
@@ -3371,6 +3375,7 @@ function buildQuantumWasiHost(init: {
     return stageWrite(kind, readStr(tp, tl) || kind, () => parseJson(readStr(rp, rl)))
   }
   // The owner's receipt for an HTTP wait, taken from the inbox once.
+  const httpReceipt = (id: string): string | null => inbox.find(d => d.kind === 'http' && d.requestId === id)?.data ?? null
   const takeHttpReceipt = (id: string): string | null => {
     const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === id)
     if (i < 0) return null
@@ -3785,6 +3790,7 @@ const STEPS_REMEMBERED = 16
 interface QuantumAttempts {
   lazyRestarts: number
   readonly sides: StepSideBuilds
+  readonly loadMissing: (error: unknown) => Promise<void> | null
 }
 
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
@@ -3798,7 +3804,6 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     allowed: options.queriesLog === true, answers: new Map(),
     ...(partition === 'public' || queryTopic === undefined ? {} : { content: { ahead: new ContentAhead(cas), ask: async (query: ContentQuery) => queryTopic('$content', query) } }),
   }
-  const attempts: QuantumAttempts = { lazyRestarts: 0, sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition) }
   const faults = new FaultReadAhead(cas, readPart, treeRoot, options.packages ?? {})
   const stopsKey = JSON.stringify([readPart, options.programRef, treeRoot, options.quantum.checkpointRoot ?? null, options.packages ?? {}])
   const load = async (error: MissingDependencyError): Promise<boolean> => {
@@ -3807,6 +3812,23 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     return true
   }
   const stoppedFor: MissingDependencyError[] = []
+  let paused = ''
+  const attempts: QuantumAttempts = {
+    lazyRestarts: 0,
+    sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition),
+    loadMissing: error => {
+      // What was loaded and is missing again is for the loop below, which gives up at some point
+      if (!(error instanceof MissingDependencyError) || error.hash === paused) return null
+      paused = error.hash
+      return load(error).catch(() => false).then(loaded => {
+        // Why it could not be loaded is this device's matter and never the program's: the attempt ends
+        // for the missing content, and the loop meets the failure itself
+        if (!loaded) throw error
+        perfCount('wasi-proc-v3.fault-pause')
+        stoppedFor.push(error)
+      })
+    },
+  }
   try {
     const before = stepStops.get(stopsKey) ?? []
     // What a stop reads ahead is found through the packages
@@ -4203,6 +4225,7 @@ async function runQuantum(
           onMemory: wasiHost.bindMemory,
           shouldYield: wasiHost.shouldYield,
           boundarySignal: wasiHost.boundarySignal,
+          loadMissing: attempts.loadMissing,
           linking: {
             readFile: wasiHost.readFile,
             cwd: wasiHost.cwd,

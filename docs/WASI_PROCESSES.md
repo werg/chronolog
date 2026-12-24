@@ -810,8 +810,8 @@ fails.
 A run reads its store synchronously and restarts on a node the store does not hold yet. A fault
 inside a content tree the run reads whole (a package's library, a package file it reads, a drive
 file's pages or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
-starts again, so a cold run restarts about once per tree instead of once per node; a resident
-process does the same for each step. A lookup of a package file outside its `/lib` (a `stat`, or
+starts again, so a cold run restarts about once per tree instead of once per node. A resident
+process's step loads the same, but goes on where it is ([below](#a-step-pauses-where-it-lacks-content)). A lookup of a package file outside its `/lib` (a `stat`, or
 an open for its size: CPython resolving `sys.executable`) loads only the file's root node, with the
 roots of the files beside it, each alone; a read of the file then loads that file, never the rest of
 the package (`wasi-proc-v3-pkg-lookup.test.ts`). The loaded nodes are retained for the run (beyond the
@@ -830,6 +830,28 @@ the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cac
 one). A resident process's program is read from the store once and reused across steps. A side
 module whose file the store has not loaded interrupts the step like any other fault; it never
 fails the `dlopen`, so a cold device records what a warm one does.
+
+### A step pauses where it lacks content
+
+A step of a resident process that opens, looks at, lists or reads what is not loaded pauses in that
+call, and the call is made again once the content is there (`wasm-paused-reads.ts`). So a step that
+walks many files repeats none of its work for them. The engine keeps the stack
+(`WebAssembly.Suspending` and `promising`: Chrome 137, Firefox 153, Safari 27, Node 24), so programs
+need no other build. The step starts again from its checkpoint, as before:
+
+- in an engine without these;
+- for a miss in any other call (a write into a stored file, `dlopen`, `mmap`, the program of a child);
+- where a function of the host lies below the call on the stack: a constructor that `dlopen` runs, or
+  calls nested deeper than one chunk ([WASM_CONTINUATIONS.md](WASM_CONTINUATIONS.md#calls-nested-deeply));
+- when the content cannot be loaded. The step then fails as this device's, never with an outcome.
+
+A one-shot run always starts again.
+
+Nothing tells which of these happened: output, fuel, reads and checkpoints are the same. For that a call that may
+pause changes nothing of the host's before it has read all it reads, and what it charged is given back
+before it is made again (`wasi-proc-v3-paused-reads.test.ts`).
+
+### Packages
 
 A run never loads a mounted package whole. Its root node (the package
 and its file list) and its library's index are read alone, without what they link: a `stat` of

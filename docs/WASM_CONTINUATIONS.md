@@ -47,8 +47,8 @@ Options:
   more ends with `WASM_CONTINUATION_DEPTH_EXHAUSTED`. What is not used costs nothing; `allowWasi`.
 - `polls`: `fuel` (default) stops after any fuel check, so a process runs in bounded quanta. `io`
   stops only where the program waits: a `fd_read` or `poll_oneoff` that would block (`EAGAIN`) or an
-  `await_input` that finds nothing stops, then calls again once resumed, and `sched_yield` stops
-  after its call. A quantum then runs until the program waits or exits, and Asyncify instruments
+  `await_input` that finds nothing stops, then calls again once resumed. After a `sched_yield` it
+  stops only if the quantum's fuel is used or the host asks for it. A quantum then runs until the program waits or exits, and Asyncify instruments
   only the functions that can reach such a call. `io+fuel` stops where the program waits, as
   `io` does, and also at the first slice stop once its quantum's fuel is used, so a program that
   never waits still runs in bounded quanta. A slice stop sits at the top of every loop iteration

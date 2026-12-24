@@ -588,6 +588,7 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A program asks for up to 64 addresses of a site at once** (`also` in a `chronolog-http/v2` request). One wait and one signed receipt answer all of them, in the order they were named, so an install that needs hundreds of files takes a few steps. `accept` sets the request's `Accept` header. See `docs/PROC_HTTP.md`.
 - **A process may write any number of files.** After 800 changed drive paths it goes on in a next step. Before, a step of more than about 1,300 files was refused whole, however often it was submitted.
 - **A write into a directory of many files no longer starts over for each file the device has only in storage.** A range read asks for everything it lacks at once. One step of a large `npm install` took minutes before.
+- **A resident process waits where it lacks a file and goes on there.** Before, its step started again for each file, or few files, that the device had not loaded: 25 times, 33 of 38 seconds, in one `%pip install numpy`. This needs Chrome 137, Firefox 153, Safari 27 or Node 24. Older engines start again as before, with the same results.
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
 

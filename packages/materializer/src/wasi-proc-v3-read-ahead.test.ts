@@ -1,7 +1,7 @@
-// A process's step starts again for content its device has not loaded. One that reads file after
-// file, as Python does for an import and pip for a wheel's files, would start again for each: after
-// the first few stops each stop also loads what the step may read next, so their number grows with
-// the logarithm of what it reads (as in a one-shot run: wasi-proc-v3-repeated-work.test.ts). The
+// A process's step waits for content its device has not loaded. One that reads file after file, as
+// Python does for an import and pip for a wheel's files, would wait for each in turn: after the first
+// few stops each stop also loads what the step may read next, so their number grows with the
+// logarithm of what it reads (as in a one-shot run: wasi-proc-v3-repeated-work.test.ts). The
 // same step run again, as an operation is after its preview, loads what it needs before it begins.
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
@@ -48,7 +48,7 @@ const content = (i: number): Uint8Array => { const bytes = utf8(` ${i}`.padEnd(2
 const sumTo = (count: number) => Array.from({ length: count }, (_, i) => i % 256).reduce((a, b) => a + b) % 64
 const numbered = <T>(count: number, entry: (name: string, i: number) => T): T[] => Array.from({ length: count }, (_, i) => entry(String(i).padStart(3, '0'), i))
 
-/** Runs the step of `program` on a device that has loaded nothing of `store`: its exit code, and how often it started again. */
+/** Runs the step of `program` on a device that has loaded nothing of `store`: its exit code, and how often it stopped for content. */
 async function stepOf(cas: ContentAddressedStore, program: Uint8Array, packages: Record<string, string>) {
   const ref = await putWasmContinuationProgram(cas, await compileWasmContinuation(program, { ...LIMITS, allowWasi: true }), 'public')
   return async (store: BytesStore) => {
@@ -58,19 +58,19 @@ async function stepOf(cas: ContentAddressedStore, program: Uint8Array, packages:
       cas: new ContentAddressedStore({ store }), partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } },
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages, program: ref, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 50_000_000 },
     })
-    return { exitCode: (output as { exitCode?: number }).exitCode, restarts: perfCounters()['wasi-proc-v3.fault-restart'] ?? 0 }
+    return { exitCode: (output as { exitCode?: number }).exitCode, stops: (perfCounters()['wasi-proc-v3.fault-pause'] ?? 0) + (perfCounters()['wasi-proc-v3.fault-restart'] ?? 0) }
   }
 }
 
-it('a step that reads many files its device has not loaded starts again a few times, not once for each, and not at all when it runs again', async () => {
+it('a step that reads many files its device has not loaded stops a few times, not once for each, and not at all when it runs again', async () => {
   const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
   const files = Object.fromEntries(numbered(400, (name, i) => [`${name}/f`, content(i)]))
   const step = await stepOf(cas, reader('/pkg/t/', '/f', 400), { t: (await putTreeDag(cas, files, 'public')).ref })
   const first = await step(store)
   expect(first.exitCode).toBe(sumTo(400))
-  expect(first.restarts).toBeGreaterThan(0)
-  expect(first.restarts).toBeLessThan(20)
-  expect(await step(store)).toEqual({ exitCode: sumTo(400), restarts: 0 })
+  expect(first.stops).toBeGreaterThan(0)
+  expect(first.stops).toBeLessThan(20)
+  expect(await step(store)).toEqual({ exitCode: sumTo(400), stops: 0 })
 
   // A file nobody holds still stops the step that reads it, however much was read ahead
   const lost = computeBlobDagHash(content(399))
@@ -81,13 +81,13 @@ it('a step that reads many files its device has not loaded starts again a few ti
   await expect(step(holed)).rejects.toMatchObject({ hash: lost })
 })
 
-it('a step that reads a file of each library on its path starts again a few times, not once for each library', async () => {
+it('a step that reads a file of each library on its path stops a few times, not once for each library', async () => {
   const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
   const packages = Object.fromEntries(await Promise.all(numbered(60, async (name, i) => {
     const libRoot = (await putTreeDag(cas, { f: content(i) }, 'public')).ref
     return [`p${name}`, (await putPackageDag(cas, { name: `p${name}`, version: '1', files: { 'bin': content(0) }, tool: { libRoot } }, 'public')).ref] as const
   })))
-  const { exitCode, restarts } = await (await stepOf(cas, reader('/pkg/p', '/lib/f', 60, true), packages))(store)
+  const { exitCode, stops } = await (await stepOf(cas, reader('/pkg/p', '/lib/f', 60, true), packages))(store)
   expect(exitCode).toBe(sumTo(60))
-  expect(restarts).toBeLessThan(15)
+  expect(stops).toBeLessThan(15)
 })
