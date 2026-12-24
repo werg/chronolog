@@ -21,8 +21,10 @@ async function service() {
   })
   const chain = (by: typeof owner, heights: number, from: { height: number; head: string }, step: StepName = NO_STEP, salt = 0): SequenceCertificate[] => {
     let { height, head } = from
+    // A step's first batch goes by the authority as of the step at least
+    const since = step === NO_STEP ? T0 : now
     return Array.from({ length: heights }, () => {
-      const batch: SequenceBatch = { height: ++height, prev: head, step, programs: '0'.repeat(64), atMs: T0 + 10 * height + salt, authorityMs: T0 + 10 * height, ids: [] }
+      const batch: SequenceBatch = { height: ++height, prev: head, step, programs: '0'.repeat(64), atMs: since + 10 * height + salt, authorityMs: since + 10 * height, ids: [] }
       head = sequenceBatchDigest(logId, 'notes', batch)
       return signSequencerCertificate(orderingKeyOf(by), logId, 'notes', batch)
     })

@@ -8494,7 +8494,7 @@ export class LogSession {
   #standingAt(entry: LogEntry, atMs: number, placeMs: number): string | null {
     const view = this.#authorityView!, said: unknown[] = [view.grants(atMs, placeMs)[entry.by] ?? null, view.account(entry.by, atMs, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
-      const guest = view.guest(entry, topic, atMs, atMs, placeMs)
+      const guest = view.guest(entry, topic, this.domainOfTopic(topic) ?? '', atMs, atMs, placeMs)
       if (guest === undefined && !view.can(entry.by, 'write', topic, atMs, placeMs)) return null
       said.push(guest ?? null)
     }
