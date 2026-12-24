@@ -5131,6 +5131,8 @@ export class LogSession {
     for (const s of starting) this.#startingKeys.set(s.epoch, s.start)
     const res = await this.#change(made, options)
     for (const s of starting) this.#startingKeys.delete(s.epoch)
+    // Another log that goes by this one hears of it once it is final (`signRights`)
+    if (res.ok && (this.#authorityView?.latest().registers.askedMs ?? 0) > 0) this.askClosing(AUTHORITY_DOMAIN, res.factId)
     return res
   }
 
