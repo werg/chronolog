@@ -65,6 +65,7 @@ import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconcile
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import { outerEntry } from './entry-log.js'
+import type { PairHalf, TagLink } from './log-session-tags.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { reportFault } from './report-fault.js'
@@ -164,6 +165,10 @@ export type PeerFactMessage =
   | { readonly t: 'seats'; readonly domains: readonly string[] }
   /** A frame of `d`'s committee driver, opaque here. */
   | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
+  /** A vote on `d` with tags for some of its voters in place of a signature (`TaggedVote`). */
+  | { readonly t: 'tagged'; readonly d: string; readonly entry: Uint8Array; readonly tags: Uint8Array }
+  /** Half of the key that two voters tag their votes with, on its way from one to the other (`PairHalf`). */
+  | ({ readonly t: 'pair' } & PairHalf)
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
   /** The sender waits until `through` is closed: who votes on `d` votes soon (`LogSession.heardAsk`). */
   | { readonly t: 'ask'; readonly d: string; readonly through: number }
@@ -264,6 +269,16 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       const d = domain()
       if (!(value.frame instanceof Uint8Array)) fail('PEER_FACT_SEQUENCE_INVALID')
       return { t: 'committee', d, frame: value.frame }
+    }
+    case 'tagged': {
+      const d = domain(), { entry, tags } = value
+      if (!(entry instanceof Uint8Array) || !(tags instanceof Uint8Array)) fail('PEER_FACT_TAGGED_INVALID')
+      return { t: 'tagged', d, entry, tags }
+    }
+    case 'pair': {
+      const { from, to, box, confirms, waits } = value
+      if (!isPrincipalId(from) || !isPrincipalId(to) || !(box instanceof Uint8Array) || !(confirms === null || confirms instanceof Uint8Array) || typeof waits !== 'boolean') fail('PEER_FACT_PAIR_INVALID')
+      return { t: 'pair', from, to, box, confirms, waits }
     }
     case 'seats': {
       const domains = list('domains', MAX_SEATS)
@@ -765,8 +780,13 @@ export class PeerFactLink {
       this.#send({ t: 'hint', d: domain, request, commands, expects })
     })
     const detachAsk = this.#o.session.onAsk((domain, through, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, through }) })
-    const detachCommittee = this.#o.session.attachCommitteeLink(this)
-    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee() }
+    const detachCommittee = this.#o.session.attachCommitteeLink(this), { peer } = this.#o
+    const tags = this.#tags = peer === undefined ? null : {
+      peer, sendTagged: ({ domain, entry, tags }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'tagged', d: domain, entry, tags }) },
+      sendPair: half => { if (!this.#closed) this.#send({ t: 'pair', ...half }) },
+    }
+    if (tags !== null) this.#o.session.tagLinks.add(tags)
+    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -821,6 +841,11 @@ export class PeerFactLink {
     }
     if (page.length > 0) this.#send({ t: 'certificates', d: domain, certificates: page.map(packCertificate), more: page.length < lacks.length })
   }
+
+  /** This link as votes by tag use it, while it runs. */
+  #tags: TagLink | null = null
+  /** Votes this device asked the peer for since it lacks them. */
+  readonly #missed = new Set<string>()
 
   /** The domains whose committee frames the peer takes, as it last said. */
   #peerSeats: ReadonlySet<string> = new Set()
@@ -1038,7 +1063,7 @@ export class PeerFactLink {
   /** Send the peer votes on `domain` it is not known to hold. */
   pushVotes(domain: string, copies: readonly string[]): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
-    const lacks = copies.filter(copy => !this.#peerHas.has(`v:${copy}`))
+    const lacks = (this.#o.session.tags?.lacks(domain, copies, this.#o.peer) ?? copies).filter(copy => !this.#peerHas.has(`v:${copy}`))
     if (lacks.length > 0) void this.#sendItems(domain, 'v', lacks, true)
   }
 
@@ -1341,6 +1366,9 @@ export class PeerFactLink {
         const result = await session.ingestPeerVotes(message.d, message.votes, { from: this, ...(message.keys === undefined ? {} : { keys: message.keys }) })
         for (const copy of result.accepted) this.#peerHas.add(`v:${copy}`)
         if (message.live === true) this.#cameTwice(message.d, 'v', result)
+        const missed = (session.tags?.missed(message.d, result.accepted) ?? []).filter(copy => !this.#missed.has(copy))
+        for (const copy of missed) this.#missed.add(copy)
+        if (missed.length > 0) this.#send({ t: 'want', d: message.d, s: 'v', ids: missed })
         const again = session.peerListedAgain(message.d)
         if (again.length > 0) this.#send({ t: 'want', d: message.d, s: 'f', ids: again })
         this.#reject(result.rejected)
@@ -1381,6 +1409,12 @@ export class PeerFactLink {
       }
       case 'seats':
         this.#peerSeats = new Set(message.domains)
+        return
+      case 'tagged':
+        if (this.#tags !== null && this.#accepts(message.d)) session.tags?.receive(this.#tags, { domain: message.d, entry: message.entry, tags: message.tags })
+        return
+      case 'pair':
+        if (this.#tags !== null) await session.tags?.receiveHalf(this.#tags, message)
         return
       case 'committee':
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)

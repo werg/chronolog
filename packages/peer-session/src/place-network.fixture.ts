@@ -1,6 +1,6 @@
 import { bytesToHex, hexToBytes, principalIdSync } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { decodeEntry, entryId, entryRoot, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { decodeAnyEntry, encodeEntry, entryCopy, entryId, entryRoot, sealEntries, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -14,6 +14,7 @@ import type { MayComeNext, TopicEntry } from './topic-histories.js'
 import type { AgreeingVote } from './vote-agreements.js'
 import { agreeingOf, VoteBook, voteOf } from './vote-book.js'
 
+const openVote = (bytes: Uint8Array) => { const entry = decodeAnyEntry(bytes); if ('sealing' in entry) throw new Error('a vote is open here'); return entry }
 /** At the start of a closing's time. */
 export const GENESIS = 1_766_400_000_000
 const LOG_ID = new Uint8Array(32).fill(0xaa), DOMAIN = 'pay'
@@ -37,6 +38,8 @@ export class Device {
   /** How far its clock is ahead, and whether it runs. */
   aheadMs = 0
   awake = true
+  /** Its votes that went out with tags alone, the last one last. */
+  bare: Uint8Array[] = []
   /** Its last vote, and its last date. */
   last: Uint8Array | null = null
   lastMs = 0
@@ -53,30 +56,57 @@ export class Device {
   now = (): number => this.net.clock.now() + this.aheadMs
 
   /** Sign a vote after its last one, or after `after`: a liar's other history. */
-  async sign(said: Said, after = this.last): Promise<{ readonly id: string; readonly bytes: Uint8Array }> {
+  async sign(said: Said, after = this.last, signed = true): Promise<{ readonly id: string; readonly bytes: Uint8Array }> {
     const at = this.lastMs = Math.max(this.now(), this.lastMs + 1)
     const head: EntryHead = { log: LOG_ID, domain: `votes/${DOMAIN}`, by: this.principal, at }, parts: EntryPart[] = [['after', after], ...voteParts(said)]
-    const { id, entry } = await signVote({ publicKey: this.key, signingSeed: this.seed }, head, parts)
+    const { id, entry } = await signVote({ publicKey: this.key, signingSeed: this.seed }, head, parts, undefined, signed)
     this.last = id
     this.net.count(said, entry.length)
+    if (!signed) this.net.made.bare++
     return { id: bytesToHex(id), bytes: entry }
   }
   /** One after another, as `OwnVotes` does it: two at once would follow the same vote. */
   vote(said: Said): Promise<{ readonly id: string }> { return this.#voting = this.#voting.then(() => this.#vote(said)) }
   #voting: Promise<{ readonly id: string }> = Promise.resolve({ id: '' })
   async #vote(said: Said): Promise<{ readonly id: string }> {
-    const { id, bytes } = await this.sign(said)
+    const names = said.closed == null && said.came == null && (said.agreements ?? []).length === 0, { id, bytes } = await this.sign(said, this.last, !this.net.tags || !names)
     this.take(bytes)
-    this.net.send(this, { vote: bytes })
+    if (this.net.tags && names) { this.bare.push(bytes); this.net.send(this, { vote: bytes }, this.net.tagged(this)) } else this.#give(bytes)
     return { id }
   }
-  take(bytes: Uint8Array): void {
-    const entry = decodeEntry(bytes), raw = entryId(entry.head, entryRoot(entry.seed, entry.parts)), id = bytesToHex(raw)
-    if (this.votes.has(id)) return
+  /** A signed vote, with those before it that only had tags. */
+  #give(bytes: Uint8Array): void { this.net.send(this, { vote: bytes, before: this.bare.splice(0).reverse() }) }
+  /** Sign the last vote, if it only had tags. */
+  show(): Promise<void> {
+    const last = this.bare.pop()
+    if (last !== undefined) {
+      const entry = openVote(last), id = entryId(entry.head, entryRoot(entry.seed, entry.parts)), bytes = encodeEntry({ ...entry, seal: sealEntries([entryCopy(id, null)], this.seed)[0]! })
+      this.book.shown(bytesToHex(id))
+      this.net.made.shown++
+      this.#give(bytes)
+    }
+    return Promise.resolve()
+  }
+  /** A signed vote, and with it those that came with tags alone: its signature stands for as much of them as one follows from the next. */
+  takeShown(bytes: Uint8Array, before: readonly Uint8Array[] = []): void {
+    let next = openVote(bytes)
+    for (const b of before) {
+      const entry = openVote(b), after = voteOf({ id: this.principal, head: next.head, parts: next.parts })?.after
+      if (after !== bytesToHex(entryId(entry.head, entryRoot(entry.seed, entry.parts)))) break
+      this.take(b, true)
+      next = entry
+    }
+    this.take(bytes)
+  }
+  /** `shown`: a signature stands for it, its own or that of a later one. */
+  take(bytes: Uint8Array, shown = false): void {
+    const entry = openVote(bytes), raw = entryId(entry.head, entryRoot(entry.seed, entry.parts)), id = bytesToHex(raw)
+    if (shown || entry.seal !== null) this.book.shown(id)
+    if (this.votes.has(id)) { if (entry.seal !== null) this.votes.set(id, bytes); return }
     this.votes.set(id, bytes)
     const of = { id: raw, head: entry.head, parts: entry.parts }, steps = agreeingOf(of), vote = voteOf(of)
     if (steps !== null) this.agreeing.push(steps)
-    if (vote !== null) this.book.add(vote)
+    if (vote !== null) { if (shown || entry.seal !== null) this.book.add(vote); else this.book.addTagged(vote) }
     this.read()
   }
   hold(entry: TopicEntry): void {
@@ -95,8 +125,8 @@ export class Device {
   startedAt(throughMs: number): PlaceHistories {
     const from = new Set([...this.book.startAt(throughMs), ...this.histories.shows(throughMs)]), book = new VoteBook({ from: throughMs }), agreeing: AgreeingVote[] = []
     for (const [id, bytes] of this.votes) {
-      const { head, parts } = decodeEntry(bytes)
-      if (head.at! <= throughMs && !from.has(id)) continue
+      const { head, parts } = openVote(bytes)
+      if (this.book.onlyTagged(id) || head.at! <= throughMs && !from.has(id)) continue
       const of = { id: hexToBytes(id), head, parts }, steps = agreeingOf(of), vote = voteOf(of)
       if (steps !== null) agreeing.push(steps)
       if (vote !== null) book.add(vote)
@@ -118,7 +148,7 @@ export class Device {
       listOf: digest => { const ids = honest.map(d => d.histories.listOf(digest)).find(l => l !== undefined); if (ids !== undefined) lists++; return ids },
     })
     for (const [id, bytes] of this.votes) {
-      const { head, parts } = decodeEntry(bytes), vote = voteOf({ id: hexToBytes(id), head, parts })
+      const { head, parts } = openVote(bytes), vote = voteOf({ id: hexToBytes(id), head, parts })
       if (vote?.came === undefined || !said.has(vote.by)) continue
       book.add({ ...vote, lists: [], also: [], closed: null, places: [], root: null })
       histories.read(book, [])
@@ -137,7 +167,7 @@ export class Device {
       saysCame: net.saysCame, held: () => [...this.entries.values()].filter(h => h.entry.atMs > this.histories.closedMs), entryOf: id => this.entries.get(id)?.entry,
       mayComeNext: (e, place) => net.mayComeNext(e, place, this), groupsAt: ms => net.groupsAt(ms),
       journal: () => journal ??= ProtocolStepJournal.open({ store: this.store, logId: bytesToHex(LOG_ID), signer: bytesToHex(this.key), owner: `run ${net.runs++}`, ...this.#kept ? {} : { create: true } }).then(j => { this.#kept = true; return j }),
-      engine: net.engine, vote: said => this.vote(said), handOn: () => undefined, want: () => undefined,
+      engine: net.engine, vote: said => this.vote(said), show: () => this.show(), handOn: () => undefined, want: () => undefined,
     })
   }
 }
@@ -151,7 +181,11 @@ export class PlaceNetwork {
   mayComeNext: (entry: TopicEntry, place: Place, by: Device) => ReturnType<MayComeNext> = () => ({ waitMs: 0 })
   runs = 0
   saysCame = false
-  readonly made = { votes: 0, bytes: 0, steps: 0, words: 0, closings: 0 }
+  /** Whether votes go out with tags alone where they may. */
+  tags = false
+  /** Whom a voter tags its votes for: all others, or those a liar picks. */
+  tagged = (_from: Device): readonly Device[] => this.devices
+  readonly made = { bare: 0, shown: 0, votes: 0, bytes: 0, steps: 0, words: 0, closings: 0 }
   #groups: readonly Groups[]
   #entries = 0
   constructor(readonly engine: () => Promise<ProtocolEngineFactory>, count: number, readonly liars: number, readonly times: PlaceVoterTimes = TIMES) {
@@ -178,10 +212,10 @@ export class PlaceNetwork {
     this.made.words += places?.length ?? 0
     if (closed != null) this.made.closings++
   }
-  send(from: Device, what: { readonly vote: Uint8Array } | { readonly entry: TopicEntry }, to: readonly Device[] = this.devices): void {
+  send(from: Device, what: { readonly vote: Uint8Array; readonly before?: readonly Uint8Array[] } | { readonly entry: TopicEntry }, to: readonly Device[] = this.devices): void {
     for (const other of to) if (other !== from && !this.cut(from, other)) this.clock.after(this.delayMs(from, other), () => {
       if (!other.awake || this.cut(from, other)) return
-      if ('vote' in what) other.take(what.vote); else other.hold(what.entry)
+      if ('vote' in what) { if (what.before === undefined) other.take(what.vote); else other.takeShown(what.vote, what.before) } else other.hold(what.entry)
       void other.voter?.look()
     })
   }
@@ -197,7 +231,7 @@ export class PlaceNetwork {
   meet(a: Device, b: Device): void {
     for (const [x, y] of [[a, b], [b, a]] as const) {
       for (const { entry } of x.entries.values()) y.hold(entry)
-      for (const bytes of x.votes.values()) y.take(bytes)
+      for (const [id, bytes] of x.votes) if (!x.book.onlyTagged(id)) y.take(bytes, true)
       void y.voter?.look()
     }
   }

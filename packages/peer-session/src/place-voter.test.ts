@@ -90,6 +90,26 @@ describe('members settle what comes next in each topic', () => {
     return { took, cost }
   }
 
+  it.each([[0, 1, 20, 0], [2, 1, 20, 0], [0, 3, 20, 2_000], [2, 3, 20, 2_000]])('by tag, with %i asleep and %i topics each, only the closings are signed', async (asleep, topics, count, everyMs) => {
+    const net = network(16, 2)
+    net.tags = true
+    net.delayMs = () => 60
+    const awake = net.devices.slice(asleep)
+    for (const d of net.devices.slice(0, asleep)) d.awake = false
+    net.start(...awake)
+    const made: { readonly entry: TopicEntry; readonly atMs: number }[] = []
+    for (let i = 0; i < count; i++) {
+      made.push({ entry: net.write(awake[i % awake.length]!, Array.from({ length: topics }, (_, t) => `account/${(i + 7 * t) % 20}`)), atMs: net.clock.now() })
+      await net.run(everyMs || 3_000)
+    }
+    await net.run(70_000)
+    for (const { entry, atMs } of made) for (const d of awake) expect(d.decided.get(entry.id), `${entry.writes.join()} on ${d.index}`).toEqual({ is: 'in', atMs: atMs + 120 })
+    // Every payment is in after one exchange. Each voter signs once, when it closes the minute, and that stands for all it said before
+    expect(net.made).toMatchObject({ bare: count * awake.length, shown: 0, steps: 0, closings: awake.length, votes: (count + 1) * awake.length })
+    expect(awake.map(d => d.book.shownOnly() === d.book)).toEqual(awake.map(() => true))
+    net.stop()
+  }, 120_000)
+
   it('settles what a liar left open at the very end of a period, though its other topics are all closed', async () => {
     const net = network(4, 1), next = GENESIS + 60 * 60_000, [a, , , liar] = net.devices as [Device, Device, Device, Device], honest = net.devices.slice(0, 3)
     net.voters([GENESIS, net.devices], [next, net.devices])
@@ -227,16 +247,26 @@ async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => n
   const closed = random(6) === 0 ? { closed: net.clock.time + 100_000 - random(200_000) } : {}
   // Now and then from an earlier vote: a second history
   const after = votes.length > 0 && random(8) === 0 ? hexToBytes(votes[random(votes.length)]!) : liar.last
-  const { bytes } = await liar.sign({ places, agreements, ...closed, ...came }, after)
+  // Shown to all or some as it is, or only told to them, and shown to somebody later or never
+  const some = () => random(3) === 0 ? net.devices.filter(() => random(2) === 0) : net.devices
+  if (net.tags && random(2) === 0) {
+    const { bytes } = await liar.sign({ places }, after, false)
+    liar.bare.push(bytes)
+    liar.take(bytes)
+    net.send(liar, { vote: bytes }, some())
+    return
+  }
+  const { bytes } = await liar.sign({ places, agreements, ...closed, ...came }, after), before = net.tags && random(4) !== 0 ? { before: liar.bare.splice(0).reverse() } : {}
   liar.take(bytes)
-  net.send(liar, { vote: bytes }, random(3) === 0 ? net.devices.filter(() => random(2) === 0) : net.devices)
+  net.send(liar, { vote: bytes, ...before }, some())
 }
 
 describe('whatever liars, lines and clocks do', () => {
   // Each a run of its own: members, how many may lie, how many do, and how many are away
   const RUNS = Number(process.env['PLACE_RUNS'] ?? 20)
-  it.each([['all together', RUNS], ['in two groups that are drawn anew after a minute', Math.ceil(RUNS / 2)]] as const)('nothing is in for one and out for another, and all is decided: %s (%i runs)', async (how, runs) => {
-    const grouped = how !== 'all together'
+  it.each([['all together', RUNS], ['in two groups that are drawn anew after a minute', Math.ceil(RUNS / 2)], ['all together, by tag', RUNS], ['in two groups, by tag', Math.ceil(RUNS / 2)]] as const)('nothing is in for one and out for another, and all is decided: %s (%i runs)', async (how, runs) => {
+    const grouped = how.startsWith('in two groups'), tags = how.endsWith('by tag')
+    let bare = 0, shown = 0
     let contested = 0, settled = 0, out = 0, starts = 0, whole = 0, heard = 0, asked = 0, behind = 0
     for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + runs; seed < end; seed++) {
       // The clock is made up, so without this the test's worker never answers its runner
@@ -249,6 +279,7 @@ describe('whatever liars, lines and clocks do', () => {
       }
       const liars = net.devices.slice(0, random(l + 1)), asleep = net.devices.slice(liars.length, l), honest = net.devices.slice(l)
       net.saysCame = true
+      net.tags = tags
       const slow = net.devices.map(() => 20 + random(400))
       net.delayMs = (a, b) => slow[a.index]! + slow[b.index]! + random(200)
       for (const d of honest) d.aheadMs = random(1_000) - 500
@@ -314,9 +345,11 @@ describe('whatever liars, lines and clocks do', () => {
       if (outside.closedMs < Math.min(...speak.map(d => d.histories.closedMs))) behind++
       settled += first.histories.settlements.length
       contested += first.histories.settlements.filter(s => s.listed.size > 0).length
+      bare += net.made.bare
+      shown += net.made.shown
       net.stop()
     }
-    console.log({ settled, contested, out, starts, whole, heard, asked, behind })
+    console.log({ bare, shown, settled, contested, out, starts, whole, heard, asked, behind })
     expect(heard).toBeGreaterThan(runs)
     expect(behind).toBe(0)
     expect(settled).toBeGreaterThan(runs)

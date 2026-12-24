@@ -393,8 +393,15 @@ but that it closed. What one of them left open is settled by it also after its p
 
 #### Votes by tag
 
-*The parts are there and tested, and no session uses them yet.* Nearly all of a vote is its signature. Inside a group a tag of 16 bytes for each recipient can stand in its place, made
-with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown.
+Nearly all of a vote is its signature. Where at least 16 vote together, a tag of 16 bytes for each recipient stands in its place, made
+with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown. All of it is in public domains that settle each topic by itself.
+
+- **Only votes that do nothing but name what comes next** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. Everything else a voter says
+  is signed at once: closings, steps on a settlement, roots, presence.
+- **One signature stands for all before it**, as in every chain of votes. So the next closing makes a whole minute of them good for anybody. A voter signs its last vote earlier where a settlement
+  begins, since a proposal names only votes that everybody can check, and where somebody waits for an entry (`askClosing`) who isn't in the group.
+- **Nobody is offered a vote that no signature stands for** (`KeptEntry.tagged`), neither the service nor a device outside the group. Those in the group aren't sent it a second time when it is signed for, and ask for one
+  that they miss.
 
 - **The key of a pair** (`pair-keys.ts`) comes out of two boxes: each of the two makes one for the other's wrap key, which the authority names (ML-KEM-768). Only the holder of a wrap key learns what is
   in a box for it, so nothing here is signed. A box that somebody else sends in another's name leads to a key that neither uses, since both show each other that they have the same one. A device keeps the key,

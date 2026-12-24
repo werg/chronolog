@@ -31,9 +31,10 @@ import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import type { HeldNow } from './log-session-closings.js'
 import { SessionMembers, withSettled, type Settled } from './log-session-members.js'
 import type { UsedEntry } from './log-session-places.js'
+import type { SessionTags, TagLink } from './log-session-tags.js'
 import type { SessionPresence } from './log-session-presence.js'
 import { holdsFromMs, settlingTimes, votersFixedMs, VOTING_PERIODS } from './periods.js'
-import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
+import type { OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, settlementOf, stretchesOf, voteWeight } from './log-anchors.js'
 import { voteWeights } from './vote-decision.js'
@@ -76,7 +77,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { bringsSource, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { bringsSource, entryCopy, commandIdOf, prewarmSignatures, readShownRequest, sealingDigest, showRequest, requestId, type EntryRequest, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, type ShownRow, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -213,7 +214,7 @@ import { MAX_WITHDRAWN_SEALINGS } from './authority-relations.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
 import type { FamilyEntry, FamilyImportResult, LogSessionFamilyAccess } from './log-session-family.js'
-import { type GivenRoot, MAX_ROOTS } from './vote-book.js'
+import { type GivenRoot, LISTED_AT_ONCE, MAX_ROOTS } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import { type RootAnswer, checkRoot } from '@chronolog/state-tree/signers'
 import { keysChanged } from './layered-map.js'
@@ -609,7 +610,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'after', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'after', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane'])
@@ -1580,7 +1581,15 @@ export class LogSession {
       given: () => { this.#votesGoOut(); void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
     }
     this.#members = new SessionMembers({
-      closings: voting, places: voting,
+      closings: voting,
+      places: { ...voting, tags: domain => (domainLabel(this.#domainSpecs.get(domain)) === 'public' ? this.#members.on?.tags ?? null : null), tagsFrom: options.tagsFrom },
+      tags: {
+        logId: this.logId, identity: this.identity, store: options.store ?? null, now: () => this.#now(), links: () => this.tagLinks, domains: () => this.#domainSpecs.keys(),
+        wrapKeyOf: id => this.#authorityView?.latest().registers.wrapKeys.get(id),
+        companions: domain => this.#members.on?.places.companions(domain) ?? [], voters: () => this.#members.on?.places.voters() ?? new Set(),
+        take: (domain, votes) => this.#takePeerVotes(domain, votes.map(entry => ({ entry, tagged: true as const }))),
+        vote: (domain, copy) => this.#entries.entry(votesDomain(domain), copy), bytes: (domain, copy) => this.#entries.row(votesDomain(domain), copy)?.entry,
+      },
       presence: {
         logId: this.logId, identity: this.identity, now: () => this.#now(), validates: () => this.validates, book: () => this.#votes.book(AUTHORITY_DOMAIN),
         authority: () => { const view = this.#authorityView, genesis = this.#genesis, policy = this.#settlement(AUTHORITY_DOMAIN); return view === null || genesis === null || policy === null ? null : { view, genesis, policy } },
@@ -9540,6 +9549,11 @@ export class LogSession {
     }
   }
 
+  /** The links that carry votes by tag, and what the keys for them are made of. */
+  readonly tagLinks = new Set<TagLink>()
+  /** Votes by tag (log-session-tags.ts), once voting has loaded. */
+  get tags(): SessionTags | null { return this.#members.on?.tags ?? null }
+
   /** A peer link that carries committee frames; the returned function detaches it. */
   attachCommitteeLink(link: CommitteeLink): () => void {
     this.#committeeLinks.add(link)
@@ -10243,6 +10257,7 @@ export class LogSession {
     }
     if (asks.length >= MAX_ASKED) asks.shift()
     asks.push({ throughMs, heardMs: now, own, sent: false })
+    void this.#members.on?.places.asked(domain, by).catch(() => undefined)
     for (const listener of this.#askListeners) listener(domain, throughMs, own)
   }
 
@@ -10542,7 +10557,13 @@ export class LogSession {
     return {
       logId: this.logId, identity: this.identity, store, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) },
       votesOn: domain => this.votesOn(domain),
-      give: (domain, entry) => this.#whileOpen(() => this.#entries.give(votesDomain(domain), entry)),
+      give: async (domain, entry, id) => {
+        await this.#whileOpen(() => this.#entries.give(votesDomain(domain), entry))
+        const copy = entryCopy(hexToBytes(id), null)
+        if (this.#entries.row(votesDomain(domain), bytesToHex(copy))?.tagged === true) this.#members.on?.tags.send(domain, copy, entry)
+      },
+      byTag: domain => this.#members.on?.places.byTag(domain) === true,
+      onlyTagged: (domain, copy) => this.#entries.row(votesDomain(domain), copy)?.tagged === true,
       seal: async (domain, contents, id) => domainLabel(this.#specOf(domain)) === 'public' ? null : this.sealVote(domain, contents, id),
       under: () => { const step = this.#authorityView?.latest().registers.signers.step; return step === undefined ? NO_STEP : { number: step.number, hash: step.hash } },
       evidence: (domain, e) => { this.#verifiers.evidence(domain, e) },
@@ -12681,10 +12702,11 @@ export class LogSession {
   peerVotes(domain: string, copies: readonly string[]): Uint8Array[] { return this.#entries.bytes(votesDomain(domain), copies) }
 
   /** Take votes a peer sent, each checked as from anybody. */
-  ingestPeerVotes(domain: string, votes: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> {
+  ingestPeerVotes(domain: string, votes: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.#takePeerVotes(domain, votes.map(entry => ({ entry })), options) }
+  #takePeerVotes(domain: string, votes: readonly IncomingEntry[], options: TakeOptions = {}): Promise<PeerIngestResult> {
     return this.#whileOpen(() => this.#whileRunning(async () => {
       if (this.#specOf(domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-      const result = await this.#takeVotes(domain, votes.map(entry => ({ entry })), 'peer', options)
+      const result = await this.#takeVotes(domain, votes, 'peer', options)
       if (this.#votesMoved.delete(domain)) {
         this.#emitEvidence([domain], options.from)
         await this.#refold([domain])

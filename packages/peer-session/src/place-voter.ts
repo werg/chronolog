@@ -53,6 +53,8 @@ export interface PlaceVoterHost {
   engine(): Promise<ProtocolEngineFactory>
   /** Give this in a vote, and read it. False where another session votes for this key by now. */
   vote(said: { readonly places?: readonly TopicPlace[]; readonly closed?: number; readonly came?: CameIn; readonly agreements?: readonly AgreementStep[] }): Promise<{ readonly id: string } | null>
+  /** Sign the last vote, if it went out with tags alone: a settlement names only votes that anybody can check. */
+  show?(): Promise<void>
   /** See that the others hold these votes and what they name. */
   handOn(votes: readonly string[]): void
   /** These are missing here, for a proposal by `by`. */
@@ -99,10 +101,11 @@ const timeOf = (book: VoteBook, { policy, voters }: Stretch): number => reachedB
  */
 export function proposeSettlement(host: Judging, book: VoteBook, stretch: Stretch, number: number, places: readonly Place[], closing: number | null): AnswerProposal | null {
   const able = stretch.voters.signers.filter((_, i) => voteWeight(stretch.voters, i) > 0), tried = new Set<string>()
-  const judged = (place: Place, by: string) => { const word = wordOn(book, place, by), is = word === undefined ? {} : firstNamed(judging(host, place, Number.POSITIVE_INFINITY), [word.entry]); return is === null || 'id' in is }
+  const shown = book.shownOnly()
+  const judged = (place: Place, by: string) => { const word = wordOn(shown, place, by), is = word === undefined ? {} : firstNamed(judging(host, place, Number.POSITIVE_INFINITY), [word.entry]); return is === null || 'id' in is }
   for (const voters of function* () {
     for (const place of places) yield able.filter(by => judged(place, by))
-    if (closing !== null) yield able.filter(by => book.closedThrough(by) >= closing)
+    if (closing !== null) yield able.filter(by => shown.closedThrough(by) >= closing)
   }()) {
     if (tried.has(voters.join()) || !enoughToSettle(stretch.policy, stretch.voters, voters)) continue
     tried.add(voters.join())
@@ -113,7 +116,7 @@ export function proposeSettlement(host: Judging, book: VoteBook, stretch: Stretc
 }
 
 function settlementBy(host: Judging, book: VoteBook, stretch: Stretch, number: number, places: readonly Place[], closing: number | null, voters: readonly string[]): AnswerProposal | null {
-  const votes = voters.map(by => book.tip(by)!.id).sort(), named = book.asOf(votes)
+  const votes = voters.map(by => book.shownTip(by)!.id).sort(), named = book.asOf(votes)
   if (named === 'invalid' || 'missing' in named) return null
   const nowMs = timeOf(named, stretch), listed: SettledPlace[] = []
   let settles = closing !== null && voters.every(by => named.closedThrough(by) >= closing)
@@ -341,6 +344,9 @@ export class PlaceVoter {
     const { histories, clock, self } = this.#host, open = histories.openTo(self, clock.now())
     for (const [from, { stretch }] of this.#drivers) if (!open.some(s => sameStretch(s, stretch))) this.#leave(from)
     for (const stretch of open) await this.#settleIn(stretch)
+    // Others ask for one that this voter sees no need of: they may lack a vote that it got by tag, and they need its own signed
+    const now = this.#host.groupsAt(clock.now())?.all.find(s => s.voters.signers.includes(self))
+    if (now !== undefined && histories.votesOn(histories.question(now).question, now).length > 0) await this.#host.show?.()
   }
   async #settleIn(stretch: Stretch): Promise<void> {
     const { histories, times, clock, self } = this.#host, { question, number, ahead } = histories.question(stretch), votes = histories.votesOn(question, stretch), open = this.#open(stretch), dueMs = open.sinceMs + times.exchangeMs
@@ -354,6 +360,7 @@ export class PlaceVoter {
     // More than may lie ask for one: this voter may not have heard what they lack
     const asking = stretch.voters.signers.reduce((w, by, i) => votes.some(v => bytesToHex(v.by) === by) ? w + voteWeight(stretch.voters, i) : w, 0)
     if ((driver === undefined || driver.question === null) && clock.now() < dueMs && asking <= mayLie(stretch.policy, stretch.voters)) { this.#dueMs = Math.min(this.#dueMs, dueMs); return }
+    await this.#host.show?.()
     if (driver === undefined) {
       const journal = await this.#host.journal()
       if (this.#closed) return
