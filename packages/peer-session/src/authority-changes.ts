@@ -61,6 +61,8 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   remove_person: { waitsIf: 'the person has a say over the rules, or would have one as anybody signed in', otherwise: "a ledger's entries go by the ledger's own list of devices" },
   revoke_keyring: { waitsIf: "one alone takes back a keyring of another governor, or one that is nobody's and has a say itself; its own person or the governors' quorum does it at once", otherwise: 'nobody loses a way back to a say over the rules' },
   recover: { carriesOut: 'the guardians, whom the log named, give back what the lost device held' },
+  present: { carriesOut: 'the way the finality names: whoever may vote does while they are there' },
+  opens: { carriesOut: 'the way the finality names: the numbers of those drawn say who votes on what' },
   redeem: { carriesOut: 'the invitation, which waited if it had to' },
   propose: { carriesOut: 'nothing by itself: what it proposes has rows of its own' },
   endorse: { carriesOut: 'nothing by itself: what was proposed has rows of its own' },

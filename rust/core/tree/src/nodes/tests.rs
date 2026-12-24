@@ -36,10 +36,12 @@ fn key(n: usize) -> Vec<u8> {
     k
 }
 
+/// A node's bytes, and the content hashes of the nodes that it names.
+type Kept = (Vec<u8>, Vec<[u8; 32]>);
 /// Somebody who keeps nodes by content hash, and hands them out by the ways a module names them.
 #[derive(Default)]
 struct Shelf {
-    nodes: HashMap<[u8; 32], (Vec<u8>, Vec<[u8; 32]>)>,
+    nodes: HashMap<[u8; 32], Kept>,
     digests: HashMap<[u8; 32], Digest>,
 }
 /// What the shelf knows of one instance: which node each digest was.
@@ -62,6 +64,13 @@ impl Shelf {
             ids.push(id);
         }
         ids.last().copied()
+    }
+    /// Throws away all but the state under `top`, for one instance that is told so.
+    fn sweep(&mut self, instance: &mut Instance, root: &Digest, top: [u8; 32]) {
+        instance.nodes.keep(std::slice::from_ref(root));
+        let below = self.below(top);
+        self.nodes.retain(|id, _| below.contains(id));
+        instance.known.0.retain(|_, id| below.contains(id));
     }
     /// All nodes below one.
     fn below(&self, top: [u8; 32]) -> BTreeSet<[u8; 32]> {
@@ -222,7 +231,8 @@ fn load_all(shelf: &Shelf, instance: &mut Instance) {
 }
 
 /// Batches by chance on a warm copy and on a cold one, against the tree without nodes and against plain data.
-fn history(seed: u64, private: bool, cut: usize, batches: usize, size: usize) {
+/// With `sweeps` whoever keeps the nodes throws away what the state doesn't need; without, a program is told to begin with it.
+fn history(seed: u64, private: bool, cut: usize, batches: usize, size: usize, sweeps: bool) {
     let mut random = Random(seed);
     let (mut shelf, mut model) = (Shelf::default(), Model::default());
     let mut keys = if private { all_keys(1) } else { vec![] };
@@ -246,10 +256,15 @@ fn history(seed: u64, private: bool, cut: usize, batches: usize, size: usize) {
         let mut other = model.clone();
         let mut same = Random(random.0);
         let tried = other.change(if batch % 3 == 0 { &mut same } else { &mut random }, 1 + (batch * 7) % size);
-        warm.nodes.begin(&warm.store, Some(tree)).unwrap();
+        let to = |shelf: &mut Shelf, warm: &mut Instance| if sweeps { shelf.sweep(warm, &root, top) } else { warm.nodes.begin(&warm.store, Some(tree)).unwrap() };
+        to(&mut shelf, &mut warm);
         let away = warm.with(&shelf, |store, nodes| nodes.edit(store, tree, &edits(&tried))).unwrap();
-        warm.with(&shelf, |store, nodes| nodes.write(store, away)).unwrap();
-        warm.nodes.begin(&warm.store, Some(tree)).unwrap();
+        let tried = warm.with(&shelf, |store, nodes| nodes.write(store, away)).unwrap();
+        shelf.put(&mut warm.known, &tried);
+        // The nodes of that stay for a while, or go at once
+        if batch % 2 == 0 {
+            to(&mut shelf, &mut warm);
+        }
         let changes = model.change(&mut random, 1 + (batch * 7) % size);
         let edits = edits(&changes);
         let all = StateKeys::new(&keys.iter().map(|k| k.1).collect::<Vec<_>>()).ok();
@@ -264,8 +279,11 @@ fn history(seed: u64, private: bool, cut: usize, batches: usize, size: usize) {
             assert_eq!(instance.store.digest(after), plain.digest(whole), "batch {batch}");
             let new = instance.with(&shelf, |store, nodes| nodes.write(store, after)).unwrap();
             assert!(new.iter().all(|n| n.bytes.len() <= cut + 200 || n.bytes.len() <= 4096 + 100), "{:?}", new.iter().map(|n| n.bytes.len()).max());
-            assert_eq!(new.is_empty(), edits.is_empty() || instance.store.digest(after) == root);
-            tops.push(shelf.put(&mut instance.known, &new).unwrap_or(top));
+            // The warm one may have given exactly these when it tried
+            let given = tops.is_empty() && batch % 6 == 3;
+            assert!(given || new.is_empty() == (edits.is_empty() || instance.store.digest(after) == root));
+            shelf.put(&mut instance.known, &new);
+            tops.push(instance.known.0[&instance.store.digest(after)]);
             // It was handed over
             assert_eq!(instance.nodes.write(&instance.store, after).unwrap(), vec![]);
         }
@@ -293,14 +311,14 @@ fn history(seed: u64, private: bool, cut: usize, batches: usize, size: usize) {
 #[test]
 fn a_state_in_nodes_is_the_state() {
     for seed in 1..=12 {
-        history(seed * 7919, seed % 2 == 0, CUT, 40, 60);
+        history(seed * 7919, seed % 2 == 0, CUT, 40, 60, seed % 3 > 0);
     }
 }
 
 #[test]
 fn small_nodes_make_many_levels() {
     for seed in 1..=12 {
-        history(seed * 104_729, seed % 2 == 0, 300, 30, 60);
+        history(seed * 104_729, seed % 2 == 0, 300, 30, 60, seed % 3 > 0);
     }
 }
 
@@ -753,7 +771,7 @@ fn a_state_with_nodes_of_its_own_is_read_from_the_one_it_stands_in() {
                 for n in [0, random.below(names.len())] {
                     let inside = [&names[n][..], &[layout::text(NAMES[0])]].concat();
                     for (step, row) in topics[n].0.maps[0].iter().take(5) {
-                        let path = [&inside[..], &[step.clone()]].concat();
+                        let path = [&inside[..], std::slice::from_ref(step)].concat();
                         let there = instance.with(&shelf, |store, nodes| match store.get(whole, &path)? {
                             crate::Answer::Value(_, value) => Ok(value.to_vec()),
                             _ => Ok(bytes(&nodes.long(store, whole, &path)?)),

@@ -16,15 +16,21 @@
  *
  * A history goes on over all steps of the log (`under`), and means the same under each. Only what a vote
  * answers goes by its step: here the roots, which stand beside the history and need none of it
- * (`latestRoot`). First words on places and steps of an agreement are for `VoteAgreements`.
+ * (`latestRoot`). Steps of an agreement are for `VoteAgreements`.
  */
 import { bytesToHex, compareBytes, NO_STEP, perfCount, sameStep, type StepName } from '@chronolog/canonical'
-import { readVote, readVoteRoot, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { NEXT_CLOSING, readVote, readVoteRoot, type EntryHead, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
+import { CLOSES } from './topic-histories.js'
 import type { AgreeingVote } from './vote-agreements.js'
 import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
 /** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
 export interface VotedRoot { readonly through: number | null; readonly authority: number | null; readonly root: string }
+
+/** A voter's word on what comes next in a topic: an entry's id, or `CLOSES`. */
+export interface PlaceWord { readonly key: string; readonly topic: string; readonly entry: string }
+/** The name of a place in a book. */
+export const placeKey = ({ under, topic, after, from }: VoteQuestion): string => `${bytesToHex(after)}/${from}/${under.number}-${under.hash}/${topic}`
 
 /** What a votes entry says, read from its parts. */
 export interface Vote {
@@ -45,6 +51,8 @@ export interface Vote {
   /** Through which author time it has listed all it ever will; null when it says nothing about that. The highest one in a chain so far counts. */
   readonly closed: number | null
   readonly root: VotedRoot | null
+  /** Where voters name what comes next in each topic. */
+  readonly places?: readonly PlaceWord[]
 }
 
 /**
@@ -60,13 +68,14 @@ export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly 
     id: bytesToHex(id), by: bytesToHex(head.by), after: after instanceof Uint8Array ? bytesToHex(after) : null, atMs: head.at, under: said?.under ?? alone?.under ?? NO_STEP,
     lists: [...said?.list ?? []].sort((a, b) => compareBytes(a.copy, b.copy)).map(l => [bytesToHex(l.copy), l.at] as const),
     also: (said?.also ?? []).map(bytesToHex), closed: said?.closed ?? null, root: root === null ? null : { ...root, root: bytesToHex(root.root) },
+    ...said === null || said.places.length === 0 ? {} : { places: said.places.map(p => ({ key: placeKey(p), topic: p.topic, entry: compareBytes(p.entry, NEXT_CLOSING) === 0 ? CLOSES : bytesToHex(p.entry) })) },
   }
 }
 
 /** A vote with a step on a closing, as those who count closings read it (vote-closings.ts); null for every other. */
 export function agreeingOf({ id, head, parts }: { readonly id: Uint8Array; readonly head: EntryHead; readonly parts: readonly EntryPart[] }): AgreeingVote | null {
   const agreements = parts.some(([name]) => name.startsWith('agree/')) ? readVote(head, parts)?.agreements ?? [] : []
-  return agreements.some(step => step.topic === null) ? { id, by: head.by, places: [], agreements } : null
+  return agreements.some(step => step.topic === null) ? { id, by: head.by, agreements } : null
 }
 
 /**
@@ -125,6 +134,8 @@ interface Chain extends Said {
   pending: Vote | null
   /** The position of each vote linked. */
   readonly places: Map<string, number>
+  /** What it named for each place, in order, and the position of the vote. */
+  readonly words: Map<string, { readonly place: number; readonly topic: string; readonly entry: string }[]>
   /** Votes whose vote before is missing, by its id. */
   readonly waiting: Map<string, Vote[]>
   waits: number
@@ -364,10 +375,12 @@ export class VoteBook implements Votes {
     const lists = tooLong ? [] : named.length === 0 ? v.lists : [...new Map([...named.reverse(), v.lists].flat()).entries()].sort(byId)
     c.votes.push(v)
     c.dates.push(v.atMs)
-    c.closed.push(Math.max(c.closed.at(-1) ?? Number.NEGATIVE_INFINITY, (tooLong ? null : v.closed) ?? Number.NEGATIVE_INFINITY))
+    c.closed.push(Math.max(c.closed.at(-1) ?? Number.NEGATIVE_INFINITY, // It says nothing about what is dated later than itself
+      tooLong || v.closed === null ? Number.NEGATIVE_INFINITY : Math.min(v.closed, v.atMs)))
     c.lists.push(lists)
     c.places.set(v.id, place)
     noteListed(c.listed, lists, place)
+    for (const { key, topic, entry } of v.places ?? []) c.words.set(key, [...c.words.get(key) ?? [], { place, topic, entry }])
   }
 
   #fork(c: Chain, a: Vote, b: Vote): void {
@@ -405,6 +418,10 @@ export class VoteBook implements Votes {
     const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
   }
+
+  /** Whose vote this is, if it is held. */
+  voterOf(id: string): string | undefined { return this.#votes.get(id)?.by }
+  dateOf(id: string): number | undefined { return this.#votes.get(id)?.atMs }
 
   /** The voter's last vote that counts, also when it is from before the cut this book starts at. */
   tip(by: string): Vote | undefined {
@@ -464,10 +481,32 @@ export class VoteBook implements Votes {
         other.lists.push(c.lists[n]!)
         noteListed(other.listed, c.lists[n]!, n)
       }
+      for (const [key, words] of c.words) { const of = words.filter(w => w.place < shared); if (of.length > 0) other.words.set(key, of) }
       for (const w of run.reverse()) this.#append(other, w)
       book.#chains.set(v.by, other)
     }
     return missing.size > 0 ? { missing: [...missing] } : book
+  }
+
+  /**
+   * The one word of `by` on a place where the closing of `closesMs` comes next: what it named there, or `CLOSES` if it
+   * closed so far first. Undefined while it has none. `sinceMs`: the last closing before the place. What was said up to then says nothing
+   * of it, or whoever starts at that closing would come to something else than those who were there before.
+   */
+  word(by: string, key: string, closesMs: number, sinceMs: number): { readonly entry: string; readonly atMs: number } | undefined {
+    const u = this.#of(by)
+    if (u === null) return undefined
+    const named = u.c.words.get(key)?.find(w => w.place < u.n && u.c.dates[w.place]! > sinceMs), closed = firstFrom(u.c.closed, u.n, closesMs)
+    if (named !== undefined && (closed === null || named.place <= closed)) return { entry: named.entry, atMs: u.c.dates[named.place]! }
+    return closed === null ? undefined : { entry: CLOSES, atMs: u.c.dates[closed]! }
+  }
+
+  /** Every place that the votes that count named something for, by its key and topic. */
+  *named(): Iterable<{ readonly by: string; readonly key: string; readonly topic: string; readonly entry: string }> {
+    for (const [by, c] of this.#chains) {
+      const n = counting(c)
+      for (const [key, words] of c.words) { const { place, topic, entry } = words[0]!; if (place < n) yield { by, key, topic, entry } }
+    }
   }
 
   listedBy(by: string, id: string): boolean {
@@ -522,4 +561,4 @@ export class VoteBook implements Votes {
   }
 }
 
-const chain = (): Chain => ({ votes: [], dates: [], closed: [], lists: [], pending: null, places: new Map(), listed: new Map(), waiting: new Map(), waits: 0, follows: new Map(), before: null, first: null, until: Number.POSITIVE_INFINITY })
+const chain = (): Chain => ({ votes: [], dates: [], closed: [], lists: [], pending: null, places: new Map(), words: new Map(), listed: new Map(), waiting: new Map(), waits: 0, follows: new Map(), before: null, first: null, until: Number.POSITIVE_INFINITY })

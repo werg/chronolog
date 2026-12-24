@@ -135,18 +135,21 @@ export class StateParts {
     this.#module.call(new Bytes().put(digest).put(bytes), (e, size) => e.nodes_load(at, size))
   }
 
-  /** The parts of `tree` that nobody has yet: those not given since `begin`, and not part of the state it began with. */
+  /** The parts of `tree` that nobody has yet: those not given since the last `keep`, and not kept at that. */
   write(tree: PartsTree): readonly NewPart[] | NotShown {
     const at = this.#at
     const count = this.#module.result(e => e.nodes_write(at, tree.id))
     return typeof count === 'number' ? readParts(this.#module.output(), count) : count
   }
 
-  /** From here on all parts of `tree` are kept somewhere, and of the others that were made here nobody has to have kept any. */
-  begin(tree: PartsTree | null): NotShown | null {
-    const at = this.#at
-    const done = this.#module.result(e => e.nodes_begin(at, tree?.id ?? -1))
-    return typeof done === 'number' ? null : done
+  /**
+   * From here on the parts of the states with these roots are kept, and nobody has to have kept any other: `write` gives those again that were made here, and
+   * `placeOf` names no part that may be gone. Only parts that were loaded can't be given again, so every state that still lacks some has to be among these.
+   */
+  keep(roots: readonly Uint8Array[]): void {
+    const at = this.#at, args = new Bytes()
+    for (const root of roots) args.put(root)
+    this.#module.call(args, (e, size) => e.nodes_keep(at, size))
   }
 
   /** Gives a state back that nobody needs any more. */

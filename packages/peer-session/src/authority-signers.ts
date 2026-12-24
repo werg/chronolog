@@ -35,6 +35,7 @@ import { workerOf } from './authority-members.js'
 import type { VerifierBinding } from './log-session-types.js'
 import { hasOrder, verifierBindingProblem, whoOrders } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
+import { liarsAmong } from './member-presence.js'
 import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
 
 /** What a log says at its start of whose keys change who signs. Every field is written; `createLog` fills in the usual ones. Keys by their ids. */
@@ -103,7 +104,7 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
     ...(policy.roles.includes('owner') ? [[creator, policy.roleWeight] as const] : []),
     ...policy.keys.map(key => [key, policy.weights.get(key)!] as const),
   ].map(([key, weight]) => [key, { weight, until: NO_END, since: 0 }]))
-  const list = signerList(finality.verifier, { ...USUAL_LIST, quorum: policy.quorum, liars: policy.equivocators ?? 0 }, signers)
+  const list = signerList(finality.verifier, { ...USUAL_LIST, quorum: policy.quorum, liars: policy.oneLiarIn !== null ? liarsAmong(policy.oneLiarIn, policy.keys.length) : policy.equivocators ?? 0 }, signers)
   if (typeof list === 'string') throw new Error(`GENESIS_SIGNERS_INVALID: ${list}`)
   return list
 }

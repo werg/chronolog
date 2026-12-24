@@ -268,11 +268,11 @@ export class ClosingVoter {
           return turn === null || question === null || turn.at.from !== at.from ? null : proposeClosing(question, turn.throughMs)
         },
         judge: (_, proposal) => { const question = now(); return question === null ? 'wait' : judgeClosing(question, proposal).verdict },
-        vote: async ({ agreements }) => {
+        vote: async agreements => {
           const id = await this.#host.vote(agreements)
           if (id === null) { this.#leave(); throw new Error('CLOSING_LEFT: this key votes no more, or not now') }
           this.#host.given()
-          return [{ id: hexToBytes(id), by: hexToBytes(self), places: [], agreements }]
+          return [{ id: hexToBytes(id), by: hexToBytes(self), agreements }]
         },
         // The session votes only once it has read what this key gave (`LogSession.publishVotes`)
         askOwn: heard => { for (const by of at.voters.signers) if (by !== self) heard(hexToBytes(by)) },

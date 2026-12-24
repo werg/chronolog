@@ -87,6 +87,8 @@ import {
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   orderingKeyProblem,
+  settlesTopics,
+  topicTimes,
   whoOrders,
 } from './domain-records.js'
 import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
@@ -105,6 +107,10 @@ import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookA
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, VerifierBinding } from './log-session-types.js'
 import { isGenesisOf } from './genesis-parts.js'
+import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
+import { afterOpening, type Draws } from './member-groups.js'
+import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
+import { nextCall, VOTING_PERIODS } from './periods.js'
 import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
 export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, deviceSubjectOf, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, principalOfSubject, validDisplayName, validOrgGroups, validSeal } from './authority-values.js'
 
@@ -159,15 +165,15 @@ export interface BindRegister {
   /** When they got this program or initial state (the author time of their `bind`, or of the last change). */
   readonly sinceMs: number
   /**
-   * Where this or an earlier program is a batch program: what was bound before, in order. A program takes over the state of the one before it, or is refused and
+   * Where this or an earlier program is a batch program, or the domain settles each topic by itself: what was bound before, in order. A program takes over the state of the one before it, or is refused and
    * that one goes on, so whoever comes later has to go through all of them.
    */
   readonly earlier?: readonly BindRegister[]
 }
 
-/** `BindRegister.earlier` of what replaces `bound`. */
-export function earlierBindings(bound: BindRegister, interpreterRef: string): { readonly earlier?: readonly BindRegister[] } {
-  if (bound.earlier === undefined && bound.interpreterRef !== BATCH_INTERPRETER_REF && interpreterRef !== BATCH_INTERPRETER_REF) return {}
+/** `BindRegister.earlier` of what replaces `bound`. `singly`: in a domain that settles each topic by itself, where the one before goes on for a while. */
+export function earlierBindings(bound: BindRegister, interpreterRef: string, singly = false): { readonly earlier?: readonly BindRegister[] } {
+  if (!singly && bound.earlier === undefined && bound.interpreterRef !== BATCH_INTERPRETER_REF && interpreterRef !== BATCH_INTERPRETER_REF) return {}
   const { earlier = [], ...last } = bound
   return { earlier: [...earlier, last] }
 }
@@ -737,6 +743,10 @@ export type AuthorityAssertion =
    * Digests of the secrets that the devices of the author's person hold (`memberChanging`, `memberLasting`). The one that stays
    * comes with a seat's first and with no later one. A join names both, and they count only where the seat has none.
    */
+  /** Who comes and who goes among those who vote in the next period (member-presence.ts). Only who votes now says it. */
+  | ({ readonly relation: 'present' } & PresenceChange)
+  /** The author's number for the period from `from` on (member-groups.ts): the one that begins its chain, or, of whoever is drawn to say it, the next one. */
+  | { readonly relation: 'opens'; readonly from: number; readonly number: string }
   | { readonly relation: 'seat_secret'; readonly changingHex: string; readonly lastingHex: string | null }
   /**
    * Give a person (`acct:<id>`, or a key without an account) a seat as if they were new here, because they lost the secret that
@@ -1828,6 +1838,11 @@ export interface AuthorityRegistersRecord {
   readonly recoveryRequests: ReadonlyMap<PrincipalId, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); absent: the default. */
   readonly historyRetention: HistoryRetention | null
+  /** Who votes while they are there: those of now, and those of the next period once they are settled (`present`). Empty: whom the policy names. */
+  readonly voters: readonly PresentVoters[]
+  /** By member, the number of its chain that was said last (`opens`), and the draw that is on or was the last. */
+  readonly chains: Draws['chains']
+  readonly draw: Draws['draw']
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -2094,6 +2109,23 @@ export function signsAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, pri
   if (roles.length === 0) return false
   const caps = capsOn(authorityStateOf(genesis, regs), deviceSubjectOf(principalHex), PAGE, at)
   return caps.includes('anchor') && roles.some(r => STANDARD_ROLES.find(d => d.name === r)?.caps.every(c => caps.includes(c)) ?? false)
+}
+
+/** Whoever votes while they are there, if they hold `anchor` on the page: each key with the person whose vote it gives. */
+export function enrolledIn(genesis: AuthorityGenesis, regs: AuthorityRegisters, at: number = regs.timeMs): Enrolled {
+  return new Map([...authorityPrincipals(regs)].filter(key => capable(genesis, regs, key, 'anchor', PAGE, at)).map(key => [key, approverKey(regs, key)]))
+}
+
+/**
+ * Whether the votes of one who votes while they are there no longer count: the page removed the key, or it may not vote any more. The first voters are named by
+ * the policy, before any entry could admit them, and they decide that one too: a key the page never heard of still counts.
+ */
+export const stopsVoting = (genesis: AuthorityGenesis, regs: AuthorityRegisters, key: PrincipalId, at: number): boolean =>
+  !capable(genesis, regs, key, 'anchor', PAGE, at) && (regs.revoked.has(key) || authorityPrincipals(regs).has(key))
+
+/** Who votes from `ms` on as far as `regs` say, where the log's authority goes by those who are there. */
+export function votersFrom(regs: Pick<AuthorityRegisters, 'voters'>, { keys }: Pick<ResolvedSettlement, 'keys'>, ms: number): PresentVoters {
+  return regs.voters.findLast(v => v.from <= ms) ?? { from: Number.NEGATIVE_INFINITY, keys: [...keys].sort(), enrolled: keys.length }
 }
 
 /** Whether `principal` holds `cap` on some target at `at` (any grant to a subject it acts as). */
@@ -2473,6 +2505,11 @@ export class AuthorityRegisters {
   readonly recoveryRequests: Map<PrincipalId, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); null: the default (`historyRetentionOf`). */
   historyRetention: HistoryRetention | null = null
+  /** Who votes while they are there (`present`), the last two. */
+  voters: readonly PresentVoters[] = []
+  /** The numbers that draw the voters into groups (`opens`). */
+  chains: Draws['chains'] = new Map()
+  draw: Draws['draw'] = null
   /** Banned guest keys and accounts (`ban`: `pid:<key id>` or `acct:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
@@ -2621,6 +2658,9 @@ export class AuthorityRegisters {
     this.guardians = src.guardians
     this.recoveryRequests = cloneMap(src.recoveryRequests)
     this.historyRetention = src.historyRetention
+    this.voters = src.voters
+    this.chains = src.chains
+    this.draw = src.draw
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneMap(src.withdrawn)
     this.hidden = cloneMap(src.hidden)
@@ -2760,6 +2800,9 @@ export class AuthorityRegisters {
       guardians: this.guardians,
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
+      voters: this.voters,
+      chains: this.chains,
+      draw: this.draw,
       banned: this.banned,
       withdrawn: this.withdrawn,
       hidden: this.hidden,
@@ -2837,6 +2880,9 @@ export class AuthorityRegisters {
     r.guardians = record.guardians
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
+    r.voters = record.voters
+    r.chains = record.chains
+    r.draw = record.draw
     for (const v of record.banned) r.banned.add(v)
     for (const [k, v] of record.withdrawn) r.withdrawn.set(k, v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
@@ -3087,6 +3133,10 @@ export type AuthorityRejection =
   /** Somebody would have more devices, groups and roles of their own than a seat has room for (`MAX_SLOTS`). */
   | 'AUTHORITY_SEAT_FULL'
   | 'AUTHORITY_SEAT_SECRET'
+  /** Not who votes next: at another time, settled already, or it can't be (`present`). */
+  | 'AUTHORITY_PRESENT'
+  /** A number that isn't its author's to say, or not now (`opens`). */
+  | 'AUTHORITY_OPENS'
   | SignersRefusal['code']
   /** Only a step of who signs does this (`signers_ask`). */
   | 'SIGNERS_BY_STEP'
@@ -3204,9 +3254,16 @@ function usesRefusal(uses: readonly string[] | undefined, name: string, domain: 
   return uses?.includes(name) === true ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
 }
 
+const settlesSingly = (regs: AuthorityRegisters, domain: string): boolean => { const first = regs.domainFinality.get(domain)?.[0]; return first !== undefined && settlesTopics(first.verifier) }
+
 /** Why `domain` cannot become final under `binding` from `position` on, or null. */
 function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, policy }: VerifierBinding, position: number): AuthorityRejected | null {
   if (domain === AUTHORITY_DOMAIN && isSequencePolicy(policy)) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
+  const before = regs.domainFinality.get(domain)?.[0]?.verifier
+  if (before !== undefined && topicTimes(before) !== topicTimes({ verifier, policy })) return reject('AUTHORITY_MALFORMED', `whether ${domain} settles each topic by itself, and when topics close, is chosen at its start`)
+  // Who is there the authority settles, by its own votes
+  const present = domain === AUTHORITY_DOMAIN ? null : settlementOf({ policy })?.oneLiarIn ?? null
+  if (present !== null && settlementOf(regs.domainFinality.get(AUTHORITY_DOMAIN)?.at(-1)?.verifier ?? { policy: 'none' })?.oneLiarIn !== present) return reject('AUTHORITY_MALFORMED', 'members vote while they are there only where they do so in the authority too')
   // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
   const named = registryNameRefusal(regs, verifier, 'finality', position) ?? usesRefusal(domainUsesAt(regs, domain, position), verifier, domain)
   if (named !== null) return named
@@ -3517,7 +3574,7 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
       imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
     }
     const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now, ...earlierBindings(bound, bound.interpreterRef) })
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topics[0]!, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now, ...earlierBindings(bound, bound.interpreterRef, settlesSingly(regs, bound.domain)) })
   }
   return true
 }
@@ -4677,7 +4734,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             revision: bound.revision + 1,
             boundMs: a.topics.map(t => bound.boundMs[bound.topics.indexOf(t)] ?? nowMs),
             sinceMs: nowMs,
-            ...earlierBindings(bound, interpreterRef),
+            ...earlierBindings(bound, interpreterRef, settlesSingly(next, bound.domain)),
           })
           // Local override auto-detaches these topics from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {
@@ -5095,6 +5152,28 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         case 'refresh': {
           if (!isJoined(next, author)) return reject('AUTHORITY_UNAUTHORIZED', 'only members write seats anew')
           for (const who of a.people.length > 0 ? a.people.map(holderOf) : [holderOf(me)]) again.add(who)
+          break
+        }
+        case 'present': {
+          const policy = settlementOf(domainFinalityAt(next, AUTHORITY_DOMAIN, nowMs) ?? { policy: 'none' }), { from, callMs, fixedMs } = nextCall(VOTING_PERIODS, nowMs)
+          if (policy === null || policy.oneLiarIn === null) return reject('AUTHORITY_MALFORMED', 'whoever is named here votes')
+          if (a.from !== from || nowMs < callMs + ANSWER_MS || nowMs > fixedMs) return reject('AUTHORITY_PRESENT', 'the voters of the next period are settled between the call and the time that fixes them')
+          const now = votersFrom(next, policy, nowMs), enrolled = enrolledIn(genesis, next, nowMs)
+          if (!now.keys.includes(author) || !enrolled.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'whoever votes now says who votes next')
+          const after = afterChange(now, a, enrolled, policy.oneLiarIn)
+          if (typeof after === 'string') return reject('AUTHORITY_PRESENT', after)
+          next.voters = [...next.voters.filter(v => v.from === now.from), after]
+          break
+        }
+        case 'opens': {
+          const policy = settlementOf(domainFinalityAt(next, AUTHORITY_DOMAIN, nowMs) ?? { policy: 'none' })
+          if (policy === null || policy.oneLiarIn === null) return reject('AUTHORITY_MALFORMED', 'whoever is named here votes')
+          const now = votersFrom(next, policy, nowMs)
+          if (!now.keys.includes(author) || !capable(genesis, next, author, 'anchor', PAGE, nowMs)) return reject('AUTHORITY_UNAUTHORIZED', 'whoever votes now draws who votes next')
+          const after = afterOpening(next, author, a, presentSegment(now, policy.oneLiarIn), nowMs, VOTING_PERIODS)
+          if (typeof after === 'string') return reject('AUTHORITY_OPENS', after)
+          next.chains = after.chains
+          next.draw = after.draw
           break
         }
         case 'seat_secret': {

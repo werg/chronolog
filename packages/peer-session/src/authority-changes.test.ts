@@ -6,9 +6,11 @@ import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
   acceptMessage, admitAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
-  type AuthorityAssertion,
+  AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { ANSWER_MS } from './member-presence.js'
+import { nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, RECOVERY_COMMITMENTS, sealRecoveryShare } from './log-recovery.js'
 import { recoveryOf } from './authority-standing.js'
@@ -206,6 +208,19 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
       log.act(keyring, [{ relation: 'recover', principalHex: phone.id }])
       return keyring
     }),
+  },
+  present: {
+    atOnce: after(log => {
+      const verifier = anchorBinding({ signers: { keys: [owner.id], present: { oneLiarIn: 10 } } })
+      log.as(regs => regs.domainFinality.set(AUTHORITY_DOMAIN, [{ ...regs.domainFinality.get(AUTHORITY_DOMAIN)![0]!, verifier }]))
+      log.time = nextCall(VOTING_PERIODS, log.time).callMs + ANSWER_MS
+    }, log => by(owner, { relation: 'present', from: nextCall(VOTING_PERIODS, log.time).from, came: [second.id], gone: [] })(log)),
+  },
+  opens: {
+    atOnce: after(log => {
+      const verifier = anchorBinding({ signers: { keys: [owner.id], present: { oneLiarIn: 10 } } })
+      log.as(regs => regs.domainFinality.set(AUTHORITY_DOMAIN, [{ ...regs.domainFinality.get(AUTHORITY_DOMAIN)![0]!, verifier }]))
+    }, log => by(owner, { relation: 'opens', from: nextCall(VOTING_PERIODS, log.time).from, number: 'ab'.repeat(32) })(log)),
   },
   redeem: { atOnce: after(log => log.act(owner, [invite('writer')]), redeem) },
   propose: { atOnce: after(byQuorum, by(owner, proposal)) },

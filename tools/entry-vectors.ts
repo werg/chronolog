@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, KEY_SCHEME } from '@chronolog/canonical'
 import { encryptEpochPayload, epochKeyCommitment, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase } from '@chronolog/kernel'
+import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase, historyClosed, NEXT_CLOSING, settlementDigest, type Settles } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -83,9 +83,12 @@ entries.push(await entry('public, a vote on places in two topics', headOf({ doma
 // Votes in one chain: one that closes nothing, one that closes up to its own date and says all there is, one that closes less, and one whose values are wrong
 const at = 1_766_500_000_000, inClosing = [0x84, 0x85, 0x86, 0x87, 0x88].map(n => fill(n)), span = { afterMs: at - 600_000, throughMs: at - 5 }, closing = closingDigest(span, inClosing)
 const place = { ...cash, after: then }, window = { under: NO_STEP, topic: null, after: HISTORY_START, from: cash.from }, firstVotes = [fill(0xa1), fill(0xa2), fill(0xa3)]
+// The second settlement of these voters. Of two topics its votes named different things: an entry comes next in one, and in the other nothing before it closes
+const settles: Settles = { number: 1, places: [{ topic: cash.topic, after: then, answer: e2 }, { topic: shop.topic, after: HISTORY_START, answer: NEXT_CLOSING }] }
+const firstSettled = settlementDigest(firstVotes, { number: 0, places: [] }), settled = settlementDigest(firstVotes, settles), next = { ...window, after: firstSettled }
 const agreed = voteParts({ agreements: [
-  { ...place, try: 1, step: 'precommit', answer: e2 }, { ...place, try: 1, step: 'prevote', answer: e2 },
-  { ...place, try: 1, step: 'propose', answer: e2, backed: 0, votes: firstVotes, span: null }, { ...place, try: 0, step: 'precommit', answer: null },
+  { ...next, try: 1, step: 'precommit', answer: settled }, { ...next, try: 1, step: 'prevote', answer: settled },
+  { ...next, try: 1, step: 'propose', answer: settled, backed: 0, votes: firstVotes, span: null, settles }, { ...next, try: 0, step: 'precommit', answer: null },
   { ...window, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, span },
 ] })
 // Several parties settle the first step of their log and then the second. Nobody names one beforehand, so the proposal rests on no votes
@@ -176,10 +179,19 @@ const refused = ([
   ['a proposal backed by its own try', [stepOf(0, 2, { 6: 1 })]],
   ['a proposal that rests on no votes', [stepOf(0, 2, { 7: [] })]],
   ['a proposal that names a vote twice', [stepOf(0, 2, { 7: [e1, e1] })]],
-  ['a proposal for a place with a time', [stepOf(0, 2, { 8: 5 })]],
-  ['a proposal for a closing without a time', [stepOf(0, 0, { 9: null })]],
-  ['a proposal for a closing that doesn\'t say where it starts', [stepOf(0, 0, { 8: null })]],
-  ['a proposal for a closing that ends before it starts', [stepOf(0, 0, { 9: span.afterMs - 1 })]],
+  ['an agreement on one topic alone', [stepOf(0, 3, { 0: cash.topic })]],
+  ['a proposal on one topic alone', [stepOf(0, 2, { 0: cash.topic, 5: e2, 8: null })]],
+  ['a proposal about nothing', [stepOf(0, 0, { 8: null })]],
+  ['a proposal for a closing without its end', [stepOf(0, 0, { 8: [span.afterMs, null] })]],
+  ['a proposal for a closing that doesn\'t say where it starts', [stepOf(0, 0, { 8: [null, span.throughMs] })]],
+  ['a proposal for a closing that ends before it starts', [stepOf(0, 0, { 8: [span.afterMs, span.afterMs - 1] })]],
+  ['a settlement under another digest', [stepOf(0, 2, { 5: firstSettled })]],
+  ['a settlement by other votes than its digest covers', [stepOf(0, 2, { 7: firstVotes.slice(1) })]],
+  ...([['with the topics in the wrong order', [1, 0]], ['with one topic twice', [0, 0]]] as const).map(([name, order]): [string, EntryPart[]] => {
+    const says = { number: 1, places: order.map(i => settles.places[i]!) }
+    return [`a settlement ${name}`, [stepOf(0, 2, { 5: settlementDigest(firstVotes, says), 8: [1, says.places.map(p => [p.topic, p.after, p.answer])] })]]
+  }),
+  ['a settlement of a topic without an answer', [stepOf(0, 2, { 8: [1, [[cash.topic, then, null]]] })]],
   ['a proposal of a step that names a vote', [stepOf(0, 2, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
   ['a step with the start of a segment', [stepOf(0, 3, { 0: STEPS_TOPIC, 1: HISTORY_START })], 'votes/authority'],
   ['a first word on a step', [rowOf(0, 0, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
@@ -264,6 +276,7 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
     return { name, log: hex(head.log), domain: head.domain, by: hex(head.by), request, commands: JSON.stringify(commands), place, id: commandId(commandsBase(head, request, commands), place) }
   }),
   effects: ([[e1, 0, 'send'], [e1, 1, 'send'], [e1, 0, 'send/1'], [e2, 0, 'send']] as const).map(([entry, command, slot]) => ({ entry: hex(entry), command, slot, id: hex(effectId(entry, command, slot)) })),
-  votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused, roots,
+  votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], closedThrough: [0, at].map(ms => ({ ms, digest: hex(historyClosed(ms)) })),
+    settlements: [{ votes: firstVotes, says: { number: 0, places: [] } }, { votes: firstVotes, says: settles }].map(({ votes, says }) => ({ votes: votes.map(hex), number: says.number, places: says.places.map(p => [p.topic, hex(p.after), hex(p.answer)]), digest: hex(settlementDigest(votes, says)) })), sayNothing: refused, roots,
     closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ ...span, copies: copies.map(hex), digest: hex(closingDigest(span, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },
 }, null, 1) + '\n')

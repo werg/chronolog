@@ -27,6 +27,8 @@ export interface TopicEntry {
   readonly atMs: number
   /** The topics it writes. What it only adds to has no place there. */
   readonly writes: readonly string[]
+  /** The same topics by turns, where it has to be final in all of one turn before it can come next in one of the later: those of its signers, then contracts, then what it takes. Without it all at once. */
+  readonly turns?: readonly (readonly string[])[]
   /**
    * Where it changes who may write, and how strongly: 1 for a single key, 2 for two at once, enough
    * helpers, or the end of a change that has waited. Switching a device off counts 2 also by a single
@@ -40,8 +42,10 @@ export interface TopicEntry {
 /** A signer's clock, and how far ahead of it a change by a single key may be dated; twice as far for a strong one. That has to be more than one message takes and twice what two clocks differ by. */
 export interface PlaceClock { readonly nowMs: number; readonly aheadMs: number }
 
-/** Each signer's one vote for a place: an entry's id, or null for "none". */
-export type PlaceVotes = ReadonlyMap<string, string | null>
+/** Stands for the closing that comes next in a place, where else an entry's id does. In the order it comes behind every entry of its date. */
+export const CLOSES = '~'
+/** Each signer's one word on a place, for those who have one. */
+export type PlaceVotes = ReadonlyMap<string, string>
 
 /** The order in every topic: by date, then id. */
 export const comesBefore = (a: Pick<TopicEntry, 'atMs' | 'id'>, b: Pick<TopicEntry, 'atMs' | 'id'>): boolean =>
@@ -158,13 +162,13 @@ function weightsFor(seg: SignerSegment<string>, votes: PlaceVotes): ReadonlyMap<
   const weights = new Map<string, number>()
   seg.signers.forEach((s, i) => {
     const vote = votes.get(s)
-    if (vote !== undefined && vote !== null) weights.set(vote, (weights.get(vote) ?? 0) + voteWeight(seg, i))
+    if (vote !== undefined) weights.set(vote, (weights.get(vote) ?? 0) + voteWeight(seg, i))
   })
   return weights
 }
 
 /**
- * The entry that enough signers voted for in a place, or null. More votes never change it. It can come
+ * What enough signers voted for in a place, or null. More votes never change it. It can come
  * next there, since honest signers vote for no other and liars alone are too few.
  *
  * Whoever sees a place final hands on the votes that made it so. A liar may have shown its own to
@@ -176,75 +180,68 @@ export function finalByVotes(policy: VotePolicy, seg: SignerSegment<string>, vot
   return null
 }
 
-/** The entry that more than half of `votes` name, by weight, or null. What is final by votes already is this one, in any votes that leave out no more than may lie. */
+/** What more than half of `votes` name, by weight, or null. What is final by votes already is this one, in any votes that leave out no more than may lie. */
 export function namedByMost(seg: SignerSegment<string>, votes: PlaceVotes): string | null {
   const weights = weightsFor(seg, votes), all = [...weights.values()].reduce((sum, w) => sum + w, 0)
   for (const [id, weight] of weights) if (2 * weight > all) return id
   return null
 }
 
-/**
- * What may be proposed for a place on which the signers did not agree, or null where `votes` do not
- * allow a proposal. They then settle it with a protocol that stands `L` liars of more than `3 L`
- * (Malachite), and a proposal of anything else is not valid. `votes` are those of just enough signers
- * to leave out no more than may lie. Whoever proposes hands on the entries they name (`entryOf`).
- *
- * - An entry with more than half of these votes is the one. What is final by votes for
- *   anybody has more than half in every such set, so nothing else can be proposed, however late
- *   messages are. Both steps together are Bosco (Song and van Renesse, 2008).
- * - Otherwise it is the one that goes first of those named that can come next and are in time. Were
- *   it the proposer's choice, one that lies could take a later entry and put the others out. Nobody
- *   can say while the application can't judge one of them.
- *
- * Each signer asks this with its own clock before it accepts a proposal, and again in the next round:
- * only by the first rule do all come to the same at once.
- * So a liar who names a change dated a year ahead puts nothing out, and one at the edge is in time for
- * all as soon as the slowest clock is there. The first rule asks no clock: an honest signer is among
- * more than half, and the entry may be final already.
- */
-export function placeProposal(input: {
-  readonly policy: VotePolicy
-  readonly segment: SignerSegment<string>
+/** Whether a settlement may go by the votes of `by`: they are all but the weight that may lie, or more. */
+export function enoughToSettle(policy: VotePolicy, seg: SignerSegment<string>, by: Iterable<string>): boolean {
+  let weight = 0
+  for (const id of by) { const i = seg.signers.indexOf(id); if (i < 0) return false; weight += voteWeight(seg, i) }
+  return weight > 0 && weight >= segmentWeight(seg) - mayLie(policy, seg)
+}
+
+export interface PlaceJudging {
   readonly topic: string
   readonly last: TopicEntry | null
-  readonly votes: PlaceVotes
+  /** An entry held, or the closing that comes next there. */
   readonly entryOf: (id: string) => TopicEntry | undefined
   readonly mayComeNext: MayComeNext
   readonly clock: PlaceClock
-}): TopicEntry | null {
-  const { policy, segment: seg, votes, topic, last } = input, enough = segmentWeight(seg) - mayLie(policy, seg)
-  const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [voteWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
-  if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return null
-  const most = namedByMost(seg, votes)
+}
+/** What keeps this device from saying what comes first: an entry that isn't here, or one that the application can't judge yet. */
+export interface NotYet { readonly missing?: string; readonly unjudged?: string }
+
+/** The one that goes first of those named that can come next and are in time; null if none can. */
+export function firstNamed({ topic, last, entryOf, mayComeNext, clock }: PlaceJudging, named: Iterable<string>): TopicEntry | NotYet | null {
   const claims = new Set<TopicEntry>()
   let first: TopicEntry | null = null
-  // One that more than half name is the one, whatever can't be judged beside it
-  for (const id of most === null ? weightsFor(seg, votes).keys() : [most]) {
-    const entry = input.entryOf(id)
-    if (entry === undefined) return null
-    const may = comesNext(entry, topic, last) && input.mayComeNext(entry, topic)
-    if (may === null) return null
-    if (most !== null) return may === false ? null : entry
-    if (may === false || !inTime(entry, topic, last, input.clock)) continue
+  for (const id of named) {
+    const entry = entryOf(id)
+    if (entry === undefined) return { missing: id }
+    const may = comesNext(entry, topic, last) && mayComeNext(entry, topic)
+    if (may === null) return { unjudged: id }
+    if (may === false || !inTime(entry, topic, last, clock)) continue
     if (may.first === true) claims.add(entry)
     if (first === null || goesFirst(entry, first, topic, claims)) first = entry
   }
   return first
 }
 
-/** The history of a topic as far as it is final, from the state at the last closing on. With the places before that closing, which the signed state counts, the number of `entries` says whose turn it is to propose for the next one (`VoteAgreements.open`). `next` links an entry to the history before it, and `final` says what is final in the place after a history, by votes or settled. */
-export function finalHistory(input: {
-  readonly after: string
-  readonly next: (after: string, id: string) => string
-  readonly final: (after: string) => string | null
-}): { readonly entries: readonly string[]; readonly after: string } {
-  const entries: string[] = []
-  let after = input.after
-  for (let id = input.final(after); id !== null; id = input.final(after)) {
-    entries.push(id)
-    after = input.next(after, id)
-  }
-  return { entries, after }
+/**
+ * What a settlement says of a place on which the signers did not agree, or null where `votes` allow nothing.
+ * They settle it with a protocol that stands `L` liars of more than `3 L` (Malachite), and a proposal of
+ * anything else is not valid. `votes` are those of enough signers (`enoughToSettle`), each with a word on it.
+ *
+ * - What more than half of these votes name is the one, and nobody has to judge it. What is final by votes for
+ *   anybody has more than half in every such set, so nothing else can be proposed, however late
+ *   messages are. Both steps together are Bosco (Song and van Renesse, 2008).
+ * - Otherwise it is the one that goes first of those named that can come next and are in time (`firstNamed`).
+ *   Were it the proposer's choice, one that lies could take a later entry and put the others out.
+ *
+ * So a liar who names a change dated a year ahead puts nothing out. The first rule asks no clock: an honest
+ * signer is among more than half, and the entry may be final already.
+ */
+export function placeSettled(input: PlaceJudging & { readonly policy: VotePolicy; readonly segment: SignerSegment<string>; readonly votes: PlaceVotes }): string | NotYet | null {
+  const { policy, segment, votes } = input
+  if (!enoughToSettle(policy, segment, votes.keys())) return null
+  const most = namedByMost(segment, votes)
+  if (most !== null) return most
+  const first = firstNamed(input, weightsFor(segment, votes).keys())
+  return first !== null && 'id' in first ? first.id : first
 }
 
 /**

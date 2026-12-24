@@ -48,7 +48,7 @@ export class TopicNodes {
   #bytes = 0
   readonly #keyOf: ((epoch: number) => StateKey) | undefined
   /** Where the store has what a private domain knows by another hash: nodes that were made here, and content that nodes name. */
-  readonly #places = new Map<string, string>()
+  readonly #places = new Map<string, { readonly at: string }>()
 
   /** `keyOf`: for a private domain. It throws for a key that this device lacks. */
   constructor(keyOf?: (epoch: number) => StateKey) { this.#keyOf = keyOf }
@@ -100,10 +100,10 @@ export class TopicNodes {
     return node
   }
 
-  #place(hash: string): string { return this.#places.get(hash) ?? hash }
+  #place(hash: string): string { return this.#places.get(hash)?.at ?? hash }
   /** Where content lies that a private state names. */
-  placeOf(hash: string): string | undefined { return this.#places.get(hash) }
-  tell(places: Iterable<readonly [string, string]>): void { for (const [hash, at] of places) this.#places.set(hash, at) }
+  placeOf(hash: string): string | undefined { return this.#places.get(hash)?.at }
+  tell(places: Iterable<readonly [string, string]>): void { for (const [hash, at] of places) this.#places.set(hash, { at }) }
 
   /** The nodes with these hashes, which `from` reads from the store. */
   async read(hashes: readonly string[], from: (places: readonly string[]) => Promise<readonly CasNode[]>): Promise<readonly CasNode[]> {
@@ -125,7 +125,7 @@ export class TopicNodes {
     for (let i = NAMES; i < from; i += NAME) {
       const at = part.content[body[i] ?? 256], hash = bytesToHex(body.subarray(i + 1, i + NAME))
       if (at === undefined || hash.length !== 64) throw damaged
-      this.#places.set(hash, at)
+      this.#places.set(hash, { at })
       content.push(hash)
     }
     return encodeStateNode({ bytes: body.subarray(from), links: part.links, content })
@@ -134,11 +134,11 @@ export class TopicNodes {
   /** What the store gets for a new node, and where it lies from then on. */
   #sealed({ node, epoch }: NewNode): StateNode {
     if (this.#keyOf === undefined) return node
-    const part = decodeStateNode(node)!, names = part.content, content = [...new Set(names.map(hash => this.#places.get(hash)!))].sort()
-    const said = names.map(hash => concatBytes(Uint8Array.of(content.indexOf(this.#places.get(hash)!)), hexToBytes(hash)))
+    const part = decodeStateNode(node)!, names = part.content, content = [...new Set(names.map(hash => this.#place(hash)))].sort()
+    const said = names.map(hash => concatBytes(Uint8Array.of(content.indexOf(this.#place(hash))), hexToBytes(hash)))
     const bytes = sealBody(this.#keyOf(epoch!), concatBytes(Uint8Array.of(names.length & 255, names.length >> 8), ...said, part.bytes))
     const { prepared: { hash }, ...sealed } = encodeStateNode({ bytes, links: part.links.map(link => ({ ...link, hash: this.#place(link.hash) })), content })
-    this.#places.set(node.hash, hash)
+    this.#places.set(node.hash, { at: hash })
     return { ...sealed, hash }
   }
 
@@ -215,9 +215,9 @@ export class TopicNodes {
     return [...out]
   }
 
-  /** From here on the store has nothing but what the answer is told: the places of anything else are forgotten. */
+  /** From here on the store has nothing but what the answer is told: the places of anything else are forgotten, but for those told again since. */
   onlyKept(): (kept: ReadonlySet<string>) => void {
-    const before = [...this.#places].filter(([hash, at]) => at !== hash)
-    return kept => { for (const [hash, at] of before) if (!kept.has(at)) this.#places.delete(hash) }
+    const before = [...this.#places].filter(([hash, { at }]) => at !== hash)
+    return kept => { for (const [hash, place] of before) if (!kept.has(place.at) && this.#places.get(hash) === place) this.#places.delete(hash) }
   }
 }

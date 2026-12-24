@@ -2,7 +2,8 @@ import { perfTime, setOwn } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import { staticSignerSegments, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { presentSegment } from './member-presence.js'
+import { staticSignerSegments, withStops, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
 import type { GuestStanding, LogEntry } from '@chronolog/kernel'
@@ -28,12 +29,16 @@ import { domainFactKey, factsNamedIn,
   isJoined,
   assertionOf,
   signsAs,
+  stopsVoting,
+  votersFrom,
   type AuthorityFoldSession,
   type BindRegister,
   type GuestEntry,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
-import { laneOfPolicy, RULE_SOURCE_MAX_BYTES } from './domain-records.js'
+import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
+import { DRAW_MS, mayDraw, seedOf } from './member-groups.js'
+import { holdsFromMs, VOTING_PERIODS } from './periods.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -376,8 +381,9 @@ export class LogAuthorityView {
    * start where the set changes. `from`: the earliest author time the caller decides; the first
    * segment holds for every earlier one, which says nothing about a time before this view starts.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight'>, from: number): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number): SignerSegment[] {
     const { roles, keys } = policy
+    if (policy.oneLiarIn !== null) return this.#presentSegments(policy, policy.oneLiarIn, from)
     if (roles.length === 0) return staticSignerSegments(policy)
     // Who signs for a time is decided by the state before it
     if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
@@ -399,6 +405,48 @@ export class LogAuthorityView {
       else segments.push(next)
     }
     return segments
+  }
+
+  /**
+   * Those who are there, period after period. One who may vote no more is stopped at once and is among them until the period ends: their votes count
+   * for nothing, and what a decision takes stays the same. So nobody comes to decide alone by stopping others.
+   */
+  #presentSegments(policy: Pick<ResolvedSettlement, 'keys'>, oneLiarIn: number, from: number): SignerSegment[] {
+    if (this.startsAtMs !== Number.NEGATIVE_INFINITY && from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
+    const genesis = authorityGenesisOf(this.#genesis), start = this.#startRegisters(), startMs = Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0
+    const voters = [votersFrom(start, policy, startMs), ...start.voters.filter(v => v.from > startMs)], stops: { signer: string; fromMs: number; untilMs?: number }[] = []
+    const look = (regs: AuthorityRegisters, atMs: number): void => {
+      for (const v of regs.voters) {
+        if (v.from > voters.at(-1)!.from) voters.push(v)
+        else if (v.from === voters.at(-1)!.from) voters[voters.length - 1] = v
+      }
+      for (const signer of new Set(voters.flatMap(v => v.keys))) {
+        const open = stops.find(s => s.signer === signer && s.untilMs === undefined), may = !stopsVoting(genesis, regs, signer, atMs)
+        if (may && open !== undefined) open.untilMs = atMs + 1
+        else if (!may && open === undefined) stops.push({ signer, fromMs: atMs + 1 })
+      }
+    }
+    for (const [ms, regs] of this.#snapshots()) look(regs, ms)
+    const [first, ...rest] = voters.map(v => presentSegment(v, oneLiarIn))
+    return withStops([{ ...first!, from: Number.NEGATIVE_INFINITY }, ...rest], stops)
+  }
+
+  /** Who votes from `ms` on, as far as the authority says it at `asOfMs`. */
+  /**
+   * What the voters of the period from `from` on, fixed at `asOfMs`, are drawn into groups by (member-groups.ts); none: they decide together.
+   * 'later' while the authority, final up to `finalMs`, may still say it.
+   */
+  drawnBy(voters: Omit<SignerSegment, 'from'>, from: number, asOfMs: number, finalMs: number): { readonly seed?: string } | 'later' {
+    if (!mayDraw(this.registersAt(asOfMs), { ...voters, from }, VOTING_PERIODS)) return {}
+    const drawnMs = asOfMs + DRAW_MS
+    if (finalMs < drawnMs) return 'later'
+    const seed = seedOf(this.registersAt(drawnMs), from)
+    return seed === undefined ? {} : { seed }
+  }
+  presentVoters(policy: Pick<ResolvedSettlement, 'keys'>, oneLiarIn: number, ms: number, asOfMs: number): SignerSegment {
+    const regs = this.registersAt(asOfMs), genesis = authorityGenesisOf(this.#genesis), voters = presentSegment(votersFrom(regs, policy, ms), oneLiarIn)
+    const stopped = voters.signers.filter(key => stopsVoting(genesis, regs, key, asOfMs))
+    return stopped.length === 0 ? voters : { ...voters, stopped }
   }
 
   get latestTimeMs(): number { return this.#timeline?.latestTimeMs ?? this.#base?.throughMs ?? 0 }
@@ -540,8 +588,32 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
   }
 
-  bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
-    return this.atTime(cutTimeMs).registers.bindings
+  /**
+   * The bindings as of `cutTimeMs`. In a domain that settles each topic by itself, a program that takes the place of another does so with the first
+   * period whose voters are fixed after that (`VOTING_PERIODS`), and `sinceMs` says when. By then every voter knows of it, so it changes nothing
+   * that is in already. `nowMs`: what holds then, of all that is said by `cutTimeMs`.
+   */
+  bindings(cutTimeMs: number, nowMs = cutTimeMs): ReadonlyMap<string, BindRegister> {
+    const { bindings, domainFinality } = this.atTime(cutTimeMs).registers
+    const singly = (domain: string) => { const first = domainFinality.get(domain)?.[0]; return first !== undefined && settlesTopics(first.verifier) }
+    if (![...bindings.values()].some(b => b.revision > 0 && singly(b.domain))) return bindings
+    const held = [...bindings.values()].map(b => b.revision > 0 && singly(b.domain) ? this.#heldBy(b, nowMs) : b), key = held.map(b => `${b.domain}/${b.topics[0]!}/${b.revision}`).join('\n')
+    const of = this.#holding.get(bindings) ?? new Map<string, ReadonlyMap<string, BindRegister>>()
+    this.#holding.set(bindings, of)
+    let out = of.get(key)
+    if (out === undefined) of.set(key, out = new Map(held.map(b => [b.topics[0]!, b])))
+    return out
+  }
+  readonly #holding = new WeakMap<object, Map<string, ReadonlyMap<string, BindRegister>>>()
+  readonly #held = new Map<string, BindRegister>()
+  /** Of `last` and all it replaced, the one that holds at `ms`. The first one holds from its own date on. */
+  #heldBy(last: BindRegister, ms: number): BindRegister {
+    const { earlier = [], ...bound } = last, all = [...earlier, bound].map((b, i) => i === 0 ? b : { ...b, sinceMs: holdsFromMs(VOTING_PERIODS, b.sinceMs) })
+    const at = Math.max(0, all.findLastIndex(b => b.sinceMs <= ms)), is = all[at]!, key = `${is.domain}/${is.topics.join()}/${is.revision}/${is.programHash}/${is.sinceMs}`
+    let out = this.#held.get(key)
+    // One object for each, as whoever compares two times goes by that
+    if (out === undefined) this.#held.set(key, out = at === 0 ? is : { ...is, earlier: all.slice(0, at) })
+    return out
   }
 
   /**

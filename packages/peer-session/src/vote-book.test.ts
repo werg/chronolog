@@ -32,6 +32,16 @@ describe('a voter\'s history', () => {
     expect(VoteChains.of(fed).chain(alice)).toEqual(VoteChains.of(book.evidence()).chain(alice))
   })
 
+  it('says nothing of a place before the closing that place comes after: whoever starts there wouldn\'t know of it', () => {
+    const key = 'k'.repeat(96), naming = (v: Vote, n: number): Vote => ({ ...v, places: [{ key, topic: 't', entry: id(n) }] })
+    const early = naming(vote(alice, null, 90), 1), late = naming(vote(alice, early, 110), 2), ahead = vote(alice, late, 120, [], 500)
+    const all = filled([early, late, ahead]), started = new VoteBook({ from: 100 })
+    for (const v of [early, late, ahead]) started.add(v)
+    for (const book of [all, started]) expect([book.word(alice, key, 1_000, 100), book.closedThrough(alice)]).toEqual([{ entry: id(2), atMs: 110 }, 120])
+    // What it says to have closed that hasn't come yet closes nothing
+    expect(all.closing(alice, 121)).toBeUndefined()
+  })
+
   it('a vote dated no later than the one it follows ends the history too, also when an honest one follows the same vote', () => {
     const a = history(alice), [v0, v1, v2] = [a.next(10), a.next(20), a.next(30)], back = vote(alice, v1, 15)
     // From the date it went back to

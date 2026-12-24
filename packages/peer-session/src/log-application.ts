@@ -404,6 +404,8 @@ export interface LogOperationInspection {
   readonly materialized: LogMaterialized | null
   /** Inside its domain's final cut and folded in the final prefix, or refused for good. */
   readonly finalized: boolean
+  /** Its effect stays: it is final, or its domain settles each topic by itself and nothing it rests on is open (`LogSession.lasts`). Show it as done from here on. */
+  readonly lasts: boolean
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
   readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
   readonly excluded: boolean
@@ -853,6 +855,10 @@ export interface LogApplicationStatus {
    * on by itself, and `operations.retry` or a sync tries at once. Empty while nothing waits.
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
+  /**
+   * Domains whose fold this device couldn't save, and why (`LogSession.unsavedFolds`): the log is all here and shown right, and opens slower until a save succeeds. A fault to report, not something people can do anything about.
+   */
+  readonly unsavedFolds: readonly { readonly domain: string; readonly reason: string }[]
   /**
    * States that enough of the log's signers signed and that this device's own reading of the log contradicts (`LogSession.wrongRoots`).
    * Somebody who signs for the log lied or lost their key: this has to be shown to people.
@@ -1601,8 +1607,9 @@ export class LogApplicationSession {
     const stopGivenUp = session.onGivenUp(entries => { void this.#followGivenUp(entries).catch(() => undefined) })
     // A wrong root shows in the status at once, not at the next sync
     const stopChecked = session.onWrongRoot(() => { if (!this.#closed) this.#emitStatus() })
+    const stopUnsaved = session.onUnsavedFold(() => { if (!this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
-    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked() }
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked(); stopUnsaved() }
   }
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
@@ -2711,6 +2718,11 @@ export class LogApplicationSession {
     return this.session.factStatus(domain ?? this.#defaultDomain(), factId)
   }
 
+  /** Whether the effect a fact has here stays (`LogSession.lasts`); by default in the default domain. */
+  lasts(factId: string, domain?: string): boolean {
+    return this.session.lasts(domain ?? this.#defaultDomain(), factId)
+  }
+
   #defaultDomain(): string {
     return defaultDomainOf(this.genesis).domain
   }
@@ -2813,7 +2825,7 @@ export class LogApplicationSession {
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.pending]),
+        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.lasts, value.pending]),
         terminal: value => value.finalized,
       })
     },
@@ -2844,6 +2856,7 @@ export class LogApplicationSession {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       const refused = withdrawal === 'none' ? this.#refused(record) : null, materialized = withdrawal === 'none' ? refused ?? this.#outcomes(record) : this.#withdrawnOutcome(record)
+      const finalized = refused !== null || (withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final')
       return {
         applicationId: this.applicationId,
         author: this.id,
@@ -2854,7 +2867,8 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized !== null ? null : this.session.waitingAsGuest(record.factId) ?? this.#pendingOf(record.domain),
         materialized,
-        finalized: refused !== null || (withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final'),
+        finalized,
+        lasts: finalized || (withdrawal === 'none' && materialized !== null && this.session.lasts(record.domain, record.factId)),
         status: this.#status(record),
         excluded: false,
         revisions,
@@ -5248,6 +5262,7 @@ export class LogApplicationSession {
       missingKeys,
       owedKeys: this.#owedKeys.map(({ group, epoch, member }) => ({ group, epoch, principalHex: member.principalHex })),
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
+      unsavedFolds: [...this.session.unsavedFolds].map(([domain, reason]) => ({ domain, reason })),
       wrongRoots: [...this.session.wrongRoots],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
