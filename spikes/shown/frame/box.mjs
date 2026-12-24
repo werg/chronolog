@@ -1,3 +1,4 @@
+// @ts-nocheck: a prototype whose types are not written down; what becomes of it in packages/ is TypeScript
 /* global TextEncoder, crypto */
 // A page's key in a box for a group of Home (PROOFS_BY_DESIGN §5). What the box is for is part of what is authenticated, so it opens in no other place.
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
