@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest, decodeAnyEntry, withoutSeal } from '@chronolog/kernel'
+import { closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest, decodeAnyEntry, withoutSeal } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 type Step = string | number | Uint8Array
@@ -208,9 +208,7 @@ describe('vectors/entry-v2.json', () => {
     expect(said.map(v => v?.under ?? NO_STEP)).toEqual([...Array.from({ length: 7 }, () => NO_STEP), step, step, other, first, NO_STEP, NO_STEP, NO_STEP])
     expect(said[7]!.places).toEqual([{ ...said[1]!.places[0], under: step, entry: new Uint8Array(32).fill(0x81) }])
     expect(said[1]!.places[0]!.entry).not.toEqual(said[7]!.places[0]!.entry)
-    // Whom the step names, they agree on where everything goes on, and nobody names a first word there
-    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: hexToBytes(step.hash), from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], span: { afterMs: 1_766_499_400_000, throughMs: 1_766_499_999_995 } }])
-    expect([said[8]!, said[1]!].map(v => byStep(v.agreements[0]!))).toEqual([true, false])
+    expect(said[8]!.agreements).toEqual([{ ...said[1]!.agreements[0]!, under: step }])
     // Neither the same number nor a lower one makes it the same step or a wrong one
     expect([said[9]!, said[10]!].map(v => v.places)).toEqual([[{ ...said[1]!.places[0], under: other }], [{ ...said[7]!.places[0], under: first }]])
     expect([[step, { ...step }], [step, other], [step, first], [step, NO_STEP]].map(([a, b]) => sameStep(a!, b!))).toEqual([true, false, false, false])

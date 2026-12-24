@@ -99,7 +99,7 @@ const redeem: Act = log => {
 const asksToJoin = (log: Log) => log.act(owner, [{ relation: 'admission_mode', mode: 'approval' }])
   .act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }])
 const asks = (...changes: SignerChange[]): AuthorityAssertion => ({ relation: 'signers_ask', changes, step: { number: 0, hash: '0'.repeat(64) } })
-const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: {} }, step: { number: 0, hash: '0'.repeat(64) } })(log)
+const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: true }, step: { number: 0, hash: '0'.repeat(64) } })(log)
 const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }])
 const proposal = { relation: 'propose' as const, nonce: 'a'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'default_role' as const, role: 'reader' }] }
 const releases: AuthorityAssertion = { relation: 'release', branch: 'main', treeRoot: `cas:sha256-${hex}`, entry: 'index.html', files: { 'index.html': { hash: hex, size: 1, type: 'text/html' } } }

@@ -10,17 +10,14 @@ export interface VoteQuestion {
   /** Whose history; `null` is the domain's own, which goes on by closings. */
   readonly topic: string | null
   readonly after: Uint8Array
-  /** The start of the segment whose voters answer, in ms. 0 where the step itself says who they are (`byStep`). */
+  /** The start of the segment whose voters answer, in ms. 0 on the log's next step (`byStep`). */
   readonly from: number
 }
 
 /** Under this topic of the authority several parties settle their log's next step: the answer is its hash. */
 export const STEPS_TOPIC = 'steps'
 
-/**
- * Whether those vote whom the step `under` names, whatever the time: on the next step, or on the closing
- * that everything under this one goes on from. `after` is the step's hash then, and nobody gives a first word.
- */
+/** Whether it is about the log's next step: those vote whom the step `under` names, whatever the time. `after` is that step's hash then, and nobody gives a first word. */
 export const byStep = (q: VoteQuestion): boolean => q.from === 0
 
 /** The voter's first and only word on it: `entry` stands in the topic's history right after `after`. */
@@ -176,8 +173,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
 function readQuestion([topic, after, from]: readonly unknown[], under: StepName, ofAuthority: boolean): VoteQuestion | null {
   if (!(topic === null || (typeof topic === 'string' && topic.length > 0)) || !isDigest(after) || !isCount(from)) return null
   const question = { under, topic, after, from }, onSteps = ofAuthority && topic === STEPS_TOPIC
-  if (!byStep(question)) return onSteps ? null : question
-  return (onSteps || (topic === null && !sameStep(under, NO_STEP))) && bytesToHex(after) === under.hash ? question : null
+  return byStep(question) === onSteps && (!onSteps || bytesToHex(after) === under.hash) ? question : null
 }
 function readStep(values: readonly unknown[], under: StepName, ofAuthority: boolean): AgreementStep | null {
   const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, about] = values

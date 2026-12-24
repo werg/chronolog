@@ -162,6 +162,8 @@ pub enum Change {
     },
     /// Who orders these domains, in canonical bytes written as hex. It only counts for the hash here.
     Orders(BTreeMap<String, String>),
+    /// Up to when the votes named decide a domain whose voters are too few by now. The log itself looks after it.
+    GoesOn(BTreeMap<String, (u64, Vec<Id>)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

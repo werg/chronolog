@@ -46,12 +46,12 @@ it('pays only what an account has, only for its owner, and only in balance', asy
 it('what a hold reserves cannot be spent until it ends, and is paid out once', async () => {
   const { send, pay, balance } = await book()
   expect(await send(ANN, 'hold', { holdId: 'h', from: 'ann', to: 'ben', amount: 80, expiresAtMs: 10 })).toBe('ok')
-  expect(await pay(ANN, 'ann', 'ben', 21, 10)).toBe('accounts:insufficient_funds')
+  expect(await pay(ANN, 'ann', 'ben', 21, 9)).toBe('accounts:insufficient_funds')
   expect(await send(BEN, 'captureHold', { holdId: 'h' })).toBe('admin_or_creator_required')
-  expect(await send(ANN, 'captureHold', { holdId: 'h' }, 11)).toBe('accounts:hold_expired')
+  expect(await send(ANN, 'captureHold', { holdId: 'h' }, 10)).toBe('accounts:hold_expired')
   expect(await send(ANN, 'captureHold', { holdId: 'h', amount: 81 })).toBe('accounts:invalid_amount')
-  expect(await send(ANN, 'captureHold', { holdId: 'h' }, 10)).toBe('ok')
-  expect(await send(ANN, 'captureHold', { holdId: 'h' }, 10)).toBe('accounts:hold_not_active')
+  expect(await send(ANN, 'captureHold', { holdId: 'h' }, 9)).toBe('ok')
+  expect(await send(ANN, 'captureHold', { holdId: 'h' }, 9)).toBe('accounts:hold_not_active')
   expect([balance('ann'), balance('ben')]).toEqual([20, 80])
 })
 

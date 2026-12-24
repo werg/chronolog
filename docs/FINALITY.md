@@ -117,7 +117,7 @@ nothing happens costs nothing, and when a vote closes which time is up to the vo
 
 - **Half a second after the last entry it heard of** (`quietMs`) it gives one vote that lists what is new and closes the time
   through the latest date. The half second is for what is still on its way.
-- **While entries keep coming** it votes every ten seconds (`intervalMs`), and closes through what it has known for half a second.
+- **Otherwise not sooner than ten seconds after its last vote** (`intervalMs`). So while entries keep coming it votes every ten seconds, and closes through what it has known for half a second.
 - **Where somebody waits**, half a second after the entry they wait for ([below](#asking-for-it)).
 - **An entry whose content isn't there yet** is not listed. It holds back the closing for `intervalMs` at most.
 - **One dated ahead of its clock** waits until the clock is there, and holds up nothing else. More than `maxFutureSkewMs` ahead it isn't taken.
@@ -141,16 +141,52 @@ a program's final state: an effect, a payment, a merge. So a neighbour who types
 where nobody waits.
 
 The request names a time, the entry's date, and goes to linked devices and to the log's service, which tells the signers it reaches in its
-notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it. Only whoever orders a domain by batches may hold an entry that the authority's voters
-never hear of, so it asks them again, each time after twice as long.
+notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster: the signers vote without it too, `intervalMs` later at most, if they have the entry. Whoever asked and
+still waits asks again by itself, each time after twice as long, up to every ten minutes. That matters above all to whoever orders a domain by batches: they may hold an entry that the authority's signers never hear of.
 
 A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
 also where nobody else writes ([the wait](#late-writes-keep-their-order)).
 
-Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it, and only for a time that has come. A signer votes at most once each `quietMs`, whoever
-asks. One person can ask eight times at once and then once more each `intervalMs` (`AskBudget`). At worst one person who asks without pause doubles
-how often the signers of a busy domain vote, from about 1.3 to 2.6 MB an hour for each signer. Many people together can have them vote every half second, which they could as
-well by writing.
+Only who may write in the domain can ask, for the authority also who only reads the log, since whoever orders a domain waits for it. A time still to come is a [deadline](#deadlines). A signer votes at most once each `quietMs`, whoever
+asks. Each entry that comes lets somebody ask once (`AskBudget`), so whoever writes one thing after the other and waits for each has the tenth final as soon as the first.
+A busy domain then has at most as many votes as if each of its entries had come alone, and never more than two a second. Beyond that one person can ask eight times at once
+and then once more each `intervalMs`, so whoever only asks and writes nothing at most doubles how often the signers vote.
+
+Where somebody in a domain waits without a pause for minutes, the votes for that domain come further apart, up to two seconds after five minutes (`askedPause`), and as fast as before once nobody
+has asked for `intervalMs`. Other domains don't notice. While one person types without a pause, each of three signers stores 3.8 MB of votes an hour if nobody waits (measured), and
+about 14 MB if somebody waits all the time (worked out from the size of a vote, 3.7 kB, and two seconds between them).
+
+#### Deadlines
+
+An offer is open until Friday 18:00. On Sunday somebody accepts it, with an entry dated Friday 17:59. If nobody wrote in between, no voter has closed Friday yet, and the
+entry would count. So a time limit holds only if the voters close the domain past it. They do that by themselves, within a second after it has passed, for each time
+that a program names:
+
+- **`ctx.before(time)`** says whether this entry's date is before `time`. Every rule with a time limit asks this and never compares `tx.authorTimestampMs` itself. A time to
+  come in the command's own input becomes a deadline of the topic by asking.
+- **`ctx.deadline(time)`** names a time that the program works out, and gives it back: `until: ctx.deadline(tx.authorTimestampMs + 86_400_000)`.
+- **`deadline`** in the answer, a time or a list of them, does the same for a program that can't call either, such as a WASM one.
+
+A command that does what it does because a time hasn't passed yet, which nobody has named, is refused: `DEADLINE_NOT_SET:<topic>`. Its author sees that at the first try, and
+not when somebody uses the gap. A program that replaces another one and finds times in the old state has to name them with a command first.
+The deadlines of a topic belong to the domain's state, so whoever starts from a checkpoint has them (`deadlines` in [PROVEN_LOGS.md](PROVEN_LOGS.md)).
+
+**Who closes it.** A device that votes has the deadlines from its own fold. A service doesn't run programs, and in a private domain it can't read a thing. So the device
+of whoever wrote the command tells it the time, by the same request that [asks for a closing](#asking-for-it): `askClosing` with a time to come. The service hears when, in which domain, and
+from whom, not what for. Where a deadline has passed and nobody closed the domain in the next seconds, a device that has the page open asks for it.
+
+**What it costs.** One vote for the domain and one for the authority at each deadline, and nothing before. A domain without deadlines costs nothing. A service keeps 256
+of each person, and whoever names more shares those among their own: of two that lie close together the earlier is closed with the later. All guests count as one person. Of a domain it keeps
+1,024. Where there are more, it closes the domain once a minute as long as that lasts, so nobody's deadline is open for longer than a minute. A voting device does the same.
+
+**A voter that was away** closes the deadline first when it is back, and takes entries dated before it only then. A device that votes also shuts out an entry that
+goes by a deadline and reached it only after that, unless another voter had listed it in time.
+
+So where only devices vote and none was there at the deadline, somebody who was in time can be refused: nobody can tell their entry from one that was dated back.
+**For authors of apps:** where a time limit matters, let the service vote too, since it is always there. If only people's devices vote, tell your users that
+an answer counts once it is final, not once it is sent.
+
+In a domain that is [ordered](CONSENSUS_ENGINES.md) or settles each topic by itself nobody has to name anything to the service: there time closes by itself.
 
 **One key signs one chain,** however often its device stops or its page is open. Each vote stands in a journal in the
 device's store before it goes out (`OwnVotes`, `ProtocolStepJournal`), and whoever opens the journal last is the one who votes. Where
@@ -196,7 +232,8 @@ late write on a copy of the state, then its own newer writes to those topics on 
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
 them was still in time under its old date. `tx.factId` and `tx.authorTimestampMs` are those
-of the new fact, while `tx.opId` and `tx.operationId` stay. A program that names a record by `tx.opId` gives it the same name
+of the new fact, while `tx.opId` and `tx.operationId` stay, and so do `tx.clockMs` and what a run of it came to
+([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). A program that names a record by `tx.opId` gives it the same name
 again. Don't name one by `tx.operationId`: another author can use the same. `op.inspect().revisions` lists the
 old fact with the code `late`, or `moved` where it was in time.
 
@@ -699,9 +736,9 @@ Naming it is the log creator's choice, and it changes what can go wrong (`signer
 
 | | Default, no service | `sharedPolicy` |
 | --- | --- | --- |
-| One of two is gone for good | Nothing turns final any more | The log goes on, and they can be removed |
+| One of two is gone for good | Nothing turns final until the owner removes them with two keys, or one and the days | The log goes on, and they can be removed |
 | The service is gone for good | Nothing changes | One owner, or two people who are both there, go on and can name another service |
-| The only owner's only device is lost | Nothing turns final any more | The same ([proposal](SIGNER_REMOVAL.md)) |
+| The only owner's only device is lost | Nothing turns final until the owner takes it off with passkey and code, or one of them and the days | The same |
 | Who can split it: two devices, and each calls something else final for good | One of two administrators, alone, by signing twice | The same, and the service, alone |
 
 A service that sides with one of two administrators can hold off what the other one does, their own
@@ -794,7 +831,9 @@ What a device behind a broken connection wrote in that time is late once the oth
   vote that leaves it out. A service in the policy is such a third
   ([with or without a service](#with-or-without-a-service)). What was final stays final, and writes go on, marked as not final.
   The same goes for a sole signer whose device is lost: the one that takes its place can't close its
-  time. [A proposal](SIGNER_REMOVAL.md) covers both.
+  time. **A step of the owner's keys ends that.** It names the last votes of those before and up to which time they decide, and after that those
+  vote who are left ([where a domain goes on](AUTHORITY_MODEL.md#211-who-signs-for-the-log), `going-on.test.ts`). `removeDevice(device, { proofs })` does it
+  in the same act, `goOnWithout` afterwards.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
   authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.
@@ -1101,6 +1140,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | How old the word of another log may be (`age`, `old` of a source) | `state-tree/src/shown.ts`, `authority-sources.ts` | Fold | The entry's author time, against the times under that log's signed root |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
+| Time limits in a program's own rules (`ctx.before`, `ctx.deadline`) | `command-deadlines.ts`, `domain-fold.ts`, `vote-due.ts` | Fold | Author time with votes that close the domain past each limit ([deadlines](#deadlines)) |
 | Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |
 | How much of guests the service stores | `log-service-runtime.ts` | Local | The service's clock, entries and uploads together, twice the limits |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |

@@ -783,6 +783,7 @@ export class DerivationTable implements DeriveHost {
         }
       }
     }
+      signal?.throwIfAborted()
     const answer = await this.#executed(d, request, keys, view, signal, run)
     this.#learn(answer)
     const observed = this.#observed.get(answer)

@@ -314,7 +314,7 @@ fn changed(
                 now.need = *need;
             }
             Change::List { list, settings } => drafts.get_mut(list)?.0 = *settings,
-            Change::Orders(_) => {}
+            Change::Orders(_) | Change::GoesOn(_) => {}
         }
     }
     let mut lists = BTreeMap::new();

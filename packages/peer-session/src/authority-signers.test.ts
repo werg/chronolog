@@ -35,7 +35,7 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
   const regs = async () => host.authorityRegisters(genesis.logId)
   const step = async () => { const { step: { number, hash } } = (await regs()).signers; return { number, hash } }
   const ask = async (author: LogPrincipalIdentity, ...changes: SignerChange[]) => submit(author, [{ relation: 'signers_ask', changes, step: await step() }])
-  const say = async (author: LogPrincipalIdentity, id: string, word: SignersWord = { yes: {} }) => submit(author, [{ relation: 'signers_say', ask: id, word, step: await step() }])
+  const say = async (author: LogPrincipalIdentity, id: string, word: SignersWord = { yes: true }) => submit(author, [{ relation: 'signers_say', ask: id, word, step: await step() }])
   const waiting = async () => [...(await regs()).signersAsks.keys()]
   return { genesis, identity, vote: () => host.vote(genesis.logId), hand, nextAt: () => host.nextVoteAt(genesis.logId), now: () => now, submit, ask, say, waiting, regs, history, pass: (ms: number) => { now += ms }, reopen: () => { host = open() } }
 }
@@ -105,8 +105,8 @@ describe('who signs for a log', () => {
     expect(await p.submit(owner, [{ relation: 'revoke_device', principalHex: phone.id }])).toBe('ok')
     expect(id in (await p.regs()).signerLists.get('roots')!.signers).toBe(true)
     expect(await p.ask(code, { remove: [id] })).toBe('ok')
-    expect(await p.say(passkey, (await p.waiting())[0]!, { yes: { [id]: { app: null } } })).toBe('ok')
-    expect([...(await p.regs()).signersEnded.keys()].sort()).toEqual([`closings/${id}`, `list/${id}`, `roots/${id}`])
+    expect(await p.say(passkey, (await p.waiting())[0]!)).toBe('ok')
+    expect((await p.regs()).signersAsks.size).toBe(0)
     // Two steps, and the removed one is no device that could come back by itself
     expect(await p.ask(owner, admit)).toBe('SIGNERS_INVALID')
   })
@@ -216,7 +216,7 @@ describe('who signs for a log', () => {
     // The owner names the step before it
     p.pass(6 * DAY)
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes: [{ remove: [phone.id] }, { admit: laptop.id, lists: { roots: 1, closings: 1, list: 1 } }], step: start }])).toBe('ok')
-    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: {} }, step: start }])).toBe('ok')
+    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: true }, step: start }])).toBe('ok')
     const now = await p.regs()
     expect([now.signers.step.number, now.signers.step.keys, now.signers.former, now.signersBefore.size, Object.keys(now.signers.devices)]).toEqual([1, { passkey: true, code: true, half: false }, [], 0, [laptop.id]])
     expect(await orderers()).toEqual([...before, [1, before[0]![1]]])
@@ -225,6 +225,37 @@ describe('who signs for a log', () => {
     expect([await p.ask(laptop, to(order3)), await p.say(code, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
     expect((await orderers()).map(o => o[1])).toEqual([order, order, order3].map(k => k.publicKeyHex))
     const root = (regs: AuthorityRegisters): string => { const tree = AuthorityTree.of(regs); const hex = bytesToHex(tree.root); tree.release(); return hex }
+    const here = root(await p.regs())
+    expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history).registers)).toBe(here)
+    p.reopen()
+    expect(root(await p.regs())).toBe(here)
+  })
+
+  it('says where a domain goes on whose voters are too few, only after what it went on from before, and goes back over that with its step', async () => {
+    const [phone, laptop, passkey, code, order] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+    const finality = { signers: { roles: ['owner'] } } as const, topics = { signers: { roles: ['owner'] }, settles: 'topics' } as const
+    const p = await log(phone, { signers: passkeys(passkey, code), finality, domains: [{ domain: 'app', topics: ['app'], isDefaultDomain: true }, { domain: 'ordered', topics: ['ordered'], finality: sequencerPolicy(order.publicKeyHex) }, { domain: 'topics', topics: ['topics'], finality: topics }, { domain: 'free', topics: ['free'], finality: 'none' }] })
+    const start = { number: 0, hash: '0'.repeat(64) }, vote = '5a'.repeat(32), T = p.now(), ends = async (domain = 'app') => (await p.regs()).domainFinality.get(domain)!.flatMap(({ from, step, goesOn }) => (goesOn === undefined ? [] : [[step.number, from - 1, goesOn.votes]]))
+    const root = (regs: AuthorityRegisters): string => { const tree = AuthorityTree.of(regs); const hex = bytesToHex(tree.root); tree.release(); return hex }
+    // What can never be done isn't even asked for
+    for (const domain of ['nobody', 'ordered', 'topics', 'free']) expect([domain, await p.ask(passkey, { goesOn: { [domain]: [T, [vote]] } })]).toEqual([domain, 'SIGNERS_INVALID'])
+    expect(await p.ask(passkey, { goesOn: { app: [p.now() + DAY, [vote]] } })).toBe('SIGNERS_INVALID')
+    expect(await p.ask(passkey, { orders: { app: bytesToHex(encodeKernelCbor(finalityBinding(sequencerPolicy(order.publicKeyHex)))) } }, { goesOn: { app: [T, [vote]] } })).toBe('SIGNERS_INVALID')
+    expect(await p.waiting()).toEqual([])
+    // Two of the owner's keys, one of them stolen
+    expect([await p.ask(phone, { goesOn: { app: [T, [vote]], authority: [T, []] } }), await p.say(passkey, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
+    expect([await ends(), await ends('authority')]).toEqual([[[1, T, [vote]]], [[1, T, []]]])
+    expect(await p.ask(phone, { goesOn: { app: [T - 1, [vote]] } })).toBe('SIGNERS_INVALID')
+    expect([await p.ask(phone, { goesOn: { app: [T + 500, [vote]] } }), await p.say(passkey, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
+    expect(await ends()).toEqual([[1, T, [vote]], [2, T + 500, [vote]]])
+    for (const regs of [replayAuthority(authorityGenesisOf(p.genesis), p.history).registers, AuthorityRegisters.fromRecord((await p.regs()).toRecord())]) expect(root(regs)).toBe(root(await p.regs()))
+    // Both proofs take the place of the first, and name an earlier time than it did
+    const changes: SignerChange[] = [{ remove: [phone.id] }, { admit: laptop.id, lists: Object.fromEntries([...(await p.regs()).signerLists.keys()].map(purpose => [purpose, 1])) }, { goesOn: { app: [T - 500, []] } }]
+    expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('SIGNERS_INVALID')
+    expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('ok')
+    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: true }, step: start }])).toBe('ok')
+    expect([await ends(), await ends('authority')]).toEqual([[[1, T - 500, []]], []])
     const here = root(await p.regs())
     expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history).registers)).toBe(here)
     p.reopen()
@@ -287,7 +318,7 @@ describe('who signs for a log', () => {
     expect(await p.submit(owner, [good, { relation: 'display_name', displayName: 'Ada' }])).toBe('AUTHORITY_MALFORMED')
     for (const bad of [
       { ...good, changes: [] }, { ...good, changes: [{ by: [], waitMs: -1 }] }, { ...good, changes: [{ admit: 'x', lists: {} }] }, { ...good, step: { number: -1, hash: step.hash } }, { ...good, step: { number: 0, hash: 'x' } },
-      { relation: 'signers_say', ask: 'x', word: { yes: {} }, step }, { relation: 'signers_say', ask: step.hash, word: { yes: true }, step }, { relation: 'signers_say', ask: step.hash, word: { from: 5, to: 1 }, step },
+      { relation: 'signers_say', ask: 'x', word: { yes: true }, step }, { relation: 'signers_say', ask: step.hash, word: { yes: {} }, step }, { relation: 'signers_say', ask: step.hash, word: { from: 5, to: 1 }, step },
     ] as unknown as SignersAssertion[]) expect([bad, await p.submit(owner, [bad]).catch((e: unknown) => (e as Error).message.split(':')[0])]).toEqual([bad, 'AUTHORITY_MALFORMED'])
     expect(await p.ask(owner, { orders: { app: bytesToHex(encodeKernelCbor({})) } })).toBe('ok')
     // A genesis that mixes the keys opens no log

@@ -83,9 +83,9 @@ retain their meaning. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
-`app.simulate({ updates, operationId, authorTimeMs })` can reuse the same local derivation answers on
-an immediately matching `app.submit`. It does not publish a fact or reserve the ID. The
-command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
+`const trial = await app.simulate(asked)` and then `app.submit({ ...asked, from: trial })` runs nothing a second
+time, as long as what it read hasn't changed. Any number of simulations may wait at once. One doesn't publish a fact
+or reserve the ID. The write takes over its id and its clock ([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). The command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
 invocation or changed reads still require normal execution/validation.
 
 ### VFS, process snapshots and scratchpads

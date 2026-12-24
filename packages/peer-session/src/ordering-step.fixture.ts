@@ -23,7 +23,7 @@ export function stepFacts(logId: string, owner: LogPrincipalIdentity, last: Step
   const step = { number: last.number, hash: last.hash }
   const changes = [{ orders: Object.fromEntries(Object.entries(orders).map(([domain, verifier]) => [domain, bytesToHex(encodeKernelCbor(verifier))])) }]
   const ask = createAuthorityEntry({ logId, author: owner, authorTimeMs: atMs, assertions: [{ relation: 'signers_ask', changes, step }] })
-  const say = createAuthorityEntry({ logId, author: passkeyOf(owner), authorTimeMs: atMs + 1, assertions: [{ relation: 'signers_say', ask: ask.said.id, word: { yes: {} }, step }] })
+  const say = createAuthorityEntry({ logId, author: passkeyOf(owner), authorTimeMs: atMs + 1, assertions: [{ relation: 'signers_say', ask: ask.said.id, word: { yes: true }, step }] })
   return [ask, say]
 }
 

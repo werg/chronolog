@@ -16,6 +16,7 @@ import {
   signersProblem,
   USUAL_LIST,
   USUAL_WAIT_MS,
+  type EndsNamed,
   type Helpers,
   type KeyKind,
   type ProofKind,
@@ -33,7 +34,7 @@ import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import { workerOf } from './authority-members.js'
 import type { VerifierBinding } from './log-session-types.js'
-import { hasOrder, verifierBindingProblem, whoOrders } from './domain-records.js'
+import { hasOrder, settlesTopics, verifierBindingProblem, whoOrders } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
 import { liarsAmong } from './member-presence.js'
 import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
@@ -139,7 +140,7 @@ export const startHash = (genesis: FirstOfLog): string => { const { now, lists }
 
 /** `author` (a key's id) asks or answers in the fact `id`, on the caller's own copy of the registers. */
 export function applySigners(log: string, regs: AuthorityRegisters, id: string, author: string, a: SignersAssertion, at: number): SignersOutcome | SignersRefusal {
-  const state: SignersState = { signers: regs.signers, lists: regs.signerLists, ended: regs.signersEnded, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore }
+  const state: SignersState = { signers: regs.signers, lists: regs.signerLists, steps: regs.signerSteps, asks: regs.signersAsks, before: regs.signersBefore }
   const orders = orderingIds(regs)
   const kindOf: KeyKind = (key, beside = []) => {
     const id = principalOf(key), account = regs.accounts.get(id)
@@ -197,6 +198,25 @@ export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<st
   for (const [domain, segments] of regs.domainFinality) {
     const last = segments.at(-1)!
     if (!out.has(domain) && hasOrder([last])) out.set(domain, withSegment(segments, { from, verifier: last.verifier, step }))
+  }
+  return out
+}
+
+/**
+ * The finality segments of each domain whose earlier voters are too few by now (`EndsNamed`), or why `step` can't name where it goes on. The
+ * new segment is appended, so that whoever goes back over the step has the ones before it.
+ */
+export function endsAfter(regs: AuthorityRegisters, { orders, goesOn }: { readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed }, step: StepName, nowMs: number): ReadonlyMap<string, readonly FinalitySegment[]> | SignersRefusal {
+  const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason }), out = new Map<string, readonly FinalitySegment[]>()
+  for (const [domain, [atMs, votes]] of Object.entries(goesOn)) {
+    const segments = regs.domainFinality.get(domain), last = segments?.at(-1)
+    if (segments === undefined || last === undefined) return refuse(`no domain ${domain}`)
+    if (Object.hasOwn(orders, domain) || hasOrder([last])) return refuse(`${domain} goes on from its last batch`)
+    const policy = settlementOf(last.verifier)
+    if (policy === null || settlesTopics(segments[0]!.verifier) || policy.oneLiarIn !== null) return refuse(`the voters of ${domain} settle themselves where it goes on`)
+    if (atMs >= nowMs) return refuse(`${domain} goes on from a time before the step`)
+    if (atMs < last.from - 1) return refuse(`${domain} went on after that time already`)
+    out.set(domain, [...segments, { from: atMs + 1, verifier: last.verifier, step, goesOn: { votes, atMs: nowMs } }])
   }
   return out
 }

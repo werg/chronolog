@@ -325,7 +325,7 @@ belonged to.
 - **The reader takes no list from what it is shown.** All the hashes in `start` have to make the hash of a step it has seen, or the genesis' own.
 - **A list's hash** is SHA-256 over CBOR `["chronolog/signer-list/v1", { rules, settings, need, least, liars, total, count, root }]`. `root` is that of a tree
   over the signers in the order of their ids. So a word shows only those who signed. Where steps are walked it shows the lists whole, since the rule by
-  which one follows from another looks at everybody ([SIGNER_REMOVAL.md](SIGNER_REMOVAL.md)).
+  which one follows from another looks at everybody ([who signs](AUTHORITY_MODEL.md#211-who-signs-for-the-log)).
 - **Steps follow one another.** Each is checked by the log's own rule.
 - **The list that counts** is `roots:<domain>` where the log has one, else `roots`.
 - **A kind that a version doesn't know** (the first word of `start` or `votes`) is refused with `shown:kind`.

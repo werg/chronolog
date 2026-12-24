@@ -97,7 +97,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 /** A part's leaf: what the way starts at, and what `approved` names a command by. */
 export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen', 'came'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'clock', 'under', 'also', 'closed', 'root', 'seen', 'came'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'shown', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */

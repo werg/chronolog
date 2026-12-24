@@ -26,7 +26,7 @@ import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, t
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
-import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
@@ -42,7 +42,7 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
-import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
+import { answerWith, askedFor, changeSigners, letGo, letIn, stepAtOnce, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
 import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
@@ -304,14 +304,15 @@ const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 export interface LogSimulation {
   readonly outcomes: readonly LogBranchOutcome[]
   readonly states: Readonly<Record<string, unknown>>
-  /**
-   * The operation id and author time the simulation ran under: the caller's, or ones chosen for it.
-   * A `submit` of the same updates right after (no `operationId` or `authorTimeMs`, nothing written
-   * or received since) takes them, so its steps are the ones this simulation already ran. Absent
-   * for a branch's simulation.
-   */
+  /** The operation id and author time the simulation ran under: the caller's, or ones chosen for it. A local branch's has no id. */
   readonly operationId?: string
   readonly authorTimeMs?: number
+}
+
+/** What `LogApplicationSession.simulate` found. `submit({ ...asked, from: trial })` makes it. */
+export interface LogTrial extends LogSimulation {
+  readonly operationId: string
+  readonly authorTimeMs: number
 }
 
 export interface LogSubmission {
@@ -331,6 +332,12 @@ export interface LogSubmission {
    */
   readonly once?: { readonly name: string; readonly ends: number | null }
   readonly authorTimeMs?: number
+  /**
+   * The simulation of this write, to make it now: `submit({ ...asked, from: await app.simulate(asked) })`. It takes over the operation id, and the time as the
+   * clock its programs see (`tx.clockMs`) where their bindings allow one that old (`config.clockBehindMs`), so nothing runs again unless what it read has changed.
+   * It is dated when it goes out. Any number of simulations may wait at once. Submitting one twice makes one write.
+   */
+  readonly from?: Pick<LogTrial, 'operationId' | 'authorTimeMs'>
   /**
    * Carry this write's reducer derivation claims (`chronolog:derive`):
    * - `true`: attach inline execution claims in the entry itself (blocking local preflight).
@@ -2187,17 +2194,17 @@ export class LogApplicationSession {
    * write happens once on this device however often it is submitted, concurrently or later.
    */
   submit(submission: LogSubmission): Promise<LogOperation> {
-    // Dated by this device's clock (here, or by the simulation it follows), not at a time the caller
-    // asked for: refused as late (it reached the signers after its window), it is written again
-    const datedByClock = submission.authorTimeMs === undefined
-    submission = this.#fromSimulation(submission)
+    // Dated by this device's clock, not at a time the caller asked for: refused as late (it reached
+    // the signers after its window), it is written again
+    const datedByClock = submission.authorTimeMs === undefined, { from } = submission
+    if (from !== undefined && submission.once === undefined) submission = { operationId: from.operationId, ...submission }
     let request: EntryRequest | undefined
     try { request = this.#requestOf(submission) } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))) }
     if (request === undefined) return this.#submit(submission, datedByClock)
     const operationId = request.id
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission, datedByClock, request)
+    const run = this.#submit(submission, datedByClock, request, from?.authorTimeMs)
       .catch(error => { throw operationError(error, operationId, 'submit') })
       .finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
@@ -2219,7 +2226,7 @@ export class LogApplicationSession {
     return now?.outcome === 'rejected' && now.rejectionCode?.startsWith('operation:counted') !== true && this.session.factStatus(domain, factId) === 'final'
   }
 
-  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest): Promise<LogOperation> {
+  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest, ranAtMs?: number): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     const operationId = request?.id
@@ -2311,6 +2318,7 @@ export class LogApplicationSession {
         input: first.input,
         authorTimeMs,
         ...(datedByClock ? { datedByClock } : {}),
+        ...(ranAtMs !== undefined ? { ranAtMs } : {}),
         ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
         // Programs see it as `tx.operationId`
         ...(request !== undefined ? { request } : {}),
@@ -2351,7 +2359,7 @@ export class LogApplicationSession {
       ...(request?.ends !== undefined ? { ends: request.ends } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
-      authorTimeMs: authored.entry.head.at!,
+      authorTimeMs: record.authorTimeMs,
     }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
@@ -2537,31 +2545,15 @@ export class LogApplicationSession {
     return authored.factId
   }
 
-  /** The last simulation with an id and time chosen for it, until a submit takes or passes it. */
-  #simulated: { readonly key: string; readonly domain: string; readonly operationId: string; readonly authorTimeMs: number } | null = null
-
-  /**
-   * A submit right after a matching simulation (`LogSimulation.operationId`) takes its id and
-   * author time: the same request, so the steps the simulation ran answer it. Any other submit, or
-   * one after anything was authored or held since, leaves the simulation behind.
-   */
-  #fromSimulation(submission: LogSubmission): LogSubmission {
-    const sim = this.#simulated
-    this.#simulated = null
-    if (sim === null || submission.operationId !== undefined || submission.once !== undefined || submission.authorTimeMs !== undefined || typeof submission.approved === 'object') return submission
-    if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission
-    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }
-  }
-
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
-   * No fact is stored or sent. With explicit `operationId` and `authorTimeMs`, a matching submit
-   * reuses this simulation’s intent and any still-valid local derivation answers. With `signal`,
+   * No fact is stored or sent. `submit` takes it as `from`, and then runs nothing that this ran and that still
+   * holds. With `signal`,
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogTrial> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
@@ -2576,11 +2568,9 @@ export class LogApplicationSession {
     }
     this.#checkExpectations(domain, submission.expects)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
-    // Without the caller's, an id and a time chosen here: the matching submit can run as this did
-    const request = this.#requestOf(submission), chosen = request === undefined && submission.authorTimeMs === undefined
+    const request = this.#requestOf(submission)
     const operationId = request?.id ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
-    this.#simulated = null
     const { outcomes, topicStates } = await this.session.simulateCommand({
       domain, parts, request: request ?? { id: operationId }, authorTimeMs,
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
@@ -2591,8 +2581,6 @@ export class LogApplicationSession {
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     submission.signal?.throwIfAborted()
-    const key = chosen ? simulationKey(submission) : null
-    if (key !== null) this.#simulated = { key, domain, operationId, authorTimeMs }
     return {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
@@ -4034,9 +4022,26 @@ export class LogApplicationSession {
    * Ask to change who signs for the log, with this device or with `with`: a passkey, a recovery code, several of them, this device among them
    * where it says so. Two of the owner's three keys (passkey, code, more than half of the devices) do it at once. With one it holds from
    * `dueMs` on, by itself, unless a device and a key say no before. `insteadOf` names a step it is to take the place of, because somebody else made it.
+   * Whoever lets voters go and leaves too few to close the time up to then names along where each domain goes on (`LogSession.endsWithout`); with `insteadOf` that
+   * comes after it (`goOnWithout`).
    */
-  changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    return changeSigners(this.#signersDesk, changes, options.with ?? [this.identity], options.insteadOf)
+  async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
+    const by = options.with ?? [this.identity], gone = by[0] === undefined || options.insteadOf !== undefined ? null : letGo(this.#signersDesk.regs(), changes, 'id' in by[0] ? by[0].id : '')
+    return changeSigners(this.#signersDesk, [...changes, ...gone === null ? [] : await this.#ends(gone, !stepAtOnce(this.#signersDesk.regs(), by))], by, options.insteadOf)
+  }
+
+  async #ends(gone: ReadonlySet<string>, silent = false): Promise<readonly SignerChange[]> {
+    const goesOn = await this.session.endsWithout(gone, silent)
+    return Object.keys(goesOn).length === 0 ? [] : [{ goesOn }]
+  }
+
+  /**
+   * Go on without voters who are off the page already and never closed the time up to that: nothing has become final since (`finality(domain).waitingOn`).
+   * By the same keys as `changeSigners`. Null: the log doesn't wait for any of them.
+   */
+  async goOnWithout(options: { readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer | null> {
+    const changes = await this.#ends(new Set())
+    return changes.length === 0 ? null : this.changeSigners(changes, options)
   }
 
   /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
@@ -4711,7 +4716,12 @@ export class LogApplicationSession {
   /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
   async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly OwnersKey[] = []): Promise<{ readonly refusedFromMs: number | null }> {
     const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id))
-    if (listed.length === 0) return { refusedFromMs: this.session.nowMs() }
+    if (listed.length === 0) {
+      // Who votes by a role is off with it. Only where the log can't go on without them it takes a step, and these keys may be enough for one
+      const by = this.#withProofs(proofs)
+      if (stepAtOnce(regs, by)) await this.goOnWithout({ with: by })
+      return { refusedFromMs: this.session.nowMs() }
+    }
     if (!(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
     const own = this.#shouldSign(this.id) && !ids.includes(this.id) ? [letIn(regs, this.id)] : [], changes = [...own, { remove: listed }], by = this.#withProofs(proofs)
     const asked = askedFor(regs, changes)
@@ -7471,15 +7481,6 @@ export class LogApplicationSession {
     this.#sandbox.dispose()
     this.#emitStatus()
   }
-}
-
-/** What makes a submission the one a simulation ran: its updates and what it relies on (null: not JSON). */
-function simulationKey(submission: Pick<LogSubmission, 'updates' | 'expects' | 'shown'>): string | null {
-  // Its matching write is told apart by what it says alone
-  if (submission.shown !== undefined) return null
-  try {
-    return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), expects: submission.expects ?? null } as unknown as JsonValue)
-  } catch { return null }
 }
 
 /** Somebody as the authority names them: a key or its id, in hex, becomes `pid:<id>`. */

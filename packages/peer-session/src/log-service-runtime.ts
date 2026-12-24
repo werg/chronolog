@@ -3,7 +3,7 @@ import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } fro
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
-import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
+import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
@@ -150,11 +150,15 @@ interface VoteDuty {
   readonly open: readonly DateMark[]
   /** The times that somebody waits for to be closed (`askClosing`). */
   readonly asked: readonly number[]
+  /** The next of the deadlines this service was told of (`ToldDeadlines`), which are kept beside it. */
+  readonly due?: number
   /**
    * When `by` began in a log with a past. It closes nothing for a while from then (`closesFrom`), so that whoever has votes
    * of the keys before it, or entries this service lost, can bring them.
    */
   readonly sinceMs?: number
+  /** How long somebody has waited there without a pause. */
+  readonly rush?: Rush
 }
 /** From when a voter closes anything (`VoteDuty.sinceMs`). */
 const closesFrom = ({ sinceMs }: VoteDuty, { quietMs, intervalMs }: ResolvedSettlement): number => (sinceMs === undefined ? Number.NEGATIVE_INFINITY : sinceMs + Math.max(quietMs, intervalMs))
@@ -226,6 +230,7 @@ const EntryKeys = {
   /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
+  deadlines: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/deadlines`,
   /** The logs that owe a vote with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'vote-owed/',
   nextVote: (logId: string) => `vote-owed/${logId}`,
@@ -2067,6 +2072,7 @@ export class LogService {
     const boxes = await this.#checkLockboxes(log, registers, lockboxes, said.by)
     if (!boxes.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: boxes.reason }
     await this.#storeEntry(logId, { row, said, keys }, skew)
+    this.#askBudget(logId).came(AUTHORITY_DOMAIN)
     log.authority = registers
     log.authorityEval = evaluateAuthority(genesis, registers)
     log.authorityEvalFor = registers
@@ -2384,6 +2390,7 @@ export class LogService {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
     }
+    if (on === null) await this.#closeDeadlines(log)
     const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
     for (const item of items) admitted.push(await this.#admitEntry(log, spec, on, item, batch, evaluations))
@@ -2397,7 +2404,7 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
     for (const entry of pending) entries.push(await this.#storeEntry(logId, entry, skew))
-    if (on === null) await this.#cameNow(log)
+    if (on === null) { this.#askBudget(logId).came(domain, pending.length); await this.#cameNow(log) }
     const by = this.#dutyPolicy(log, domain) === null ? {} : { by: this.identity.id }, at = this.#now()
     return admitted.map(a => {
       if (!('pendingIndex' in a)) return a
@@ -3144,19 +3151,34 @@ export class LogService {
     return this.#run(async () => {
       const given: ServiceVote[] = []
       const logs = logId !== undefined ? [logId] : [...this.#logs.keys()]
-      for (const id of logs) {
-        const log = await this.#getLog(id), nextAt = await this.#voteIn(log, given)
-        // Kept with the log: a host may build a service for one call
-        if ((await this.#get<number>(EntryKeys.nextVote(id))) !== nextAt) {
-          if (nextAt === null) this.#del(EntryKeys.nextVote(id)); else this.#put(EntryKeys.nextVote(id), nextAt)
-        }
-        if (nextAt !== null) {
-          const delay = nextAt - this.#now()
-          queueMicrotask(() => this.#scheduleVote(id, delay))
-        }
-      }
+      for (const id of logs) await this.#voteNow(await this.#getLog(id), given)
       return given
     })
+  }
+
+  async #voteNow(log: HostLogState, given: ServiceVote[]): Promise<void> {
+    const { logId } = log.genesis, nextAt = await this.#voteIn(log, given)
+    // Kept with the log: a host may build a service for one call
+    if ((await this.#get<number>(EntryKeys.nextVote(logId))) !== nextAt) {
+      if (nextAt === null) this.#del(EntryKeys.nextVote(logId)); else this.#put(EntryKeys.nextVote(logId), nextAt)
+    }
+    if (nextAt !== null) {
+      const delay = nextAt - this.#now()
+      queueMicrotask(() => this.#scheduleVote(logId, delay))
+    }
+  }
+
+  /**
+   * Before entries are taken: where a deadline has passed and this service hasn't closed it yet, because it was away, it does so first. Else it would take one dated before it that
+   * was written after. Only the first entry after a vote looks, which reads that date anyway.
+   */
+  async #closeDeadlines(log: HostLogState): Promise<void> {
+    const { logId } = log.genesis, now = this.#now()
+    if (this.#came.has(logId) || !this.#signsFor(log)) return
+    const owed = await this.#get<number>(EntryKeys.nextVote(logId))
+    if (owed === null || owed > now) return
+    const duties = await Promise.all(this.#votedDomains(log).map(d => this.#get<VoteDuty>(EntryKeys.duty(logId, d.domain))))
+    if (duties.some(duty => duty?.due !== undefined && duty.due < now)) await this.#voteNow(log, [])
   }
 
   /** What this service owes as a voter of `log` now, and when it next owes something (null: nothing is). */
@@ -3170,11 +3192,13 @@ export class LogService {
     const waitMs = Math.max(0, ...domains.map(d => d.signs === null ? 0 : Math.max(d.signs.quietMs, d.signs.intervalMs)))
     const came = this.#came.get(logId) ?? { fromMs: now, untilMs: now }
     const held = await Promise.all(domains.map(async d => ({ ...d, before: await this.#dutyOf(log, d.domain, voter.key) })))
-    const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty })[]
+    const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty; readonly told: ToldDeadlines | null; readonly deadlines: readonly OpenDate[] })[]
     for (const d of held) {
       const read = await this.#seeDates(log, d, d.before, waitMs, came)
       if (read.more) nextAt = now
-      seen.push({ ...d, duty: read.duty })
+      const { due } = read.duty, told = due !== undefined && due <= now ? await this.#get<ToldDeadlines>(EntryKeys.deadlines(logId, d.domain)) : null
+      const deadlines = told !== null ? deadlineDates(told.kept.map(([t]) => t), told.manyUntilMs, Number.NEGATIVE_INFINITY, now) : due === undefined ? [] : deadlineDates([due], undefined, Number.NEGATIVE_INFINITY, now)
+      seen.push({ ...d, duty: read.duty, told, deadlines })
       if (read.turns.length > 0) turns.push(...read.turns)
     }
     for (const d of seen) if (d.domain !== AUTHORITY_DOMAIN && turns.length > 0) d.duty = { ...d.duty, open: markDates(d.duty.open, turns, waitMs, now, came) }
@@ -3187,10 +3211,19 @@ export class LogService {
     }
     for (const d of seen) {
       const closed = Math.min(...[d, ...authority === undefined ? [] : [authority]].flatMap(({ signs, duty }) => signs === null ? [] : [duty.closed]))
+      if (d.told !== null && d.duty.due! <= closed) d.duty = this.#deadlinesLeft(logId, d.domain, d.duty, d.told, closed)
       const duty = { ...d.duty, open: d.duty.open.some(([t]) => t <= closed) ? d.duty.open.filter(([t]) => t > closed) : d.duty.open, asked: d.duty.asked.some(t => t <= closed) ? d.duty.asked.filter(t => t > closed) : d.duty.asked }
       if ((Object.keys(duty) as (keyof VoteDuty)[]).some(name => duty[name] !== d.before[name])) this.#put(EntryKeys.duty(logId, d.domain), duty satisfies VoteDuty)
     }
     return Number.isFinite(nextAt) ? nextAt : null
+  }
+
+  /** Keep what `closed` leaves of a domain's deadlines, and in its duty the next of them. */
+  #deadlinesLeft(logId: string, domain: string, { due: _due, ...duty }: VoteDuty, told: ToldDeadlines, closed: number): VoteDuty {
+    const kept = told.kept.filter(([t]) => t > closed), many = told.manyUntilMs !== undefined && told.manyUntilMs > closed ? { manyUntilMs: told.manyUntilMs } : {}
+    if (kept.length === 0 && many.manyUntilMs === undefined) { this.#del(EntryKeys.deadlines(logId, domain)); return duty }
+    this.#put(EntryKeys.deadlines(logId, domain), { kept, ...many } satisfies ToldDeadlines)
+    return { ...duty, due: deadlineDates(kept.map(([t]) => t), many.manyUntilMs, closed, this.#now())[0]!.t }
   }
 
   /**
@@ -3230,33 +3263,45 @@ export class LogService {
   }
 
   readonly #askBudgets = new Map<string, AskBudget>()
+  #askBudget(logId: string): AskBudget {
+    let budget = this.#askBudgets.get(logId)
+    if (budget === undefined) this.#askBudgets.set(logId, budget = new AskBudget())
+    return budget
+  }
   /**
-   * Somebody waits until `throughMs` is closed: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
-   * It closes past that time also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more. Only who may
-   * write in the domain can ask, and who may read the log for the authority, which whoever orders a domain waits for; so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
+   * Somebody waits until `times` are closed. For those that have come this service votes soon where it is a voter, and tells the others who listen
+   * (`LogChangeNotice.asked`), as often as entries come and a little more (`AskBudget`). A time to come is a deadline: it closes past that once it has passed, also when nobody is
+   * there any more (`keepDeadlines`). It closes past each also where nothing is dated there. Only who may write in the domain can ask, and for the authority who may read the log, which whoever orders a domain waits for. Anything else is dropped, and nobody is told.
    */
-  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly throughMs: number }>): Promise<void> {
+  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly times: readonly number[] }>): Promise<void> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId), { domain, throughMs } = request.body, now = this.#now()
-      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Number.isSafeInteger(throughMs) || throughMs < 0) return
-      const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1)
-      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
-      const budget = this.#askBudgets.get(logId) ?? new AskBudget()
-      this.#askBudgets.set(logId, budget)
-      if (!budget.take(log.authority.accountOf(by) ?? by, policy.intervalMs, now)) return
-      const signs = this.#dutyPolicy(log, domain) !== null || this.#dutyPolicy(log, AUTHORITY_DOMAIN) !== null
-      if (signs) {
-        const duty = await this.#dutyOf(log, domain, this.#voterKey(log))
-        // Closed already, or waited for: more of them change nothing
-        if (throughMs > duty.closed && !duty.asked.includes(throughMs) && duty.asked.length < MAX_ASKED) {
-          // Where nothing here is dated at that time or later, it counts as the date of something that came now
-          const open = duty.open.some(([t]) => t >= throughMs && t <= now) ? duty.open : markDates(duty.open, [throughMs], Math.max(policy.quietMs, policy.intervalMs), now, { fromMs: now, untilMs: now })
-          this.#put(EntryKeys.duty(logId, domain), { ...duty, open, asked: [...duty.asked, throughMs] } satisfies VoteDuty)
-          await this.#voteBy(logId, now)
+      const log = await this.#getLog(logId), { domain, times } = request.body, now = this.#now()
+      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Array.isArray(times) || times.length === 0 || times.length > DEADLINES_EACH || !times.every(t => Number.isSafeInteger(t) && t >= 0)) return
+      const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1), joined = this.#allows(log, by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', logId)
+      if (policy === undefined || !(joined || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
+      const signs = this.#dutyPolicy(log, domain) !== null || this.#dutyPolicy(log, AUTHORITY_DOMAIN) !== null, person = joined ? log.authority.accountOf(by) ?? by : ''
+      const ahead = times.filter(t => t > now), come = Math.max(...times.filter(t => t <= now + policy.maxFutureSkewMs))
+      let duty = signs ? await this.#dutyOf(log, domain, this.#voterKey(log)) : null
+      const had = duty
+      if (duty !== null && ahead.length > 0 && policy.closingEveryMs === null) {
+        const told = keepDeadlines(await this.#get<ToldDeadlines>(EntryKeys.deadlines(logId, domain)) ?? { kept: [] }, ahead, person)
+        duty = this.#deadlinesLeft(logId, domain, duty, told, duty.closed)
+      }
+      if (Number.isFinite(come)) {
+        if (this.#askBudget(logId).take(domain, person === '' ? by : person, policy.intervalMs, now)) {
+          // Closed already, or waited for: more of them change nothing
+          if (duty !== null && come <= now && come > duty.closed && !duty.asked.includes(come) && duty.asked.length < MAX_ASKED) {
+            // Where nothing here is dated at that time or later, it counts as the date of something that came now
+            const open = duty.open.some(([t]) => t >= come && t <= now) ? duty.open : markDates(duty.open, [come], Math.max(policy.quietMs, policy.intervalMs), now, { fromMs: now, untilMs: now })
+            duty = { ...duty, open, asked: [...duty.asked, come], rush: rushed(duty.rush, now, policy) }
+          }
+          this.#appended.add(logId)
+          this.#announce(logId).asked.push([domain, come])
         }
       }
-      this.#appended.add(logId)
-      this.#announce(logId).asked.push([domain, throughMs])
+      if (duty === null || duty === had) return
+      this.#put(EntryKeys.duty(logId, domain), duty satisfies VoteDuty)
+      await this.#voteBy(logId, duty.asked === had!.asked ? duty.due! + policy.quietMs : now)
     })
   }
 
@@ -3283,13 +3328,13 @@ export class LogService {
   }
 
   /** Give the votes this service owes on one domain now, which close it past the dates of `over`; when it next owes something (null: nothing is). */
-  async #voteOn(log: HostLogState, voter: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, over: readonly (VotedDomain & { readonly duty: VoteDuty })[], given: ServiceVote[]): Promise<{ readonly duty: VoteDuty; readonly nextAt: number | null }> {
+  async #voteOn(log: HostLogState, voter: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, over: readonly (VotedDomain & { readonly duty: VoteDuty; readonly deadlines: readonly OpenDate[] })[], given: ServiceVote[]): Promise<{ readonly duty: VoteDuty; readonly nextAt: number | null }> {
     const now = this.#now(), from = closesFrom(duty, policy), lastAt = async () => (await voter.journal.last(domain, 'entry'))?.n ?? null, unlisted = duty.cursor !== duty.seen || duty.deferred.some(c => c[1]! <= now)
     const openIn = (d: VoteDuty): OpenDate[] => [
       // Whoever had a right until then could still date something before that
-      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
+      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(o => o.deadlines.filter(({ t }) => t > d.closed)), ...over.flatMap(({ domain: of, topics, duty: { open, asked, rush } }) => open.flatMap(([t, , untilMs]) =>
       // The times of a calendar everybody has known for long
-      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
+      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t), pauseMs: askedPause(policy, rush) }] : []))]
     if (openIn(duty).length === 0) return { duty, nextAt: null }
     const last = await lastAt(), due = voteDueAt(policy, openIn(duty), last, now)
     if (due === null || due > now) return { duty, nextAt: due }

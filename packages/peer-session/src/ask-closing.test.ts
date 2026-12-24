@@ -2,7 +2,7 @@
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { decodePeerFactMessage, encodePeerFactMessage } from './log-peer-facts.js'
 import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, notaryPolicy, signHostRequest, type LogPrincipalIdentity } from './index.js'
 
@@ -41,7 +41,7 @@ async function page(grants?: [], device = false) {
     return votes
   }
   const ask = (signer: LogPrincipalIdentity, throughMs: number, domain = 'app') =>
-    service.askClosing(genesis.logId, signHostRequest({ to: service.address, action: 'ask_closing', logId: genesis.logId, body: { domain, throughMs }, issuedAtMs: now(), signer }))
+    service.askClosing(genesis.logId, signHostRequest({ to: service.address, action: 'ask_closing', logId: genesis.logId, body: { domain, times: [throughMs] }, issuedAtMs: now(), signer }))
   const write = async () => { const { id } = await apps.one.write('t', 'add', null); await apps.one.sync(); return id }
   /** The date of an entry of the first device. */
   const dateOf = (id: string) => apps.one.session.knownFact('app', id)!.head.at!
@@ -69,6 +69,27 @@ it('nothing depends on it: one that got lost leaves the entry to the next vote',
   const id = await p.write()
   await p.run(INTERVAL + QUIET)
   expect(await p.isFinal(id)).toBe(true)
+}, 120_000)
+
+it('whoever still waits asks again by itself, each time after twice as long, and stops once it is closed', async () => {
+  const p = await page(), id = await p.write(), at = p.dateOf(id)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  onTestFinished(() => { vi.useRealTimers() })
+  const asks: number[] = [], from = p.clock.t
+  onTestFinished(p.apps.one.session.onAsk((_, through, own) => { if (own) { expect(through).toBe(at); asks.push(p.clock.t - from) } }))
+  p.apps.one.session.askClosing('app', id)
+  const pass = async (ms: number) => { for (let i = 0; i < ms; i += 1_000) { p.clock.t += 1_000; await vi.advanceTimersByTimeAsync(1_000) } }
+  await pass(150_000)
+  expect(asks.map(ms => Math.round(ms / 10_000))).toEqual([0, 2, 6, 14])
+  vi.useRealTimers()
+  await p.run(1_000, false)
+  expect(await p.isFinal(id)).toBe(true)
+  const before = asks.length
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  p.clock.t += 600_000
+  await p.apps.one.session.syncWithHost()
+  await pass(5_000)
+  expect(asks).toHaveLength(before)
 }, 120_000)
 
 it('only who may write there can ask, for a time that is open and has come: anything else is dropped without a word', async () => {
@@ -127,13 +148,33 @@ it('a device that votes closes such a time too, asked over a link', async () => 
   expect(voter.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(at)
 }, 120_000)
 
-it('one person who asks without a pause at most doubles how often the voter votes, and many never have it vote twice within half a second', async () => {
+it('whoever writes one thing after the other and waits for each has every one of them soon', async () => {
+  const p = await page(), took: number[] = []
+  for (let i = 0; i < 30; i++) {
+    const id = await p.write(), from = p.clock.t
+    p.apps.one.session.askClosing('app', id)
+    // It goes out by itself
+    await expect.poll(() => p.heard.some(([, at]) => at === p.dateOf(id))).toBe(true)
+    while (!await p.isFinal(id)) await p.run(100, false)
+    took.push(p.clock.t - from)
+  }
+  expect(Math.max(...took)).toBeLessThanOrEqual(QUIET + 200)
+}, 240_000)
+
+it('one person who asks without a pause and writes nothing at most doubles how often the voter votes, and many never have it vote twice within half a second', async () => {
   const p = await page(), all: number[] = []
-  // Past what may come at once
-  for (let i = 0; i < 12; i++) await p.ask(p.one, p.dateOf(await p.write()))
-  expect(p.heard).toHaveLength(8)
-  await p.run(2_000)
-  for (let i = 0; i < 100; i++) { await p.ask(p.one, p.dateOf(await p.write())); all.push(...await p.run(600)) }
-  expect(all.length).toBeLessThanOrEqual(2 * 60_000 / INTERVAL + 1)
-  expect(all.every((at, i) => i === 0 || at - all[i - 1]! >= QUIET)).toBe(true)
+  await p.run(12_000, false)
+  p.heard.length = 0
+  // What came before lets somebody ask once for each, and then there is what one person may ask at once
+  for (let i = 0; i < 40; i++) { p.clock.t++; await p.ask(p.one, p.clock.t) }
+  expect(p.heard.length).toBeGreaterThanOrEqual(8)
+  expect(p.heard.length).toBeLessThan(20)
+  await p.run(2_000, false)
+  for (let i = 0; i < 100; i++) { await p.ask(p.one, p.clock.t); all.push(...await p.run(600, false)) }
+  expect(all.length).toBeLessThanOrEqual(60_000 / INTERVAL + 1)
+  // Many at a time, while others write all the time
+  const many: number[] = []
+  for (let i = 0; i < 40; i++) { for (const who of [p.one, p.two]) await p.ask(who, p.clock.t); many.push(...await p.run(200)) }
+  expect(many.every((at, i) => i === 0 || at - many[i - 1]! >= QUIET)).toBe(true)
+  expect(many.length).toBeGreaterThan(5)
 }, 240_000)

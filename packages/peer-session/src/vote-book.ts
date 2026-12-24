@@ -445,6 +445,13 @@ export class VoteBook implements Votes {
     return [...out].sort()
   }
 
+  /** Whether the vote `id` counts in this book. */
+  countsHere(id: string): boolean {
+    const v = this.#votes.get(id), chains = v === undefined ? this.#chains.values() : [this.#chain(v.by)]
+    for (const c of chains) if ((c.places.get(id) ?? Number.POSITIVE_INFINITY) < counting(c)) return true
+    return false
+  }
+
   #of(by: string): { readonly c: Chain; readonly n: number } | null {
     const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
@@ -520,6 +527,16 @@ export class VoteBook implements Votes {
   }
 
   /**
+   * This book with nothing of `voters` but what `said` (`asOf`) has of them. The others left before: what they said decides times before those of
+   * these voters, and counts as it did. `mark` is another text once they say more.
+   */
+  only(said: VoteBook, voters: ReadonlySet<string>): { readonly book: VoteBook; readonly mark: string } {
+    const book = new VoteBook(), others = [...this.#chains].filter(([by]) => !voters.has(by) && !said.#chains.has(by))
+    for (const [by, c] of [...said.#chains, ...others]) book.#chains.set(by, c)
+    return { book, mark: others.map(([by, c]) => `${by}/${counting(c)}/${c.until}`).join() }
+  }
+
+  /**
    * The one word of `by` on a place where the closing of `closesMs` comes next: what it named there, or `CLOSES` if it
    * closed so far first. Undefined while it has none. `sinceMs`: the last closing before the place. What was said up to then says nothing
    * of it, or whoever starts at that closing would come to something else than those who were there before.
@@ -550,6 +567,12 @@ export class VoteBook implements Votes {
   datesListed(by: string, id: string): { readonly first: number; readonly last: number } | null {
     const u = this.#of(by), places = u?.c.listed.get(id)?.filter(({ place }) => place < u.n)
     return places === undefined || places.length === 0 ? null : { first: u!.c.dates[places[0]!.place]!, last: u!.c.dates[places.at(-1)!.place]! }
+  }
+
+  /** Whether somebody other than `self` listed the copy `id` by `atMs`, in a vote that counts. */
+  othersListed(id: string, self: string, atMs: number): boolean {
+    for (const by of this.#chains.keys()) if (by !== self && (this.datesListed(by, id)?.first ?? Number.POSITIVE_INFINITY) <= atMs) return true
+    return false
   }
 
   /** Whether a vote that counts lists the copy `id`. */

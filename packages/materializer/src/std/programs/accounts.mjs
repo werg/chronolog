@@ -17,31 +17,31 @@ function normalizeState(state) {
   };
 }
 
-function reservedAmount(state, accountId, nowMs) {
+function reservedAmount(state, accountId, ctx) {
   let reserved = 0;
   for (const h of Object.values(state.holds)) {
-    if (h.status === 'active' && h.from === accountId && (h.expiresAtMs === null || nowMs <= h.expiresAtMs)) {
+    if (h.status === 'active' && h.from === accountId && (h.expiresAtMs === null || ctx.before(h.expiresAtMs))) {
       reserved += h.amount;
     }
   }
   for (const a of Object.values(state.allowances)) {
-    if (a.status === 'active' && a.fromAccount === accountId && (a.expiresAtMs === null || nowMs <= a.expiresAtMs)) {
+    if (a.status === 'active' && a.fromAccount === accountId && (a.expiresAtMs === null || ctx.before(a.expiresAtMs))) {
       reserved += a.remaining;
     }
   }
   return reserved;
 }
 
-function availableBalance(state, accountId, nowMs) {
+function availableBalance(state, accountId, ctx) {
   const acct = getOwn(state.accounts, accountId);
   if (!acct) return 0;
-  return acct.balance - reservedAmount(state, accountId, nowMs);
+  return acct.balance - reservedAmount(state, accountId, ctx);
 }
 
 /**
  * Deterministic double-entry accounts with:
  * - Balanced integer postings (sum === 0) and per-account non-negative invariants
- * - Expiring holds/escrows (automatically release when authorTimestampMs > expiresAtMs)
+ * - Expiring holds/escrows (released once `expiresAtMs` has come)
  * - Offline Escrow CRDT allowances (grantee spends autonomously offline up to reserved quota)
  */
 export const doubleEntryAccountsComponent = {
@@ -96,7 +96,7 @@ export const doubleEntryAccountsComponent = {
         }
         const nextBalance = acct.balance + delta;
         if (!Number.isSafeInteger(nextBalance)) return { ok: false, code: 'accounts:balance_overflow', detail: acctId };
-        if (!acct.allowNegative && availableBalance(cur, acctId, nowMs) + delta < 0) {
+        if (!acct.allowNegative && availableBalance(cur, acctId, ctx) + delta < 0) {
           return { ok: false, code: 'accounts:insufficient_funds', detail: acctId };
         }
       }
@@ -125,11 +125,12 @@ export const doubleEntryAccountsComponent = {
       if (!fromAcct || !toAcct) return { ok: false, code: 'accounts:account_not_found' };
       if (!isAdmin && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
       if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
-      if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, nowMs) < amount) {
+      if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, ctx) < amount) {
         return { ok: false, code: 'accounts:insufficient_funds', detail: fromAcct.id };
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
       if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
+      if (expiresAtMs !== null) ctx.deadline(expiresAtMs);
       cur.holds[holdId] = {
         holdId,
         from: fromAcct.id,
@@ -148,7 +149,7 @@ export const doubleEntryAccountsComponent = {
       const h = getOwn(cur.holds, input.holdId);
       if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
       if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
-      if (h.expiresAtMs !== null && nowMs > h.expiresAtMs) return { ok: false, code: 'accounts:hold_expired' };
+      if (h.expiresAtMs !== null && !ctx.before(h.expiresAtMs)) return { ok: false, code: 'accounts:hold_expired' };
       const captureAmt = input.amount === undefined ? h.amount : Number(input.amount);
       if (!Number.isSafeInteger(captureAmt) || captureAmt <= 0 || captureAmt > h.amount) {
         return { ok: false, code: 'accounts:invalid_amount' };
@@ -187,11 +188,12 @@ export const doubleEntryAccountsComponent = {
       const fromAcct = getOwn(cur.accounts, input.fromAccount);
       if (!fromAcct) return { ok: false, code: 'accounts:account_not_found' };
       if (typeof input.grantee !== 'string' || input.grantee.length === 0) return { ok: false, code: 'accounts:invalid_grantee' };
-      if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, nowMs) < amount) {
+      if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, ctx) < amount) {
         return { ok: false, code: 'accounts:insufficient_funds', detail: fromAcct.id };
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
       if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
+      if (expiresAtMs !== null) ctx.deadline(expiresAtMs);
       cur.allowances[allowanceId] = {
         allowanceId,
         fromAccount: fromAcct.id,
@@ -210,7 +212,7 @@ export const doubleEntryAccountsComponent = {
       const al = getOwn(cur.allowances, input.allowanceId);
       if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
       if (al.grantee !== tx.author && !isAdmin) return { ok: false, code: 'accounts:grantee_required' };
-      if (al.expiresAtMs !== null && nowMs > al.expiresAtMs) return { ok: false, code: 'accounts:allowance_expired' };
+      if (al.expiresAtMs !== null && !ctx.before(al.expiresAtMs)) return { ok: false, code: 'accounts:allowance_expired' };
       const amount = Number(input.amount);
       if (!Number.isSafeInteger(amount) || amount <= 0 || amount > al.remaining) {
         return { ok: false, code: 'accounts:allowance_exceeded' };

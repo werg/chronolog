@@ -51,7 +51,7 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
   const next = dice(seed), below = (n: number) => Math.floor(next() * n), pick = <T>(all: readonly T[]): T => all[below(all.length)]!, chance = (p: number) => next() < p
   const some = <T>(all: readonly T[], p: number): T[] => all.filter(() => chance(p))
   const group = chance(0.25), first = DEVICES.slice(0, group ? 3 : 1 + below(3))
-  const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
+  const state: SignersState = { signers: undefined as never, lists: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (keys: readonly string[], quorum: ListSettings['quorum'] = 'majority', weight = 1): SignerList =>
     signerList('rules', { ...USUAL_LIST, quorum }, Object.fromEntries(keys.map(k => [k, { weight, until: NO_END, since: 0 }]))) as SignerList
   state.signers = firstSigners(group ? { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: {}, helpers: null, by: [], waitMs: 3 * DAY, need: 3, handed: {} }
@@ -77,7 +77,7 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
       case 4: return { proofs: Object.fromEntries(some([...PROOFS, ...chance(0.1) ? [HELD, KEYRING, DEVICES[0]!] : []], 0.5).map((p, i) => [p, i % 2 === 0 ? 'passkey' : 'code'])), helpers: chance(0.5) ? null : { weights: Object.fromEntries(some(HELPERS, 0.7).map(h => [h, 1 + below(3)])), threshold: 1 + below(4) } }
       case 5: return { service: pick([...SERVICES, DEVICES[0]!]), with: chance(0.2) ? null : pick([...SERVICES, DEVICES[1]!]) }
       case 6: return { by: pick([...COUNTING, [], [DEVICES[0]!]]), waitMs: pick([0, 1, 3, 5]) * DAY }
-      case 7: return chance(0.5) ? { need: pick([null, 1, 2, 3, 4]) } : { orders: { notes: 'a1616101', später: 'f6' } }
+      case 7: return chance(0.5) ? { need: pick([null, 1, 2, 3, 4]) } : chance(0.5) ? { orders: { notes: 'a1616101', später: 'f6' } } : { goesOn: { notes: [at, some(PROOFS, 0.5).sort()], später: [0, []] } }
       default: return { list: pick(['roots', 'closings', 'list', 'nobody']), settings: settings() }
     }
   }
@@ -96,12 +96,12 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
     const open = [...state.asks].filter(([, a]) => a.after === under.number), waiting = open.length > 0 && chance(0.7) ? pick(open) : null
     let say: ChainFact['say'], author = by
     if (pair) author = Object.keys(signers.proofs).find(p => waiting === null || !(p in waiting[1].yes)) ?? by
-    if (pair && waiting !== null) say = { ask: waiting[0], word: { yes: {} } }
+    if (pair && waiting !== null) say = { ask: waiting[0], word: { yes: true } }
     else if (!pair && (waiting !== null || chance(0.03))) {
       const [ask, about] = waiting ?? [id('no ask'), null], days = about !== null && about.since !== null && signers.by.length > 0 && chance(0.4)
       if (days) author = pick(signers.by)
       if (days && chance(0.7)) at = Math.max(at, about.since + signers.waitMs)
-      say = { ask, word: days ? { from: about.since + (chance(0.1) ? -1 : 0), to: at - (chance(0.1) ? 1 : 0) } : chance(0.15) ? { no: true } : { yes: {} } }
+      say = { ask, word: days ? { from: about.since + (chance(0.1) ? -1 : 0), to: at - (chance(0.1) ? 1 : 0) } : chance(0.15) ? { no: true } : { yes: true } }
     } else if (!pair && chance(0.08)) {
       // Whoever is on the lists asks for a key in its own place
       author = pick([...SERVICES, ...Object.keys(signers.devices)])
@@ -110,13 +110,13 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
         : [{ service: author, with: pick([...SERVICES, DEVICES[3]!, PROOFS[2]!]) }], ...more] }
     } else if (pair) say = { changes: [{ by: signers.by, waitMs: signers.waitMs === 6 * DAY ? 7 * DAY : 6 * DAY }] }
     else say = { changes: chance(0.03) ? [{ admit: by, lists: { roots: 1 } }] : Array.from({ length: chance(0.8) ? 1 : 1 + below(3) }, change) }
-    const own: SignersState = { signers, lists: new Map(state.lists), ended: new Map(state.ended), steps: new Map(state.steps), asks: new Map(state.asks), before: new Map(state.before) }
+    const own: SignersState = { signers, lists: new Map(state.lists), steps: new Map(state.steps), asks: new Map(state.asks), before: new Map(state.before) }
     const name = { number: under.number, hash: under.hash }
     const came: SignersOutcome | SignersRefusal = 'changes' in say ? askSigners(CHAIN_LOG, own, fact, author, say.changes, name, at, kindOf) : saySigners(CHAIN_LOG, own, say.ask, fact, author, say.word, name, at, kindOf)
     // A refused fact leaves everything as it was
     if (typeof came === 'string' || !('code' in came)) {
       Object.assign(state, { signers: own.signers })
-      for (const part of ['lists', 'ended', 'steps', 'asks', 'before'] as const) {
+      for (const part of ['lists', 'steps', 'asks', 'before'] as const) {
         const into = state[part] as Map<string, unknown>
         into.clear()
         for (const [k, v] of own[part]) into.set(k, v)

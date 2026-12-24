@@ -1,14 +1,14 @@
 import { readFile } from 'node:fs/promises'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { bytesToHex as hex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
-import { HISTORY_START, overClosing, type AgreementStep, type VoteQuestion } from '@chronolog/kernel'
+import { type AgreementStep, type VoteQuestion } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { SignerSegment } from './log-anchors.js'
 import { agreedBy, questionKey } from './vote-agreements.js'
-import { DOMAIN, filled, goesOn, named, place, SPAN, START, VoteNetwork } from './vote-network.fixture.js'
+import { DOMAIN, filled, named, place, SPAN, START, stepAfter, VoteNetwork } from './vote-network.fixture.js'
 
 let engine: ProtocolEngineFactory
 beforeAll(async () => {
@@ -377,90 +377,45 @@ describe('voters agree on what their first votes left open', () => {
     net.stop()
   })
 
-  describe('across a step of the log', () => {
+  it('whom a step names agree on the next one, without first words, and have no say on anything else by that', async () => {
     const second: StepName = { number: 2, hash: '9a'.repeat(32) }, other: StepName = { number: 2, hash: '9d'.repeat(32) }
-
-    it('whom the step names agree where everything goes on, without first words, and then have the say from there', async () => {
-      const net = network(6), firstDay = { afterMs: START - 1, throughMs: START + DAY - 1 }, old = net.of(0, 1, 2, 3), named = net.since(0, 2, 3, 4, 5), question = goesOn(second)
-      const digest = overClosing(firstDay, 0, HISTORY_START)
-      net.closing = { answer: digest, span: firstDay }
-      for (const v of net.voters) { await net.start(v.index); net.drive(v, old) }
-      const now = { ...named, from: START + DAY }, next = place('account/ada', now.from, second)
-      for (const v of net.voters) {
-        // Not before the step is known, and nothing else before that is settled
-        expect(() => { v.driver!.open(question, named, 0) }).toThrow('AGREEMENT_SEGMENT')
-        v.driver!.named(second, named)
-        v.driver!.named(second, named)
-        expect(() => { v.driver!.named(second, net.since(0, 0, 1)) }).toThrow('AGREEMENT_SEGMENT')
-        expect(() => { v.driver!.open(next, now, 0) }).toThrow('AGREEMENT_SEGMENT')
-      }
-      net.ask(question, named)
-      await net.run(60_000, () => net.voters.every(v => net.answer(v.index, question) !== null))
-      expect(net.voters.map(v => net.answer(v.index, question))).toEqual(net.voters.map(() => hex(digest)))
-      expect(net.signed.every(v => v.places.length === 0)).toBe(true)
-      expect(net.signed.flatMap(v => v.agreements.map(a => a.step === 'propose' ? a.votes.length : 0)).every(n => n === 0)).toBe(true)
-      // The answer shows from where they have the say, under their own step alone
-      const d = net.voters[2]!.driver!, agreed = net.voters[2]!.agreed.get(questionKey(DOMAIN, question))!
-      const shown = { voters: named, question, closing: { span: firstDay, count: 0, root: HISTORY_START }, votes: agreed.votes.map(id => net.voters[2]!.log.get(hex(id))!) }
-      for (const wrong of [{ ...now, from: now.from + 1 }, { ...net.since(now.from, 0, 1) }]) expect(() => { d.follow(wrong, shown) }).toThrow('AGREEMENT_SEGMENT')
-      expect(() => { d.follow(now, { ...shown, question: { ...question, under: other, after: hexToBytes(other.hash) } }) }).toThrow('AGREEMENT_SEGMENT')
-      d.follow(now, shown)
-      d.open(next, now, 0)
-      expect(() => { d.open(place('account/ada', now.from), now, 0) }).toThrow('AGREEMENT_SEGMENT')
-      expect(() => { d.open(place('account/ada', now.from, other), now, 0) }).toThrow('AGREEMENT_SEGMENT')
-      net.stop()
-    })
-
-    it('goes on from the start where nothing is closed yet, and only from there', () => {
-      const net = network(4), old = net.of(0, 1, 2, 3), named = net.since(0, 0, 1, 2), d = net.drive(net.voters[0]!, old), question = goesOn(second)
+    const net = network(6), old = net.of(0, 1, 2, 3), named = net.since(0, 2, 3, 4, 5), question = stepAfter(second)
+    net.step = filled(0x9c)
+    for (const v of net.voters) {
+      await net.start(v.index)
+      const d = net.drive(v, old)
+      // Not before the step is known
+      expect(() => { d.open(question, named, 0) }).toThrow('AGREEMENT_SEGMENT')
       d.named(second, named)
-      const votes = [0, 1, 2].map(i => net.read(net.sign(net.voters[i]!, { agreements: [{ ...question, try: 0, step: 'precommit', answer: HISTORY_START }] }))!), shown = { voters: named, question, closing: null, votes }
-      expect(() => { d.follow({ ...named, from: START + 1 }, shown) }).toThrow('AGREEMENT_SEGMENT')
-      d.follow({ ...named, from: START }, shown)
-      d.open(place('account/ada', START, second), { ...named, from: START }, 0)
-      net.stop()
-    })
-
-    it('a voter on both sides gives another word on the same place, in a vote of its own, and doesn\'t lie', async () => {
-      const net = network(4), old = net.of(0, 1, 2, 3), next = net.since(0, 0, 1, 2, 3), before = place('account/ada'), after = place('account/ada', START, second)
-      for (const v of net.voters) {
-        await net.start(v.index)
-        const d = net.drive(v, old), question = goesOn(second)
-        d.named(second, next)
-        d.follow(old, { voters: next, question, closing: null, votes: net.voters.slice(0, 3).map(o => net.read(net.sign(o, { agreements: [{ ...question, try: 0, step: 'precommit', answer: HISTORY_START }] }))!) })
-      }
-      for (const v of net.voters) { net.say(v, { places: [named(before, v.index < 2 ? A : B)] }); net.say(v, { places: [named(after, B)] }) }
-      await net.quiet()
-      // Both at once: two votes, since one is given under one step
-      net.ask(before, old)
-      net.ask(after, old)
-      await net.run(60_000, () => net.voters.every(v => net.answer(v.index, before) !== null && net.answer(v.index, after) !== null))
-      expect(new Set(net.voters.map(v => net.answer(v.index, before))).size).toBe(1)
-      expect(net.voters.map(v => net.answer(v.index, after))).toEqual(net.voters.map(() => hex(B)))
-      for (const v of net.voters) { expect(v.lies).toEqual([]); expect(net.saidTwice(v.index)).toEqual([]) }
-      for (const v of net.signed) expect(new Set([...v.places, ...v.agreements].map(q => q.under.number)).size).toBeLessThanOrEqual(1)
-      net.stop()
-    })
-
-    it('one that leaves a question says nothing more on it, and goes on where it was when it comes back', async () => {
-      const net = network(4), voters = net.of(0, 1, 2, 3), question = net.placeWhere(3, voters)
-      for (const i of [0, 1, 2]) { await net.start(i); net.say(net.voters[i]!, { places: [named(question, i === 0 ? A : B)] }) }
-      net.ask(question, voters)
-      await net.run(100)
-      net.voters[0]!.driver!.leave(question)
-      const said = net.signed.filter(v => v.by === 0).length
-      await net.run(60_000)
-      expect(net.signed.filter(v => v.by === 0).length).toBe(said)
-      expect(net.answer(1, question)).toBeNull()
-      net.voters[0]!.driver!.open(question, voters, 0)
-      await net.run(10 * 60_000, () => net.answer(0, question) !== null)
-      expect([0, 1, 2].map(i => net.answer(i, question))).toEqual([0, 1, 2].map(() => net.answer(0, question)))
-      expect(net.answer(0, question)).not.toBeNull()
-      expect(net.saidTwice(0)).toEqual([])
-      net.stop()
-    })
+      d.named(second, named)
+      expect(() => { d.named(second, net.since(0, 0, 1)) }).toThrow('AGREEMENT_SEGMENT')
+      expect(() => { d.open(stepAfter(other), named, 0) }).toThrow('AGREEMENT_SEGMENT')
+      expect(() => { d.open(place('account/ada', START, second), { ...named, from: START }, 0) }).toThrow('AGREEMENT_SEGMENT')
+    }
+    net.ask(question, named)
+    await net.run(60_000, () => net.voters.every(v => net.answer(v.index, question) !== null))
+    expect(net.voters.map(v => net.answer(v.index, question))).toEqual(net.voters.map(() => '9c'.repeat(32)))
+    expect(net.signed.flatMap(v => [...v.places, ...v.agreements.flatMap(a => (a.step === 'propose' ? a.votes : []))])).toEqual([])
+    net.stop()
   })
 
+  it('one that leaves a question says nothing more on it, and goes on where it was when it comes back', async () => {
+    const net = network(4), voters = net.of(0, 1, 2, 3), question = net.placeWhere(3, voters)
+    for (const i of [0, 1, 2]) { await net.start(i); net.say(net.voters[i]!, { places: [named(question, i === 0 ? A : B)] }) }
+    net.ask(question, voters)
+    await net.run(100)
+    net.voters[0]!.driver!.leave(question)
+    const said = net.signed.filter(v => v.by === 0).length
+    await net.run(60_000)
+    expect(net.signed.filter(v => v.by === 0).length).toBe(said)
+    expect(net.answer(1, question)).toBeNull()
+    net.voters[0]!.driver!.open(question, voters, 0)
+    await net.run(10 * 60_000, () => net.answer(0, question) !== null)
+    expect([0, 1, 2].map(i => net.answer(i, question))).toEqual([0, 1, 2].map(() => net.answer(0, question)))
+    expect(net.answer(0, question)).not.toBeNull()
+    expect(net.saidTwice(0)).toEqual([])
+    net.stop()
+  })
   it('with the turn to propose moving on by one with every place, whatever the entries are', () => {
     const net = network(4), voters = net.of(0, 1, 2, 3), at = (turn: number, after: Uint8Array) => net.first({ ...place('account/ada'), after }, voters, turn)
     const four = [0, 1, 2, 3].map(turn => at(turn, filled(turn)))

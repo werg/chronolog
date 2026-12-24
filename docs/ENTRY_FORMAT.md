@@ -43,6 +43,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
+| `clock` | what the author's clock said when the programs ran for them, where that was before the entry's date. Programs read it as `tx.clockMs`, and no rule goes by it. Earlier than the date, and by no more than the bindings of the topics it writes allow (`config.clockBehindMs`, else `CLOCK_BEHIND`). A topic whose binding says nothing of it is given the date | with commands |
 | `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `came`, `place/0` …, `agree/0` … | section 11 | votes |
 
 **Approval.** A program can say that its commands count only where their author was asked, as a ledger does for whatever spends. An entry without
@@ -481,17 +482,10 @@ This part goes for the whole vote:
   from 4 to 3, and that is no lie.
 - `list/n`, `also` and `closed` mean the same under every step.
 - **`null` has to stand there before the first step.** Somebody who is shown only one part of a vote can't tell that another one is missing.
-- **Two questions are answered by whom the step itself names, whatever the time.** They have `from` = 0 and the step's hash as `after`, and no other question has 0 there:
-  - *The closing that everything under this step goes on from:* topic `null`. The answer is its digest, with its S and T (zeros where there is none yet, and both are the last ms before the first segment). The
-    voters of the step alone settle it, before they vote on anything else, and their first segment begins right after T. From then on votes under the step before count only for what this
-    closing has in. Otherwise some that come later, or are made later with a stolen key, would make two devices disagree.
-    A place that had enough votes under the step before, but in no closing yet, is to come again: so the new voters first ask everybody for such votes, and
-    give their first word there to that entry. If nobody shows them in time and another entry excludes it, it falls away, and devices that held it as final go back.
-    *The latest closing goes by its step first and by its time second.* One under an earlier step of the same chain, or else the answer agreed on under that step, beats every closing
-    under the steps before it. Whoever checks a proposal says no to one that has been left out like that, or a later step would bring it back.
-  - *The next step, where several parties decide:* topic `steps` in the domain of the authority, where programs have no topics. The answer is the hash of the new step. Before the
-    first one `under` is `null` and `after` is zeros.
-- **On these two nobody gives a first word,** and a `place/n` is malformed. A party votes only for what its person has agreed to, and people can agree later. If two parties had named one step
+- **What the log's next step is, where several parties decide, is answered by whom the last step names, whatever the time.** The topic is `steps` in the domain of the authority,
+  where programs have no topics, `from` is 0 and `after` the step's hash. No other question has 0 there. The answer is the hash of the new step. Before the first one `under` is `null`
+  and `after` is zeros.
+- **On that nobody gives a first word,** and a `place/n` is malformed. A party votes only for what its person has agreed to, and people can agree later. If two parties had named one step
   and two another, they would all stay bound to it. So a proposal names no votes there, `[]`, and does so nowhere else.
 
 **`list/n`:** the date has to stand there, since a listing already counts when the entry itself is still missing. As a part of its own it can be shown

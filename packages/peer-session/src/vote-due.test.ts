@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { AskBudget, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
+import { AskBudget, askedPause, closesThrough, type OpenDate, rushed, voteDueAt } from './vote-due.js'
 
 const PACE = { quietMs: 500, intervalMs: 10_000 }, NONE = Number.NEGATIVE_INFINITY
 const at = (t: number, more: Partial<OpenDate> = {}): OpenDate => ({ t, knownMs: t + 40, unlisted: true, ...more })
@@ -60,8 +60,29 @@ describe('when a voter votes, and how far it closes', () => {
     expect(voteDueAt(PACE, open.map(o => ({ ...o, asked: true })), 4_900, 7_200)).toBe(5_540)
   })
 
-  it('one person has it vote sooner eight times at once, and once more each interval', () => {
-    const budget = new AskBudget(), take = (by: string, nowMs: number): boolean => budget.take(by, 10_000, nowMs)
+  it('where somebody waits in a domain all the time the pause between two votes grows over minutes, and is short again after one without', () => {
+    const paused = (ms: number) => voteDueAt(PACE, [at(1_000, { asked: true, pauseMs: askedPause(PACE, { fromMs: 0, lastMs: ms }) })], 1_400, 1_500)! - 1_400
+    expect([0, 60_000, 150_000, 300_000, 3_600_000].map(paused)).toEqual([500, 500, 1_000, 2_000, 2_000])
+    // Whoever waits elsewhere isn't held up by that
+    expect(voteDueAt(PACE, [at(1_000, { asked: true, pauseMs: 2_000 }), at(1_100, { asked: true, pauseMs: 500 })], 1_400, 1_500)).toBe(1_900)
+    const from = rushed(undefined, 1_000, PACE)
+    expect([from, rushed(from, 10_999, PACE), rushed(from, 11_000, PACE)]).toEqual([{ fromMs: 1_000, lastMs: 1_000 }, { fromMs: 1_000, lastMs: 10_999 }, { fromMs: 11_000, lastMs: 11_000 }])
+  })
+
+  it('each entry that comes lets somebody ask once', () => {
+    const budget = new AskBudget(), ask = (domain: string, n: number): number => Array.from({ length: n }, () => budget.take(domain, 'a', 10_000, 1_000)).filter(Boolean).length
+    budget.came('d', 30)
+    // Those of one domain are for that domain alone, and one's own eight come after them
+    expect([ask('d', 30), ask('e', 10), ask('d', 10)]).toEqual([30, 8, 0])
+    budget.came('d')
+    expect(ask('d', 10)).toBe(1)
+    // A history that comes in at once is no stock for later
+    budget.came('d', 100_000)
+    expect(ask('d', 1_000)).toBe(256)
+  })
+
+  it('beyond that one person has it vote sooner eight times at once, and once more each interval', () => {
+    const budget = new AskBudget(), take = (by: string, nowMs: number): boolean => budget.take('d', by, 10_000, nowMs)
     expect(Array.from({ length: 10 }, () => take('a', 1_000))).toEqual([...Array.from({ length: 8 }, () => true), false, false])
     expect([take('b', 1_000), take('a', 10_000), take('a', 11_000), take('a', 11_001)]).toEqual([true, false, true, false])
     // Without a pause for an hour: one more vote each interval
