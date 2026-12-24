@@ -50,7 +50,7 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, ContentUnavailable, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -256,10 +256,29 @@ const LOOSE_CONTENT_MS = 24 * 60 * 60 * 1000
 /** Nodes a log notes as lost at most: the rest it notes as it finds these again. */
 const MAX_LOST_CONTENT = 4096
 /** Whether a log has the node and everything under it. While some node is `lost`, only a leaf shows that by itself. */
+const lostIn = (raw: Uint8Array | null): ReadonlySet<string> => new Set(raw === null ? [] : decodeRecord<readonly string[]>(raw))
 const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): boolean =>
   state >= (lost.size === 0 ? ContentState.WHOLE : ContentState.LEAF) && !lost.has(hash)
 /** Nodes read together while content is dropped. */
 const CONTENT_DROP_PARALLEL = 32
+/** Nodes looked up together while a declared graph is gone through. */
+const CONTENT_WALK_PARALLEL = 128
+/** Missing nodes named in one refusal. */
+const MAX_ABSENT_NAMED = LOG_SERVICE_HOLDS_CONTENT_HASHES
+
+type NodeRead = { readonly links: readonly string[] }
+/** Of `hashes`, the public nodes `cas` has, each checked against its hash. */
+async function readNodes(cas: ContentAddressedStore | null, hashes: readonly string[]): Promise<ReadonlyMap<string, NodeRead>> {
+  const out = new Map<string, NodeRead>(), read = cas === null || hashes.length === 0 ? [] : await cas.getTransferBodies(hashes, 'deflate-raw', { links: true })
+  for (const [i, node] of read.entries()) {
+    if (!node.ok) throw node.error
+    if (node.value !== null) out.set(hashes[i]!, { links: node.value.links ?? [] })
+  }
+  return out
+}
+
+/** A node the log lacks: the root it lies under, and the node that links it (null for a root). `vouched`: shared content says it has it. */
+interface AbsentNode { readonly hash: string; readonly root: string; readonly linkedBy: string | null; readonly inLog: string; readonly vouched: boolean }
 
 const receiptOf = ({ id, copy, at }: StoredLogEntry): EntryReceipt => ({ id, copy, at })
 const withoutBytes = ({ entry: _, ...row }: StoredLogEntry): StoredLogEntry => row
@@ -377,8 +396,10 @@ export interface SharedContentSource {
   /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
   readonly store: BytesStore
   /**
-   * Whether the whole graph under `hash` is held (an admitted root, or a node under one). Asked of
-   * nodes a log lacks; it should answer from an index, never by walking the graph.
+   * Whether the whole graph under `hash` is held: only for one that was checked down to its last node
+   * (an admitted root, or a node under one), since nothing below is looked at or sent again after a yes.
+   * It should answer from an index, never by walking the graph. Of a graph that is still filling the
+   * answer is no; the service then takes from `store` what is there.
    */
   holdsWhole(hash: string): Promise<boolean>
   /**
@@ -404,8 +425,9 @@ export function parentLogSharedContentSource(params: {
   const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
   const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
     if (hashes.length === 0) return []
-    const keys = hashes.map(h => LogStoreKeys.content(logId, h))
-    return (await readBytesMany(parent, keys)).map(raw => raw !== null && decodeRecord<ContentMark>(raw)[0] >= ContentState.WHOLE)
+    const [gone = null, ...marks] = await readBytesMany(parent, [LogStoreKeys.lostContent(logId), ...hashes.map(h => LogStoreKeys.content(logId, h))])
+    const lost = lostIn(gone)
+    return marks.map((raw, i) => raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hashes[i]!, lost))
   }
   return {
     store: {
@@ -1877,9 +1899,7 @@ export class LogService {
     if (refused !== null) return refused
     // A binding declares its module, imports, config and initial state: folds read them from here
     const absent = await this.#absentContent(logId, contentOf(row))
-    if (absent !== null) {
-      return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the entry declares content ${absent} the log does not hold; put it first (putContent)` }
-    }
+    if (absent !== null) return this.#contentUnavailable(row.id, absent)
     const authorTime = row.at
     // Dated before the log existed: every replica refuses it (`before_genesis`), so it is never stored
     if (authorTime < log.genesis.createdAtMs) {
@@ -2197,6 +2217,7 @@ export class LogService {
       const content = params.content
       if (content.logId !== logId) return Promise.reject(new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH'))
       return this.#run(async () => {
+        // Where a root lacks a node, the entries that declare it say so, each for itself
         const { plainNodes } = await this.#ingestContent(content)
         return this.#submitEntries(logId, params.domain, params.items, plainNodes)
       })
@@ -2228,7 +2249,8 @@ export class LogService {
   async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<EntryReceipt[]> {
     if (entries.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     if (content !== undefined && content.logId !== logId) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH')
-    const plainNodes = content === undefined ? undefined : (await this.#ingestContent(content)).plainNodes
+    const taken = content === undefined ? undefined : await this.#ingestContent(content), plainNodes = taken?.plainNodes
+    if (taken !== undefined && taken.refused !== null) throw new Error(taken.refused)
     const stored: EntryReceipt[] = []
     for (const [index, { domain, lockboxes, ...item }] of entries.entries()) {
       const refuse = (refusal: JointRefusal['refusal']): never => { throw new JointRefusal(index, refusal) }
@@ -2593,7 +2615,7 @@ export class LogService {
     // declaring content the log does not hold in full is refused, never settled (`declaredContent`;
     // a sealed one's declarations stand in clear)
     const absent = await this.#absentContent(logId, contentOf(row))
-    if (absent !== null) return { ok: false, code: 'CONTENT_UNAVAILABLE', reason: `CONTENT_UNAVAILABLE: the entry declares content ${absent} the log does not hold; put it first (putContent)` }
+    if (absent !== null) return this.#contentUnavailable(row.id, absent)
 
     if (guest !== undefined) {
       const refused = await this.#checkGuestQuota(log, row, said!)
@@ -3925,15 +3947,16 @@ export class LogService {
   }
 
   /**
-   * A read found these nodes missing, though the log holds them. Until they are back no `WHOLE` counts as held
+   * A read found these nodes missing, though the log holds them, or shared content vouched for them (`vouched`).
+   * Until they are back no `WHOLE` counts as held
    * (`heldWhole`), so a device that has them finds its way down to them and sends them again. The marks stay: they
    * say who names what.
    */
-  async #loseContent(logId: string, hashes: readonly string[]): Promise<void> {
+  async #loseContent(logId: string, hashes: readonly string[], vouched = false): Promise<void> {
     const marks = await this.#getMany<ContentMark>(hashes.map(hash => LogStoreKeys.content(logId, hash)))
     const before = await this.#lost(logId), lost = new Set(before)
     for (const [i, hash] of hashes.entries()) {
-      if ((marks[i]?.[0] ?? ContentState.NONE) !== ContentState.NONE && lost.size < MAX_LOST_CONTENT && (await this.#cas.getRaw(hash, 'public')) === null) lost.add(hash)
+      if ((vouched || (marks[i]?.[0] ?? ContentState.NONE) !== ContentState.NONE) && lost.size < MAX_LOST_CONTENT && (await this.#cas.getRaw(hash, 'public')) === null) lost.add(hash)
     }
     if (lost.size > before.size) this.#put(LogStoreKeys.lostContent(logId), [...lost])
   }
@@ -4026,14 +4049,17 @@ export class LogService {
    * content never comes here in plaintext; it travels sealed.
    */
   putContent(request: PutContentRequest): Promise<{ readonly stored: number }> {
-    return this.#run(async () => {
-      const { stored } = await this.#ingestContent(request)
+    return this.#run(() => this.#ingestContent(request)).then(({ stored, refused }) => {
+      if (refused !== null) throw new Error(refused)
       return { stored }
     })
   }
 
-  /** Validate, authorize, meter, store and retain a `put_content` request inside the active service transaction. */
-  async #ingestContent(request: PutContentRequest): Promise<{ readonly stored: number; readonly plainNodes: ReadonlyMap<string, Uint8Array> }> {
+  /**
+   * Validate, authorize, meter, store and retain a `put_content` request inside the active service transaction. `refused`: a root
+   * lacks a node. Then no root is kept, but the nodes that came stay, loose like any without a root, so nobody sends them twice.
+   */
+  async #ingestContent(request: PutContentRequest): Promise<{ readonly stored: number; readonly plainNodes: ReadonlyMap<string, Uint8Array>; readonly refused: string | null }> {
     const log = await this.#getLog(request.logId)
     const checked = await this.#checkRequest(log, request, 'put_content', null)
     if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
@@ -4071,24 +4097,10 @@ export class LogService {
     // Match publishContent and getContent: a valid node cannot be split across batches.
     const limit = nodes.length === 1 ? this.#cas.maxChunkBytes + 65_536 : LOG_SERVICE_CONTENT_BATCH_BYTES
     if (bytes > limit) throw new Error('CONTENT_BATCH_TOO_LARGE')
-    const known = new Set(nodes.map(n => n.hash))
     const rootHashes: string[] = []
-    const toVerify: string[] = []
     for (const r of roots) {
       if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
       rootHashes.push(r)
-      if (!known.has(r)) toVerify.push(r)
-    }
-    if (toVerify.length > 0) {
-      const sharedHits = await this.#sharedManyWhole(toVerify)
-      const checkLocal: string[] = []
-      for (let i = 0; i < toVerify.length; i++) {
-        if (!sharedHits[i]) checkLocal.push(toVerify[i]!)
-      }
-      if (checkLocal.length > 0) {
-        const marks = await this.#getMany<ContentMark>(checkLocal.map(r => LogStoreKeys.content(request.logId, r)))
-        if (marks.some(m => (m?.[0] ?? 0) === ContentState.NONE)) throw new Error('CONTENT_ROOT_UNKNOWN')
-      }
     }
     // A guest's upload counts against the log's guest limits like a guest's fact: without it,
     // anyone a log lets write as a guest could store and retain content without bound
@@ -4096,130 +4108,95 @@ export class LogService {
       const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
+    const uploadedLinks = new Map(nodes.map(n => [n.hash, decodeCasNode(n.encoded).links] as const))
     if (nodes.length > 0) await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
     await this.#foundContent(request.logId, nodes.map(n => n.hash))
     // A leaf is whole at once; an internal node once its graph is checked, under a root.
-    const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
     const marks = await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))
-    for (const [i, n] of nodes.entries()) {
-      const links = decodeCasNode(n.encoded).links
-      uploadedLinks!.set(n.hash, links)
+    for (const [i, { hash }] of nodes.entries()) {
       const [state, uses, kept] = marks[i] ?? NO_CONTENT
-      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, n.hash), [links.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
+      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, hash), [uploadedLinks.get(hash)!.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
     }
     // Each root must have its full graph here, sent now or held before: it is then marked whole,
-    // so `holdsContent` and future CoW deltas recognize it in O(1). A root missing a
-    // node is refused (`CONTENT_UNAVAILABLE:<hash>`) and nothing of the request is recorded: kept,
-    // it would be retained and named held while a reader finds the node missing, and a writer that
-    // skipped the node on a hint (`LogSession.#hostHolds`) would never learn to send it.
-    if (rootHashes.length > 0) {
-      const checkRoots = rootHashes.filter(r => !uploadedLinks?.has(r))
-      const sharedSet = new Set<string>()
-      if (checkRoots.length > 0) {
-        const flags = await this.#sharedManyWhole(checkRoots)
-        for (let i = 0; i < checkRoots.length; i++) if (flags[i]) sharedSet.add(checkRoots[i]!)
-      }
-      for (const r of rootHashes) {
-        if (sharedSet.has(r)) continue
-        const absent = await this.#absentContent(request.logId, [r], uploadedLinks)
-        if (absent !== null) throw new Error(`CONTENT_UNAVAILABLE:${absent}`)
-      }
-    }
-    await this.#keepRoots(request.logId, rootHashes)
+    // so `holdsContent` and future CoW deltas recognize it in O(1). Roots missing a
+    // node are refused (`CONTENT_UNAVAILABLE:<hash>,…`): kept, they would be named held while a reader
+    // finds the node missing.
+    const absent = await this.#absentContent(request.logId, rootHashes, uploadedLinks)
+    if (absent === null) await this.#keepRoots(request.logId, rootHashes)
     // The rest is loose until a root takes it in
     const loose = (await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))).flatMap((m, i) => (m !== null && m[1] === 0 && m[2] === 0 ? [nodes[i]!.hash] : []))
     if (loose.length > 0) this.#put(LogStoreKeys.looseContent(this.#now(), request.logId, loose[0]!), loose)
-    return { stored: nodes.length, plainNodes }
+    return { stored: nodes.length, plainNodes, refused: absent === null ? null : `CONTENT_UNAVAILABLE:${absent.map(({ hash }) => hash).join(',')}: ${await this.#tellAbsent(absent)}` }
   }
 
   /**
-   * The first node under `roots` the log does not hold as content (`putContent`), or null when it
-   * holds them all. Leaf nodes (0 links) are marked on upload, and verified roots
-   * and their internal subtrees are marked `WHOLE` in `LogStoreKeys.content`, so incremental CoW
-   * updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read unchanged leaves or
-   * already-complete subtrees. Shared content (`sharedContent`) is checked in batch before per-log
-   * CAS storage so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
+   * The nodes under `roots` that the log lacks and shared content doesn't vouch for (at most `MAX_ABSENT_NAMED`, the upper
+   * ones first), or null when all of it is held. The one rule for every request that names roots: `putContent`, and each entry
+   * that declares some. Whoever is told of a node here sends it (`NamedContent`), and fetches it first where it only knows the
+   * link: `getContent` also serves shared nodes that nobody vouches for yet, as of an image that is still being put there.
+   *
+   * Leaf nodes (0 links) are marked on upload, and verified roots and their internal subtrees are marked `WHOLE` in
+   * `LogStoreKeys.content`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read
+   * unchanged leaves or already-complete subtrees. Shared content (`sharedContent`) is asked in batch before the log's own
+   * marks, so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
    */
-  async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<string | null> {
-    if (roots.length === 0) return null
-    const uniqueRoots: string[] = []
-    const rootSeen = new Set<string>()
-    for (const r of roots) {
-      if (!rootSeen.has(r)) { rootSeen.add(r); uniqueRoots.push(r) }
-    }
-    const lost = await this.#lost(logId)
-    const nonUploaded = uniqueRoots.filter(r => !uploadedLinks?.has(r))
-    const completeRoots = new Set<string>()
-    if (nonUploaded.length > 0) {
-      const sharedHits = await this.#sharedManyWhole(nonUploaded)
-      const checkLocal: string[] = []
-      for (let i = 0; i < nonUploaded.length; i++) {
-        if (sharedHits[i]) completeRoots.add(nonUploaded[i]!)
-        else checkLocal.push(nonUploaded[i]!)
+  async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<readonly [AbsentNode, ...AbsentNode[]] | null> {
+    const todo = [...new Set(roots)], linkedBy = new Map<string, string | null>(todo.map(root => [root, null])), absent: AbsentNode[] = []
+    if (todo.length === 0) return null
+    const lost = await this.#lost(logId), wrong = await this.#vouchedWrongly(lost)
+    const whole = new Map<string, readonly string[]>(), back: string[] = []
+    for (let at = 0; at < todo.length && absent.length < MAX_ABSENT_NAMED;) {
+      const frontier = todo.slice(at, at + CONTENT_WALK_PARALLEL)
+      at += frontier.length
+      const links = new Map<string, readonly string[]>()
+      const asked = frontier.filter(hash => { const sent = uploadedLinks?.get(hash); if (sent !== undefined) links.set(hash, sent); return sent === undefined })
+      const flags = await this.#sharedManyWhole(asked), vouched = new Set(asked.filter((_, i) => flags[i]))
+      const rest = wrong ? asked : asked.filter(hash => !vouched.has(hash))
+      const marks = await this.#getMany<ContentMark>(rest.map(hash => LogStoreKeys.content(logId, hash)))
+      const open = rest.map((hash, i) => ({ hash, state: marks[i]?.[0] ?? ContentState.NONE })).filter(({ hash, state }) => !heldWhole(state, hash, lost))
+      for (const [hash, node] of await readNodes(this.#cas, open.filter(({ hash, state }) => state !== ContentState.NONE && !lost.has(hash)).map(({ hash }) => hash))) links.set(hash, node.links)
+      const elsewhere = open.filter(({ hash }) => !links.has(hash))
+      // Vouched for one by one, but not as a graph any more (`wrong`): these are gone through where they are
+      for (const [hash, node] of await readNodes(this.#shared?.cas ?? null, elsewhere.filter(({ hash }) => vouched.has(hash)).map(({ hash }) => hash))) {
+        links.set(hash, node.links)
+        if (lost.has(hash)) back.push(hash)
       }
-      if (checkLocal.length > 0) {
-        const marks = await this.#getMany<ContentMark>(checkLocal.map(h => LogStoreKeys.content(logId, h)))
-        for (let i = 0; i < checkLocal.length; i++) {
-          if (heldWhole(marks[i]?.[0] ?? ContentState.NONE, checkLocal[i]!, lost)) completeRoots.add(checkLocal[i]!)
-        }
+      for (const { hash, state } of elsewhere) {
+        if (links.has(hash) || absent.length >= MAX_ABSENT_NAMED) continue
+        let root = hash
+        for (let above = linkedBy.get(root); above != null; above = linkedBy.get(root)) root = above
+        absent.push({ hash, root, linkedBy: linkedBy.get(hash) ?? null, inLog: state === ContentState.NONE ? 'never stored' : 'stored once, its bytes are gone', vouched: vouched.has(hash) })
+      }
+      for (const hash of frontier) {
+        const below = links.get(hash)
+        if (below === undefined || below.length === 0) continue
+        whole.set(hash, below)
+        for (const link of below) if (!linkedBy.has(link)) { linkedBy.set(link, hash); todo.push(link) }
       }
     }
-    const BATCH = 32
-    for (const root of uniqueRoots) {
-      if (completeRoots.has(root)) continue
-      const seen = new Set<string>([root])
-      const todo: string[] = [root]
-      const whole = new Map<string, readonly string[]>()
-      let at = 0
-      while (at < todo.length) {
-        const frontier = todo.slice(at, at + BATCH)
-        at += frontier.length
-        const toLookup = frontier.filter(hash => !uploadedLinks?.has(hash))
-        const sharedComplete = new Set<string>()
-        const stateByHash = new Map<string, number>()
-        if (toLookup.length > 0) {
-          const sharedFlags = await this.#sharedManyWhole(toLookup)
-          const localLookup: string[] = []
-          for (let i = 0; i < toLookup.length; i++) {
-            if (sharedFlags[i]) sharedComplete.add(toLookup[i]!)
-            else localLookup.push(toLookup[i]!)
-          }
-          if (localLookup.length > 0) {
-            const marks = await this.#getMany<ContentMark>(localLookup.map(hash => LogStoreKeys.content(logId, hash)))
-            for (let i = 0; i < localLookup.length; i++) stateByHash.set(localLookup[i]!, marks[i]?.[0] ?? ContentState.NONE)
-          }
-        }
-        const checks = await Promise.all(frontier.map(async hash => {
-          const fresh = uploadedLinks?.get(hash)
-          if (fresh !== undefined) {
-            return { hash, status: 'node' as const, links: fresh, alreadyComplete: fresh.length === 0 }
-          }
-          if (sharedComplete.has(hash)) {
-            return { hash, status: 'complete' as const }
-          }
-          const held = stateByHash.get(hash) ?? ContentState.NONE
-          if (heldWhole(held, hash, lost)) {
-            return { hash, status: 'complete' as const }
-          }
-          if (held === ContentState.NONE || lost.has(hash)) {
-            return { hash, status: 'missing' as const }
-          }
-          const encoded = await this.#cas.getRaw(hash, 'public')
-          if (encoded === null) {
-            return { hash, status: 'missing' as const }
-          }
-          return { hash, status: 'node' as const, links: decodeCasNode(encoded).links, alreadyComplete: false }
-        }))
-        for (const item of checks) {
-          if (item.status === 'missing') return item.hash
-          if (item.status !== 'node') continue
-          if (!item.alreadyComplete) whole.set(item.hash, item.links)
-          for (const link of item.links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
-        }
-      }
-      await this.#markWhole(logId, whole)
-    }
+    if (absent.length > 0) return absent as [AbsentNode, ...AbsentNode[]]
+    await this.#foundContent(logId, back)
+    await this.#markWhole(logId, whole)
     return null
+  }
+
+  /** What is missing and where this host looked, in words for whoever has to find out why. */
+  async #tellAbsent([{ hash, root, linkedBy, inLog, vouched }, ...more]: readonly [AbsentNode, ...AbsentNode[]]): Promise<string> {
+    const shared = this.#shared === null ? 'there is none' : vouched ? 'vouched for and not there'
+      : (await readNodes(this.#shared.cas, [hash])).size > 0 ? 'there, but not vouched for with all it links' : 'not there'
+    return `${hash}${linkedBy === null ? '' : `, linked by ${linkedBy === root ? '' : `${linkedBy} under `}${root}`}, is missing (in the log: ${inLog}; in shared content: ${shared})${more.length > 0 ? `, and ${more.length} more` : ''}`
+  }
+
+  async #contentUnavailable(id: string, absent: readonly [AbsentNode, ...AbsentNode[]]): Promise<ContentUnavailable> {
+    return { ok: false, code: 'CONTENT_UNAVAILABLE', missing: absent.map(({ hash }) => hash), reason: `entry ${id} declares content ${absent[0].root}: ${await this.#tellAbsent(absent)}` }
+  }
+
+  /**
+   * Shared content vouched for a node it couldn't give (`#loseContent`): what it says of whole graphs doesn't hold here.
+   * Until that node is back it counts for nothing, and the graphs are gone through.
+   */
+  async #vouchedWrongly(lost: ReadonlySet<string>): Promise<boolean> {
+    return lost.size > 0 && (await this.#sharedManyWhole([...lost])).includes(true)
   }
 
   /** Batched shared-content whole-graph check (`sharedContent.holdsManyWhole` when available). */
@@ -4252,31 +4229,16 @@ export class LogService {
       await this.#awaitCommitted()
       const loaded = this.#logs.get(logId)
       if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
-      const isHeld = new Array<boolean>(unique.length).fill(false)
-      const remainingIndices: number[] = []
-      if (this.#shared !== null && unique.length > 0) {
-        const sharedFlags = await this.#sharedManyWhole(unique)
-        for (let i = 0; i < unique.length; i++) {
-          if (sharedFlags[i]) isHeld[i] = true
-          else remainingIndices.push(i)
-        }
-      } else {
-        for (let i = 0; i < unique.length; i++) remainingIndices.push(i)
+      if (unique.length === 0) return { held: [] }
+      const lost = lostIn((await readBytesMany(this.store, [LogStoreKeys.lostContent(logId)]))[0] ?? null)
+      const flags = await this.#vouchedWrongly(lost) ? [] : await this.#sharedManyWhole(unique), held = new Set(unique.filter((_, i) => flags[i]))
+      const rest = unique.filter(hash => !held.has(hash))
+      const marks = rest.length === 0 ? [] : await readBytesMany(this.store, rest.map(hash => LogStoreKeys.content(logId, hash)))
+      for (const [i, hash] of rest.entries()) {
+        const raw = marks[i] ?? null
+        if (raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hash, lost)) held.add(hash)
       }
-      if (remainingIndices.length > 0) {
-        const keys = remainingIndices.map(i => LogStoreKeys.content(logId, unique[i]!))
-        const [gone = null, ...rawStates] = await readBytesMany(this.store, [LogStoreKeys.lostContent(logId), ...keys])
-        const lost = new Set(gone === null ? [] : decodeRecord<readonly string[]>(gone))
-        for (let j = 0; j < remainingIndices.length; j++) {
-          const raw = rawStates[j] ?? null
-          if (raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], unique[remainingIndices[j]!]!, lost)) isHeld[remainingIndices[j]!] = true
-        }
-      }
-      const held: string[] = []
-      for (let i = 0; i < unique.length; i++) {
-        if (isHeld[i]) held.push(unique[i]!)
-      }
-      return { held }
+      return { held: unique.filter(hash => held.has(hash)) }
     })()
   }
 
@@ -4384,6 +4346,10 @@ export class LogService {
               const gone = owned.filter((_, i) => { const item = mine[i]!; return item.ok && item.value === null })
               if (gone.length > 0) await this.#run(() => this.#loseContent(logId, gone)).catch(() => undefined)
             }
+            // Shared content that vouches for a node and doesn't have it: then the word on what lies above it is wrong too
+            const strange = this.#shared === null ? [] : unshared.filter(hash => !owned.includes(hash)), vouched = await this.#sharedManyWhole(strange)
+            const gaps = strange.filter((_, i) => vouched[i])
+            if (gaps.length > 0) await this.#run(() => this.#loseContent(logId, gaps, true)).catch(() => undefined)
           }
           return { sharedOut, own }
         })()

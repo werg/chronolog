@@ -121,10 +121,18 @@ stores only its own nodes. Two pieces make that so:
 
 - **The service reads through to shared content.** `LogServiceOptions.sharedContent` is a
   read-only CAS store of public nodes held for every log of a host (an operator admits whole image
-  roots into it; `holdsWhole(hash)` answers from the operator's index, never by a walk).
-  `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
-  counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
+  roots into it; `holdsWhole(hash)` answers from the operator's index, never by a walk, and says yes
+  only for a graph that was checked down to its last node).
+  `getContent` serves its nodes to any log before the log's own, and a declared root under a shared root
+  counts as held (`#absentContent` does not walk it). The
   service never writes or sweeps it.
+- **What is missing is named.** A graph is held when each node lies in the log or under one that shared
+  content vouches for. A refused write or upload names the others (`CONTENT_UNAVAILABLE`, `missing`:
+  up to 256 nodes), with the entry, the declared root, the node that links the first one and where the
+  host looked. Shared content may have such a node without vouching for it, as of an image that is
+  still being put there. `getContent` serves it, so any device can fetch it and put it in the log.
+  If a read finds a node missing that shared content vouched for, its word on whole graphs counts for
+  nothing in that log until the node is back.
 - **Content goes with the last that names it.** The service counts for each node of a log what names it:
   the genesis, entries, the current checkpoints and the nodes that link it. When the last one goes, so do
   the node and what only it linked, in the same commit, at the cost of what goes, however much the log
@@ -134,16 +142,23 @@ stores only its own nodes. Two pieces make that so:
 - **One service at a time writes a store**, or each call runs in `ObjectLog.transact`, which repeats it if
   another came first. Content sent again at the moment its last entry is withdrawn is there for the new entry.
 - **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
-  its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
-  the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it
+  its roots breadth first. When the device has more than `CONTENT_PROBE_MIN_NODES` (64) nodes of that
+  part, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it
   read (at most `LOG_SERVICE_HOLDS_CONTENT_HASHES`, 256). The service answers from records only: a
-  root the log was found to hold whole (`contentComplete`) or a shared one. What it holds joins the
-  session's `hostHolds`, with everything the device holds under it, and nothing under it is sent.
-  A node the device lacks past the first read gets one more probe. A smaller publication costs no
-  round trip, and a host that cannot answer gets everything new.
+  root the log was found to hold whole or a shared one. What it holds joins the
+  session's `hostHolds`, with everything the device knows under it, and nothing under it is sent.
+  A smaller publication costs no round trip, and a host that cannot answer gets everything new.
+  About nodes the device lacks it asks nothing, since it could not send them.
+- **What the host names as missing is sent**, with what the device has under it, whatever the host said
+  before (`NamedContent`). What the device lacks it fetches first: only the named nodes, never a whole
+  image. Then the upload or the entry goes again. The write is refused when a node is nowhere, when it
+  was sent and is named again, or when it doesn't lie under what the entry declares; the reason says
+  which. So a host gets each node of an entry's content at most once more. The nodes that came with a
+  refused root stay on the host, loose like any without a root.
+  That the host served a node says nothing about the nodes it links.
 
-The probe only shortens the walk. A wrong answer makes a reader miss a node, which it takes from
-another source, checked against its hash. `log-shared-content.test.ts` gates it: a page binding a
+The probe only shortens the walk: a wrong answer costs a refusal and another request.
+`log-linked-content.test.ts` has the cases, and `log-shared-content.test.ts` gates the cost: a page binding a
 shared image uploads only its descriptor and module, a second page (on a device without the image)
 none of the image, and a reader running one package fetches that package's nodes only.
 

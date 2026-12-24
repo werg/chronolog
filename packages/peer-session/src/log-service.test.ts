@@ -1212,7 +1212,7 @@ it('marks internal Merkle subtrees complete so a cold CoW writer only uploads di
 
   const { contentToPublish } = await import('./log-content-probe.js')
   const coldHostHolds = new Set<string>()
-  const toSend = await contentToPublish(cas, [root2], coldHostHolds, async asked => (await host.holdsContent(logId, asked)).held)
+  const { here: toSend } = await contentToPublish(cas, [root2], coldHostHolds, async asked => (await host.holdsContent(logId, asked)).held)
   // Must skip all 15 unchanged branches (120 leaves + 15 branch nodes = 135 nodes skipped!)
   // Only root2, dirtyBranch15, and the 8 leaves of branch 15 (10 nodes total) should be sent!
   expect(toSend.length).toBeLessThanOrEqual(10)
