@@ -20,8 +20,8 @@ import { decodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
+import { giveVotes, said, votesBy } from './votes.fixture.js'
 import { loadCommitteeEngine } from './native.js'
-import { giveVotes } from './votes.fixture.js'
 import { votesDomain } from './entry-log.js'
 import { signedVote } from './votes.fixture.js'
 
@@ -797,6 +797,17 @@ describe('the cut and equivocating signers', () => {
       last = next
       expect((await a.ingestPeerVotes('notes', [entry], { keys })).accepted).toHaveLength(1)
     }
+    // Of the authority it says what the first one says: with one that may lie, all four have to close a time
+    let saidLast: string | null = null, saidSo = 0
+    const agrees = async () => {
+      for (const vote of votesBy(honest[0]!, 'authority', k[0]!.publicKeyHex).slice(saidSo)) {
+        const { list, closed } = said(vote)
+        const { id: next, entry, keys } = await signedVote(k[3]!, { logId: genesis.logId, domain: 'authority', at: vote.head.at!, after: saidLast, list: list.map(l => [bytesToHex(l.copy), l.at!]), closed })
+        saidLast = next
+        saidSo++
+        expect((await a.ingestPeerVotes('authority', [entry], { keys })).accepted).toHaveLength(1)
+      }
+    }
     // The others hear of a later write alone, so they close the window of the first without it
     const heard = honest.slice(0, listers), deaf = honest.slice(listers)
     clock.t += 1
@@ -804,7 +815,7 @@ describe('the cut and equivocating signers', () => {
     for (const s of deaf) await give(s, 'notes', [held(a, 'notes', y)!])
     await gossip(a, ...heard)
     await settle(clock, 0, ...heard)
-    await lies([[id, lie === 'too early' ? t - 50 : lie === 'too late' ? t + SLACK / 2 : t + 20 * SLACK]])
+    await lies([[id, lie === 'too early' ? t - 50 : lie === 'too late' ? t + SLACK / 2 : t + 20 * SLACK], [y, a.knownFact('notes', y)!.head.at!]])
     for (const s of deaf) await s.publishVotes()
     clock.t += SLACK + 10
     for (const s of deaf) await s.publishVotes()
@@ -817,6 +828,7 @@ describe('the cut and equivocating signers', () => {
       expect(i).toBeLessThan(1_000)
       await settle(clock, SLACK + 10, ...all)
       await lies()
+      await agrees()
       await new Promise(done => setTimeout(done, 20))
       // From the round on in which the withdrawal is final
       if (!a.authority!.atTime(a.finality('authority').finalThroughMs!).registers.withdrawn.has(domainFactKey('notes', id))) continue

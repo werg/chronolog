@@ -353,7 +353,7 @@ export function serveLogApplication(
         stateRoot: view.stateRoot,
         authorityRoot: view.authorityRoot,
         bindingsRoot: view.bindingsRoot,
-        importedViewRoots: view.importedViewRoots,
+        viewRoots: view.viewRoots,
         topics: view.topics,
         states,
         reuse,
@@ -750,7 +750,7 @@ export interface RemoteLogApplication {
   acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
   ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
   followOrderer(domain?: string): Promise<void>
-  write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
+  write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once'>): Promise<RemoteLogOperation>
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
     retry(operationId: string): Promise<RemoteLogOperation | null>
@@ -1202,7 +1202,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly stateRoot: string
       readonly authorityRoot: string | null
       readonly bindingsRoot: string
-      readonly importedViewRoots: Readonly<Record<string, string>>
+      readonly viewRoots: Readonly<Record<string, string>>
       readonly topics: readonly string[]
       readonly states: Readonly<Record<string, unknown>>
       readonly grants: Readonly<Record<string, readonly string[]>>
@@ -1217,7 +1217,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       stateRoot: opened.stateRoot,
       authorityRoot: opened.authorityRoot,
       bindingsRoot: opened.bindingsRoot,
-      importedViewRoots: opened.importedViewRoots,
+      viewRoots: opened.viewRoots,
       topics: capturedTopics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
@@ -1318,7 +1318,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     ordererToFollow: domain => call('orderer.toFollow', domain),
     followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>
-      submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }),
+      submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}), ...(writeOptions?.once !== undefined ? { once: writeOptions.once } : {}) }),
     operations: {
       get: async operationId => operation(await call('operation.get', operationId)),
       retry: async operationId => operation(await call('operation.retry', operationId)),

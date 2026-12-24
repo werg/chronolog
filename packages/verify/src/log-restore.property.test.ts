@@ -14,7 +14,6 @@ import {
   groupEpoch,
   rotateGroupEpoch,
   sealGroupLockbox,
-  publishExportedView,
   signHostRequest,
 } from '@chronolog/peer-session'
 import type { DomainLogGenesis, LogPrincipalIdentity, LogServiceApi, StoredLogEntry } from '@chronolog/peer-session'
@@ -30,19 +29,17 @@ type Op =
   | { readonly kind: 'write'; readonly domain: 'feed' | 'team' }
   | { readonly kind: 'admit' }
   | { readonly kind: 'rotate' }
-  | { readonly kind: 'export' }
   | { readonly kind: 'lag' }
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(
   { weight: 4, arbitrary: fc.constantFrom('feed' as const, 'team' as const).map(domain => ({ kind: 'write' as const, domain })) },
   { weight: 1, arbitrary: fc.constant({ kind: 'admit' as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: 'rotate' as const }) },
-  { weight: 1, arbitrary: fc.constant({ kind: 'export' as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: 'lag' as const }) },
 )
 
 /** More votes than fit a page: a reader pages them with `votesAfter`. */
-const votePages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'export' }, true], [{ kind: 'write', domain: 'feed' }, false], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'lag' }, true], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'export' }, true]]
+const votePages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'write', domain: 'feed' }, false], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'lag' }, true], [{ kind: 'write', domain: 'team' }, false]]
 
 const group = 'd'.repeat(64)
 const canon = (v: unknown) => bytesToHex(encodeKernelCbor(v))
@@ -130,8 +127,6 @@ describe('restoring a log from a replica (Layer 3)', () => {
             const lockbox = await sealGroupLockbox({ logId, group, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
             await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key), newLockboxes: [lockbox] })
             for (const s of [writer, replica]) s.setGroupKey(group, key)
-          } else if (op.kind === 'export') {
-            await publishExportedView(original, logId, owner, { domain: 'feed', viewName: 'v', entries: [['k', new Uint8Array([clock.ms % 256])]] }, { nowMs: now })
           } else {
             clock.ms += 11 * 60_000
           }

@@ -14,8 +14,6 @@
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
 - [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
 - [Going by another log](SHOWN.md): how a write shows rows of another log's state with whose word they are, what a domain keeps of a log it goes by, and rows that count once.
-- [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over them, with the source log's signed consent and no trusted notary.
-- [Verified sharing through pinned execution](VERIFIED_SHARING.md): the common execution and evidence architecture behind observations: a source computation is verified by its exact interpretation, programs and requests, by replay or by proof.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
 - [Order and finality without a trusted clock](FINALITY.md): authored order, votes of the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
@@ -44,7 +42,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [Attacks on it, and what reviews found](PROVEN_LOGS_REVIEW.md): each attack with what remains, each mistake with what changed, and the test that keeps it out.
 - [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md) (design): values, entries and permissions of a private log shown to a database one at a time, hiding who, freshness, using something once without a name, and what a log can take from Postgres.
 - [One state tree for every domain](STATE_TREE.md) (design): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
-- [Sovereign updates](SOVEREIGN_UPDATES.md) (design): Chronolog-as-Git `dev → staging → production` release channel logs, quorum & observation `ExportedViewCut`, selective Prolly inclusion & range proofs, default-`auto` cross-log `track` auto-updating, shared durable public/private `ChannelFollowerPool`, P2P cut gossip/CAS serving, and on-log `wasi-proc-v3` upgrade derivations.
+- [Releases on a log](SOVEREIGN_UPDATES.md): a project's source, builds, checks and releases on a log of its own, which others are shown a release of.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Consensus engines](CONSENSUS_ENGINES.md) (in progress): the Raft and Malachite cores, their drivers, durable step journal and lazily loaded WASI reactor, which certify batches for `settled-sequence` domains.

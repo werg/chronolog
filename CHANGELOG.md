@@ -13,8 +13,10 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | Before | Now |
 | --- | --- |
 | A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. A whole key stays in an `invite`, and with the first entry of its owner |
-| `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `views` as before, and `proofs` |
-| `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery`: a helper need not be on the log |
+| `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `proofs` |
+| `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery(device, { attempts } \| { code })`: a helper need not be on the log |
+| `recoveryMatchCode`, `matchCode` of a request (six digits) | `recoveryNumbers()` on the device that asks, `LogEntrance.recoveryNumber(device, attempts)` for the helper: four digits that nobody in between can bring about. `code` for a picture or a link |
+| `LogEntrance.requestRecovery(options)` | The same with `numbers: new RecoveryNumbers({ store, logId, identity })`. A session brings its own |
 | `getGroupEpochInfo`, and opening a session to join a private page | `LogEntrance`: a new device joins first and then reads. `standing` says what the log holds of a key |
 | `status.authorityCheckpointWarnings`, `onAuthorityCheckpointChecked` | `LogSession.wrongRoots` and `onWrongRoot`: each state that signers of roots said wrongly, of any domain |
 | `createLiveView({ persistKey, profileId, storage })`, `createIndexedDbSnapshotStorage` | `createLiveView({ pictures: openPictures({ profileId, logId, account }) })` |
@@ -22,8 +24,16 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `LogService({ casStore, sweepContent })`, `createObjectLogStore`, `sweepUnretainedRoots`, `retainRoot` | One `store`. Content goes with the last entry that names it |
 | `signAnchorStatement`, `signCheckpointClaim`, `publishCheckpointClaim` | `LogSession.giveVote`, `signCheckpoint`, `publishCheckpoint`: a checkpoint is a vote for a root |
 | `reconcileWithHost` | Nothing to call: a sync does it. `status.hostRestored` and `status.onlyHere` tell |
-| Exports with `evidence: 'proof'`, `attestPageSequence`, `decodePageObservationPacket`, `verifyPageObservation` and the page proofs | `share` with `evidence: 'replay'`, or the path of a value to the signed root (`checkPath`) |
-| `registerSubscription`, `subscribeNotices`, `subscribeToForeignExport` and the bad-notice calls | `watchSignals` tells of news, `importExportedView` and `followDelegation` move an import on |
+| Page observations: `app.observations`, `app.outbox`, exports, consents, `share`, `follow`, `verifyPageObservation` and the page proofs | `app.show(domain, rows)`, and what it gives as `shown` in the other log's write. The program there finds it in `tx.shown` |
+| Exported views: `publishExportedView`, `readExportedView`, `importExportedView`, `proveExportedViewLookup`, `proveExportedViewRange`, `ExportedViewCut` | The same. What was made for a view is a topic, and its rows are shown |
+| Roles from another log's list: `publishDelegationView`, `importView`, `setDelegation`, `followDelegation`, `delegations`, `updateViewSigners`, `views` of a removal | `setSource(name, { logId })`, grants to `from:<name>/<audience>`, `sources()`, and a join with `seatOf` (docs/SHOWN.md §8). Nobody publishes a list |
+| Whoever was on another log's list had only what the list gave them on a page | They also have what everybody signed in has there (`@signed-in`). A page that gives everybody more than a list gave: name the account itself, or give everybody less |
+| `ChannelFollowerPool`, `connectTrack`, the relations `track` and `track_activate`, `createLog({ track })`, `peers.gossipCuts`, `chronolog/private-track` | `setReleaseLine`, and `follows` where a topic is bound: whoever may write puts in what is out, with `hearFrom(releases)`, and `followedReleases()` says how it stands. The steps are below the table |
+| `DERIVATION_EXEC_FAILED:…` and `DERIVATION_OUTPUT_…` of a derivation in JavaScript | `DerivationRefusedError`, as for WASI: `rejected` says why |
+| `ReleaseChannelClient.publishStreamCutQuorum`; the command `rotate` of `chronolog/release-channel` | `show` on the release log; the same `configure` by as many maintainers as a release takes |
+| `certifyDomain`, `createFinalityCertificate`, `verifyFinalityCertificate`, `encodeWholeEntry`, `LogSession.openedVotes` | `app.show(domain, rows)`: the root that a row stands under says up to when everything in it is final. Or a device of its own, which starts with the genesis and takes entries, votes and certificates from anybody |
+| `importedViewRoots` of a read view | `viewRoots`: they were always this log's own |
+| `registerSubscription`, `subscribeNotices`, `subscribeToForeignExport` and the bad-notice calls | `watchSignals` tells of news |
 | `STANDARD_MODULE_SOURCES`, `supersededStandardModule`, `EFFECTS_PROGRAM_SOURCE` | `seedStandardModules(cas, names)`, `standardProgramStanding` |
 | `sequence-verifier.wasm`, `SEQUENCE_VERIFIER_SHA256` | `receipt-verifier.wasm`, for process proofs alone |
 | `WasiProcessDescriptor`, `putWasiProcessDescriptor` and the one-shot process of version 1 | `wasi-proc-v3` |
@@ -50,13 +60,14 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `info().voterKeyHex`, `genesis.creatorPublicKeyHex`, whole keys in `signers.keys` of a policy | `info().voterId`, `genesis.creator`, ids. `notaryPolicy`, `sharedPolicy` and `committeePolicy` take either |
 | `relaySignalFrame(logId, frame, to)` | `relaySignalFrame(logId, frame, to, keys)`: a relay hands all four on |
 | `LogSignalsHost.publicKeyHex`, `isListed`, `heardKey`, `resolveKey` | `keyOf`; `relay(topic, frame, to, withKey)` |
-| `key` in a `ShownEntry`; `checkRoot`, `walkSteps`, `certifyDomain`, `createFinalityCertificate` without keys | One list `keys` beside what is shown, and `keyOf` as an argument |
+| `key` in a `ShownEntry`; `checkRoot`, `walkSteps` without keys | One list `keys` beside what is shown, and `keyOf` as an argument |
 | An answer without the code `KEY_NEEDED` | A client of its own sends that entry again with its signers' keys |
 | `whenFinal` resolved once votes had decided, before the state showed it | It resolves once everything an app can read shows it, and the change event has come |
 | `whenFinal` rejected with `FOLD_INTERRUPTED` as soon as a fold stopped | It waits for what comes by itself. After five answered syncs that brought nothing it rejects with `FOLD_INTERRUPTED`, `CONTENT_MISSING` or `KEY_MISSING` |
 | `publishCheckpoint` threw `SESSION_NO_HOST` without a service, and the service gathered the signatures of several signers | It works without a service. Whoever holds enough signers' votes has the checkpoint, and a service takes a whole one only |
 | `LogOperation.inspect().pending` was `'key'` or null, whatever it waited for | What the fold here stopped at (`FoldInterruption`: `reason`, `missing`, `key`, `message`), or null. `authorCommand` answers with it too |
 | `status: 'accepted'` for a write that its signers accepted and this device had not folded | `'provisional'`, with `pending`, until its outcome is known here |
+| A program or an app that itself keeps what a person has done already, so that a second device doesn't do it again | `once: { name, ends }` with `submit` or `write`. The log refuses each later one with `operation:counted:<entry id>`. `ends` lies at most 32 days ahead, or is `null` for good |
 | An app that reports success right after `submit` or `materialized()` | It says "saved here, on its way" at once and keeps nobody waiting for finality; whether the write stands it takes from `operation.finalized()` or `operations.subscribe`, since a service can still refuse what was accepted here |
 | A write that the service refused after it was accepted here kept `materialized: null` in `inspect()`, and `operations.subscribe` said nothing | Both say `status: 'refused'`, `finalized: true` and the refusal in `materialized`, whose `rejectionReason` says why (which content is missing, say). `subscribe` ends with it. The same after a restart |
 | A stopped fold went on with the next sync | It goes on by itself, also with no sync: at once when what it lacks is written to the store (`cas.whenWritten`). A step that ended in a fault of the runtime runs three times, only while the page is visible, and then rests (`pending.resting`) until something changed, `operations.retry` or a long wait |
@@ -73,6 +84,38 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | A `BatchHost` that knows no keys | It has `key(by)`: the key with this id |
 | `boundOf` | It also gives `signers`. Whoever makes entries without a session puts them into the draft's `signers`; `ENTRY_NEEDS_KEY:<topic>` where one is missing |
 | `vfs:topic_denied` for a process's files, `proc:applies_itself`, `release:atomic_writes_required`, `registry:nothing_to_apply` | `proc:topic_denied`; the others are gone |
+| `setGuestLimits(limits)` and `guestLimits()` for the whole log; `perLog`, `maxFactBytes` | For each domain: `setGuestLimits(limits, domain?)`, `guestLimits(domain?)`; `perDomain`, `maxEntryBytes` |
+| A guest's write past the limit was refused by the service: `quotaRefused`, `requeueQuotaWrites` | It waits here and goes out by itself in the next window. `inspect().pending` is `{ reason: 'guest-limit', againMs }`, `guestAllowance(domain?)` says what is left and from when there is more, and `withdraw` takes it back |
+| `peers` of `certifyDomain`, `quota` in a finality certificate, `FinalityQuotaPeer`, `finalityExclusionCommitment` | Gone. A guest's count stands under the domain's signed root, and what goes past it has the outcome `GUEST_LIMIT:<when>` or `GUEST_ENTRY_TOO_LARGE:<bytes>` |
+
+#### Programs from a release line, step by step
+
+Nothing puts in a release by itself unless a binding says so. Then whoever may write does it, with no administrator there. [docs/SHOWN.md](docs/SHOWN.md) §9 has the rules.
+
+**Whoever publishes** (a build server, a tool of a maintainer):
+
+1. State with each release what a page takes from it: `exportName`, `imports`, the `builtins` and the interpreter it needs, `stateSchemaVersion`, and, where that changed,
+   `compatibleSchemaVersions` or a `migrationProgram`. A page brings all of it along when it puts the release in, and none of it can be added there.
+2. Publish as before: `client.stage(stream, entries)`, and `client.approve(…)` where a release takes more than one.
+3. Before the tool ends, call `await client.sign()` every second or so until it gives `true`. Only then can others show the release. A device that stays open needn't do this.
+4. To take one back: `client.yank(…)`, and `sign()` again. A page that runs it goes on with it and tells its people so.
+
+**A page that follows a line** (an administrator, once):
+
+1. Name the line: `await page.setReleaseLine('desk', { logId, domain: 'release', topic: 'releases' })`.
+2. Bind the topic to the module of the release that is out, with `follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, key], seq, stateSchemaVersion }`,
+   where `seq` and `stateSchemaVersion` are those of that release.
+3. To leave it alone from now on: bind without `follows`, or `setReleaseLine('desk', null)`. A page that never said `follows` never changes.
+
+**An app that opens such a page:**
+
+1. Open the release log beside the page, and call `page.hearFrom(releases)`. It does the rest while both are open: it puts in what is out if its person may write, also after
+   weeks offline and over several releases. What it returns stops that.
+2. After opening, and on each `onStatus`, call `await page.releaseNotices()` and tell people what it gives, once each. The device remembers what it gave.
+   - `refused`: the new version couldn't take over what is there. Everything runs as before with the former one, and the next version tries again. The text says why.
+   - `withdrawn`: the version that runs was taken back, and why. It runs on until the next one is out.
+   - `waits`: it needs something that the binding lacks (`needs`). An administrator binds it by hand.
+3. For a settings page: `page.followedReleases()` says for each binding which release runs and what it waits for, as often as you ask.
 
 ### Outer shell
 
@@ -81,10 +124,13 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *An invitation is shown once the service has it:* `createInvite` waits for that and takes a `signal` to give up.
   - *A removed device is told by those linked to it,* by the entry that removed it and nothing else.
   - *Signers go on without the service* once it has been silent for 30 s, and ask it again before each vote. One request that fails now and then changes nothing.
+  - *A service that hangs is no worse than one that refuses:* linked devices hear of a change before its time can be closed (at half of that, at most after 3 s), and a sync follows as soon as the request has failed.
 - **A group's key is named by itself.** Breaking: the bytes of sealed entries, lockboxes, signals and the statements `group_epoch` and `group_pseudonyms` differ. An epoch was a number that the device counted up; two devices that removed somebody at once took the same one, and the second removal was refused. Now an epoch's name is the commitment to its key (32 bytes), the newest is the one whose entry stands last in the log's order, and both keys count. A `group_epoch` says which departures its author knew (`left`); if one is missing, the next device that may starts another key at once.
+  - *Whoever had the key and wasn't let in after all* reads nothing written later, also when the device that let them in is gone: the statement `group_epoch` names the readers whose admission wasn't final (`pending`), and any member's device starts the next key.
 - **A keyring signs that it wants to be one here.** The log shows it (`LogMember.keyringOwner.agreed`), so that Home knows a page that was linked to it from one that only names its key. `enrollKeyring(keyring, { insteadOf })` puts one in the place of another in one entry.
 - **More than one may count the days** that a change of who signs waits for. Breaking: `signers.by` is a list, and at least half of those named have to say that the days are over: one named, that one; two, either; three, two. Nobody named: nobody counts, and one key alone waits for ever.
 - **Two devices can show a short number to compare,** `@chronolog/peer-session/short-number`: four digits that are the same on both only if nobody in between changed what they told each other. One guess stays one: after a mismatch, or two exchanges in a row that broke off, it asks for a link or a picture code.
+  - *Recovery by helpers uses it.* Breaking: `recovery_request` carries sixteen commitments, and the statement `recovery_number` is new. Until now the device and its helpers showed six digits that were a hash of its key alone, so somebody could try keys until one gave the same digits, in minutes. Each helper now has a number of their own with the device, and one that didn't match ends it.
 - **What an app has to change:**
   - `submitEntry`, `submitAuthorityEntry` (service): `submitEntries(logId, { domain, items: [{ entry, keys, lockboxes? }], content?, after? })`, the authority's entries included. An entry the service has already is `ok` like the first time.
   - `selfAdmit(logId, entry, options)`: `selfAdmit(logId, { entry, keys, lockboxes? })`.
@@ -108,7 +154,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - The fold counts, before a program runs, in a row of 16 bytes for each key and account under the domain's signed root (`spend`, `spendGuest` in `@chronolog/kernel`). Windows begin at multiples of `windowMs`. What goes past has the outcome `GUEST_LIMIT:<when it can go>` or `GUEST_ENTRY_TOO_LARGE:<bytes>`, no longer the refusal `quota`.
   - A write past the limit isn't sent. It stays in the device's outbox, over a reopen too, and is written again by itself in the next window with the same operation id. `op.inspect().pending` is `{ reason: 'guest-limit', againMs }` meanwhile. `app.guestAllowance(domain?)` says how many are left and until when.
   - `app.withdraw` takes back a write that nobody was given yet at once, without any right.
-  - Gone: `quotaRefused`, `requeueQuotaWrites` (`writeLateAgain`), `quota` in finality certificates with `FinalityQuotaPeer` and `finalityExclusionCommitment`, `peers` of `certifyDomain`, and the kept list of guests' entries in checkpoints.
+  - Gone: `quotaRefused`, `requeueQuotaWrites` (`writeLateAgain`), `peers` of `certifyDomain`, and the kept list of guests' entries in checkpoints.
 - **Breaking: every one-shot run takes programs that throw and catch.** The descriptor field `exceptions` and `WASI_PROC_V3_EXCEPTIONS_V1` are gone, and the format is `chronolog-wasi-process-descriptor/v4`: a program with exceptions, refused without the field until now, runs, so results of older versions are not found again and descriptors of the older format are refused. A program without exceptions runs as before, with the same fuel. Its proof makes the same statement. A program that throws or catches can be proven too: the statement names the plain module the runtime runs in its place, which a checker makes from the program's bytes again, with the lowering the certificate names (`chronolog-wasm-exception-lowering/v1`). `WasiProcV3Lowering` has no `none` any more, so an image makes its pinned builds again.
 - **Many open topics cost a voter little.** The words on each place are counted as votes come, and not all of them again on every vote.
 - **Votes can say what came in.** A new part `came`: the entries of a group's topics that are in with a closing, as one digest. Whoever isn't in the group can go by it instead of all the votes. No session does yet.
@@ -135,6 +181,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 - **A log that a service lost comes back whole, from more than one device.** Breaking. Whichever device is there first gives its copy back, also the one that made the page if no device that governs was let in yet. A device that governs and holds more adds it by itself with its next sync, also where the older copy doesn't know it; other members hand in their own entries again.
   - `status.hostRestored` says that the service has the log back, `status.onlyHere` how many entries on this device it isn't known to have.
   - In such a log the service signs nothing more with the key it had. It used to go on after the last vote it was shown, and could contradict one that a member had kept.
+- **What counted once stays counted when it is withdrawn.** `withdraw` shows the request of an entry that counted, and nothing else of it, so a second try is refused on every device, also on one that never had the entry (docs/ENTRY_FORMAT.md §3). In a private domain the request is sealed for the domain's readers. A device that withdraws an entry it doesn't hold leaves the request free.
+- **A new device on a private page sees things become final after something was withdrawn there.** Votes name the withdrawn entry by its sealed copy, which a device that never got the entry couldn't tell, so it waited for it until the next checkpoint. The withdrawal names those copies now (`sealings`).
 - **A signer that lost its votes gets a new key, and nobody has to do anything.** Each voter, a device as well as a service, keeps one journal of what it signed. A key that finds a vote of its own in the log which its journal doesn't know signs nothing more there (`votingError` says `CONSENSUS_JOURNAL_BEHIND`; a sync goes on). A service asks for its successor with that last signature, and the first governing device that opens the page puts it on the list, in one step of the signers. Earlier votes count for what came before that step. For a device that signs, a person decides. `LogService({ voteStore })` keeps the journal where it isn't lost with the logs ([FINALITY.md](docs/FINALITY.md#a-voter-that-lost-its-votes)).
   - Gone: `LogSession.reconcileWithHost` (`addToRestored` compares and sends).
 - **A batch program can ask programs that it keeps in its state,** such as contracts. Breaking for batch programs: in `needs` and `more`, `asks` replaces `judges`, and `modules` has the bytes of those that aren't content of the log. Each question says how many instructions the answer may take, and gets a metered instance of its own. docs/BATCH_PROGRAMS.md, "Asking another module".
@@ -148,11 +196,19 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *Whatever is signed names its signer by id only,* entries, votes, roots, signals, a genesis and its policies alike (docs/ENTRY_FORMAT.md §4). The whole key travels beside it, once to each reader, and whoever lacks one asks for it by id. An ordinary write after a device's first is 1,952 bytes smaller, and a genesis by about 4 KB for its creator and for each domain. Whole keys stay in a genesis's `trustedIssuers`, for the members of an ordering policy and in an `invite`.
   - *In a genesis* `creatorPublicKeyHex` is `creator`, an id, and `signers.keys` of a settlement policy are ids (`notaryPolicy`, `sharedPolicy` and `committeePolicy` take either). `LogService.info()` says `voterId` in place of `voterKeyHex`. A batch program is told the creator and each author by id.
   - *A service that lacks a key* answers `KEY_NEEDED`; a session then sends that entry again with its keys. `relaySignalFrame` takes the sender's key as its fourth argument, `keys`. `LogSignalsHost` has `keyOf` in place of `publicKeyHex`, `isListed`, `heardKey` and `resolveKey`.
-  - *Shown to others:* a `FinalityCertificate`, a page observation and `PathEvidence` have one list `keys`, and a `ShownEntry` has no `key`. `checkRoot`, `walkSteps`, `certifyDomain` and `createFinalityCertificate` take `keyOf`.
+  - *Shown to others:* `PathEvidence` has one list `keys`, and a `ShownEntry` has no `key`. `checkRoot` and `walkSteps` take `keyOf`.
   - *Subjects of grants* are `pid:<key id>`, `acct:<account>`, `invite:`, `link:` and `default`. `ban` and `unban` name a subject too.
   - *A log keeps the keys behind its ids* once it has seen something signed by them. `session.wantKeys(ids)` asks the service (`keys`) and all links for those it lacks. A relay that lacks a sender's key answers `SIGNAL_AUTHOR_UNKNOWN`, and the sender repeats that signal with its key.
   - *Gone:* `signalKeyId`, `signalRecipientDigest`, `signerId`, `principalIdOfKeyHex`, `keyFingerprint`, `accountBanSubject`, and `authorId` from `@chronolog/kernel` (`@chronolog/canonical` has it).
 
+- **A page can go by who somebody is in another log** (docs/SHOWN.md §8). The owner names the log once (`source`), grants something to `from:home/writer`, and whoever is in that audience shows their seat and is in, with nobody else there (`LogEntrance.join({ seatOf, source, audiences })`). What the other log takes away ends here as soon as anybody shows its newer root: the service does it by itself where it holds both logs (`LogService.tell`), and a device that has both open (`app.hearFrom(home)`). The page never sees the other log's list of people.
+  - The service judges whether somebody may write by the date of the entry, also where their right has ended since. It took the present time, so that what somebody wrote offline before the end of a grant with `until` was refused.
+  - `remove_person` also takes a seat (`seat: [source, number]`), for somebody the page knows by nothing else.
+  - A seat says of each device whether it was confirmed or is there on a sign-in's word alone. `checkNamedRight` gives that as `confirmed`, and a page that goes by the log takes it over.
+  - An audience's row has a field more, `left`: whose seats lost the right last.
+  - A log that others go by (from the first `refresh` on) has its signers sign each change of people's rights, several within a second with one vote.
+  - `age` in a source's rule also ends what people have by it, so long after the last root that showed them there. Without it, a removal elsewhere counts here only once somebody brings it. A page that approves every device gets it with 14 days.
+  - `app.setSource` names the other log, and `app.sources()` says as of when the page knows who has what there.
 - **Keys and jobs that work for a person** (docs/AUTHORITY_MODEL.md §2.13). An agent or an app gets a key that does what it was granted and never more than its person may, and that never becomes a device of theirs. `admitLimited` lets one in from the person's own device, `removeDevice` takes it back, and `members()` shows it with `worksFor`. `issueJoinAttestation({ limit })` does the same by a sign-in, with every other device off.
   - *A job* is an account of its own for which a person answers, and that can change: `setResponsible`, `acceptJob`, `offerForJob`, `jobs`.
   - `enrollKeyring({ hostHeld: false })` says that the service never has a keyring's secret. Breaking: only such a keyring can be one of the owner's proofs.
@@ -165,6 +221,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *A domain no longer stops at an entry that can't be read here.* One whose group key is missing waits by itself, and the others go on.
   - *Gone with the old forms:* the companion entry that carried a preview for a family (`chronolog/previews`), claims and audits as writes of their own, and the parts `migrate/verify` and `upgrade`.
 
+- **What may happen only once happens once, on however many devices somebody asks for it.** `submit({ updates, once: { name: 'fee-2026-12', ends: null } })`: the log counts the first such write of a person that its program accepts and refuses each later one (`operation:counted:<entry>`), before the program runs. `ends` is a time up to 32 days ahead, or `null` for good. Two people who ask for the same name get one each. The marks stand under the domain's root (docs/ENTRY_FORMAT.md §3, `STATE_TREE.md`), so a device that starts from a checkpoint judges alike and loads a single mark when it needs one. The rows of another log that a write takes count once in the same way.
 - **What the authority says has one written form.** Breaking. Each statement is `[relation, { field: value }]` with ids and hashes as bytes, and a missing field is left out. `docs/ENTRY_FORMAT.md` §12 lists all of them, and `packages/peer-session/vectors/statements-v1.json` has an example of each for other implementations. A statement with an unknown, missing or malformed field is refused.
 - **A service takes nothing that a suspended account signs.** `suspendedAccount` held back requests and ordinary writes, but not changes of the authority: alone, in a joint write or with a join. Every entry goes through one check now, votes, whoever signs along and a new device of such an account included. A hidden author is told apart by nobody, so a suspended account that still holds a group's key can write there under its pseudonym until the group has a new key.
 - **An entry sealed under a key that is over cuts no link.** A device that hadn't heard yet that a group has a new key could pass on such an entry. Whoever knew of the new key took that for a violation, cut the link and missed all that came after it. Now the entry waits until its writer seals it again or a vote lists it (docs/FINALITY.md, "Key rotation"). `reconcilePeerSessions` throws where a link is cut for a violation, instead of ending as if all had come.
@@ -175,10 +232,9 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - A write that links more than 256 nodes its device doesn't have, such as a package from the image, needs no question to the service and is no longer refused.
 - **A device votes on a private domain without having its key.** A quorum that needed such a voter stood still until the key came. Now the service and linked devices give it the sealed copies, and it lists them by what anybody sees: the signature, the date, and whether the author may write there. A copy that turns out to be no entry holds nobody up. When the key comes, the device checks what it listed and goes on with its own votes.
 - **An entry whose content is missing holds up nobody.** A device votes for no entry, and puts none into a batch, while content that it declares is missing: a `bind` with its program too. It asks for it and goes on with the others. Where the policy reckons with nobody lying, it is enough that the content lies in one of the log's places, such as its service, so no device loads a program's image to vote (docs/FINALITY.md, "Votes").
-- **What a page shows somebody else is checked in one of two ways.** Breaking. Either by the path from a value to the root that the log's signers voted for (`checkPath`, docs/STATE_TREE.md §9), which shows that value and nothing else, also from a private domain. Or as a page observation, by running the page's own program over its signed entries (docs/PAGE_OBSERVATIONS.md). The third way, small counting programs of their own over a domain's entries, is gone, with its proofs, its replay and what members attested about the results.
-  - Gone: exports with `kind: 'page-sequence'` or `evidence: 'proof'`; `observations.attest`, `proofWitnesses`, `attachProof` and `useVerifier`; `share` with `final` or any `evidence` but `'replay'`; the options of `outbox.send`; the `quorum` of a consent and the outbox command `attest`; `verifyPageSequenceProof`, `attestPageSequence` and what belongs to them.
-  - A verdict and a connection's state have no `evidence` and no `finality` any more. A release observation is always `release-replay/v1`.
-  - A tally over a private domain's votes that shows no vote is a topic that the page's program keeps, shown by its path. It was a proof or a statement of members before.
+- **One log goes by another in one way.** Breaking. There were five: page observations, exported views, roles from a list, release tracks with their followers, and certificates of what is final, each with a form, signers and checks of its own. Now a log shows rows of its own state under the root its signers signed, and that is all (docs/SHOWN.md). `app.show(domain, rows)` gives them.
+  - *What it takes to believe it:* the word of the other log's signers, whom its id names. An observation was checked by running the other log's program over its entries, which showed all of them and took time for each. Now only the row is shown, also from a private domain, and it takes the check of one path and a few signatures.
+  - *What a log let others see* was said by a consent in its state. Now whoever may read a row may show it, as they could already tell it.
 - **A page draws from a picture before its log is open.** Breaking. `createLiveView` takes `pictures: openPictures({ profileId, logId, account })` in place of `persistKey`, `profileId` and `storage`. A picture holds answers to the page's first queries, all from one state, and the page's own `derive` runs on it; before, the device stored what `derive` had made. If one answer is missing nothing is drawn early. `LogReadView.topicSource(topic)` says which domain, state, program and last write a topic's answers rest on, and replaces `topicStateRoot`. See [Pictures](docs/ARCHITECTURE.md#pictures).
 
 - **One checker for receipts, and it is for process proofs.** Breaking. `receipt-verifier.wasm` and `receipt-verifier-metered.wasm` replace `sequence-verifier.wasm` and `sequence-verifier-metered.wasm`, also in the package's paths, and a log's registry names the checker `risc0`, before `risc0-sequence`. `RECEIPT_VERIFIER_CAS_REF`, `RECEIPT_VERIFIER_SHA256` and `RECEIPT_VERIFIER_METERED_SHA256` replace `SEQUENCE_VERIFIER_CAS_REF`, `SEQUENCE_VERIFIER_SHA256` and `SEQUENCE_METERED_VERIFIER_SHA256`. It takes journals of process runs only.
@@ -217,8 +273,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *A device that was removed* gets the entries up to its removal, so its person hears which writes are not in the log.
   - *Gone from the wire:* `getGroupEpochInfo`, `hasCasNode`, unsigned `fetchLockbox`. `genesisOf` takes a reader. A host in the same process uses `heldGenesis(logId)`.
 
-- **A page starts with less code.** The modules for signatures and for the state tree travel deflated in the page's code (`packed.ts`), which saves 58 KB of what a device loads the first time. The tab doesn't load BLAKE3 any more. The worker loads the check of P-256 signatures, page observations, release checks, direct connections, branches and simulations, imports from other logs, and the delivery of effects when it first uses them.
-  - Breaking: finality certificates, release observations, `ChannelFollowerPool` and page observations are exported by `@chronolog/peer-session/proofs` alone, `createEffectDeliverySupervisor` and `createTransactionalEffectSink` by `/effects` alone, and `openWorkerWebRtcConnection` by `/webrtc` alone. `app.createEffectSupervisor` gives a promise.
+- **A page starts with less code.** The modules for signatures and for the state tree travel deflated in the page's code (`packed.ts`), which saves 58 KB of what a device loads the first time. The tab doesn't load BLAKE3 any more. The worker loads the check of P-256 signatures, direct connections, branches and simulations, what goes by other logs, and the delivery of effects when it first uses them.
+  - Breaking: `createEffectDeliverySupervisor` and `createTransactionalEffectSink` by `/effects` alone, and `openWorkerWebRtcConnection` by `/webrtc` alone. `app.createEffectSupervisor` gives a promise.
   - Breaking: `IncrementalDatalogViews` has no `proveLookup` and `verifyLookupProof` any more. `proveProllyLookup(cas, views.rootOf(relation), key)` and `verifyProllyProof` of `@chronolog/prolly` do the same.
 - **The votes a device gives in one round go in one request.** They were one request for each domain. `submitTogether` takes votes too. If the service refuses one of them, they go by domain as before.
 - **A signed request names the service it is for.** Breaking. `signHostRequest` takes `to`, a service refuses requests made out to another place (`REQUEST_ELSEWHERE`), and a host on a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
@@ -241,7 +297,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *A reference that is an object* has at most 16 plain fields and 1,024 characters. A larger one is an ordinary value, and what it names isn't kept for it.
   - *A checkpoint is published by any device whose role may vouch for the log's state.* The admin role has that right, but until now only owners' devices published.
 
-- **Opening a saved log no longer takes longer because the log got longer.** A device keeps a state of its own fold and starts from it, so it reads and decrypts only the entries that follow. The rest stays in its store and is read when somebody asks for it: `history()`, a read of the past, an observation, a fork. Two linked devices no longer compare the past that both have for certain.
+- **Opening a saved log no longer takes longer because the log got longer.** A device keeps a state of its own fold and starts from it, so it reads and decrypts only the entries that follow. The rest stays in its store and is read when somebody asks for it: `history()`, a read of the past, a fork. Two linked devices no longer compare the past that both have for certain.
   - *Breaking:* `LogApplicationSession.history()` and `LogSession.ownFactOfCommand()` return promises. `heldFacts()` is `null` until `holdEarlier(domain)` has read the earlier entries.
   - *The device store* has another layout: the log stands under `le/`, in the order of its times.
 
@@ -288,7 +344,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *`status().waiting`* says what a member waits for and whom: answers after a start (`asking`), or a new key (`journal-lost`).
 
 - **Forms of earlier versions, and what only they needed, are gone.** Breaking.
-  - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before; observations of a page don't need the program.
+  - *Standard programs:* `chronolog/groups`, `chronolog/keybox`, `chronolog/observations`, `chronolog/exports` and `chronolog/retention`, and `sealRecipientsPolicy` and `groupBoxPolicy` of `chronolog/rls`. A log's key groups are part of its authority, as before.
   - *A standard program carries a release number* in its first line, covered by its hash. `standardProgramStanding` says whether a bound program is older or newer than this build's. It replaces `STANDARD_MODULE_SUPERSEDED` and `supersededStandardModule`, a list of all earlier hashes.
   - *`@chronolog/crypto`:* the TreeKEM codec (`keytree.ts`), the chain from one epoch key back to the last, and the recipient and mailbox keys derived from an epoch key. A new reader is sealed every epoch's key.
   - *`@chronolog/protocol`:* `$reducers` configs, and control content roots. *`@chronolog/records`:* `writeRange` (`writeFrom` does it), `computePackageHash`, `encodeVerifyEngineDescriptor`. *Drive:* the query `list` (`readdir` does it).
@@ -333,7 +389,6 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 - **Notices to subscribers are gone.** Breaking. A device could subscribe to a key group with tags derived from its key, and the service queued what matched. Every writer signed a second header for that, and members voted on senders whose tags lied. Nothing used it: a listening session hears of each new entry by the change notice, and a page that wakes people up does so by its own program.
   - *Gone from the session:* `subscribeNotices`, `unsubscribeNotices`, `pollAndVerifyNotices`, `registerNotificationView`, `authoredView` and `overrideNoticeTags` of a write.
   - *Gone from the service:* `registerSubscription`, `updateSubscriptionTags`, `unregisterSubscription`, `deliverNotices`, `ackNotices`, `canNotify`, `badNoticeStatus`, and `epochWakeups` in its answers. *From the genesis:* `badNoticeThreshold`. *From the authority:* `bad_notice` and `bad_notice_confirm`. *From a fact and its envelope:* `outerNoticeHeader`.
-  - *A log's import moves on with* `importExportedView` (or `followDelegation`), as before. `subscribeToForeignExport`, `processForeignExportPush` and `isForeignKeyIncludedAtCut` did the same over a subscription and are gone. One key of a view is proven with `proveExportedViewLookup`, or followed with `ChannelFollowerPool`, whose `push` mode checks on a hint and no longer registers anything.
   - *The limit on writes in a window* (`ingressRateLimit`) stays. The service counts now instead of evaluating rules.
   - `signKeyExposure` and `verifiedKeyExposures` of `@chronolog/materializer` are gone too, and `@chronolog/datalog` no longer exports `FUEL_AND_NOTIFICATIONS_RULES`.
 
@@ -367,6 +422,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *`quorum: { gated, approvers: 'signers' }`* has the same devices approve proposals, with no `threshold` of its own. `app.quorumThreshold` says how many it takes in either case.
 - **A person's devices get onto the signers' lists by themselves.** Breaking. A device that governs the log asks for it, `letSign(device, { proofs })` settles it in the dialog that adds the device, and `whoSigns()`, `signersWaiting()`, `changeSigners()` and `answerSigners()` are for everything else.
   `removeDevice` and `removePerson` take `proofs` (a passkey, a recovery code) and make the removal and the step in one act. They return `{ refusedFromMs }`: from when on everybody refuses what the removed device signs, not only the service.
+- **A key on the signers' lists can put another in its own place.** Its owner opens a new browser, or a service gets a new key: the new one takes over exactly what the old one had, at once, with one yes of another of the owner's devices or one of their proofs. A device outside those lists has no say in it, whoever it belongs to.
+  Whoever removes the old key, because it was stolen say, removes the one it handed its place to as well, also when both happen at the same time. In a group of owners' devices a service does it this way, and a device takes a step of the group. `signers` in a genesis and in a checkpoint has a new field `handed`.
 - **A log goes back over a weaker step of its signers.** When two of the owner's three keys were behind a step and passkey and code are behind another after the same list, the second takes its place, within the days that one key alone waits.
   Whoever asks for it names the step before. The lists and who orders are then what they would have been without the weaker one.
 - **Only a step of the log's signers changes who orders a domain.** Breaking.
@@ -404,9 +461,9 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 - **A copy learns what was taken back.** `session.takenBack(domain)` gives the ids of all withdrawn and all hidden writes, once final. A copy fed from `finalCommands` asks after each sync and removes those rows, however long it was away. It replaces the mark `withdrawn: true` in those lists.
 
+- **A member could keep a private page from becoming final.** They only had to send an entry that opens to nothing, or that carries other keys than it needs. A service that can't read the page listed it in good faith, every device refused it, and then everybody waited for it. Now whoever opens such an entry knows that it is none, for everybody alike, and counts it as settled.
 - **A withdrawn write no longer holds up finality.** Signers who disagreed about a write for good kept their domain from becoming final, also after an administrator had withdrawn it. Now it counts for nothing once the withdrawal is final, on devices that hold it and on those that don't.
 
-- **A log can import any exported view.** `importExportedView` failed with `EXPORT_VIEW_NOT_ENUMERABLE` for a view whose keys are hashed, which is the default. `readExportedView` with `limit: 0` gives the newest cut of any view without its entries.
 
 - **Any text a program makes is recorded, the same way in state, results and keys.** Half of an emoji (`title.slice(0, 80)` can leave one) becomes U+FFFD. A state could hold one until now, and then its domain had no checkpoints (`CHECKPOINT_STATE_TEXT`, which is gone). U+FEFF at the start of a text stays, in a write's input and in what a process prints too, so a file that begins with a byte order mark keeps it. An object whose only key is `$f64` is stored like any other. Two keys of one object that become the same text refuse the write with `vm:invalid_output`. `@chronolog/kernel` no longer exports `mapText`, `withoutByteOrderMark` and `unrecordableAt`.
 
@@ -418,13 +475,11 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 - **The committee engine comes with `@chronolog/peer-session`.** `loadCommitteeEngine` in `/native` gives `joinCommittee` its engine, and `createCommitteeEngine` takes the bytes of `/engine.wasm` elsewhere. `@chronolog/materializer` is no longer needed for it. `finalityBinding` is exported, and `/testing` exports `memoryFrameLanePair`.
 
-- **An offline finality certificate outlives a change of committee.** `createSequenceFinalityCertificate` now covers a `settled-sequence` domain whose certifying members changed: the certificate lists each change, and each is certified by the members before it. Its cut also states the last batch's `atMs` and `authorityMs`, and both are checked. A domain that changed lanes is still refused (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
 
 - **A log can change who makes its authority domain final.** A `domain_finality` fact for the authority domain now takes effect: the signers it replaces decide it and everything before it, the new ones everything after. Until now the old signers stopped and the new ones did not count, so nothing in the log became final again. The old signers must come online once more to close their part. A rotation that arrives late is refused, and the old signers carry on.
 
 - **A service passes on what replaced signers still owe.** Until now a service refused the old signers' closing statements (`ANCHOR_SIGNER_UNKNOWN`), and a service whose key a rotation named did not start signing by itself, so finality could stop at the change. A device that started from a checkpoint after such a change could also wait forever for the old signers.
 
-- **Offline finality certificates follow changed signers in authored order too.** `createFinalityCertificate` and `certifyDomain` list one segment per change, and the verifier works the changes out from the accepted authority facts. Until now only the genesis signers counted, so signers a rotation had replaced could still certify new facts, and the new ones could not. A domain bound to another verifier program is refused (`FINALITY_CERTIFICATE_UNSUPPORTED:program`).
 
 - **Passing on a signer's statement no longer rereads all of them.** Each time a statement came, a device hashed every anchor statement of the domain again for every linked peer. It now hashes a statement once, when it takes it, and each link looks only at those taken since its last push.
 
@@ -458,6 +513,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 ### On-log modules
 
 - `chronolog/proc-tree` takes a receipt with `parts` for such a request, and the error `undeliverable`, with which a device ends a wait whose response the process cannot take in.
+- `chronolog/release-channel` (release 3): once there are maintainers, `configure` takes as many of them as a release does, and `rotate` is gone.
+- `chronolog/upgrade-planner` (release 2) goes by releases as they were shown. `chronolog/private-track` is gone.
 
 ## [0.3.10] - 2026-12-23
 

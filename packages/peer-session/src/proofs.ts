@@ -1,14 +1,3 @@
 /** Explicit proof/witness entry; importing the ordinary peer session does not collect evidence. */
 export type { ReceiptProof, ReceiptLimits } from '../../materializer/src/receipt-runtime.js'
-/** The outsider verifier of page observations: a packet, nothing else (docs/PAGE_OBSERVATIONS.md). */
-export { verifyPageObservation, createPageObservation, decodePageObservationPacket, encodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageExportDigest,
-  pageCoverageStatus, pageKnowledgeKey,
-  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageObservationProjection, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'
 export { RECEIPT_VERIFIER_CAS_REF, RECEIPT_VERIFIER_SHA256 } from '../../materializer/src/receipt-verifier-artifact.js'
-/** Finality certificates (`chronolog-finality-certificate/v3`), what a release observes, and a channel followed by both. */
-export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,
-  finalityCertificateRef, readFinalityCertificate, putDecidedSet, readDecidedSet, putHeldFacts, readHeldFacts, anchorQuorumBinding,
-  verifyFinalityCertificate, createFinalityCertificate, createSequenceFinalityCertificate, certifyDomain,
-  type FinalityCut, type FinalitySegment, type FinalityCertificate, type FinalityHeldFact, type FinalityVerdict } from './finality-certificate.js'
-export * from './release-observation.js'
-export * from './channel-follower.js'

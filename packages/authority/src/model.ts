@@ -52,6 +52,8 @@ export type SubjectKind = 'device' | 'account' | 'pseudonym' | 'group' | 'anyone
 const HEX32 = /^[0-9a-f]{64}$/u
 const ACCOUNT = /^acct:[^\s\0]{1,256}$/u
 const GROUP = /^grp:[a-z0-9][a-z0-9._-]{0,63}$/u
+/** Who is in an audience of another log that this one goes by. Nobody is put into it by name. */
+const FROM = /^from:[A-Za-z0-9._-]{1,64}\/[a-z][a-z0-9-]{0,31}$/u
 const ORG = /^org:[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
 const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
 
@@ -59,6 +61,13 @@ const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
 export const deviceSubject = (principalIdHex: string): string => `pid:${principalIdHex}`
 export const accountSubject = (accountId: string): string => `acct:${accountId}`
 export const groupSubject = (name: string): string => `grp:${name}`
+/** Everybody in `audience` of the log that this one names `source` (docs/SHOWN.md §4). */
+export const fromSubject = (source: string, audience: string): string => `from:${source}/${audience}`
+/** The source and the audience of such a group, or null. */
+export function fromOf(group: string): { readonly source: string; readonly audience: string } | null {
+  const at = group.indexOf('/')
+  return FROM.test(group) ? { source: group.slice(5, at), audience: group.slice(at + 1) } : null
+}
 /** An organization group an issuer attested at join (`github-org:acme`). */
 export const orgSubject = (group: string): string => `org:${group}`
 /** The page's keyrings kept for `scope` (`keyring:recovery`): every key admitted with that `keyringScope`. */
@@ -72,7 +81,7 @@ export function subjectKind(subject: unknown): SubjectKind | null {
   if (subject.startsWith('pid:')) return HEX32.test(subject.slice(4)) ? 'device' : null
   if (subject.startsWith('pn:')) return HEX32.test(subject.slice(3)) ? 'pseudonym' : null
   if (ACCOUNT.test(subject)) return 'account'
-  if (GROUP.test(subject)) return 'group'
+  if (GROUP.test(subject) || FROM.test(subject)) return 'group'
   if (ORG.test(subject)) return 'org'
   if (KEYRING.test(subject)) return 'keyring'
   return null
@@ -99,13 +108,8 @@ export function directGrant(cohort: string): { readonly role: string; readonly t
   const at = cohort.indexOf('@')
   return cohort.startsWith('direct:') && at > 0 ? { role: cohort.slice(7, at), target: cohort.slice(at + 1) } : null
 }
-/**
- * The cohort of everybody whom the list imported as `alias` gives `role` (the list's word for it). What
- * that gives here is a grant to the cohort, so another rule for the list, or one gone stale, changes nobody in it.
- */
-export const listCohort = (role: string, alias: string): string => `list:${role}@${alias}`
-/** Whether people are in `cohort` by a grant of their own or a list's (`directCohort`, `listCohort`), not in a set that facts name. */
-export const isOwnCohort = (cohort: string): boolean => /^(?:direct|list):/u.test(cohort)
+/** Whether people are in `cohort` by a grant of their own (`directCohort`), not in a set that facts name. */
+export const isOwnCohort = (cohort: string): boolean => cohort.startsWith('direct:')
 /**
  * The one cohort of a job, whose account this is. Until when it leads somewhere is worked out from what the job was granted and from what the
  * person who answers for it may do (`cohortUntil`), so whoever asks needs to know nothing about jobs.

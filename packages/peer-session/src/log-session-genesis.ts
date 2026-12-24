@@ -6,7 +6,7 @@ import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityG
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
 import { signerKeys, votedOn, votesRecord } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
-import type { FamilyEntry } from './log-session-foreign.js'
+import type { FamilyEntry } from './log-session-family.js'
 import { isGenesisOf } from './genesis-parts.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'

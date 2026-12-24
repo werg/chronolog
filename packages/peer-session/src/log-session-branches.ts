@@ -1,6 +1,6 @@
 import { stateRootOf } from './domain-tree.js'
 import { SessionError } from './operation-error.js'
-import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -317,7 +317,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     for (const binding of bindingsAtCut.values()) {
       if (binding.domain !== domain) continue
       clone.registerProgram(await overlayPrograms.prepare(binding))
-      if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
+      if (needsBindingSync(clone, binding)) await syncBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding
@@ -630,7 +630,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   let cleanForkResult: CleanForkReconstructionResult | undefined
   // The fork goes on from the state this session folded from the base (never a root the service
   // names: a checkpoint can be stale, of another height, or wrong)
-  await baseEngine.hydrateTopics()
+  await baseEngine.hydrate()
   let sharedStateRoot = stateRootOf(baseEngine)
 
   if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {

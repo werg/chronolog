@@ -115,6 +115,8 @@ pub struct Now {
     pub wait_ms: u64,
     /// So many devices of a group make a step at once; none: one owner.
     pub need: Option<u64>,
+    /// Keys that handed on their place, each with the one that stands there now: whoever removes the former removes that one.
+    pub handed: BTreeMap<Id, Id>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

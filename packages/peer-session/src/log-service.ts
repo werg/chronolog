@@ -80,14 +80,12 @@ export {
   composeSharedContentSources,
   parentLogSharedContentSource,
   createLogAuthorityCache,
-  activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
   createLog,
   createLogIdentity,
   deriveLogPrincipal,
   familyRootOf,
-  publishExportedView,
   buildLogGenesis,
   // Checkpoints: a domain's settled state, so readers start from it instead of the genesis
   encodeCheckpointBundle,
@@ -125,7 +123,7 @@ export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterm
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
-export { deriveRecoveryKeyring, recoveryMatchCode, RECOVERY_KEYRING_INFO, type RecoveryGuardianSpec } from './log-recovery.js'
+export { deriveRecoveryKeyring, RECOVERY_KEYRING_INFO, recoveryCode, RecoveryNumbers, recoveryTopic, type RecoveryGuardianSpec, type RecoveryNumber } from './log-recovery.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
@@ -134,12 +132,6 @@ export {
   isMember,
   deviceSubjectOf,
   opensWrites,
-  // Delegated grants: a Home's delegation view, and what it gives on a log
-  delegationViewEntries,
-  delegationViewRoot,
-  parseDelegationViewEntries,
-  delegatedGrants,
-  type DelegationGrant,
   groupAdmits,
   parseBranchPolicy,
   type BranchPolicy,
@@ -1403,7 +1395,6 @@ export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
-export { type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
+export { evaluateLogAuthority } from './log-entries.js'
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
-export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'

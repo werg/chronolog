@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
+import type { ShownCheck } from '@chronolog/kernel'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
@@ -12,13 +13,13 @@ import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 import { ANSWER_MS } from './member-presence.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
-import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
+import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, RECOVERY_COMMITMENTS, sealRecoveryShare } from './log-recovery.js'
 import { recoveryOf } from './authority-standing.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import type { ShownWithKeys } from './log-session-types.js'
 import { programRef } from './program-bodies.js'
 import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
-import { defaultTrackRule } from './release-track.js'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 
 const T0 = 1_000_000
@@ -31,6 +32,16 @@ const PROGRAM = programRef(utf8('export default {}'))
 const OTHER = programRef(utf8('export default { other: true }'))
 const program = (module: string) => ({ module, exportName: 'default', imports: {}, builtins: {}, initialState: null })
 const hex = 'c'.repeat(64)
+
+/** Takes any root and any seat: what is asked here is what comes of them. */
+const believes: ShownCheck = {
+  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true,
+  take: ({ of, root, rows }, record) => ({ record, takes: [], ended: false, given: { of, root, by: { throughMs: T0, authorityMs: T0, step: { number: 0, hash: hex }, weight: 1 },
+    rows: rows.map(({ path }) => (path[0] === 'seats' ? { path, found: 'record' as const, value: new Uint8Array(64), taken: null } : { path, found: 'value' as const, value: 0xffff_ffff, taken: null })) } }),
+}
+const goesBy: AuthorityAssertion = { relation: 'source', name: 'home', rule: { of: [hex, 'authority'] } }
+const gives = (role: string) => (log: Log) => log.act(owner, [{ relation: 'grant', subject: 'from:home/staff', role, target: PAGE }])
+const seat: ShownWithKeys = { rows: [{ of: 'home', root: new Uint8Array(32), word: null, rows: [{ path: ['seats', 1], taker: null }, { path: ['audience', 'staff', 'cohorts', '4'], taker: null }], proof: new Uint8Array() }], keys: [] }
 
 /** A log with a ledger and a page: two people decide about the rules, and somebody writes. */
 class Log {
@@ -50,10 +61,10 @@ class Log {
   }
 
   /** Applies a fact, which has to be accepted. */
-  act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1): this {
+  act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1, shown?: ShownWithKeys): this {
     this.time += after
-    const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions })
-    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time)
+    const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions, ...(shown === undefined ? {} : { shown }) })
+    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time, undefined, believes)
     if (!result.ok) throw new Error(`${assertions.map(a => a.relation).join()}: ${result.code}: ${result.reason}`)
     this.regs = result.registers
     return this
@@ -90,16 +101,6 @@ const asks = (...changes: SignerChange[]): AuthorityAssertion => ({ relation: 's
 const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: {} }, step: { number: 0, hash: '0'.repeat(64) } })(log)
 const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }])
 const proposal = { relation: 'propose' as const, nonce: 'a'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'default_role' as const, role: 'reader' }] }
-const track = (scopes: readonly ('std' | 'template' | 'verifier')[]): AuthorityAssertion =>
-  ({ relation: 'track', id: 'main', rule: defaultTrackRule({ sourceLogId: hex, scopes }) })
-const installs = (log: Log): LogPrincipalIdentity => {
-  log.as(regs => regs.bindings.set('ledger', { ...regs.bindings.get('ledger')!, module: OTHER, programHash: hex, revision: 1 }))
-  return writer
-}
-const publishes = (log: Log): LogPrincipalIdentity => {
-  log.as(regs => regs.releases.set('main', { treeRoot: hex, entry: 'index.html', files: {}, author: owner.publicKeyHex }))
-  return writer
-}
 const releases: AuthorityAssertion = { relation: 'release', branch: 'main', treeRoot: `cas:sha256-${hex}`, entry: 'index.html', files: { 'index.html': { hash: hex, size: 1, type: 'text/html' } } }
 
 async function withGuardian(log: Log): Promise<Log> {
@@ -107,7 +108,7 @@ async function withGuardian(log: Log): Promise<Log> {
   return log.act(owner, [{ relation: 'guardians', guardians: config }])
 }
 const asksBack = async (log: Log) => (log.regs.guardians === null ? await withGuardian(log) : log).act(phone, [{
-  relation: 'recovery_request', wrapKeyHex: bytesToHex(phone.wrapPublicKey), label: 'new', attestation: log.attest(phone, 'ann'),
+  relation: 'recovery_request', commitments: Array.from({ length: RECOVERY_COMMITMENTS }, () => '11'.repeat(32)), wrapKeyHex: bytesToHex(phone.wrapPublicKey), label: 'new', attestation: log.attest(phone, 'ann'),
 }])
 const share: Act = async log => {
   const g = log.regs.guardians!
@@ -130,12 +131,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   domain_uses: {
     waits: after(log => log.act(owner, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }]),
       by(owner, { relation: 'domain_uses', domain: LEDGER, uses: [...STANDARD_USES, 'other-js'].sort() })),
-  },
-  track: { waits: by(owner, track(['std'])), atOnce: by(owner, track(['template'])) },
-  track_activate: { waits: installs, atOnce: publishes },
-  import: {
-    waits: installs,
-    atOnce: log => { log.as(regs => regs.imports.set('news', { sourceLogId: hex, viewName: 'v', quorum: { authoritySeq: 0, signers: [owner.id], threshold: 1 }, cutTimeMs: T0, root: hex })); return owner },
   },
   domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
   domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
@@ -166,9 +161,12 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     waits: by(owner, { relation: 'target_policy', target: 'topic:ledger', inherit: false }),
     atOnce: by(owner, { relation: 'target_policy', target: 'topic:list', inherit: false }),
   },
-  delegate: {
-    waits: delegateBy({ boss: 'owner' }, 'owner'),
-    atOnce: delegateBy({ staff: 'reader' }, 'reader'),
+  source: { waits: after(gives('owner'), by(owner, goesBy)), atOnce: after(gives('writer'), by(owner, goesBy)) },
+  seated: {
+    atOnce: after(log => gives('owner')(log.act(owner, [goesBy])), log => {
+      log.act(stranger, [{ relation: 'seated', source: 'home', audience: 'staff', people: [{ deviceHex: stranger.id, seat: 1, cohort: 4, until: 0xffff_ffff, slots: new Uint8Array(1) }] }], 1, seat)
+      return stranger
+    }),
   },
   invite: { waits: by(owner, invite('owner')), atOnce: by(owner, invite('writer')) },
   approve_join: {
@@ -238,6 +236,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
   domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
+  recovery_number: { atOnce: after(asksBack, by(guardian, { relation: 'recovery_number', deviceHex: phone.id, guardianHex: guardian.id, valueHex: hex })) },
   recovery_share: { atOnce: after(asksBack, share) },
   cancel_recovery: { atOnce: after(asksBack, by(owner, { relation: 'cancel_recovery', principalHex: phone.id })) },
   withdraw: {},
@@ -254,10 +253,6 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
 }
 function keyringOf(who: LogPrincipalIdentity) { return (log: Log) => log.act(who, [{ relation: 'admit', principalHex: phone.id, keyringScope: 'recovery' }]) }
 function withGuardianBy(): Act { return async log => { await withGuardian(log); return owner } }
-function delegateBy(map: Record<string, string>, max: string): Case {
-  return after(log => log.as(regs => regs.imports.set('staff', { sourceLogId: hex, viewName: 'v', quorum: { authoritySeq: 0, signers: [owner.id], threshold: 1 }, cutTimeMs: T0, root: hex, grants: new Map() })),
-    by(owner, { relation: 'delegate', alias: 'staff', delegation: { map, max } }))
-}
 
 async function changedBy(c: Case): Promise<{ readonly changed: readonly string[]; readonly did: boolean }> {
   const log = new Log()

@@ -101,7 +101,7 @@ same taker, with `shown:taken`.
 - The program sees `taken` beside the row. **One that must not count a row twice asks for it,** and that `taken` is where its own state lies.
 - The mark goes by the row's place and not by what stands there. So whoever offers rows to be taken keeps each in a map, under a key that nobody can guess,
   and writes it once.
-- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes some time after. The proof covers that member too, or that
+- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes with the day the end falls on. The proof covers that member too, or that
   there is none (`pathsOf`). In a private domain the second shows the places of the row's other members, so write `ends: null` there.
 
 ## 5. Refusals
@@ -136,11 +136,122 @@ rows in it. **A program has to look at `of` and `path`,** since whoever writes t
 ## 7. In a session
 
 ```ts
-// In the log that is shown: rows under a checkpoint that enough of its signers signed
-const shown = await session.showRows(checkpoint, hints, [{ path: ['topic', 'prices', 'tea'], taker: null }], { as: 'shop' })
+// In the log that is shown
+const shown = await shop.show('app', [{ path: ['topic', 'prices', 'tea'], taker: null }], { as: 'shop' })
 // In the log that goes by it
-await session.authorSource('app', { rule: sourceValue('shop', rule) })
+await app.session.authorSource('app', { rule: sourceValue('shop', rule) })
 await app.submit({ updates: [{ topic: 'payments', command: 'pay', input }], shown })
 ```
 
-Bytes that came another way are checked with `checkShown(bytes, record)`, where the bytes are CBOR `[part, keys]`.
+`show` takes the newest state that enough of the log's signers signed. A device that signs states signs the one it has, once, however often it is shown.
+Any other member that may read the domain shows the last one published. Null: nothing signed can be shown yet, so ask again after the next sync.
+`session.showRows(checkpoint, hints, rows)` does the same for a checkpoint of one's own choice.
+
+Bytes that came another way are checked with `checkShown(bytes, record, at)`, where the bytes are CBOR `[part, keys]` and `at` is the date they are judged for. Rust has
+the same in `rust/core/shown`.
+
+## 8. Rights from another log
+
+People can be in a page because of what they are somewhere else: in their Home, or in their team's log. The page's owner says so once:
+
+```
+source  home  { rule: { of: [<the Home>, "authority"], … } }     the page goes by that log, and calls it "home"
+grant   from:home/writer  editor                                  whoever is in its audience `writer` is an editor here
+```
+
+`from:<source>/<audience>` is a group like any other, but nobody is put into it by name. **Whoever has a seat in that audience shows it and is in,** with nobody
+else there: their join holds `seated` and the rows of their seat and of the cohort that leads to the audience ([AUTHORITY_MODEL](AUTHORITY_MODEL.md) §2.10). The page keeps
+the seat's record and until when it leads there. It learns the seat's number, that one cohort and the device, and never the list of people.
+
+**What the other log takes away ends here** as soon as anybody shows the page a newer root. The audience's row says when somebody last lost the right (`lost`) and whose seats
+those were (`left`). An entry that shows `lost` has to show those seats too, or it is refused, so whoever brings the news leaves nobody out. Three bring it:
+
+- the service, where it holds both logs, unasked and with nobody online (`LogService.tell`);
+- a device that has both open (`app.hearFrom(home)`), which waits up to 2 s and says only what nobody has said;
+- whoever comes in next: with a root from after the loss.
+
+For that the other log's state has to be signed. Its signers do so from the first time that somebody asks for a seat to show it elsewhere (`refresh`, which a session writes
+by itself): after each change of people's rights, with one vote for all that happens within a second or so, and once a day without one. A log that nobody goes by signs
+nothing for this.
+
+**How long can somebody go on here whom the other log removed?** Where the service has both logs, or one device has both open: some seconds. Otherwise until the next time
+that one of these three brings a newer root, and **nothing says when that is.** Mostly it is soon, since everybody else who is in by that log has both. A page that can't
+rely on it sets `age` in the source's rule: whoever is in by the other log is then out so long after the last root that showed them in it. It is off by default; a page
+that approves every device (`approvalScope: 'every'`) gets it with 14 days (`setSource`, `setApprovalScope`). While both logs are in use nobody notices, for once half the
+time is gone whoever brings the news shows everybody again. Whoever was away for longer comes back with nobody else there: their own device has both logs, shows the page the
+newer root and then sends what they wrote meanwhile.
+
+- **Give the other log at least three signers who don't go away together.** If all of them are away for longer than `age`, everybody who is in by that log is out until one is back.
+- **The page's owner is in by their own right** and never only by a seat, so that somebody can always change the rule.
+- Take days, not hours: the other log signs at least once a day while one of its signers is there.
+
+**Whether news still comes** shows in `app.sources()`: `heardMs` is the time of the newest root the page has seen of each log, to stand in its list of people. A root is shown at
+least once a week, also if nothing changed. (`stronger: 'stop'` is about something else: a log
+whose signers were replaced against their will.)
+
+| | |
+|---|---|
+| The other log moves on while somebody joins | Nobody is refused for it. Only a root from before somebody's loss of *that* audience counts no more |
+| Somebody loses a device there | That device is out here, and their others stay |
+| `removePerson` here, by their seat | They stay out, whatever the other log says, until somebody who may let people in shows their seat |
+| `removeDevice` here | That device alone |
+| Somebody waits for approval, and loses the right there meanwhile | Their request goes, with the same news. Whoever it isn't about waits on and need not ask again |
+| The page approves who comes in | Adding a source is the owner's act and names everybody in the audiences that are given something: **they get in without asking,** with each of their devices. With `approvalScope: 'every'` each device waits. Whoever waits is in by their seat once approved |
+| A device that is in the other log on a sign-in's word alone | It is so here too, by what its seat says, and counts like one that a sign-in let in here: where the page approves, its person waits once. As soon as somebody confirms it there, whoever has both logs says so here |
+| The source goes, or is another log from now on | Everybody who came by it is out |
+| It splits, or ends by a stronger step (`stop`) | The same, by the entry that shows it |
+
+```ts
+await page.setSource('home', { logId: home.logId })
+// Somebody comes in, by the Home that is open on this device
+await new LogEntrance({ host, logId, identity }).join({ seatOf: home.session, source: 'home', audiences: ['writer'] }, home.session.seatSecrets)
+// And while both are open
+const stop = page.hearFrom(home)
+```
+
+## 9. Programs from a release line
+
+A topic's program can follow a release line: a row in the state of another log that says which release is out (`chronolog/release-channel`,
+[SOVEREIGN_UPDATES](SOVEREIGN_UPDATES.md)). An administrator says so when binding it, and says at which release it stands. From then on **anybody who may write to the topic
+puts in what is out,** with no administrator there:
+
+```ts
+const path = ['topic', 'releases', 'streams', 'channel/production', 'pkg/notes']
+await page.setReleaseLine('desk', { logId: desk.logId, domain: 'release', topic: 'releases' })
+await page.bindTopic({ topic: 'notes', module, config, follows: { source: 'desk', path, seq: 12, stateSchemaVersion: '3' } })
+// Later, on any device that may write and has both open
+page.hearFrom(desk)
+page.followedReleases() // [{ topics: ['notes'], line: { seq: 13, … }, withdrawn: null, refused: null, waits: null }]
+```
+
+The entry is a `rebind` with `release`, and it shows four fields of the row: `seq`, `code`, `revoked` and `reason`. `code` is the hash of all that a binding takes from a
+release, which the entry itself brings. Every device compares the two (`AUTHORITY_RELEASE` if they differ), so whoever brings a release can choose nothing about it.
+
+**Nothing but the program changes:** its module, export and imports. The topics, the config, the grants, the interpreter and the builtins stay. A release says which builtins and
+which interpreter it needs. If the binding lacks one, the release waits for an administrator, and `followedReleases()` says for what.
+
+- **Never back.** The binding remembers `seq`, and a release with the same or a lower number is refused.
+- **A release that was taken back** is not put in. Where it runs already it runs on, and `followedReleases()` gives the line's reason (`withdrawn`) until the next one is there.
+- **An administrator's own version ends it.** A rebind to another module follows no line unless it names one. A rebind with the same module keeps the line.
+- A sealed binding takes no release either, and the source's rule says whose word counts, as for any source.
+- What isn't bound with `follows` stays as it is until an administrator changes it.
+
+A release can be shown once its entry is final and a device that signs states for its log has signed what the log says then. A device that stays open does so by itself when the log
+has been quiet for a while. A tool that releases and ends calls `ReleaseChannelClient.sign()` until it is true. `createReleaseChannelLog` closes each time after ten seconds, unless told
+otherwise.
+
+### Converting the state
+
+A release says in which form its program has the state (`stateSchemaVersion`), which others it takes as they are (`compatibleSchemaVersions`), and which program converts
+others (`migrationProgram`). Every device runs that program at the place of the change in the order of the log, over the state before it, and gets the same. It reads the topic's
+state and config and nothing else, and what it gives is the new state of that topic.
+
+**All or nothing.** If it fails, runs out of fuel or gives something that can't be a state, for one topic of the binding, then the former program runs on for all of them with
+the state as it was, and `followedReleases()` says why (`refused`). It is tried once, at its place, and not again at each opening. The next release is tried on the state that
+is really there. `releaseNotices()` gives what people should hear of, each once for a device: a release that couldn't take over the state, one that was taken back, and one that
+waits for an administrator.
+
+- An entry dated before the change comes before it, also if it arrives later: the former program takes it, and the state is converted with it.
+- An entry dated after it goes to the new program, whatever its author had in mind. A program that can tell what was written for the former one refuses it, and the write's
+  author sees that like any other refusal.
+- Opening a page takes no longer for it: a checkpoint has the converted state.

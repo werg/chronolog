@@ -10,7 +10,6 @@ import {
   UNNAMED,
   directCohort,
   isSomebody,
-  listCohort,
   roleProblem,
   type RoleDefinition,
 } from './model.js'
@@ -39,6 +38,8 @@ interface Page {
   agents?: string[]
   /** What works for somebody: a key or a job, and the person's account (null: nobody answers for it). */
   worksFor?: Record<string, string | null>
+  /** The other logs it goes by. */
+  sources?: readonly string[]
   /** The private domains of a key group. */
   keyDomains?: Record<string, string[]>
 }
@@ -70,6 +71,7 @@ function stateOf(page: Page): AuthorityState {
     keyringScopeOf: d => page.keyrings?.find(([k]) => k === d)?.[1],
     keyringsOf: scope => (page.keyrings ?? []).filter(([, s]) => s === scope).map(([d]) => d).sort(),
     attestedGroupsOf: a => pick(page.orgs ?? [], r => r[0] === a, r => [`org:${r[1]}`, r[2] ?? NEVER]),
+    goesBy: source => page.sources?.includes(source) ?? false,
     membersOf: g => pick(groupMembers, r => r[0] === g, r => [r[1], r[2]]),
     memberOf: m => pick(groupMembers, r => r[1] === m, r => [r[0], r[2]]),
     directOf: w => pick(direct, r => r[0] === w, r => [r[1], r[2]]),
@@ -435,6 +437,8 @@ describe('holders, explain, principal and the non-bricking probe', () => {
     expect(governable(stateOf({ grants: [['acct:alice', 'owner', PAGE]] }))).toBe(true)
     expect(governable(stateOf({ grants: [['grp:board', 'owner', PAGE]] }))).toBe(false)
     expect(governable(stateOf({ grants: [['grp:board', 'owner', PAGE]], members: [['grp:board', owner]] }))).toBe(true)
+    // Another log says who governs, whoever that is now
+    expect([['home'], []].map(sources => governable(stateOf({ grants: [['from:home/admins', 'owner', PAGE]], sources })))).toEqual([true, false])
     expect(governable(stateOf({ grants: [[owner, 'owner', PAGE, 100]] }))).toBe(false)
   })
 })
@@ -442,7 +446,7 @@ describe('holders, explain, principal and the non-bricking probe', () => {
 describe('what works for somebody', () => {
   const key = pid(6), other = pid(7), GROUP = 'c'.repeat(64)
   const lentTo = (extra: Page): AuthorityState => stateOf({
-    grants: [['acct:ann', 'writer', PAGE, 100], [key, 'admin', PAGE], ['grp:bots', 'reader', 'topic:chat'], [listCohort('writer', 'home'), 'writer', PAGE], [SIGNED_IN, 'writer', PAGE]],
+    grants: [['acct:ann', 'writer', PAGE, 100], [key, 'admin', PAGE], ['grp:bots', 'reader', 'topic:chat'], [SIGNED_IN, 'writer', PAGE]],
     members: [['grp:bots', other]], accounts: [[writer, 'ann']], worksFor: { [key]: 'ann', [other]: 'ann', 'acct:job': 'ann' }, topics: { chat: 'social' }, ...extra,
   })
 
@@ -459,8 +463,8 @@ describe('what works for somebody', () => {
     expect(governable(stateOf({ grants: [['acct:ann', 'owner', PAGE, 100], [key, 'owner', PAGE]], worksFor: { [key]: 'ann' } }))).toBe(false)
   })
 
-  it('holds nothing for being signed in or on a list, and nothing once nobody answers for it', () => {
-    const none = lentTo({ grants: [[SIGNED_IN, 'writer', PAGE], [listCohort('writer', 'home'), 'writer', PAGE]] })
+  it('holds nothing for being signed in, and nothing once nobody answers for it', () => {
+    const none = lentTo({ grants: [[SIGNED_IN, 'writer', PAGE]] })
     expect([capsOf(none, writer, PAGE, 50), capsOf(none, key, PAGE, 50)]).toEqual([['decide', 'read', 'write'], []])
     expect(capsOf(lentTo({ worksFor: { [key]: null } }), key, PAGE, 50)).toEqual([])
   })

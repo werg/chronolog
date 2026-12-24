@@ -7,7 +7,7 @@
  */
 import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, isSignersNow, listHeadHash, MAX_WEIGHT, memberDigest, membersRoot, signerListHash, signersNowHash, stepHash, type OwnerKeys, type Signer, type SignerList, type SignersNow } from '@chronolog/authority/signers'
 import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type Given, type HeldRoot, type KeyOf, type ShownPart, type ShownRows, type SourceOf, type TakenRow, type WholeKey } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type Given, type HeldRoot, type KeyOf, type OnceMark, type ShownPart, type ShownRows, type SourceOf, type WholeKey } from '@chronolog/kernel'
 import { checkAll, type Answer } from './check.js'
 import { checkRoot, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
@@ -237,7 +237,7 @@ function startOf([log, domain]: SourceOf, v: unknown, walks: boolean): LogSigner
   const all: SignersNow = isSignerKey(now) ? NOBODY : now as SignersNow
   return { log: bytesToHex(log), signers: { step: { ...step, keys: { passkey: false, code: false, half: false } }, former: [], ...all }, lists: shown, before: new Map() }
 }
-const NOBODY: SignersNow = { devices: {}, proofs: {}, helpers: null, by: [], waitMs: 0, need: null }
+const NOBODY: SignersNow = { devices: {}, proofs: {}, helpers: null, by: [], waitMs: 0, need: null, handed: {} }
 
 /** Whose word `root` is, from the entry alone: what a device found out about these bytes once, holds for good. */
 export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknown, keyOf: KeyOf): Word {
@@ -351,11 +351,11 @@ export interface ShownTaken {
   /** What the source's record is after it; null where there is none. */
   readonly record: SourceRecord | null
   /** The rows it takes. Whether somebody took one before, the reader's own state says. */
-  readonly takes: readonly TakenRow[]
+  readonly takes: readonly OnceMark[]
 }
 
 /** The marks of the rows that are taken. `at`: the entry's date; a row that says until when it can be taken can't be later. */
-function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: ReturnType<typeof readRows>, at: number | null): TakenRow[] {
+function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: ReturnType<typeof readRows>, at: number | null): OnceMark[] {
   return rows.filter(r => r.taken !== null).map(({ path, taken }, i) => {
     const ends = said[i]
     if (ends !== null && !isMs(ends)) throw new ShownError('shown:path', 'this row does not say until when it can be taken')

@@ -75,7 +75,7 @@ describe('one complete command outside a log', () => {
     const { ref, hash } = await putWasiProcV3Derivation(cas, { fn, inputs: { stdin: 'x' } })
     const refused = await evaluateDerivation({ cas, drvRefOrHash: ref }).then(() => null, (error: unknown) => error)
     expect(refused).toBeInstanceOf(DerivationRefusedError)
-    const { refusalRef } = refused as DerivationRefusedError
+    const refusalRef = (refused as DerivationRefusedError).refusalRef!
     expect(refused).toMatchObject({ drvHash: hash, rejected: 'wasi:trapped' })
     expect(refusalRef).toBe(await recorded(cas, fn, { stdin: 'x' }, null))
     expect(await verifyDerivationOutput({ cas, drvRefOrHash: ref, expectedOutputRef: refusalRef })).toEqual({ valid: true, rejected: 'wasi:trapped' })

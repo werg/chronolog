@@ -1,18 +1,18 @@
-import { give, said } from './entries.fixture.js'
+import { give } from './entries.fixture.js'
 import * as effectIdentity from './log-effects.js'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf, viewSigners, type DelegationGrant } from './datalog-authority.js'
-import { authorityGenesisOf } from './log-session-genesis.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance } from './log-entrance.js'
-import { recoveryMatchCode } from './log-recovery.js'
+import { recoveryTopic } from './log-recovery.js'
+import { NumberAttempts, type NumberHistory } from './short-number.js'
 import { epochNo, newestNo, keyNo, keptLockbox } from './log-testing.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 
@@ -1484,7 +1484,7 @@ describe('keyrings', () => {
   // through an account or @signed-in).
   it('brings a new device of the owner into a Home requiring approval with a recovery code, and the device writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
-    const { utf8, hexToBytes } = await import('@chronolog/canonical')
+    const { hexToBytes } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch, deriveLogPrincipal } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
@@ -1639,7 +1639,6 @@ describe('enrolling a keyring again', () => {
     await a.sync()
     // Known to this device, and it goes all the same
     expect(a.isWriter(theirs.id)).toBe(true)
-    expect(viewSigners(authorityGenesisOf(genesis), a.session.authority!.latest().registers)).not.toContain(wrong.id)
     const entries = () => a.session.authority!.entries().size, before = entries(), first = newestNo(a.session, group)
     expect(await a.enrollKeyring(right, { scope: 'home', role: 'owner', insteadOf: wrong.id })).toMatchObject({ created: true, sent: true })
     expect(entries() - before).toBe(1)
@@ -1721,15 +1720,14 @@ describe('guardian recovery', () => {
     const signIn = (who: typeof owner, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: who.publicKeyHex, accountId, issuedAtMs: Date.now() })
     await expect(d.requestRecovery()).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
     await expect(d.requestRecovery({ attestation: signIn(device, 'acct:eve') })).rejects.toThrow('AUTHORITY_RECOVERY_ACCOUNT')
-    const { matchCode } = await d.requestRecovery({ label: 'new laptop', attestation: signIn(device, 'acct:owner') })
+    const { code } = await d.requestRecovery({ label: 'new laptop', attestation: signIn(device, 'acct:owner') })
     // A guardian is nobody on this log: it opens nothing, and sees the requests its share is asked for
     const [g0, g2, other] = [guardians[0]!, guardians[2]!, stranger].map(identity => new LogEntrance({ host, logId: genesis.logId, identity }))
-    expect(recoveryMatchCode(genesis.logId, device.id)).toBe(matchCode)
     expect((await g0!.standing()).guards?.requests).toMatchObject([{ principalHex: device.id, label: 'new laptop', answered: false }])
-    await expect(g0!.approveRecovery(device.publicKeyHex)).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
+    await expect(g0!.approveRecovery(device.publicKeyHex, { code })).rejects.toThrow('AUTHORITY_RECOVERY_DELAY')
     // A live device of the account sees the request and cancels it
     await a.sync()
-    expect(a.recoveryRequests()).toMatchObject([{ principalHex: device.id, label: 'new laptop', shares: 0, threshold: 2, matchCode }])
+    expect(a.recoveryRequests()).toMatchObject([{ principalHex: device.id, label: 'new laptop', shares: 0, threshold: 2 }])
     await a.cancelRecovery(device.publicKeyHex)
     expect(a.recoveryRequests()).toEqual([])
 
@@ -1743,12 +1741,28 @@ describe('guardian recovery', () => {
     await (await a.write('notes', 'add', { text: 'epoch three' })).finalized()
     await a.close() // nobody online who holds a key
 
-    await d.requestRecovery({ attestation: signIn(device, 'acct:owner') })
-    await g0!.approveRecovery(device.publicKeyHex)
-    await expect(other!.approveRecovery(device.publicKeyHex)).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
+    expect((await d.requestRecovery({ attestation: signIn(device, 'acct:owner') })).code).toBe(code)
+    // Over a call: both show four digits, and the guardian says that they are the same
+    const kept: { history?: NumberHistory } = {}, attempts = () => new NumberAttempts(recoveryTopic(genesis.logId), kept.history, history => { kept.history = history })
+    await expect(g0!.approveRecovery(device.publicKeyHex, { attempts: attempts() })).rejects.toThrow('RECOVERY_NOT_COMPARED')
+    expect(await d.recoveryNumbers()).toEqual([])
+    expect(await g0!.recoveryNumber(device.publicKeyHex, attempts())).toBeNull()
+    const [shown] = await d.recoveryNumbers()
+    expect(shown).toMatchObject({ principalHex: guardians[0]!.id, label: 'guardian 0', shared: false })
+    // Either side may open its page anew in between
+    expect(await d.recoveryNumbers()).toEqual([shown])
+    const seen = await g0!.recoveryNumber(device.publicKeyHex, attempts())
+    expect(seen!.number).toBe(shown!.number)
+    await expect(g0!.approveRecovery(device.publicKeyHex, { attempts: attempts() })).rejects.toThrow('RECOVERY_NOT_COMPARED')
+    seen!.compared(true)
+    await g0!.approveRecovery(device.publicKeyHex, { attempts: attempts() })
+    expect(await d.recoveryNumbers()).toEqual([{ ...shown, shared: true }])
+    await expect(other!.approveRecovery(device.publicKeyHex, { code })).rejects.toThrow('AUTHORITY_RECOVERY_NOT_GUARDIAN')
     // One share is below the threshold
     await expect(d.completeRecovery()).rejects.toThrow('RECOVERY_SHARES_BELOW_THRESHOLD')
-    await g2!.approveRecovery(device.publicKeyHex)
+    // Face to face: the guardian takes the whole code from the device
+    await expect(g2!.approveRecovery(device.publicKeyHex, { code: code.replace(/^./u, c => (c === '0' ? '1' : '0')) })).rejects.toThrow('RECOVERY_CODE_OTHER')
+    await g2!.approveRecovery(device.publicKeyHex, { code })
     // It joins the account, so it holds the account's grants: the owner's
     expect(await d.completeRecovery()).toEqual({ role: 'owner', keys: 3 })
     expect(d.topic('notes')).toEqual([{ text: 'epoch one' }, { text: 'epoch two' }, { text: 'epoch three' }])
@@ -2234,168 +2248,24 @@ describe('approval mode and the owner account', () => {
   }, 120_000)
 })
 
-describe('delegation from a Home log', () => {
-  it('gives the devices a Home lists roles on a page log, and takes them back when it drops them', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
-      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    const home = await open(homeGenesis, person)
-    const page = await open(pageGenesis, person)
-    await home.sync()
+describe('closing', () => {
+  it('ends the log session; a reopen on the same store holds the same state and writes again', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), person = createLogIdentity(), store = new MemoryBytesStore()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const open = () => LogApplicationSession.open({ genesis, identity: person, host, store, syncIntervalMs: 0 })
+    const page = await open()
     await page.sync()
-
-    const agent = createLogIdentity()
-    await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'writer' }, { accountId: 'acct:ada', role: 'admin' }])
-    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 2 })
-    await page.setDelegation('home', 'admin')
-    // Each source role maps to itself on the page, up to admin (owner is beyond it)
-    expect(page.delegations()).toMatchObject([{
-      alias: 'home', max: 'admin', map: { admin: 'admin', courier: 'courier', reader: 'reader', writer: 'writer' },
-      sourceLogId: homeGenesis.logId, viewName: 'delegation',
-    }])
-
-    // The agent is a member on its listed key alone: no join, no approval
-    const onPage = await open(pageGenesis, agent)
-    await onPage.sync()
-    expect(onPage.isWriter()).toBe(true)
-    expect(onPage.isAdministrator()).toBe(false)
-    expect(page.members().find(m => m.principalHex === agent.id)).toMatchObject({ role: 'writer' })
-
-    // The Home drops the agent; following the delegation (any member may) takes its role away
-    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
-    expect(await onPage.followDelegation('home', host)).toMatchObject({ grants: 1 })
-    await onPage.sync()
-    expect(onPage.isReader()).toBe(false)
-    await page.sync()
-    expect(page.members().some(m => m.principalHex === agent.id)).toBe(false)
-
-    // A view that gives a narrower role narrows it on the page
-    await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'reader' }, { accountId: 'acct:ada', role: 'admin' }])
-    expect(await page.followDelegation('home', host)).toMatchObject({ grants: 2 })
-    await onPage.sync()
-    expect(onPage.isReader()).toBe(true)
-    expect(onPage.isWriter()).toBe(false)
-    for (const s of [home, page, onPage]) await s.close()
-  }, 120_000)
-  it('close ends the log session; a reopen on the same store holds the same state and writes again', async () => {
-    const serviceStore = new MemoryBytesStore()
-    const host = new LogService({ identity: createLogIdentity(), store: serviceStore })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageStore = new MemoryBytesStore()
-    const open = (genesis: typeof homeGenesis, store = new MemoryBytesStore()) =>
-      LogApplicationSession.open({ genesis, identity: person, host, store, syncIntervalMs: 0 })
-    const home = await open(homeGenesis)
-    const page = await open(pageGenesis, pageStore)
-    await home.sync()
-    await page.sync()
-    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
-    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 1 })
-    await page.setDelegation('home', 'admin')
-
-    const state = page.delegations()
+    await page.setSource('home', { logId: 'ab'.repeat(32) })
+    const state = page.sources()
     await page.close()
     expect(page.session.closed).toBe(true)
     expect(() => page.session.getEngine('notes')).toThrow('SESSION_CLOSED')
     await expect(page.session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 1 })).rejects.toThrow('SESSION_CLOSED')
-    const reopened = await open(pageGenesis, pageStore)
-    expect(reopened.delegations()).toEqual(state)
-    await reopened.setDelegation('home', 'writer')
-    expect(reopened.delegations()).toMatchObject([{ alias: 'home', max: 'writer' }])
-    for (const s of [home, reopened]) await s.close()
-  }, 120_000)
-  it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const open = (genesis: typeof homeGenesis) =>
-      LogApplicationSession.open({ genesis, identity: person, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    const home = await open(homeGenesis)
-    const page = await open(pageGenesis)
-    await home.sync()
-    await page.sync()
-
-    // More accounts than one page of the view holds (MAX_EXPORTED_VIEW_READ), and device keys past one import fact
-    const roster: DelegationGrant[] = Array.from({ length: 5_000 }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
-    const devices = Array.from({ length: 6_000 }, (_, i) => bytesToHex(sha256Sync(utf8(`device ${i}`))))
-    await home.publishDelegationView([...roster, ...devices.map(deviceHex => ({ deviceHex, role: 'reader' as const }))])
-    const reads = vi.spyOn(host, 'readExportedView')
-    const submit = vi.spyOn(host, 'submitEntries')
-    const imports = () => submit.mock.calls.filter(([, { domain, items }]) => domain === AUTHORITY_DOMAIN && items.some(one => said(one.entry).says.some(s => s.relation === 'import'))).length
-    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 11_000 })
-    expect(reads.mock.calls.length).toBeGreaterThan(1)
-    expect(imports()).toBeGreaterThan(1)
-    await page.setDelegation('home', 'admin')
-    expect(page.delegations()[0]!.grants).toHaveLength(11_000)
-
-    // A roster change publishes and imports only what changed
-    submit.mockClear()
-    await home.publishDelegationView({ set: [{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }], removed: ['acct:acct:member-2'] })
-    reads.mockClear()
-    expect(await page.followDelegation('home', host)).toMatchObject({ grants: 11_000 })
-    expect(imports()).toBe(1)
-    const entries = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<LogService['readExportedView']>))
-    expect(entries.flatMap(e => e.entries)).toHaveLength(3)
-    const grants = new Map<string, DelegationGrant['role']>(page.delegations()[0]!.grants.map(g => [g.accountId ?? g.deviceHex, g.role]))
-    expect(grants.get('acct:member-1')).toBe('reader')
-    expect(grants.get('acct:newcomer')).toBe('writer')
-    expect(grants.has('acct:member-2')).toBe(false)
-    submit.mockRestore()
-    reads.mockRestore()
-    for (const s of [home, page]) await s.close()
-  }, 300_000)
-  it('with no grant to signed-in accounts, a Home drop takes a signed-in account\'s role away entirely', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host),
-      creator: person, creatorAccountId: 'acct:ada', domains, trustedIssuers: [host.identity.publicKeyHex],
-    })
-    const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
-      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
-      ({ accountId, attestation: host.issueJoinAttestation(pageGenesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
-    const home = await open(homeGenesis, person)
-    const page = await open(pageGenesis, person)
-    await home.sync()
-    await page.sync()
-    expect(page.grants()).toContainEqual({ subject: SIGNED_IN, role: 'writer', target: 'page' })
-    await page.revokeGrant({ subject: SIGNED_IN, role: 'writer' })
-    expect(page.grants().some(g => g.subject === SIGNED_IN)).toBe(false)
-
-    await home.publishDelegationView([{ accountId: 'acct:bob', role: 'writer' }])
-    await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })
-    await page.setDelegation('home', 'writer')
-    const [bob, eve] = [createLogIdentity(), createLogIdentity()]
-    const onBob = await open(pageGenesis, bob)
-    await onBob.join(attested(bob, 'acct:bob'))
-    expect(onBob.isWriter()).toBe(true)
-    // An account nothing names waits; approved to inherit, it holds what its sources give (none yet)
-    const onEve = await open(pageGenesis, eve)
-    await onEve.join(attested(eve, 'acct:eve'))
-    expect(onEve.isMember()).toBe(false)
-    await page.sync()
-    expect(page.joinRequests().map(r => [r.accountId, r.role])).toEqual([['acct:eve', null]])
-    await page.approveJoin(eve.publicKeyHex)
-    expect(page.joinRequests()).toEqual([])
-    await home.publishDelegationView([{ accountId: 'acct:eve', role: 'writer' }])
-    await page.followDelegation('home', host)
-    await onEve.sync()
-    expect(onEve.isWriter()).toBe(true)
-    // The Home no longer lists bob: no grant is left behind
-    await onBob.sync()
-    expect(onBob.isReader()).toBe(false)
-    expect(page.members().some(m => m.principalHex === bob.id)).toBe(false)
-    for (const s of [home, page, onBob, onEve]) await s.close()
+    const again = await open()
+    expect(again.sources()).toEqual(state)
+    await again.setSource('home', null)
+    expect(again.sources()).toEqual([])
+    await again.close()
   }, 120_000)
 })
 

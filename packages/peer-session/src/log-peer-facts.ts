@@ -64,8 +64,6 @@ import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
 import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
-import type { ExportedViewCut } from './log-signatures.js'
-import type { ImportProofBundle } from './release-track.js'
 import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
 
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
@@ -176,15 +174,6 @@ export type PeerFactMessage =
   | { readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
   /** The peer offers no checkpoint of `d` (none held, the domain is not one the asker may read, or the budget is spent). */
   | { readonly t: 'ckpt-none'; readonly d: string }
-  /** Gossip a verified cross-log exported view cut + optional Prolly proof bundle over the page's peer mesh (§5.5). */
-  | {
-      readonly t: 'import-cut'
-      readonly alias: string
-      readonly sourceLogId: string
-      readonly viewName: string
-      readonly cut: ExportedViewCut
-      readonly proofs?: ImportProofBundle
-    }
 
 /** Thrown for a message that breaks the protocol: the link is closed. */
 export class PeerFactProtocolError extends Error {
@@ -346,24 +335,6 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       }
       return { t: 'ckpt-nodes', d, nodes: nodes as unknown as CheckpointNodeSlice[] }
     }
-    case 'import-cut': {
-      const { alias, sourceLogId, viewName, cut, proofs } = value
-      if (
-        typeof alias !== 'string' || alias.length === 0 || alias.length > MAX_DOMAIN_CHARS
-        || typeof sourceLogId !== 'string' || !FACT_ID.test(sourceLogId)
-        || typeof viewName !== 'string' || viewName.length === 0 || viewName.length > MAX_DOMAIN_CHARS
-        || !isRecord(cut) || cut.v !== 2
-        || (proofs !== undefined && !isRecord(proofs))
-      ) fail('PEER_FACT_IMPORT_CUT_INVALID')
-      return {
-        t: 'import-cut',
-        alias,
-        sourceLogId,
-        viewName,
-        cut: cut as unknown as ExportedViewCut,
-        ...(proofs !== undefined ? { proofs: proofs as unknown as ImportProofBundle } : {}),
-      }
-    }
     default:
       return fail('PEER_FACT_MESSAGE_UNKNOWN')
   }
@@ -417,14 +388,6 @@ export interface PeerFactLinkOptions {
   readonly peer?: PrincipalId
   /** Signed presence frames the peer sent on open. */
   readonly onPresence?: (frames: readonly Uint8Array[]) => void
-  /** Verified cross-log release cut gossiped over the peer mesh (§5.5). */
-  readonly onImportCut?: (payload: {
-    readonly alias: string
-    readonly sourceLogId: string
-    readonly viewName: string
-    readonly cut: ExportedViewCut
-    readonly proofs?: ImportProofBundle
-  }) => void | Promise<void>
   /** A protocol violation or invalid fact: the caller closes the link. */
   readonly onViolation?: (error: Error) => void
   /** The clock of the body budget (default `Date.now`). */
@@ -1302,29 +1265,7 @@ export class PeerFactLink {
         this.#reject(result.rejected)
         return
       }
-      case 'import-cut': {
-        await this.#o.onImportCut?.({
-          alias: message.alias,
-          sourceLogId: message.sourceLogId,
-          viewName: message.viewName,
-          cut: message.cut,
-          ...(message.proofs !== undefined ? { proofs: message.proofs } : {}),
-        })
-        return
-      }
     }
-  }
-
-  /** Gossip a verified cross-log exported view cut + optional Prolly proof bundle to this linked peer. */
-  sendImportCut(payload: {
-    readonly alias: string
-    readonly sourceLogId: string
-    readonly viewName: string
-    readonly cut: ExportedViewCut
-    readonly proofs?: ImportProofBundle
-  }): void {
-    if (this.#closed) return
-    this.#send({ t: 'import-cut', ...payload })
   }
 
   /** Serve body `ref` if the log's registry names it, this device holds it, and the budget allows. */

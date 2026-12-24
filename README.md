@@ -100,7 +100,7 @@ Tables can carry row-level write policies, and rows can be sealed to selected re
 
 **Checkpoints.** An owner or admin device publishes signed checkpoints of each domain as operations settle. A new reader checks the signature and the state root, then folds only the tail. Set `checkpoints: { trust: 'none' }` to replay from the start instead.
 
-**Verifiable results.** Because execution is deterministic, any output can be checked by computing it again. [Derivations](docs/DERIVATIONS.md) (builds, published sites, snapshots) travel through untrusted mirrors with signed claims that anyone can challenge. [Observations](docs/PAGE_OBSERVATIONS.md) share a result from one log with another, checked by replay or by a zero-knowledge proof. Logs can also [fork](docs/FORKS.md) and mount snapshots of other logs.
+**Verifiable results.** Because execution is deterministic, any output can be checked by computing it again. [Derivations](docs/DERIVATIONS.md) (builds, published sites, snapshots) travel through untrusted mirrors with signed claims that anyone can challenge. One log can [show](docs/SHOWN.md) another a row of its state, with a short proof that its signers signed it. Logs can also [fork](docs/FORKS.md) and mount snapshots of other logs.
 
 **Consensus engines.** Rust raft-rs and Malachite (Tendermint-family BFT) cores order domains whose order a committee agrees on, beside domains in authored order in the same log ([consensus engines](docs/CONSENSUS_ENGINES.md)).
 

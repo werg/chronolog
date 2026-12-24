@@ -126,7 +126,7 @@ function firstOf(genesis: FirstOfLog): { readonly now: SignersNow; readonly list
     if (closers !== null) lists.push([domain === first!.domain ? 'closings' : `closings:${domain}`, closers])
   }
   if (list.keys.length > 0) lists.push(['list', equals('list', list.keys, list.quorum)])
-  return { now: { devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need }, lists }
+  return { now: { devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need, handed: {} }, lists }
 }
 export interface FirstOfLog { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }
 

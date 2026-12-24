@@ -10,13 +10,14 @@
  * and the person's devices, and a device that needs a seat compares the two (`seatHolds`). So a new
  * device opens a log of 100,000 people without making the slots of all of them.
  */
-import { type AudienceRow, COHORT_BITS, encodeUnnamed, NO_END } from '@chronolog/authority'
+import { type AudienceRow, COHORT_BITS, encodeLeft, encodeUnnamed, NO_END, onSignIn } from '@chronolog/authority'
 import { hexToBytes } from '@chronolog/canonical'
-import { type Edit, type Seated, seatRecords, showRight, Tree } from '@chronolog/state-tree'
+import { type Edit, type Seated, seatRecords, showRight, showSeat, Tree } from '@chronolog/state-tree'
 import type { ShownRight } from '@chronolog/state-tree/rights'
 import { registerRowChanges, registerRowPath } from './authority-index.js'
 import type { AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 import { keysChanged } from './layered-map.js'
+import { principalOfSubject } from './authority-values.js'
 import { seatDevices, type AuthorityRegisters } from './datalog-authority.js'
 
 /** Registers that stand in the tree in a form of their own. */
@@ -54,7 +55,12 @@ function unnamed(seat: SeatRegister, bits: ReadonlyMap<number, number>, k: numbe
 }
 
 const seated = (registers: AuthorityRegisters, who: string, seat: SeatRegister): Seated =>
-  ({ fact: seat.fact, seat: seat.seat, devices: seatDevices(registers, who).map(d => hexToBytes(d.slice(4))), cohorts: seat.cohorts })
+  ({ fact: seat.fact, seat: seat.seat, devices: seatDevices(registers, who).map(d => inSlot(registers, d)), cohorts: seat.cohorts })
+/** What stands in a device's slot: its key's id, or what says that it is here on a sign-in's word alone. */
+function inSlot(registers: AuthorityRegisters, device: string): Uint8Array {
+  const id = hexToBytes(device.slice(4))
+  return registers.settledJoins.get(principalOfSubject(device)) === false ? onSignIn(id) : id
+}
 
 /** The records of these people in list `k`. The later lists serve only proofs without a name: their other half is a seat with no slot taken. */
 function records(registers: AuthorityRegisters, people: readonly string[], bits: ReadonlyMap<number, number>, k: number): Uint8Array[] {
@@ -83,6 +89,7 @@ function audienceRow(audience: AudienceRegister, bits: ReadonlyMap<number, numbe
     cohorts: Object.fromEntries(audience.cohorts),
     bits: Object.fromEntries(audience.cohorts.flatMap(([n]) => (bits.has(n) ? [[n, bits.get(n)!]] : []))),
     lost: audience.lost,
+    left: encodeLeft(audience.left),
   }
 }
 
@@ -140,14 +147,29 @@ export class AuthorityTree {
 
   /** What `person` shows of the right of `audience` with their key `device` (its subject), or null: they have it through no cohort, or this key is not theirs. */
   show(audience: string, person: string, device: string, at: number): ShownRight | null {
-    const seat = this.registers.seats.get(person)
-    const row = this.registers.audiences.get(audience)
+    const cohort = this.#leads(audience, person, at)
+    return cohort === null ? null : showRight(this.tree, audience, seated(this.registers, person, this.registers.seats.get(person)!), inSlot(this.registers, device), cohort)
+  }
+
+  /** The same without the proof, for whoever shows many seats with one (`seat-news.ts`). */
+  seat(audience: string, person: string, device: string, at: number): Omit<ShownRight, 'proof'> | null {
+    const cohort = this.#leads(audience, person, at), seat = this.registers.seats.get(person)
+    if (cohort === null || seat === undefined) return null
+    const slots = showSeat(seated(this.registers, person, seat), inSlot(this.registers, device), cohort)
+    return slots === null ? null : { seat: seat.seat, cohort, until: seat.cohorts.find(c => c[0] === cohort)![1], slots }
+  }
+
+  /** The record of somebody's seat. */
+  recordOf(person: string): Uint8Array { return records(this.registers, [person], bitsOf(this.registers.cohorts), 0)[0]! }
+
+  /** Of the cohorts by which somebody is in an audience the one that lasts longest. */
+  #leads(audience: string, person: string, at: number): number | null {
+    const seat = this.registers.seats.get(person), row = this.registers.audiences.get(audience)
     if (seat === undefined || row === undefined) return null
     const minute = at / 60_000
-    // Of the cohorts that lead there, the one that does longest
     const [cohort] = row.cohorts.flatMap(([n, until]) => seat.cohorts.filter(c => c[0] === n).map(c => [n, Math.min(until, c[1])] as const))
       .filter(([, until]) => until >= Math.floor(minute)).sort((a, b) => b[1] - a[1] || a[0] - b[0])
-    return cohort === undefined ? null : showRight(this.tree, audience, seated(this.registers, person, seat), hexToBytes(device.slice(4)), cohort[0])
+    return cohort?.[0] ?? null
   }
 }
 

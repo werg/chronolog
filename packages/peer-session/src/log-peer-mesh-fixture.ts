@@ -29,6 +29,8 @@ export interface Gate {
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
   /** The service is out of reach for this device: every call fails, and its signal stream ends. `but signals`: it answers those and the keys that they are checked with, by which devices find each other. */
   off?: boolean | 'but signals'
+  /** So long a call takes to fail while the service is out of reach: one that hangs rather than refuses. */
+  failsAfterMs?: number
   /** Fail this device's relay sends (it dropped off the network). */
   muted?: boolean
   /**
@@ -60,10 +62,16 @@ function pushHub(service: LogService) {
   return watchers
 }
 
+const failed = ({ failsAfterMs = 0 }: Gate): Promise<never> => new Promise((_, no) => {
+  const fail = () => { no(new Error('OFFLINE')) }
+  if (failsAfterMs === 0) fail()
+  else setTimeout(fail, failsAfterMs)
+})
+
 function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, gate: Gate): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
     gate.requests.push(m)
-    if (gate.off === true || (gate.off === 'but signals' && !/signal|presence|^keys$/iu.test(m))) return Promise.reject(new Error('OFFLINE'))
+    if (gate.off === true || (gate.off === 'but signals' && !/signal|presence|^keys$/iu.test(m))) return failed(gate)
     if (gate.paused && PULLS.has(m)) {
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
@@ -73,7 +81,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
   // Frames go on the device's signal stream
   methods.relaySignalFrame = (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
     gate.requests.push('relaySignalFrame')
-    if (gate.muted === true || gate.off === true) return Promise.reject(new Error('OFFLINE'))
+    if (gate.muted === true || gate.off === true) return failed(gate)
     if (gate.socketDown === true) return Promise.reject(new Error('SIGNAL_STREAM_UNAVAILABLE'))
     const r = gate.relayed
     r.frames += 1

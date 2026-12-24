@@ -237,7 +237,7 @@ all three to a limit and fails when something meant for later is in the first tw
 - **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
 - **The server's side of a log** is no part of a page.
-- **What few pages do**: the check of P-256 signatures in a program, page observations, release checks, direct
+- **What few pages do**: the check of P-256 signatures in a program, direct
   connections, branches and simulations, the delivery of effects, bringing a log back to a service, going by another log, and the
   runtime of programs in WebAssembly. The first program call that needs one of these runs again once it has loaded.
 
