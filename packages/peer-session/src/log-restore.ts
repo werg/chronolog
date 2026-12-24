@@ -5,7 +5,7 @@ import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 import { COPY_PAGE_ENTRIES } from './log-session-wire-limits.js'
-import type { CopyStep, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
+import type { CopiesCompared, CopyMessages, CopyStep, DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
 
 export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; /** The votes on each domain, the earliest first. */ readonly votes?: ReadonlyMap<string, readonly Uint8Array[]>; /** The whole keys of who signed these, each once. */ readonly keys: readonly WholeKey[] }
 
@@ -46,4 +46,47 @@ export async function restoreLog(params: { readonly service: LogServiceApi; read
   for (const [domain, votes] of history.votes ?? []) await sendCopy(service, logId, domain, { votes }, keyOf, sign)
   await endCopy(service, logId, sign)
   return { entries: history.entries.length }
+}
+
+/** Rounds one comparison runs at most. */
+const MAX_ROUNDS = 64
+
+/** How two copies of a log differ (`compareCopies`). */
+export interface CopiesDiffer {
+  /** By domain, what is here and not there. */
+  readonly lacked: ReadonlyMap<string, ReadonlySet<string>>
+  /** By domain, what is there and not here. */
+  readonly missing: ReadonlyMap<string, ReadonlySet<string>>
+  /** Where the store there ended before they were compared: with what is `missing`, whoever reads on from it has all of it. */
+  readonly next: string
+  /** Content that isn't there though the log names it (`CopiesCompared.lacks`). */
+  readonly lacks: readonly string[]
+}
+
+/**
+ * Compare two copies of a log by date and name, all domains at once (`LogService.compareCopies`): `first` is what the one here says of itself.
+ * Where both are equal, `there` is asked once and `here` never.
+ */
+export async function compareCopies(here: (messages: CopyMessages) => Promise<CopiesCompared> | CopiesCompared, there: (messages: CopyMessages) => Promise<CopiesCompared>, first: CopyMessages): Promise<CopiesDiffer> {
+  const sets = () => new Map(Object.keys(first).map(domain => [domain, new Set<string>()])), lacked = sets(), missing = sets()
+  /** What one of them answers, whose own copies are `had`, and what it asks of the other. */
+  const heard = ({ domains }: CopiesCompared, had: ReadonlyMap<string, Set<string>>, lacks: ReadonlyMap<string, Set<string>>): CopyMessages => {
+    const asks: Record<string, CopyMessages[string]> = {}
+    for (const [domain, { haveIds, needIds, nextMessage }] of Object.entries(domains)) {
+      for (const id of haveIds) had.get(domain)!.add(id)
+      for (const id of needIds) lacks.get(domain)!.add(id)
+      if (nextMessage !== null) asks[domain] = nextMessage
+    }
+    return asks
+  }
+  let messages = first, next: string | null = null, lacks: readonly string[] = []
+  for (let round = 0; Object.keys(messages).length > 0; round++) {
+    if (round === MAX_ROUNDS) throw new Error(`COMPARE_UNFINISHED: ${Object.keys(messages).join(', ')} in more places than ${MAX_ROUNDS} rounds find`)
+    const answer = await there(messages)
+    next ??= answer.next
+    lacks = answer.lacks
+    messages = heard(answer, missing, lacked)
+    if (Object.keys(messages).length > 0) messages = heard(await here(messages), lacked, missing)
+  }
+  return { lacked, missing, next: next ?? '', lacks }
 }

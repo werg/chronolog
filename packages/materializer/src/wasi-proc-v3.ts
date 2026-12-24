@@ -27,6 +27,7 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import { packageNodeOf } from './decoded-nodes.js'
+import { DESCRIPTOR_CONTENT, WASI_PROC_V3_DESCRIPTOR_FORMAT } from './named-content.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
@@ -87,7 +88,7 @@ import {
  *   context-free global pure-derivation memoization when `reads.pure === true`.
  */
 
-export const WASI_PROC_V3_DESCRIPTOR_FORMAT = 'chronolog-wasi-process-descriptor/v4' as const
+export { WASI_PROC_V3_DESCRIPTOR_FORMAT }
 export const WASI_PROC_V3_PROFILE = 'wasi-proc-v3' as const
 /**
  * The `processes` profile of a run that builds software: a `configure` script starts thousands of
@@ -243,15 +244,6 @@ const FILETYPE_REGULAR_FILE = 4
 const FILETYPE_SYMBOLIC_LINK = 7
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
-
-/**
- * The fields of a descriptor, and how each holds content: `linked` is stored and copied with the
- * descriptor, `named` is not (`WasiProcV3Descriptor.image`), null is none.
- */
-const DESCRIPTOR_CONTENT = {
-  format: null, profile: null, program: 'linked', packages: 'linked', image: 'named',
-  queriesLog: null, processes: null, maxMemoryBytes: null, maxFuel: null,
-} as const satisfies Readonly<Record<keyof WasiProcV3Descriptor, 'linked' | 'named' | null>>
 
 export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descriptor {
   if (!isRecord(value) || value.format !== WASI_PROC_V3_DESCRIPTOR_FORMAT || value.profile !== WASI_PROC_V3_PROFILE) {

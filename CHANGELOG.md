@@ -25,6 +25,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `signAnchorStatement`, `signCheckpointClaim`, `publishCheckpointClaim` | `LogSession.giveVote`, `signCheckpoint`, `publishCheckpoint`: a checkpoint is a vote for a root |
 | `reconcileWithHost` | Nothing to call: a sync does it. `status.hostRestored` and `status.onlyHere` tell |
 | `beginRestore`, `restoreRecords`, `completeRestore`, `abortRestore` and `restore_log` requests | `giveCopy(logId, page, request)` with a `give_copy` request, or `restoreLog` for all of it. The codes `RESTORE_…` are `COPY_…` |
+| `LogEntrance`, `RecoveryNumbers`, `deriveRecoveryKeyring`, `recoveryCode`, `recoveryTopic` and what else recovery needs, from `@chronolog/peer-session` or `/log-service` | The same from `@chronolog/peer-session/entrance`. No page starts with it |
+| `LogSession.entrance` | `await session.entrance()` |
 | `reconcileUnsequenced(logId, domain, message)` | `compareCopies(logId, messages)`: all domains and their votes in one request |
 | Exports with `evidence: 'proof'`, `attestPageSequence`, `decodePageObservationPacket`, `verifyPageObservation` and the page proofs | `share` with `evidence: 'replay'`, or the path of a value to the signed root (`checkPath`) |
 | `registerSubscription`, `subscribeNotices`, `subscribeToForeignExport` and the bad-notice calls | `watchSignals` tells of news, `importExportedView` and `followDelegation` move an import on |

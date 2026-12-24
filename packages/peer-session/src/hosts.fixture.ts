@@ -18,8 +18,12 @@ export interface TestHost {
   readonly name: string
   /** What the page's list says of it. */
   readonly listed: Extract<LogHost, { keeps: 'all' }>
-  readonly service: ReturnType<typeof openLogServiceHost>
+  service: ReturnType<typeof openLogServiceHost>
   out: Out | null
+  /** What it says to another host instead of the truth. */
+  lies: Partial<LogServiceApi>
+  /** Stops it, and starts it again over its store, or over another. */
+  restart(store?: MemoryBytesStore): void
   /** What was asked of it, by method. */
   calls: string[]
 }
@@ -27,18 +31,39 @@ export interface TestHost {
 /** `patienceMs` of the devices that open the page here. */
 export const PATIENCE_MS = 150
 
-export async function pageWithHosts(names: readonly string[] = ['one', 'two']) {
+/** `copies`: the hosts that go to the others by themselves and keep their copies equal. */
+export async function pageWithHosts(names: readonly string[] = ['one', 'two'], copies: readonly string[] = []) {
   const clock = { t: Date.now() }, now = () => clock.t, stores = new Map<string, MemoryBytesStore>()
   const at = (name: string): TestHost => {
     const store = new MemoryBytesStore(), identity = createLogIdentity(), origin = `https://${name}.test`
     stores.set(name, store)
-    return { name, listed: { address: `${origin}/log`, keeps: 'all', key: identity.id }, service: openLogServiceHost({ origins: [origin], identity, store, now }), out: null, calls: [] }
+    let held = store
+    const start = () => openLogServiceHost({ origins: [origin], identity, store: held, now, ...(copies.includes(name) ? { copies: { reach: url => live(url, host) } } : {}) })
+    const host: TestHost = {
+      name, listed: { address: `${origin}/log`, keeps: 'all', key: identity.id }, service: start(), out: null, calls: [], lies: {},
+      restart(other = held) { host.service.copies?.close(); held = other; stores.set(name, held); host.service = start(); handlers.set(origin, { host, serve: createLogServiceHandler(host.service) }) },
+    }
+    onTestFinished(() => host.service.copies?.close())
+    return host
   }
-  const hosts = names.map(at), handlers = new Map(hosts.map(host => [new URL(host.listed.address).origin, { host, serve: createLogServiceHandler(host.service) }]))
-  const reach = (url: string): LogServiceApi => connectLogService(url, { signals: false, timeoutMs: 20_000, fetch: async (input, init) => {
+  const handlers = new Map<string, { host: TestHost; serve: ReturnType<typeof createLogServiceHandler> }>()
+  /** How `from` reaches another host: its calls as everybody's, and its signals as over a socket, which breaks where either of them is out. */
+  const live = (url: string, from: TestHost): LogServiceApi => {
+    const { host } = handlers.get(new URL(url).origin)!, api = reach(url, from)
+    return { ...api, ...host.lies,
+      relaySignalFrame: async (...args) => { if (host.out !== null || from.out !== null) throw new Error('SIGNAL_STREAM_UNAVAILABLE'); return host.service.relaySignalFrame(...args) },
+      async watchSignals(request, onSignals, signal) {
+        const broken = new AbortController(), timer = setInterval(() => { if (host.out !== null || from.out !== null || signal.aborted) broken.abort() }, 10)
+        try { await host.service.watchSignals(request, onSignals, broken.signal) } finally { clearInterval(timer) }
+      },
+    }
+  }
+  const hosts = names.map(at)
+  for (const host of hosts) handlers.set(new URL(host.listed.address).origin, { host, serve: createLogServiceHandler(host.service) })
+  const reach = (url: string, from: TestHost | null = null): LogServiceApi => connectLogService(url, { signals: false, timeoutMs: 20_000, fetch: async (input, init) => {
     const { host, serve } = handlers.get(new URL(input).origin)!
     host.calls.push(new URL(input).pathname.split('/').at(-1)!)
-    if (host.out === 'refuses') throw new TypeError('fetch failed')
+    if (host.out === 'refuses' || from?.out != null) throw new TypeError('fetch failed')
     if (host.out === 'hangs') return new Promise<Response>((_, no) => init.signal?.addEventListener('abort', () => { no(new Error('aborted')) }))
     return (await serve(new Request(input, init)))!
   } })

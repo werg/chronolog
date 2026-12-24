@@ -25,6 +25,9 @@ export const LogStoreKeys = {
   fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
   lockbox: (logId: string, group: string, epoch: string, recipientHex: string) =>
     `log/${logId}/lb/${seg(group)}/${epoch}/${recipientHex}`,
+  /** Which lockbox came when, kept only where the log has another host, which reads by it. */
+  lockboxCame: (logId: string, seq = '') => `log/${logId}/lba/${seq}`,
+  lockboxes: (logId: string) => `log/${logId}/lb/`,
   recipientLockboxes: (logId: string, recipientHex: string) => `log/${logId}/lbr/${recipientHex}/`,
   recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: string) =>
     `log/${logId}/lbr/${recipientHex}/${seg(group)}/${epoch}`,
@@ -40,6 +43,8 @@ export const LogStoreKeys = {
   /** The content roots an entry or a checkpoint names, by who names them (`contentNamer`). */
   contentNames: (logId: string, namer: string) => `log/${logId}/n/${namer}`,
   /** Content nodes of the log whose bytes a read found missing, until a device sends them again. */
+  /** Content that something in the log names and that never came: a copy got the entry without it. */
+  lackedContent: (logId: string, hash = '') => `log/${logId}/lacks/${hash}`,
   lostContent: (logId: string) => `log/${logId}/lost`,
   /** Nodes put ahead of the root that takes them in, by when: what is still loose a day later goes (`sweepContent`). */
   looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
@@ -49,6 +54,10 @@ export const LogStoreKeys = {
   given: (logId: string, by: string) => `log/${logId}/given/${by}/`,
   /** Who was giving when, by the hour: what isn't given to the end a day later goes (`sweepContent`). */
   givenAt: (atMs: number, logId: string, by: string) => `given/${pad(Math.floor(atMs / 3_600_000) * 3_600_000)}/${logId}/${by}`,
+  /** How far this host has read the lockboxes, here and at another host of the log (`HostCopies`). */
+  boxesRead: (logId: string, host: string) => `log/${logId}/host/${host}`,
+  /** The logs whose authority lists this host beside others. */
+  copied: (logId = '') => `copied/${logId}`,
   seq: 'service/seq',
 } as const
 
@@ -106,4 +115,6 @@ export interface StoredLogMeta extends StoredGenesis {
    * service that has no journal may have voted here before, so it does no more.
    */
   readonly restored?: true
+  /** Some of the content that the log names never came (`lackedContent`). */
+  readonly lacks?: true
 }

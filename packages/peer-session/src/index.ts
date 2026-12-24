@@ -154,8 +154,8 @@ export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MA
 export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
-export * from './log-recovery.js'
-export * from './log-entrance.js'
+export type { LogJoin } from './log-entrance.js'
+export type { RecoveryGuardianSpec, RecoveryNumber } from './log-recovery.js'
 export { seatSecretsIn } from './seat-secrets.js'
 export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
 export {

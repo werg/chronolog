@@ -62,7 +62,7 @@ import {
   type LogBranchSubmitResult,
   type PersistedBranchSummary,
 } from './log-branch.js'
-import { createGuardians, RecoveryNumbers, type RecoveryGuardianSpec, type RecoveryNumber } from './log-recovery.js'
+import type { RecoveryGuardianSpec, RecoveryNumber, RecoveryNumbers } from './log-recovery.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
 import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
@@ -101,6 +101,8 @@ import {
 import type { IdleHandle } from './idle-prefetch.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, StartingEpochKey, ShownWithKeys } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
+import type { LogHost } from './log-hosts.js'
+import type { HostState } from './log-host-list.js'
 import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -1696,6 +1698,8 @@ export class LogApplicationSession {
     app.builtins = builtins
     // Before it asks for anything: a call that nobody watches waits as long as the connection lets it
     await app.#chooseHosts()
+    // It may be about to join: what that takes comes beside the rest
+    if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
     hints = app.#hints = new LogBuiltinHints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
       ...(derive !== undefined ? { derive } : {}),
@@ -3908,7 +3912,7 @@ export class LogApplicationSession {
    * person's vote: not `applied` while other approvers have to confirm (`approvalByProposal`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
-    const { applied, standing } = await this.session.entrance.approveJoinWith(keyring)
+    const { applied, standing } = await this.#atSomeHost(async () => (await this.session.entrance()).approveJoinWith(keyring))
     await this.#hear(standing)
     return { applied }
   }
@@ -4167,7 +4171,7 @@ export class LogApplicationSession {
     if (setup === null) {
       assertion = { relation: 'guardians', guardians: null }
     } else {
-      assertion = { relation: 'guardians', guardians: await createGuardians({ logId: this.logId, guardians: setup.guardians, threshold: setup.threshold, delayMs: setup.delayMs ?? DEFAULT_RECOVERY_DELAY_MS }) }
+      assertion = { relation: 'guardians', guardians: await (await import('./log-recovery.js')).createGuardians({ logId: this.logId, guardians: setup.guardians, threshold: setup.threshold, delayMs: setup.delayMs ?? DEFAULT_RECOVERY_DELAY_MS }) }
     }
     try {
       await this.#authority([assertion])
@@ -4193,17 +4197,17 @@ export class LogApplicationSession {
   }
 
   /** This device's side of the numbers it compares with the guardians (`RecoveryNumbers`). */
-  get #recoveryNumbers(): RecoveryNumbers { return new RecoveryNumbers({ store: this.#store, logId: this.logId, identity: this.session.identity }) }
+  async #ownNumbers(): Promise<RecoveryNumbers> { return new (await import('./log-recovery.js')).RecoveryNumbers({ store: this.#store, logId: this.logId, identity: this.session.identity }) }
 
   /** Ask the log's guardians to recover its recovery role onto this device (`LogEntrance.requestRecovery`). */
   async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly code: string; readonly readyAtMs: number }> {
-    const { standing, ...res } = await this.session.entrance.requestRecovery({ ...options, numbers: this.#recoveryNumbers })
+    const { standing, ...res } = await this.#atSomeHost(async () => (await this.session.entrance()).requestRecovery({ ...options, numbers: await this.#ownNumbers() }))
     await this.#hear(standing)
     return res
   }
 
   /** The four digits each guardian that has begun to answer compares with this device (`LogEntrance.recoveryNumbers`). Ask again while the request is shown. */
-  recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.session.entrance.recoveryNumbers(this.#recoveryNumbers) }
+  async recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.#atSomeHost(async () => (await this.session.entrance()).recoveryNumbers(await this.#ownNumbers())) }
 
   /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
   async cancelRecovery(requestDeviceHex: string): Promise<void> {
@@ -4216,7 +4220,7 @@ export class LogApplicationSession {
    * member needs to be online. `role`: the page role the device holds now (`pageRoleOf`).
    */
   async completeRecovery(): Promise<{ readonly role: string | null; readonly keys: number }> {
-    const keyring = await this.session.entrance.completeRecovery()
+    const keyring = await this.#atSomeHost(async () => (await this.session.entrance()).completeRecovery())
     await this.#boot()
     const keys = await this.session.adoptGroupKeys(keyring)
     await this.sync()
@@ -4901,7 +4905,7 @@ export class LogApplicationSession {
     let entered: string
     this.#joining++
     try {
-      const { id, standing, lockboxes } = await this.session.entrance.join(how, this.session.seatSecrets)
+      const { id, standing, lockboxes } = await this.#atSomeHost(async () => (await this.session.entrance()).join(how, this.session.seatSecrets))
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.session.ingestPeerLockboxes(lockboxes)
       this.session.takeStanding(standing)
@@ -5719,12 +5723,74 @@ export class LogApplicationSession {
 
   #hosts: HostChoice | null = null
 
+  /** Where the log is kept, as its authority lists it; null where it has only the host it was opened at. */
+  get hosts(): readonly LogHost[] | null { return this.session.authority?.latest().registers.hosts ?? null }
+
+  /**
+   * Keep another copy of all of the log at the host with this address (needs `govern`; under a quorum it is proposed, and this is called again once
+   * that applied). The host fetches it from the others by itself. Called again, it tells a host that wasn't there the last time.
+   */
+  async addHost(address: string): Promise<LogProposalResult | null> {
+    const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.session, first, address)
+    const proposed = change === null ? null : await this.#sayOrPropose(change)
+    if (proposed === null) await list.begin(this.session, this.genesis, first.at!(address))
+    return proposed
+  }
+
+  /** Keep no copy at that host any more: it leaves the list, and deletes what it has. Throws where it is listed no longer and didn't answer: called again, it is asked again. */
+  async removeHost(address: string): Promise<LogProposalResult | null> {
+    const first = this.#firstHost(), list = await import('./log-host-list.js'), change = list.hostRemoved(this.session, first, address)
+    const proposed = change === null ? null : await this.#sayOrPropose(change)
+    if (proposed === null) await list.deleteCopy(this.session, first.at!(address))
+    return proposed
+  }
+
+  /** How each host's copy stands to the others': whether it is whole, or what it lacks. */
+  async hostStates(): Promise<readonly HostState[]> {
+    return (await import('./log-host-list.js')).hostStates(this.session, this.genesis, this.#firstHost())
+  }
+
+  /** Delete the log at every host that has it (needs `govern`). Devices keep what they have. Gives the hosts that didn't do it, with why: called again, they are asked again. */
+  async deleteLog(): Promise<readonly { readonly address: string; readonly error: string }[]> {
+    return (await import('./log-host-list.js')).deleteEverywhere(this.session, this.#firstHost())
+  }
+
+  #firstHost(): LogServiceApi {
+    const { host } = this.#openOptions
+    if (host == null) throw new Error('SESSION_NO_HOST')
+    return host
+  }
+
+  async #sayOrPropose(change: AuthorityAssertion): Promise<LogProposalResult | null> {
+    try { await this.#authority([change]) } catch (err) {
+      if (isQuorumRequired(err)) return this.propose([change])
+      throw err
+    }
+    return null
+  }
+
   /** Once the log has another host than the one it was opened at, this device goes there where that one fails it. A log with one host costs nothing. */
   async #chooseHosts(): Promise<void> {
     const first = this.#openOptions.host ?? null, { hosts } = this.#openOptions
     if (this.#hosts !== null || first?.at === undefined || [...this.session.hosts, ...hosts?.also ?? []].every(url => url === first.url)) return
     const { HostChoice } = await import('./log-host-choice.js')
     if (this.#hosts === null && !this.#closed) this.session.watchHost(this.#hosts = new HostChoice(this.session, first, hosts))
+  }
+
+  /** `ask`, and where the host in use fails it, the same at the next one that answers. */
+  async #atSomeHost<T>(ask: () => Promise<T>): Promise<T> {
+    for (;;) {
+      const { host } = this.session
+      try { return await ask() } catch (err) { if (!await this.#wentOn(host, err)) throw err }
+    }
+  }
+
+  /** Whether this device is at another host than `host`, which failed it with `err`. */
+  async #wentOn(host: LogServiceApi | null, err: unknown): Promise<boolean> {
+    await this.#chooseHosts()
+    if (this.#hosts === null || (this.session.host === host && !await this.#hosts.failed(err))) return false
+    this.#atOtherHost()
+    return true
   }
 
   /** This device is at another host: everything is asked and given there anew. */
@@ -5854,7 +5920,7 @@ export class LogApplicationSession {
     const asked = this.#allKeysAsked
     this.#allKeysAsked = false
     if (!this.session.online) { this.#silent(); await this.#onLinks(!asked); return }
-    const known = this.session.outside !== null
+    const known = this.session.outside !== null, { host } = this.session
     let adding = false, answered = false
     this.#deliveryAhead = true
     // One that opens the session delivers everything too: nobody else saw this change just now
@@ -5933,8 +5999,7 @@ export class LogApplicationSession {
       if (this.#relayWanted()) this.#startSignalLoop()
       if (undelivered !== null) this.#failed(undelivered)
     } catch (err) {
-      await this.#chooseHosts()
-      if (this.session.outside === null && await this.#hosts?.failed(err) === true) { this.#atOtherHost(); return }
+      if (this.session.outside === null && await this.#wentOn(host, err)) return
       // Refused because it does not read the log is no fault: `status.standing` says it
       if (this.session.outside === null || adding) { this.#failed(err); this.#silent(); await this.#onLinks(!asked) }
       else this.#heardOutside(known)

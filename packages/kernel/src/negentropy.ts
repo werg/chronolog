@@ -221,6 +221,9 @@ function lowerBoundFrom(
   return lo
 }
 
+/** Of somebody who has nothing. Whoever is asked this answers with what it has to say of itself, or with nothing if it has nothing either. */
+export const NOTHING_HELD: NegentropyMessage = { v: 1, ranges: [{ upperBound: INF_BOUND, mode: 'fingerprint', fingerprint: negentropyFingerprintOfSum(0n, 0) }] }
+
 export class NegentropyReconciler {
   readonly #sorted: readonly NegentropyItem[]
   readonly #prefixSums: Uint8Array

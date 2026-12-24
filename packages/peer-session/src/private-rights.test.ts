@@ -8,10 +8,11 @@ import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
 import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
+import { LogEntrance, type LogEntered } from './log-entrance.js'
 import {
-  createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
+  createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession,
   LogService, LogSession, publishExportedView, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
-  type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
+  type AuthorityAssertion, type HostRequestAction, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
 const GROUP = 'b2'.repeat(32), DOMAIN = 'payroll'

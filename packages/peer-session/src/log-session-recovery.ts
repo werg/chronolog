@@ -1,6 +1,6 @@
 import { bytesToHex } from '@chronolog/canonical'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, NegentropyReconciler, readEntry, type NegentropyItem } from '@chronolog/kernel'
 import { contentOf } from './log-programs.js'
 import { type AuthorityRegisters, domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
@@ -9,14 +9,14 @@ import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
 import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
-import { compareWithHost, entriesNamed, type CopyHere, type NamedEntries } from './log-session-reconcile.js'
+import { entriesNamed, type NamedEntries } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
 import { genesisRecordOf } from './log-session-genesis.js'
 import type {GivenEntry,StoredLogEntry} from './log-session-types.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
-import { endCopy, sendCopy, type CopyRequest } from './log-restore.js'
+import { compareCopies, endCopy, sendCopy, type CopiesDiffer, type CopyRequest } from './log-restore.js'
 import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 
@@ -196,6 +196,23 @@ function copiesHere(session: LogSessionRecoveryAccess, genesis: DomainLogGenesis
 const voteRows = ({ logId }: LogSessionRecoveryAccess, genesis: DomainLogGenesis, domain: string, votes: readonly Uint8Array[]): StoredLogEntry[] => {
   const records = votesRecord(genesisRecordOf(genesis, domain)!)
   return votes.map(entry => entryRow(logId, records, entry).row)
+}
+
+/** What is here of a domain, to compare. */
+interface CopyHere {
+  readonly items: readonly NegentropyItem[]
+  /** Where this copy starts from a signed state: what is dated before isn't here, and isn't missing. */
+  readonly fromMs?: number
+}
+
+/** Compare what is here of these domains with the host's. */
+function compareWithHost(session: LogSessionRecoveryAccess, copies: ReadonlyMap<string, CopyHere>): Promise<CopiesDiffer> {
+  const sets = new Map([...copies].map(([domain, { items }]) => [domain, new NegentropyReconciler(items)])), of = <T>(domains: Iterable<string>, get: (domain: string) => T) => Object.fromEntries([...domains].map(d => [d, get(d)]))
+  return compareCopies(
+    messages => ({ domains: of(Object.keys(messages), d => sets.get(d)!.reconcile(messages[d]!)), next: '', lacks: [] }),
+    messages => session.withHostClock(() => session.host!.compareCopies(session.logId, messages, { reader: session.readRequest() })),
+    of(copies.keys(), d => sets.get(d)!.initiate(copies.get(d)!.fromMs)),
+  )
 }
 
 /**

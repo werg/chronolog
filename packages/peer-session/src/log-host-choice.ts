@@ -100,9 +100,11 @@ export class HostChoice implements HostWatch {
   /** The host in use failed with `err`. Whether this device is at another now. */
   async failed(err: unknown): Promise<boolean> {
     if ((err as { status?: unknown } | null)?.status === 429) return false
-    const lacks = /^(?:LOG_NOT_FOUND|LOG_GONE|HOST_LEFT)\b/u.test(errorMessage(err))
-    if (!lacks && ++this.#failures < FAILURES && await this.#answers(this.#here)) return false
+    const here = this.#here, lacks = /^(?:LOG_NOT_FOUND|LOG_GONE|HOST_LEFT)\b/u.test(errorMessage(err))
+    if (!lacks && ++this.#failures < FAILURES && await this.#answers(here)) return this.#here !== here
     const next = this.#next ?? await this.#answering()
+    // Something else that failed has brought it there meanwhile
+    if (this.#here !== here) return true
     // None of them: it stays here, and with the next failure all of them are asked again
     if (next === null) { this.#failed.clear(); return false }
     this.#failed.add(this.#here)

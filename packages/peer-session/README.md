@@ -39,6 +39,8 @@ const host = openLogServiceHost({ identity, store, origins: ['https://pages.exam
 If all are private, only its readers see them, and a new device joins before it can read anything:
 
 ```ts
+import { LogEntrance } from '@chronolog/peer-session/entrance'
+
 const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
 if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
 ```
@@ -235,6 +237,7 @@ button.onclick = async () => {
 | `/mirror` | CAS mirror handlers and clients, build caches and log service HTTP |
 | `/webrtc`, `/webrtc-native` | Browser and Node transports |
 | `/link-stream` | A link to another member over a byte stream, such as TCP between two services |
+| `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`. A session loads it when it needs it |
 | `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
 | `/effects` | Bind the closed effects program and deliver verified releases |
 | `/testing` | Create log session fixtures with `createLogSessionTest`; connect two sessions in one process with `memoryFrameLanePair` and a `PeerFactLink` on each end |

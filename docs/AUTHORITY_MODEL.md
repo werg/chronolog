@@ -1200,7 +1200,7 @@ that exports a view shows its genesis.
 
 ### 11.2 First join, then read
 
-Somebody who isn't on a closed log can only knock. `LogEntrance({ host, logId, identity })` does that, without a session:
+Somebody who isn't on a closed log can only knock. `LogEntrance({ host, logId, identity })` (`@chronolog/peer-session/entrance`) does that, without a session:
 
 | Call | What comes back |
 |---|---|

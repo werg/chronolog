@@ -461,6 +461,8 @@ export interface CopiesCompared {
   readonly domains: Readonly<Record<string, CopyCompared>>
   /** The cursor where everything there ends, of each domain. */
   readonly next: string
+  /** Content that the log names and that isn't there, some of it where that is much (`MAX_LACKS_NAMED`). */
+  readonly lacks: readonly string[]
 }
 
 /** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
@@ -1175,6 +1177,9 @@ export interface PullAfterResponse {
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
   readonly nextVotes: string
+  /** For another host of the log (`boxesAfter`): the lockboxes past its cursor, and how to go on. */
+  readonly lockboxes?: readonly GroupLockbox[]
+  readonly nextBoxes?: string
   /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
   readonly restored?: string
 }

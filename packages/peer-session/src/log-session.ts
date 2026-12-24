@@ -300,7 +300,7 @@ import {
 } from './log-session-wire-limits.js'
 import { type EarlierVotes, type LogCheckpointBundle, baseOf, checkpointBaseRecord, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogReader, LogServiceApi } from './log-service-runtime.js'
-import { LogEntrance, type LogJoin } from './log-entrance.js'
+import type { LogEntrance, LogJoin } from './log-entrance.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -586,6 +586,8 @@ export type { ContentFetchLimits } from './content-fetch.js'
 /** Simulations, branches and forks: loaded with the first. */
 const branches = () => import('./log-session-branches.js')
 const recovery = () => import('./log-session-recovery.js')
+/** Whether what an entry names is neither here nor at the service: a mistake of who made it, and no wait helps. */
+const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
 /** What goes between logs: loaded with the first. */
 const foreign = () => import('./log-session-foreign.js')
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
@@ -5039,9 +5041,11 @@ export class LogSession {
       // Whom it lets in has signed nothing here yet, so nobody has a key of theirs to give
       for (const says of said.says) { const a = assertionOf(says); if (a?.relation === 'admit') this.#keysAskedThere.add(principalOf(a.principalHex)) }
       try {
-        await this.#takeEntries(AUTHORITY_DOMAIN, [{ entry: made.entry, unsent: true, mine: kept.mine! }], 'author', { keys: made.keys })
+        // Once it is kept it is made. A program that isn't here and can't be fetched now keeps its domain waiting, not this change
+        const fold = async (work: Promise<unknown>): Promise<void> => { try { await work } catch (err) { if (this.closed || this.#entries.row(AUTHORITY_DOMAIN, id) === undefined) throw err } }
+        await fold(this.#takeEntries(AUTHORITY_DOMAIN, [{ entry: made.entry, unsent: true, mine: kept.mine! }], 'author', { keys: made.keys }))
         if (before !== undefined) this.#replaced(before.row, id)
-        await this.#refold([AUTHORITY_DOMAIN])
+        await fold(this.#refold([AUTHORITY_DOMAIN]))
         if (!asks) return { ok: true, entry: receiptOf(row), factId: id, sent: false }
         // An answer that takes long is waited for, but the links get it meanwhile
         // Before it is late: then it would have to be said again first
@@ -5049,6 +5053,7 @@ export class LogSession {
         let answer: SubmitEntryResult | null
         try { answer = await this.#handInChange(this.#entries.row(AUTHORITY_DOMAIN, id)!) } catch (err) {
           if (this.closed) throw err
+          if (namesNothing(err) && before === undefined && this.#isOnlyHere(this.#entries.row(AUTHORITY_DOMAIN, id))) { await this.#takeBack(id); throw err }
           answer = null
           this.#at.answers = false
         } finally { clearTimeout(letOut) }
@@ -5147,7 +5152,14 @@ export class LogSession {
     }
     for (const row of this.#changesToSend()) {
       if (this.renewChanges !== null && this.#isLate(row)) continue
-      const answer = await this.#handInChange(row)
+      let answer: SubmitEntryResult
+      try { answer = await this.#handInChange(row) } catch (err) {
+        if (!namesNothing(err)) throw err
+        const [code] = errorMessage(err).split(':', 1) as [string], reason = errorMessage(err)
+        await this.refuseChange(row.id, { code, reason })
+        rejected.push({ factId: row.id, code, reason })
+        continue
+      }
       if (answer.ok) continue
       const said = this.#entries.entry(AUTHORITY_DOMAIN, row.copy), refused = said === undefined ? null : await this.#rulesRefuse(said)
       // What only holds at this service may pass, and says nothing about the change
@@ -5723,8 +5735,9 @@ export class LogSession {
   #entrance: LogEntrance | null = null
 
   /** The ways into the log for this device while it does not read it. */
-  get entrance(): LogEntrance {
+  async entrance(): Promise<LogEntrance> {
     if (!this.host) throw new Error('SESSION_NO_HOST')
+    const { LogEntrance } = await import('./log-entrance.js')
     return this.#entrance ??= new LogEntrance({ host: this.host, logId: this.logId, identity: this.identity, now: () => this.#hostNow() })
   }
 
@@ -12832,7 +12845,7 @@ export class LogSession {
       openLockbox: (...args) => this.#openLockbox(...args),
       readRequest: () => this.#readRequest(),
       boxesListed: boxes => { this.#boxesListed(boxes) },
-      get entrance() { return session.entrance },
+      entrance: () => session.entrance(),
       seatSecrets: this.seatSecrets,
       takeGenesis: genesis => { this.#takeGenesis(genesis) },
       pullAuthority: (...args) => this.#pullAuthority(...args),

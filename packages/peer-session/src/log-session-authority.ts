@@ -51,7 +51,7 @@ export interface LogSessionAuthorityAccess {
   openLockbox(lb: GroupLockbox, group: string, epoch: string): Promise<Uint8Array>
   readRequest(): SignedHostRequest<null>
   boxesListed(boxes: readonly GroupLockbox[]): void
-  readonly entrance: LogEntrance
+  entrance(): Promise<LogEntrance>
   readonly seatSecrets: LogSession['seatSecrets']
   pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number>
   /**
@@ -241,7 +241,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
 }
 /** Join as this device (`LogEntrance.join`), and take what the answer brings where the log is open to it now. */
 export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }): Promise<{ readonly unwrappedLockboxCount: number }> {
-  const { genesis, entry, lockboxes } = await session.entrance.join(how, session.seatSecrets)
+  const { genesis, entry, lockboxes } = await (await session.entrance()).join(how, session.seatSecrets)
   if (genesis === null) return { unwrappedLockboxCount: 0 }
   session.takeGenesis(genesis)
   session.ensureAuthorityView(genesis)

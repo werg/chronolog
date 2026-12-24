@@ -10,15 +10,16 @@ import {
   createAuthorityEntry, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
   type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
 } from './datalog-authority.js'
-import {
-  answerRecoveryNumber, openRecoveryShare, rebuildRecoveryKeyring, recoveryCode, sealRecoveryShare, type RecoveryAnswer, type RecoveryNumber, type RecoveryNumbers,
-} from './log-recovery.js'
+import type { RecoveryAnswer, RecoveryNumber, RecoveryNumbers } from './log-recovery.js'
 import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
 import type { DomainLogGenesis, GivenEntry, SelfAdmitted, SubmitRefusal } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { NumberAttempts } from './short-number.js'
+
+/** Hardly ever needed: no page starts with it. */
+const recovering = () => import('./log-recovery.js')
 
 /** How a device not yet a member joins a log. */
 export type LogJoin = (
@@ -151,7 +152,7 @@ export class LogEntrance {
    * the pending request; a full queue refuses (`AUTHORITY_RECOVERY_REQUESTS_FULL`).
    */
   async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation; readonly numbers: RecoveryNumbers }): Promise<{ readonly code: string; readonly readyAtMs: number; readonly standing: LogStanding }> {
-    const { logId, identity } = this.#o, wrapKeyHex = bytesToHex(identity.wrapPublicKey), code = recoveryCode(logId, identity.id, wrapKeyHex)
+    const { logId, identity } = this.#o, wrapKeyHex = bytesToHex(identity.wrapPublicKey), code = (await recovering()).recoveryCode(logId, identity.id, wrapKeyHex)
     // Numbers a guardian has seen serve that request alone: is it still there?
     const opened = await options.numbers.opened(), before = opened ? await this.standing() : null
     if (before?.recovery != null) return { code, readyAtMs: before.recovery.readyAtMs, standing: before }
@@ -183,7 +184,7 @@ export class LogEntrance {
     if (guards === null) throw refused('AUTHORITY_RECOVERY_NOT_GUARDIAN')
     const request = guards.requests.find(r => r.principalHex === device)
     if (request === undefined) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
-    return { guards, request, exchange: answerRecoveryNumber({ logId, guardian: identity, guards, request }) }
+    return { guards, request, exchange: (await recovering()).answerRecoveryNumber({ logId, guardian: identity, guards, request }) }
   }
 
   /**
@@ -208,6 +209,7 @@ export class LogEntrance {
    */
   async approveRecovery(requestDeviceHex: string, by: { readonly attempts: NumberAttempts } | { readonly code: string }): Promise<void> {
     const { logId, identity } = this.#o, { guards, request, exchange } = await this.#guards(requestDeviceHex), device = request.principalHex
+    const { recoveryCode, openRecoveryShare, sealRecoveryShare } = await recovering()
     if ('code' in by) {
       if (by.code !== recoveryCode(logId, device, request.wrapKeyHex)) throw refused('RECOVERY_CODE_OTHER', 'the code is of another device')
     } else {
@@ -240,7 +242,7 @@ export class LogEntrance {
   async completeRecovery(): Promise<LogPrincipalIdentity> {
     const { logId, identity } = this.#o, { recovery } = await this.standing()
     if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
-    const keyring = await rebuildRecoveryKeyring({ logId, recovery, recipient: identity })
+    const keyring = await (await recovering()).rebuildRecoveryKeyring({ logId, recovery, recipient: identity })
     await this.#settle(keyring, () => [{ relation: 'recover', principalHex: identity.id }])
     return keyring
   }
