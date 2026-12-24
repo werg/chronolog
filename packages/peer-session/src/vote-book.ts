@@ -23,6 +23,9 @@ import { NEXT_CLOSING, readVote, readVoteRoot, type CameIn, type ClosingSpan, ty
 import type { AgreeingVote } from './vote-agreements.js'
 import { collectListed, counting, firstFrom, noteListed, says, vetoes, type Listing, type Said, type VoteEvidence, type Votes } from './vote-decision.js'
 
+/** Most entries one vote lists itself: all its parts have to fit into an entry. */
+export const LISTED_AT_ONCE = 1_000
+
 /** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
 export interface VotedRoot { readonly through: number | null; readonly authority: number | null; readonly root: string }
 
@@ -186,6 +189,8 @@ export class VoteBook implements Votes {
   readonly #linked: Vote[] = []
   /** Votes no signature stands for yet, oldest first. */
   readonly #unsigned = new Map<string, Vote>()
+  /** Votes that count here since a tag showed this device whose they are, and that nobody else can check (docs/FINALITY.md, "Votes by tag"). */
+  readonly #tagged = new Set<string>()
   /** The roots with a cut of each signer, by step, cut and authority. A lie in its history takes none of them away. */
   readonly #roots = new Map<string, Map<string, CutRoot>>()
   readonly #twoRoots: TwoRoots[] = []
@@ -239,11 +244,41 @@ export class VoteBook implements Votes {
     }
     this.#unsigned.delete(v.id)
     for (const before of run.reverse()) this.#add(before)
-    return this.#add(v)
+    const added = this.#add(v)
+    if (v.after !== null && !this.#tagged.has(v.id)) this.shown(v.after)
+    return added
+  }
+
+  /** Only a tag shows whose this vote is, until `shown`. It counts here like any other. */
+  addTagged(v: Vote): VoteAdded {
+    if (!this.#votes.has(v.id) && !this.#stoodFor(v)) this.#tagged.add(v.id)
+    return this.add(v)
+  }
+  /** Whether this device alone knows whose vote this is. */
+  onlyTagged(id: string): boolean { return this.#tagged.has(id) }
+  /** A signature stands for this vote now, and with it for all before it in its chain. Whether that is new. */
+  shown(id: string): boolean {
+    const before = this.#tagged.size
+    for (let v = this.#votes.get(id); v !== undefined && this.#tagged.delete(v.id);) v = v.after === null ? undefined : this.#votes.get(v.after)
+    return this.#tagged.size < before
+  }
+  /** The voter's last vote that counts and that anybody can check. */
+  shownTip(by: string): Vote | undefined {
+    const u = this.#of(by)
+    for (let n = u?.n ?? 0; n-- > 0;) if (!this.#tagged.has(u!.c.votes[n]!.id)) return u!.c.votes[n]
+    const before = this.#chains.get(by)?.before
+    return before !== undefined && before !== null && before.atMs < this.#chain(by).until ? before : undefined
+  }
+  /** What the votes say that anybody can check: this book itself, where that is all of them. */
+  shownOnly(): VoteBook {
+    if (this.#tagged.size === 0) return this
+    const book = this.asOf(this.voters().flatMap(by => this.shownTip(by)?.id ?? []))
+    if (book === 'invalid' || 'missing' in book) throw new Error('VOTE_BOOK_TORN: a vote that counts names one that is not here')
+    return book
   }
 
   /** Whether a signed vote, or one that a signature stands for, follows `v`. */
-  #stoodFor(v: Vote): boolean { return this.#chains.get(v.by)?.follows.has(v.id) === true }
+  #stoodFor(v: Vote): boolean { const next = this.#chains.get(v.by)?.follows.get(v.id); return next !== undefined && !this.#tagged.has(next.id) }
 
   #chain(by: string): Chain {
     let c = this.#chains.get(by)
@@ -448,6 +483,13 @@ export class VoteBook implements Votes {
     return [...out].sort()
   }
 
+  /** Whether the vote `id` counts in this book. */
+  countsHere(id: string): boolean {
+    const v = this.#votes.get(id), chains = v === undefined ? this.#chains.values() : [this.#chain(v.by)]
+    for (const c of chains) if ((c.places.get(id) ?? Number.POSITIVE_INFINITY) < counting(c)) return true
+    return false
+  }
+
   #of(by: string): { readonly c: Chain; readonly n: number } | null {
     const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
@@ -523,6 +565,16 @@ export class VoteBook implements Votes {
   }
 
   /**
+   * This book with nothing of `voters` but what `said` (`asOf`) has of them. The others left before: what they said decides times before those of
+   * these voters, and counts as it did. `mark` is another text once they say more.
+   */
+  only(said: VoteBook, voters: ReadonlySet<string>): { readonly book: VoteBook; readonly mark: string } {
+    const book = new VoteBook(), others = [...this.#chains].filter(([by]) => !voters.has(by) && !said.#chains.has(by))
+    for (const [by, c] of [...said.#chains, ...others]) book.#chains.set(by, c)
+    return { book, mark: others.map(([by, c]) => `${by}/${counting(c)}/${c.until}`).join() }
+  }
+
+  /**
    * The one word of `by` on a place where the closing of `closesMs` comes next: what it named there, or `CLOSES` if it
    * closed so far first. Undefined while it has none. `sinceMs`: the last closing before the place. What was said up to then says nothing
    * of it, or whoever starts at that closing would come to something else than those who were there before.
@@ -553,6 +605,12 @@ export class VoteBook implements Votes {
   datesListed(by: string, id: string): { readonly first: number; readonly last: number } | null {
     const u = this.#of(by), places = u?.c.listed.get(id)?.filter(({ place }) => place < u.n)
     return places === undefined || places.length === 0 ? null : { first: u!.c.dates[places[0]!.place]!, last: u!.c.dates[places.at(-1)!.place]! }
+  }
+
+  /** Whether somebody other than `self` listed the copy `id` by `atMs`, in a vote that counts. */
+  othersListed(id: string, self: string, atMs: number): boolean {
+    for (const by of this.#chains.keys()) if (by !== self && (this.datesListed(by, id)?.first ?? Number.POSITIVE_INFINITY) <= atMs) return true
+    return false
   }
 
   /** Whether a vote that counts lists the copy `id`. */

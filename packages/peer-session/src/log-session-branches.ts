@@ -275,8 +275,6 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
               },
             } : {}),
             sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
-            ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
-            ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
             ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
             // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
             ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),

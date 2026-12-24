@@ -312,8 +312,9 @@ export interface BootResponse {
   readonly cursors: Readonly<Record<string, string>>
   /**
    * The votes on each domain (the authority domain included), the first page, and where it ended
-   * (`pullAfter`'s `votesAfter`). None for a domain offered a checkpoint to a device with no cursor
-   * there: it reads them from the cut on once it starts from it (docs/FINALITY.md).
+   * (`pullAfter`'s `votesAfter`). None for a domain where the answer goes on from the device's cursor: a pull brings them.
+   * Those of a domain it starts from its signed state are from the cut on, and so are its entries. So it does for a device without
+   * a cursor of this service, and for one that lacks more than `SIGNED_AHEAD_ENTRIES` entries under that state.
    */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>
@@ -703,7 +704,7 @@ export type LogMomentTarget = { readonly factId: string } | { readonly atMs: num
 export interface LogMomentPending {
   readonly domain: string
   readonly factId: string
-  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, `CONTINUATION_EXECUTION_REQUIRED:<drv>`, missing content, ...). */
+  /** Why it waits (`DERIVATION_AWAITING_ATTESTATION:<drv>`, missing content, ...). */
   readonly reason: string
 }
 
@@ -861,6 +862,8 @@ export interface LogSessionOptions {
    * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
    */
   readonly engine?: (kind: CommitteeKind) => Promise<ProtocolEngineFactory>
+  /** From how many voters on a group's votes go by tag (docs/FINALITY.md, "Votes by tag"). For tests. */
+  readonly tagsFrom?: number
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
@@ -903,10 +906,6 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /** Locally installed implementations keyed by exact public continuation descriptor. */
-      readonly continuationRunners?: NonNullable<DerivationTableOptions['continuationRunners']>
-      /** Locally reexecute at most this many missing continuation predecessors per request (0–255, default 0). */
-      readonly maxContinuationReplaySteps?: number
       /**
        * Attest what this device runs for others:
        * - `'own'`: application submissions attach inline claims by default. Replaying a peer's
@@ -918,13 +917,7 @@ export interface LogSessionOptions {
        *   `publishAttestations()` once settled and folded in global order.
        */
       readonly attest?: boolean | 'deferred' | 'own'
-      /**
-       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
-       * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
-       * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
-       * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica
-       * waits for others' answers instead of answering differently.
-       */
+      /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**
        * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
@@ -942,7 +935,7 @@ export interface LogSessionOptions {
        * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
        * a claim for it arrives, when the time passes (checked on sync), when this device writes to
        * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
-       * `Infinity`: only on need. Never applies to continuations, to this device's own facts, or to
+       * `Infinity`: only on need. Never applies to this device's own facts, or to
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number

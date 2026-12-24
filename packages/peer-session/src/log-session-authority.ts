@@ -231,8 +231,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(async domain => {
       const cursor = response.cursors?.[domain]
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only
-      // usable if this device installed that checkpoint (otherwise it replays from the start)
-      const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
+      // usable if this device installed that checkpoint (otherwise it goes on from its cursor, or from the start)
+      const from = cursors[domain] !== undefined && response.votes[domain] === undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
       const page = firstPage(domain)
       const cutShort = response.firstPages[domain] !== undefined && bootFirstPage(response, domain) === undefined
       if (!page && !cutShort && cursor !== undefined) await session.takeBootDelta(domain, response, from)

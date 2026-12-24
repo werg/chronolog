@@ -24,6 +24,7 @@ import type {
   LogHistoryPage,
   LogReadEventsOptions,
   LogSimulation,
+  LogTrial,
   OpenedCell,
   LogInvitation,
   LogMaterialized,
@@ -492,6 +493,7 @@ export function serveLogApplication(
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
     givenUp: (domain?: string) => session.givenUp(domain),
     'givenUp.acknowledge': (domain?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(domain, factIds) },
+    'writes.leftOut': (factId: string, domain?: string) => session.leftOut(factId, domain),
     'orderer.toFollow': (domain?: string) => session.ordererToFollow(domain),
     'orderer.follow': (domain?: string) => session.followOrderer(domain),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
@@ -770,6 +772,7 @@ export interface RemoteLogApplication {
   /** `LogApplicationSession.givenUp`, on the owner's device: read it again on each change. */
   givenUp(domain?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
   acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
+  leftOut(factId: string, domain?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
   ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
   followOrderer(domain?: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once'>): Promise<RemoteLogOperation>
@@ -798,7 +801,7 @@ export interface RemoteLogApplication {
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
-  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogSimulation>
+  simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogTrial>
   routes(): Promise<Readonly<Record<string, string>>>
   publishRelease(params: Parameters<LogApplicationSession['publishRelease']>[0]): Promise<void>
   unpublishRelease(branch: string, options?: ApprovedBy): Promise<void>
@@ -1352,6 +1355,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
     givenUp: domain => call('givenUp', domain),
     acknowledgeGivenUp: async (domain, factIds) => { await call('givenUp.acknowledge', domain, factIds) },
+    leftOut: (factId, domain) => call('writes.leftOut', factId, domain),
     ordererToFollow: domain => call('orderer.toFollow', domain),
     followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>
@@ -1407,7 +1411,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     releases: () => call('releases'),
     history: params => call('history', params ?? {}),
     exportHistory: request => call('exportHistory', request),
-    simulate: submission => abortableCall<LogSimulation>('simulate', submission),
+    simulate: submission => abortableCall<LogTrial>('simulate', submission),
     routes: () => call('routes'),
     publishRelease: params => call('publishRelease', params),
     unpublishRelease: (branch, how) => call('unpublishRelease', branch, ...(how === undefined ? [] : [how])),

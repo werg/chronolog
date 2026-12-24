@@ -3,12 +3,12 @@ import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } fro
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
-import { AskBudget, CLOCK_NOISE_MS, closesThrough, type OpenDate, voteDueAt } from './vote-due.js'
+import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
-import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
+import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -34,17 +34,18 @@ import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin } from '@chrono
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners, voteBefore, votedOn, voteName, votesDomain, votesRecord, votesStanding, votesTogether, type OuterEntry, signersIn } from './entry-log.js'
+import { entryHolds, entryRow, outerEntry, signerKeys, signersOf as entrySigners, votedOn, votesBehind, votesDomain, votesNames, votesRecord, votesStanding, votesTogether, type OuterEntry, signersIn } from './entry-log.js'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { hkdfSha256 } from '@chronolog/crypto'
-import { voteOf, type Vote } from './vote-book.js'
+import { LISTED_AT_ONCE, voteOf, type Vote } from './vote-book.js'
 import { shownCheck } from './shown-check.js'
 import { logOf, type AuthorityCheck } from './authority-sources.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
+import { decodeTagMail, isTagMail, packTagMail, placeOf, sortTagMail, type TagMail } from './tag-mail.js'
 import { keysChanged } from './layered-map.js'
-import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
+import { signVote, type OwnVote } from './own-votes.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { inCircle } from './circles.js'
 import { checkpointBeside, rootNamed, rootsList, showEarly, showRoot, signersOf } from './signed-root.js'
@@ -68,7 +69,7 @@ import {
 } from './log-session-identity.js'
 import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag, SIGNED_AHEAD_ENTRIES } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
@@ -76,7 +77,7 @@ import { contentRootOf } from './content-bytes.js'
 import { PICTURE_MAX_BYTES, type PictureSet } from './picture.js'
 import { signedPicture } from './published-picture.js'
 import {
-  LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
+  LogSignalAuthorUnknownError, atReceiverClock, checkSignalChain, decodePresenceTick, isPresenceTick, signalClockOffset, checkLogSignalFrame, decodeLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
 
@@ -150,11 +151,15 @@ interface VoteDuty {
   readonly open: readonly DateMark[]
   /** The times that somebody waits for to be closed (`askClosing`). */
   readonly asked: readonly number[]
+  /** The next of the deadlines this service was told of (`ToldDeadlines`), which are kept beside it. */
+  readonly due?: number
   /**
    * When `by` began in a log with a past. It closes nothing for a while from then (`closesFrom`), so that whoever has votes
    * of the keys before it, or entries this service lost, can bring them.
    */
   readonly sinceMs?: number
+  /** How long somebody has waited there without a pause. */
+  readonly rush?: Rush
 }
 /** From when a voter closes anything (`VoteDuty.sinceMs`). */
 const closesFrom = ({ sinceMs }: VoteDuty, { quietMs, intervalMs }: ResolvedSettlement): number => (sinceMs === undefined ? Number.NEGATIVE_INFINITY : sinceMs + Math.max(quietMs, intervalMs))
@@ -174,6 +179,8 @@ const VOTE_RUN_ENTRIES = 64 * LISTED_AT_ONCE, SEEN_RUN_ENTRIES = 4096
 const MAX_ASKED = 256
 /** Entries that come within this share of the time a voter waits are one mark: a duty holds a hundred or so, however busy the log is. */
 const MARKS_PER_WAIT = 50
+/** Whether what somebody sent is a list of times. */
+const isTimes = (times: unknown): times is readonly number[] => Array.isArray(times) && times.every(t => Number.isSafeInteger(t) && t >= 0)
 /**
  * `marks` with these dates, which came at `now`. Those dated ahead are marks of their own, `[last, first, last]`, each of dates about as
  * far ahead (a tenth): so whoever dates ahead holds up nobody else.
@@ -227,7 +234,10 @@ const EntryKeys = {
   named: (logId: string, domain: string, id: string) => `${LogStoreKeys.domain(logId, domain)}/nm/${id}`,
   /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
+  /** The vote on the authority whose signature stands for this one on another domain (`Vote.signs`), by its copy. */
+  signedBy: (logId: string, by: Uint8Array, copy: string) => `${LogStoreKeys.domain(logId, votesDomain(AUTHORITY_DOMAIN))}/sb/${bytesToHex(by)}/${copy}`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
+  deadlines: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/deadlines`,
   /** The logs that owe a vote with no further write, and when (service clock): a service that starts wakes just these. */
   owed: 'vote-owed/',
   nextVote: (logId: string) => `vote-owed/${logId}`,
@@ -1579,7 +1589,10 @@ export class LogService {
     // starting after a checkpoint's cut still gets it
     const indexMs = shownAuthorTime(entry) ?? this.#now() + maxFutureSkewMs
     this.#put(EntryKeys.byTime(logId, entry.domain) + logTimeKey(indexMs) + '-' + copy, key)
-    if (domain === votesDomain(AUTHORITY_DOMAIN)) await this.#rightsSigned(logId, entry)
+    if (domain === votesDomain(AUTHORITY_DOMAIN)) {
+      await this.#rightsSigned(logId, entry)
+      if (said !== null) for (const signed of signsOf(said)) this.#put(EntryKeys.signedBy(logId, said.head.by, bytesToHex(signed)), copy)
+    }
     this.#appended.add(logId)
     const announced = this.#announce(logId)
     const tag = noticeTag(logId, domain, copy)
@@ -2078,6 +2091,7 @@ export class LogService {
     const boxes = await this.#checkLockboxes(log, registers, lockboxes, said.by)
     if (!boxes.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: boxes.reason }
     await this.#storeEntry(logId, { row, said, keys }, skew)
+    this.#askBudget(logId).came(AUTHORITY_DOMAIN)
     log.authority = registers
     log.authorityEval = evaluateAuthority(genesis, registers)
     log.authorityEvalFor = registers
@@ -2208,11 +2222,14 @@ export class LogService {
           // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
           // dated past its cut, then everything stored since this answer; any other replays from the start
           // One of a store before this one is as good as none
-          const at = request.cursors?.[domain], known = at === undefined || at === '' || at.startsWith(log.store) ? at : undefined
+          const at = request.cursors?.[domain], own = at === undefined || at === '' || at.startsWith(log.store) ? at : undefined
+          // One that lacks many entries under the signed state is answered as a new one is. It follows the authority by its entries, wherever it is
+          const missed = own === undefined || domain === AUTHORITY_DOMAIN || best?.bundle === undefined ? undefined : await this.#entryPage(log, domain, own, BOOT_DELTA_ENTRIES, true)
+          const known = missed !== undefined && missed.entries.filter(entry => entry.at <= best!.throughMs).length > SIGNED_AHEAD_ENTRIES ? undefined : own
           const cursor = known ?? (best !== null ? `${log.store}.t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
           // Read independent indexes together from committed storage without holding the write queue
           const [page, voted] = await readTogether(
-            this.#entryPage(log, domain, cursor, BOOT_DELTA_ENTRIES, true),
+            known !== undefined && missed !== undefined ? Promise.resolve(missed) : this.#entryPage(log, domain, cursor, BOOT_DELTA_ENTRIES, true),
             // As the entries: past the checkpoint's cut. A device that holds a cursor pulls them from its own
             this.#votePage(log, domain, known === undefined ? cursor : undefined, BOOT_DELTA_ENTRIES, true),
           )
@@ -2229,11 +2246,19 @@ export class LogService {
       // Without it the device asks for the same, one round later
       const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
       const signed: Record<string, readonly StoredLogEntry[]> = {}
+      const told = new Map(domainResults.flatMap(({ domain, known, voted }) => (known === undefined ? [[domain, votesTogether(voted.entries)] as const] : []))), ofAuthority = told.get(AUTHORITY_DOMAIN)
+      // A vote that one on the authority is signed for comes with that one, also where the authority starts later
+      if (ofAuthority !== undefined) for (const [by, copy] of [...told.values()].flatMap(({ bare }) => bare)) {
+        const signing = await this.#getCommitted<string>(EntryKeys.signedBy(logId, by, copy))
+        if (signing === null || ofAuthority.rows.some(row => row.copy === signing)) continue
+        const key = await this.#getCommitted<string>(LogStoreKeys.fact(logId, votesDomain(AUTHORITY_DOMAIN), signing)), row = key && await this.#getCommitted<StoredLogEntry>(key)
+        if (row) { ofAuthority.rows.push(row); ofAuthority.signed.push(row) }
+      }
       for (const { domain, best, known, page, voted } of domainResults) {
         bestCheckpoints[domain] = best === null || known !== undefined ? best : checkpointBeside(best, voted.entries)
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        if (known === undefined) { ({ rows: votes[domain], signed: signed[domain] } = votesTogether(voted.entries)); voteCursors[domain] = voted.next }
+        if (known === undefined) { ({ rows: votes[domain], signed: signed[domain] } = told.get(domain)!); voteCursors[domain] = voted.next }
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
         if (known === undefined && best === null) {
@@ -2392,6 +2417,7 @@ export class LogService {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
     }
+    if (on === null) await this.#closeDeadlines(log)
     const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
     for (const item of items) admitted.push(await this.#admitEntry(log, spec, on, item, batch, evaluations))
@@ -2405,7 +2431,7 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
     for (const entry of pending) entries.push(await this.#storeEntry(logId, entry, skew))
-    if (on === null) await this.#cameNow(log)
+    if (on === null) { this.#askBudget(logId).came(domain, pending.length); await this.#cameNow(log) }
     const by = this.#dutyPolicy(log, domain) === null ? {} : { by: this.identity.id }, at = this.#now()
     return admitted.map(a => {
       if (!('pendingIndex' in a)) return a
@@ -2420,21 +2446,25 @@ export class LogService {
     try { outer = outerEntry(entry); ids = entrySigners([entry]).map(id => bytesToHex(id) as PrincipalId) } catch (err) { throwHostFault(err); return null }
     const beside = keysBeside(keys), left = ids.filter(id => beside(id) === null), known = left.length === 0 ? null : await this.#keysOf(logId, left)
     const keyOf: KeyOf = id => beside(id) ?? known?.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null
-    let held: boolean | undefined = outer.entry.seal !== null ? undefined : [...batch.values()].some(({ said }) => said !== null && voteBefore(said) === voteName(outer.entry.head.by, outer.id)) || await this.#followed(logId, outer)
+    let held: boolean | undefined = outer.entry.seal !== null ? undefined : [...batch.values()].some(({ said }) => said !== null && votesBehind(said).some(name => votesNames(outer).includes(name))) || await this.#followed(logId, outer)
     const holds = () => held ??= entryHolds(outer, keyOf)
     return { outer, keyOf, holds, needsKey: () => left.length > 0 && !holds() }
   }
 
   /** Whether a vote here names this one, which came without its signature: whoever gave that one signed for both (docs/ENTRY_FORMAT.md §11). */
-  async #followed(logId: string, { entry: { head }, id }: OuterEntry): Promise<boolean> {
+  async #followed(logId: string, outer: OuterEntry): Promise<boolean> {
+    const { entry: { head } } = outer, names = votesNames(outer)
     if (votedOn(head.domain) === null || head.at === null) return false
-    const name = voteName(head.by, id), prefix = EntryKeys.byTime(logId, head.domain)
+    if (await this.#signedByOther(logId, outer) !== null) return true
+    const prefix = EntryKeys.byTime(logId, head.domain)
     for await (const { value } of this.store.iteratePrefix(prefix, { after: `${prefix}${logTimeKey(head.at)}-~`, limit: FOLLOWERS_READ })) {
       const row = await this.#get<StoredLogEntry>(decodeRecord<string>(value)), vote = row?.entry === undefined ? null : outerEntry(row.entry).entry
-      if (vote !== null && 'parts' in vote && voteBefore(vote) === name) return true
+      if (vote !== null && 'parts' in vote && votesBehind(vote).some(name => names.includes(name))) return true
     }
     return false
   }
+  /** The vote on the authority that this one is signed by, where one is (`Vote.signs`): by its copy. */
+  #signedByOther(logId: string, { entry: { head }, copy }: OuterEntry): Promise<string | null> { return this.#get<string>(EntryKeys.signedBy(logId, head.by, bytesToHex(copy))) }
 
   /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. */
   #readGiven(logId: string, spec: DomainRecord, { entry }: GivenEntry, signers: GivenSigners | null): { readonly ok: false; readonly code: 'ENTRY_INVALID'; readonly reason: string } | ReadEntry {
@@ -2452,7 +2482,7 @@ export class LogService {
     const { authority } = log, { logId } = log.genesis
     if (authority.askedMs === 0 || 'sealing' in entry || !(by in authority.signers.proofs || (isJoined(authority, by) && !authority.revoked.has(by)))) return false
     const said = readVoteRoot(entry.parts.filter(([name]) => name !== 'after')), of = said?.root ?? null
-    if (said === null || of === null || of.through === null || of.authority !== of.through || entry.parts.some(([name]) => !['request', 'after', 'under', 'root', 'out', 'approved', 'with'].includes(name))) return false
+    if (said === null || of === null || of.through === null || of.authority !== of.through || entry.parts.some(([name]) => !['request', 'after', 'under', 'root', 'out', 'signs', 'approved', 'with'].includes(name))) return false
     const had = await this.#get<SignedRights>(EntryKeys.signedRights(logId) + by)
     if (had !== null && had.through >= of.through) return false
     return this.#registersBeforeInFold(log, await this.#authorityFold(log), of.through + 1).timeMs === of.through
@@ -3166,19 +3196,34 @@ export class LogService {
     return this.#run(async () => {
       const given: ServiceVote[] = []
       const logs = logId !== undefined ? [logId] : [...this.#logs.keys()]
-      for (const id of logs) {
-        const log = await this.#getLog(id), nextAt = await this.#voteIn(log, given)
-        // Kept with the log: a host may build a service for one call
-        if ((await this.#get<number>(EntryKeys.nextVote(id))) !== nextAt) {
-          if (nextAt === null) this.#del(EntryKeys.nextVote(id)); else this.#put(EntryKeys.nextVote(id), nextAt)
-        }
-        if (nextAt !== null) {
-          const delay = nextAt - this.#now()
-          queueMicrotask(() => this.#scheduleVote(id, delay))
-        }
-      }
+      for (const id of logs) await this.#voteNow(await this.#getLog(id), given)
       return given
     })
+  }
+
+  async #voteNow(log: HostLogState, given: ServiceVote[]): Promise<void> {
+    const { logId } = log.genesis, nextAt = await this.#voteIn(log, given)
+    // Kept with the log: a host may build a service for one call
+    if ((await this.#get<number>(EntryKeys.nextVote(logId))) !== nextAt) {
+      if (nextAt === null) this.#del(EntryKeys.nextVote(logId)); else this.#put(EntryKeys.nextVote(logId), nextAt)
+    }
+    if (nextAt !== null) {
+      const delay = nextAt - this.#now()
+      queueMicrotask(() => this.#scheduleVote(logId, delay))
+    }
+  }
+
+  /**
+   * Before entries are taken: where a deadline has passed and this service hasn't closed it yet, because it was away, it does so first. Else it would take one dated before it that
+   * was written after. Only the first entry after a vote looks, which reads that date anyway.
+   */
+  async #closeDeadlines(log: HostLogState): Promise<void> {
+    const { logId } = log.genesis, now = this.#now()
+    if (this.#came.has(logId) || !this.#signsFor(log)) return
+    const owed = await this.#get<number>(EntryKeys.nextVote(logId))
+    if (owed === null || owed > now) return
+    const duties = await Promise.all(this.#votedDomains(log).map(d => this.#get<VoteDuty>(EntryKeys.duty(logId, d.domain))))
+    if (duties.some(duty => duty?.due !== undefined && duty.due < now)) await this.#voteNow(log, [])
   }
 
   /** What this service owes as a voter of `log` now, and when it next owes something (null: nothing is). */
@@ -3192,11 +3237,13 @@ export class LogService {
     const waitMs = Math.max(0, ...domains.map(d => d.signs === null ? 0 : Math.max(d.signs.quietMs, d.signs.intervalMs)))
     const came = this.#came.get(logId) ?? { fromMs: now, untilMs: now }
     const held = await Promise.all(domains.map(async d => ({ ...d, before: await this.#dutyOf(log, d.domain, voter.key) })))
-    const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty })[]
+    const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty; readonly told: ToldDeadlines | null; readonly deadlines: readonly OpenDate[] })[]
     for (const d of held) {
       const read = await this.#seeDates(log, d, d.before, waitMs, came)
       if (read.more) nextAt = now
-      seen.push({ ...d, duty: read.duty })
+      const { due } = read.duty, told = due !== undefined && due <= now ? await this.#get<ToldDeadlines>(EntryKeys.deadlines(logId, d.domain)) : null
+      const deadlines = told !== null ? deadlineDates(told.kept.map(([t]) => t), told.manyUntilMs, Number.NEGATIVE_INFINITY, now) : due === undefined ? [] : deadlineDates([due], undefined, Number.NEGATIVE_INFINITY, now)
+      seen.push({ ...d, duty: read.duty, told, deadlines })
       if (read.turns.length > 0) turns.push(...read.turns)
     }
     for (const d of seen) if (d.domain !== AUTHORITY_DOMAIN && turns.length > 0) d.duty = { ...d.duty, open: markDates(d.duty.open, turns, waitMs, now, came) }
@@ -3209,10 +3256,19 @@ export class LogService {
     }
     for (const d of seen) {
       const closed = Math.min(...[d, ...authority === undefined ? [] : [authority]].flatMap(({ signs, duty }) => signs === null ? [] : [duty.closed]))
+      if (d.told !== null && d.duty.due! <= closed) d.duty = this.#deadlinesLeft(logId, d.domain, d.duty, d.told, closed)
       const duty = { ...d.duty, open: d.duty.open.some(([t]) => t <= closed) ? d.duty.open.filter(([t]) => t > closed) : d.duty.open, asked: d.duty.asked.some(t => t <= closed) ? d.duty.asked.filter(t => t > closed) : d.duty.asked }
       if ((Object.keys(duty) as (keyof VoteDuty)[]).some(name => duty[name] !== d.before[name])) this.#put(EntryKeys.duty(logId, d.domain), duty satisfies VoteDuty)
     }
     return Number.isFinite(nextAt) ? nextAt : null
+  }
+
+  /** Keep what `closed` leaves of a domain's deadlines, and in its duty the next of them. */
+  #deadlinesLeft(logId: string, domain: string, { due: _due, ...duty }: VoteDuty, told: ToldDeadlines, closed: number): VoteDuty {
+    const kept = told.kept.filter(([t]) => t > closed), many = told.manyUntilMs !== undefined && told.manyUntilMs > closed ? { manyUntilMs: told.manyUntilMs } : {}
+    if (kept.length === 0 && many.manyUntilMs === undefined) { this.#del(EntryKeys.deadlines(logId, domain)); return duty }
+    this.#put(EntryKeys.deadlines(logId, domain), { kept, ...many } satisfies ToldDeadlines)
+    return { ...duty, due: deadlineDates(kept.map(([t]) => t), many.manyUntilMs, closed, this.#now())[0]!.t }
   }
 
   /**
@@ -3252,33 +3308,45 @@ export class LogService {
   }
 
   readonly #askBudgets = new Map<string, AskBudget>()
+  #askBudget(logId: string): AskBudget {
+    let budget = this.#askBudgets.get(logId)
+    if (budget === undefined) this.#askBudgets.set(logId, budget = new AskBudget())
+    return budget
+  }
   /**
-   * Somebody waits until `throughMs` is closed: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
-   * It closes past that time also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more. Only who may
-   * write in the domain can ask, so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
+   * Somebody waits until `times` are closed. For those that have come this service votes soon where it is a voter, and tells the others who listen
+   * (`LogChangeNotice.asked`), as often as entries come and a little more (`AskBudget`). A time to come is a deadline: it closes past that once it has passed, also when nobody is
+   * there any more (`keepDeadlines`). It closes past each also where nothing is dated there. Only who may write in the domain can ask, and for the authority who may read the log, which whoever orders a domain waits for. Anything else is dropped, and nobody is told.
    */
-  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly throughMs: number }>): Promise<void> {
+  askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly times: readonly number[] }>): Promise<void> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId), { domain, throughMs } = request.body, now = this.#now()
-      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Number.isSafeInteger(throughMs) || throughMs < 0) return
-      const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1)
-      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
-      const budget = this.#askBudgets.get(logId) ?? new AskBudget()
-      this.#askBudgets.set(logId, budget)
-      if (!budget.take(log.authority.accountOf(by) ?? by, policy.intervalMs, now)) return
-      const signs = this.#dutyPolicy(log, domain) !== null || this.#dutyPolicy(log, AUTHORITY_DOMAIN) !== null
-      if (signs) {
-        const duty = await this.#dutyOf(log, domain, this.#voterKey(log))
-        // Closed already, or waited for: more of them change nothing
-        if (throughMs > duty.closed && !duty.asked.includes(throughMs) && duty.asked.length < MAX_ASKED) {
-          // Where nothing here is dated at that time or later, it counts as the date of something that came now
-          const open = duty.open.some(([t]) => t >= throughMs && t <= now) ? duty.open : markDates(duty.open, [throughMs], Math.max(policy.quietMs, policy.intervalMs), now, { fromMs: now, untilMs: now })
-          this.#put(EntryKeys.duty(logId, domain), { ...duty, open, asked: [...duty.asked, throughMs] } satisfies VoteDuty)
-          await this.#voteBy(logId, now)
+      const log = await this.#getLog(logId), { domain } = request.body, times: unknown = request.body.times, now = this.#now()
+      if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !isTimes(times) || times.length === 0 || times.length > DEADLINES_EACH) return
+      const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1), joined = this.#allows(log, by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', logId)
+      if (policy === undefined || !(joined || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
+      const signs = this.#dutyPolicy(log, domain) !== null || this.#dutyPolicy(log, AUTHORITY_DOMAIN) !== null, person = joined ? log.authority.accountOf(by) ?? by : ''
+      const ahead = times.filter(t => t > now), come = Math.max(...times.filter(t => t <= now + policy.maxFutureSkewMs))
+      let duty = signs ? await this.#dutyOf(log, domain, this.#voterKey(log)) : null
+      const had = duty
+      if (duty !== null && ahead.length > 0 && policy.closingEveryMs === null) {
+        const told = keepDeadlines(await this.#get<ToldDeadlines>(EntryKeys.deadlines(logId, domain)) ?? { kept: [] }, ahead, person)
+        duty = this.#deadlinesLeft(logId, domain, duty, told, duty.closed)
+      }
+      if (Number.isFinite(come)) {
+        if (this.#askBudget(logId).take(domain, person === '' ? by : person, policy.intervalMs, now)) {
+          // Closed already, or waited for: more of them change nothing
+          if (duty !== null && come <= now && come > duty.closed && !duty.asked.includes(come) && duty.asked.length < MAX_ASKED) {
+            // Where nothing here is dated at that time or later, it counts as the date of something that came now
+            const open = duty.open.some(([t]) => t >= come && t <= now) ? duty.open : markDates(duty.open, [come], Math.max(policy.quietMs, policy.intervalMs), now, { fromMs: now, untilMs: now })
+            duty = { ...duty, open, asked: [...duty.asked, come], rush: rushed(duty.rush, now, policy) }
+          }
+          this.#appended.add(logId)
+          this.#announce(logId).asked.push([domain, come])
         }
       }
-      this.#appended.add(logId)
-      this.#announce(logId).asked.push([domain, throughMs])
+      if (duty === null || duty === had) return
+      this.#put(EntryKeys.duty(logId, domain), duty satisfies VoteDuty)
+      await this.#voteBy(logId, duty.asked === had!.asked ? duty.due! + policy.quietMs : now)
     })
   }
 
@@ -3305,13 +3373,13 @@ export class LogService {
   }
 
   /** Give the votes this service owes on one domain now, which close it past the dates of `over`; when it next owes something (null: nothing is). */
-  async #voteOn(log: HostLogState, voter: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, over: readonly (VotedDomain & { readonly duty: VoteDuty })[], given: ServiceVote[]): Promise<{ readonly duty: VoteDuty; readonly nextAt: number | null }> {
+  async #voteOn(log: HostLogState, voter: Voter, domain: string, policy: ResolvedSettlement, duty: VoteDuty, over: readonly (VotedDomain & { readonly duty: VoteDuty; readonly deadlines: readonly OpenDate[] })[], given: ServiceVote[]): Promise<{ readonly duty: VoteDuty; readonly nextAt: number | null }> {
     const now = this.#now(), from = closesFrom(duty, policy), lastAt = async () => (await voter.journal.last(domain, 'entry'))?.n ?? null, unlisted = duty.cursor !== duty.seen || duty.deferred.some(c => c[1]! <= now)
     const openIn = (d: VoteDuty): OpenDate[] => [
       // Whoever had a right until then could still date something before that
-      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
+      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(o => o.deadlines.filter(({ t }) => t > d.closed)), ...over.flatMap(({ domain: of, topics, duty: { open, asked, rush } }) => open.flatMap(([t, , untilMs]) =>
       // The times of a calendar everybody has known for long
-      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
+      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t), pauseMs: askedPause(policy, rush) }] : []))]
     if (openIn(duty).length === 0) return { duty, nextAt: null }
     const last = await lastAt(), due = voteDueAt(policy, openIn(duty), last, now)
     if (due === null || due > now) return { duty, nextAt: due }
@@ -3546,8 +3614,8 @@ export class LogService {
     const given = (votes as readonly Uint8Array[]).map(vote => { try { return entryRow(genesis.logId, records, vote) } catch (err) { throwHostFault(err); throw new Error('COPY_ENTRY_INVALID', { cause: err }) } })
     // What stands for the last of a page came with the page before
     const named = new Set<string>()
-    for (const { outer } of given) if (outer.entry.seal === null && await this.#followed(genesis.logId, outer)) named.add(voteName(outer.entry.head.by, outer.id))
-    const standing = votesStanding(given.map(({ outer }) => outer), keyOf, named)
+    for (const { outer } of given) if (outer.entry.seal === null && await this.#followed(genesis.logId, outer)) for (const name of votesNames(outer)) named.add(name)
+    const standing = votesStanding(given.map(({ outer }) => outer), keyOf, name => named.has(name))
     return {
       votes: given.map(({ row, outer }) => {
         if (!standing.has(outer)) throw new Error('COPY_ENTRY_INVALID')
@@ -4386,6 +4454,7 @@ export class LogService {
    * frame and a request around it. Replays inside the freshness window are refused.
    */
   async relaySignalFrame(logId: string, frame: Uint8Array, to: string | null = null, keys: readonly WholeKey[] = []): Promise<{ readonly ring: string; readonly seq: number }> {
+    if (isTagMail(frame)) return this.#relayTagMail(logId, frame, to)
     const { author, topic, ring } = await this.#run(async () => {
       const log = await this.#getLog(logId)
       if (isPresenceTick(frame)) return this.#checkPresenceTick(log, frame, to)
@@ -4444,18 +4513,34 @@ export class LogService {
     try { tick = decodePresenceTick(bytes, log.genesis.logId) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
     if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
     const ring = this.#ring(log.genesis.logId)
-    const key = `${tick.authorKeyId}:${tick.session}`
-    const chain = ring.chains.get(key)
-    const now = this.#now()
-    if (chain === undefined || chain.expiresAtMs <= now) throw new Error('SIGNAL_CHAIN_UNKNOWN')
-    if (tick.step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')
-    const at = chain.issuedAtMs + tick.step * chain.stepMs
-    if (tick.step > chain.steps || Math.abs(now - at) > REQUEST_FRESHNESS_MS) throw new Error(`SIGNAL_REQUEST_STALE:${this.#now()}`)
-    if (!checkPresenceChain(chain.value, chain.step, tick.value, tick.step)) throw new Error('SIGNAL_REQUEST_INVALID')
+    return { author: await this.#onChain(log, ring, tick.authorKeyId, tick, true), topic: LOG_PRESENCE_TOPIC, ring }
+  }
+
+  /** The author of an unsigned frame, by the next step of the chain it anchored here. `dated`: a step has its time. */
+  async #onChain(log: HostLogState, ring: SignalRing, by: PrincipalId, { session, step, value }: { readonly session: string; readonly step: number; readonly value: Uint8Array }, dated: boolean): Promise<PrincipalId> {
+    const chain = ring.chains.get(`${by}:${session}`), now = this.#now()
+    if (chain === undefined || chain.expiresAtMs <= now || (chain.stepMs !== 0) !== dated) throw new Error('SIGNAL_CHAIN_UNKNOWN')
+    if (step <= chain.step) throw new Error('SIGNAL_REQUEST_REPLAYED')
+    if (step > chain.steps || (dated && Math.abs(now - (chain.issuedAtMs + step * chain.stepMs)) > REQUEST_FRESHNESS_MS)) throw new Error(`SIGNAL_REQUEST_STALE:${now}`)
+    if (!checkSignalChain(chain.value, chain.step, value, step)) throw new Error('SIGNAL_REQUEST_INVALID')
     if (!await this.#canUseSignals(log, chain.author, 'signal')) throw new Error('SIGNAL_UNAUTHORIZED')
-    chain.step = tick.step
-    chain.value = tick.value
-    return { author: chain.author, topic: LOG_PRESENCE_TOPIC, ring }
+    chain.step = step
+    chain.value = value
+    return chain.author
+  }
+
+  /** Votes by tag, and halves of the keys for them (tag-mail.ts): each recipient who listens now gets its own part (`#signalFor`), and none is kept. */
+  async #relayTagMail(logId: string, bytes: Uint8Array, to: string | null): Promise<{ readonly ring: string; readonly seq: number }> {
+    const { ring, from, mail } = await this.#run(async () => {
+      const log = await this.#getLog(logId)
+      if (to !== null) throw new Error('SIGNAL_RECIPIENT_INVALID')
+      let frame: ReturnType<typeof decodeTagMail>
+      try { frame = decodeTagMail(logId, bytes) } catch (error) { throw new Error('SIGNAL_REQUEST_INVALID', { cause: error }) }
+      const ring = this.#ring(logId)
+      return { ring, from: await this.#onChain(log, ring, frame.author, frame, false), mail: frame.mail }
+    })
+    this.#emitSignal(logId, { seq: ring.seq, from, to: null, topic: LOG_VOTES_TOPIC, payload: { m: mail }, sentAtMs: this.#now() })
+    return { ring: ring.id, seq: ring.seq }
   }
 
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
@@ -4472,12 +4557,23 @@ export class LogService {
     for (const w of this.#watchers) {
       if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
       // Who was removed since hears no more, also of that
-      if (log === undefined || log.state !== 'open') { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) w.push(this.#signalFor(log, w.signerHex, signal))
+      if (log === undefined || log.state !== 'open') { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) { const seen = this.#signalFor(log, w.signerHex, signal); if (seen !== null) w.push(seen) }
     }
   }
 
-  /** A change notice as `principalHex` may see it: whole for a reader of the log, `noticeForGuest` otherwise. */
-  #signalFor(log: HostLogState, principalHex: PrincipalId, signal: RelayedSignal): RelayedSignal {
+  /** By the mail as it came: who gets what of it. */
+  readonly #sorted = new WeakMap<object, ReturnType<typeof sortTagMail>>()
+  /** A signal as `principalHex` may see it. A change notice: whole for a reader of the log, `noticeForGuest` otherwise. Votes by tag: its own part, null if there is none. */
+  #signalFor(log: HostLogState, principalHex: PrincipalId, signal: RelayedSignal): RelayedSignal | null {
+    if (signal.topic === LOG_VOTES_TOPIC) {
+      const { m } = signal.payload as { readonly m?: readonly TagMail[] }
+      // The signed frame that begins a chain: nobody but its author has a use for it
+      if (m === undefined) return null
+      let sorted = this.#sorted.get(m)
+      if (sorted === undefined) this.#sorted.set(m, sorted = sortTagMail(m))
+      const own = sorted.get(placeOf(principalHex))
+      return own === undefined ? null : { ...signal, payload: { m: packTagMail(own) } }
+    }
     if (signal.topic !== LOG_CHANGED_SIGNAL || signal.payload === null || this.#allows(log, principalHex, 'read', log.genesis.logId)) return signal
     return { ...signal, payload: noticeForGuest(signal.payload as LogChangeNotice) }
   }
@@ -4550,7 +4646,8 @@ export class LogService {
   }
 
   async #pushedSignal(log: HostLogState, principalHex: PrincipalId, signal: RelayedSignal): Promise<RelayedSignal | null> {
-    return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+    const seen = this.#signalFor(log, principalHex, signal)
+    return seen !== null && await this.#canUseSignals(log, principalHex, 'signal_poll') ? seen : null
   }
 
   /**
@@ -4564,7 +4661,8 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       const views = await Promise.all(listeners.map(key => this.#pushedSignal(log, key, signal).catch(() => null)))
-      // #signalFor has exactly two non-null views, the original and the
+      if (signal.topic === LOG_VOTES_TOPIC) return views
+      // Of any other signal #signalFor has exactly two non-null views, the original and the
       // public projection. Preserve object identity for one encoding per view.
       const guest = views.find(view => view !== null && view !== signal)
       return guest ? views.map(view => view === null || view === signal ? view : guest) : views

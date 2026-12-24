@@ -8,7 +8,6 @@ import { DerivationTable, type DerivationClaim, type DerivePolicy } from './deri
 import { MissingDependencyError } from './sandbox-errors.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
-import { pinnedFixture } from './pinned-continuation-fixture.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
@@ -418,31 +417,27 @@ async function readDescriptorEmulator(env: Env): Promise<string> {
 }
 
 describe('chronolog:derive reading the log', () => {
-  it('keeps pinned continuation and WASI runs independent of the log view and attributes each use to its fact', async () => {
-    const e = await pinnedFixture()
-    const program = `cas:sha256-${await e.cas.put(buildInvocationWasiProcWasm(), [], 'public')}`
-    const wasi = await putWasiProcV3Descriptor(e.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  it('keeps a WASI run independent of the log view and attributes each use to its fact', async () => {
+    const env = await setup()
+    const program = `cas:sha256-${await env.cas.put(buildInvocationWasiProcWasm(), [], 'public')}`
+    const wasi = await putWasiProcV3Descriptor(env.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
       profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
-    const env = { cas: e.cas, fn: e.fn, reducer: `cas:sha256-${await e.cas.put(utf8(REDUCER), [], 'public')}` }
-    const facts: string[] = []
-    const t = e.table({ allowed: new Set([e.fn, wasi]), onUse: (_answer, id) => { if (id !== undefined) facts.push(id) } })
-    const sandbox = new QuickJsSandbox()
+    const sandbox = new QuickJsSandbox(), facts: string[] = []
+    const t = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([wasi]), policy: { mode: 'execute' }, onUse: (_answer, id) => { if (id !== undefined) facts.push(id) } })
+    const req = { fn: wasi, context: null, inputs: { args: ['tick'], intentId: 'wasi', timeMs: 1 } }
     try {
-      for (const req of [{ ...e.request }, { fn: wasi, context: null, inputs: { args: ['tick'], intentId: 'wasi', timeMs: 1 } }]) {
-        const run = async (price: number, factId: string) => {
-          const input = call(env, t, { req })
-          return value(await sandbox.invoke({ ...input, topics: { prices: { tea: price } }, tx: { ...input.tx!, factId } }))
-        }
-        const first = await run(3, ALICE)
-        expect(first.out).toMatchObject(req.fn === wasi ? { exitCode: 0 } : { sequence: 1 })
-        const answer = t.known(req)!
-        expect(answer.view).toBeUndefined()
-        expect(answer.reads).toEqual(req.fn === wasi ? { entries: {}, dirs: {}, log: [], pure: true } : { context: null })
-        expect(await run(4, BOB)).toEqual(first)
-        expect(t.known(req)).toBe(answer)
+      const run = async (price: number, factId: string) => {
+        const input = call(env, t, { req })
+        return value(await sandbox.invoke({ ...input, topics: { prices: { tea: price } }, tx: { ...input.tx!, factId } }))
       }
-      expect(e.executed).toEqual([e.request.inputs])
-      expect(facts).toEqual([ALICE, BOB, ALICE, BOB])
+      const first = await run(3, ALICE)
+      expect(first.out).toMatchObject({ exitCode: 0 })
+      const answer = t.known(req)!
+      expect(answer.view).toBeUndefined()
+      expect(answer.reads).toEqual({ entries: {}, dirs: {}, log: [], pure: true })
+      expect(await run(4, BOB)).toEqual(first)
+      expect(t.known(req)).toBe(answer)
+      expect(facts).toEqual([ALICE, BOB])
     } finally { sandbox.dispose() }
   })
 

@@ -131,7 +131,7 @@ export class PrivateContent {
     return asked.map(([hash, at], i) => {
       const open = openSealed(epoch => this.#states.keyNamed(domain, epoch), nodes[i]!)
       if (open.hash !== hash) throw new Error(`CONTENT_INVALID:${hash}`)
-      places.tell([[hash, at]])
+      places.tell([[hash, at]], [at])
       places.hear(open.below)
       return open
     })

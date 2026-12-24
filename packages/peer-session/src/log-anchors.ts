@@ -303,6 +303,9 @@ export function withWeights(from: number, signers: readonly PrincipalId[], polic
 }
 
 /** The one segment of a policy that names keys only (its signers never change). */
+/** Where a step has a domain go on because too few of its voters were left: they decide up to `throughMs`, and after it those who vote after the step of `atMs`. */
+export interface NamedEnd { readonly throughMs: number; readonly atMs: number }
+
 export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | 'weights' | 'roleWeight'>): SignerSegment[] {
   return [withWeights(Number.NEGATIVE_INFINITY, [...policy.keys].sort(), policy)]
 }

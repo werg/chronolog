@@ -19,10 +19,12 @@ import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { genesisBytes } from './genesis-parts.js'
 
-const seg = (s: string): string => encodeURIComponent(s)
-const pad = (n: number): string => String(n).padStart(15, '0')
+export const seg = (s: string): string => encodeURIComponent(s)
+/** Where the own reading keeps what it has, beside the rest (own-reading.ts). */
+export const gapPrefix = (logId: string): string => `gap/${logId}/`
+export const pad = (n: number): string => String(n).padStart(15, '0')
 /** The time or height in the key of a row of the log. */
-const placeOf = (key: string, prefix: string): number => Number(key.slice(prefix.length + 1, prefix.length + 16))
+export const placeOf = (key: string, prefix: string): number => Number(key.slice(prefix.length + 1, prefix.length + 16))
 const writeFailure = (err: unknown): Error => err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
 
 /** Marks taken off in one change (`handOut`), within a store's conditional batch. */
@@ -153,6 +155,8 @@ export interface LoadedSessionState {
   readonly pastCheckpoints: readonly { readonly domain: string; readonly throughMs: number; readonly base: LogCheckpointBase | null }[]
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
+  /** The domains whose own reading goes on behind what they show (`setAside`), and how many entries it had then. */
+  readonly setAside: ReadonlyMap<string, number>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
   readonly addedToRestored: AddedToRestored | null
   readonly genesis: DomainLogGenesis
@@ -314,10 +318,25 @@ export class LogSessionStore {
   dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
   /** The parts that the records standing there name: another session over this store may have written them. */
   async namedParts(domain: string): Promise<readonly string[]> {
-    const [snapshot, base] = await readBytesMany(this.#store, [`fs/${seg(domain)}`, `cb/${seg(domain)}`].map(key => this.#prefix + key))
-    const header = base == null ? null : readCheckpointBaseRecord(decodeKernelCbor(base))
-    return [...snapshot == null ? [] : partsNamed(decodeKernelCbor(snapshot) as LogFoldSnapshot), ...header?.state === undefined ? [] : [header.state.hash]]
+    const records = await readBytesMany(this.#store, ['', gapPrefix(this.#logId)].flatMap(from => ['fs', 'cb'].map(kind => `${from}${this.#prefix}${kind}/${seg(domain)}`)))
+    return records.flatMap((bytes, i) => {
+      if (bytes === null) return []
+      if (i % 2 === 0) return partsNamed(decodeKernelCbor(bytes) as LogFoldSnapshot)
+      const state = readCheckpointBaseRecord(decodeKernelCbor(bytes))?.state
+      return state === undefined ? [] : [state.hash]
+    })
   }
+
+  // --- What this device read and checked itself, where it shows a signed state ahead of that (own-reading.ts) ---
+
+  /** `domain` as it stands here is where the own reading goes on, unless that is on its way already: a state that others signed takes its place. `from`: where a session starts it, `throughMs`: up to when that state has everything. */
+  setAside(domain: string, from: LoadAfter | undefined, throughMs: number, count: number): void {
+    // Without the code for it the own reading begins with the log
+    this.#write(async () => { await (await import('./own-reading.js').catch(() => null))?.setAside(this.#store, this.#logId, domain, from, throughMs, count) })
+  }
+
+  /** `run` in turn with everything else that is written. */
+  inTurn(run: (store: BytesStore, logId: string) => Promise<void>): Promise<void> { return this.#run(() => run(this.#store, this.#logId)) }
 
   /** A vote on `domain`, among the domain's rows: what follows a state brings the votes after it along. */
   putVote(domain: string, vote: KeptEntry): void { this.#putAt(this.#at(domain, vote.at, `v/${vote.copy}`), vote) }
@@ -637,6 +656,7 @@ export class LogSessionStore {
     const pastCheckpoints: { domain: string; throughMs: number; base: LogCheckpointBase | null }[] = []
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
     const peerCheckpoints = new Map<string, LogCheckpoint>()
+    const setAside = new Map<string, number>()
     const serviceCursors = new Map<string, ServiceCursor>()
     let addedToRestored: AddedToRestored | null = null
     const outbox: StoredOutboxItem[] = []
@@ -666,6 +686,7 @@ export class LogSessionStore {
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
         case 'po': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
+        case 'gp': setAside.set(decodeURIComponent(parts[1]!), value as number); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'ar': addedToRestored = value as AddedToRestored; break
         case 'sc': serviceCursors.set(decodeURIComponent(parts[1]!), value as ServiceCursor); break
@@ -703,7 +724,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, addedToRestored, genesis, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, setAside, serviceCursors, addedToRestored, genesis, waiting, outbox, refusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

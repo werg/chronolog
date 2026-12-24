@@ -73,6 +73,7 @@ entries.push(await entry('public, shows rows of another log', headOf(), fill(0x6
   await entry('private, shows rows of another log, with the keys of who signed there', headOf({ domain: 'secret' }), fill(0x6e), shows,
     [first, { ...second, keys: keys => keys.slice(1) }, { ...second, keys: keys => [...keys, [KEY_SCHEME, ada.key]] }, { ...second, keys: keys => [...keys].reverse() }]))
 entries.push(await entry('public, naming the one before it, in a domain without chains', headOf(), fill(0x6c), [...one, ['after', fill(0x78)]], [null]))
+entries.push(await entry('public, what its author\'s clock said when its programs ran, a minute before its date', headOf(), fill(0x73), [...one, ['clock', headOf().at! - 60_000]], [null]))
 entries.push(await entry('private, the author hidden behind a pseudonym', headOf({ domain: 'secret', by: cleo.id, at: null }), fill(0x69), [innerValue], [first], [], cleo))
 
 const e1 = fill(0x81), e2 = fill(0x82), then = historyAfter(HISTORY_START, e1), cash = { under: NO_STEP, topic: 'account/ada', from: 1_766_400_000_000 }, shop = { ...cash, topic: 'account/ben' }
@@ -108,7 +109,7 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one that only says which votes it had', says: true, parts: voteParts({ seen: [fill(0x96)] }) },
   { name: 'one with an early root', says: true, parts: voteParts({ list: [{ copy: fill(0x89), at: at + 6 }], root: { through: null, authority: at - 7, root: fill(0x97) } }) },
   { name: 'one under the log\'s second step', says: true, parts: voteParts({ under: { number: 2, hash: hex(fill(0x9a)) }, places: [{ ...place, under: { number: 2, hash: hex(fill(0x9a)) }, entry: e1 }], root: { through: at - 5, authority: at - 7, root: fill(0x99) } }) },
-  { name: 'the next one agrees on the closing that everything under this step goes on from', says: true, parts: voteParts({ agreements: [{ under: { number: 2, hash: hex(fill(0x9a)) }, topic: null, after: fill(0x9a), from: 0, try: 0, step: 'propose', answer: closing, backed: null, votes: [], span }] }) },
+  { name: 'the next one, on a closing under that step', says: true, parts: voteParts({ agreements: [{ ...window, under: { number: 2, hash: hex(fill(0x9a)) }, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, span }] }) },
   { name: 'one under another second step', says: true, parts: voteParts({ places: [{ ...place, under: { number: 2, hash: hex(fill(0x9d)) }, entry: e2 }] }) },
   { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: hex(fill(0x9e)) }, entry: e1 }] }) },
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
@@ -205,9 +206,8 @@ const refused = ([
   ['a first word on a step', [rowOf(0, 0, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
   ['a step after another one than the vote is given under', [stepOf(0, 3, { 0: STEPS_TOPIC, 1: fill(0x9b), 2: 0 })], 'votes/authority'],
   ['a first word where the step says who votes', [['under', 2, fill(0x9a)], rowOf(0, 0, { 1: fill(0x9a), 2: 0 })]],
-  ['a closing that everything goes on from, without a step', [stepOf(0, 0, { 2: 0, 7: [] })]],
-  ['one that names a vote', [['under', 2, fill(0x9a)], stepOf(0, 0, { 1: fill(0x9a), 2: 0 })]],
-  ['one after something else than the step', [['under', 2, fill(0x9a)], stepOf(0, 0, { 2: 0, 7: [] })]],
+  ['a closing without the start of a segment', [stepOf(0, 0, { 2: 0 })]],
+  ['a closing by whom a step names, whatever the time', [['under', 2, fill(0x9a)], stepOf(0, 0, { 1: fill(0x9a), 2: 0, 7: [] })]],
   ['a proposal without votes in a program\'s topic of that name', [stepOf(0, 2, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0, 7: [] })]],
 ] as [string, EntryPart[], string?, null?][]).map(([name, said, domain = 'votes/ledger', under]) => {
   const parts: EntryPart[] = under === null || said.some(p => p[0] === 'under') ? said : [['under', null], ...said]

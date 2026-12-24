@@ -72,10 +72,10 @@ instance's stack is suspended natively, with no Asyncify.
 - **Cost.** The cheapest suspension: no unwind code and no rewind. The check still costs what it
   does in A.
 - **Determinism.** Safe on its own terms. The suspension is invisible and nothing re-runs.
-- **Support.** This is the deciding problem. JSPI has shipped in Chromium (137 and later). To my
-  knowledge Firefox and Safari have not shipped it, and Node needs a flag. A page that runs
-  processes in every browser cannot depend on it. Keeping a non-JSPI path anyway means maintaining
-  B as well.
+- **Support.** Chrome 137, Firefox 153 and Safari 27 (September 2026), and Node 24. Older ones need
+  A as well. A step's reads of files pause this way
+  ([WASI_PROCESSES.md](WASI_PROCESSES.md#a-step-pauses-where-it-lacks-content)). Missing pages do
+  not yet: they go by A and speculation.
 
 ### D. Recorded working set (`hotPages`) and prefetch
 
@@ -305,7 +305,7 @@ are unchanged, and so is the TLA+ state space.
   - Not B: stopping through Asyncify at every access is what made CPython's build run out of
     compiler memory. Speculation gets most of what B saved (independent misses cost one restart in
     all), and advice gets the rest.
-  - Not C: it would split the runtime by browser.
+  - Not C: when this was decided, only Chromium had it. Reads of files use it now.
 - **Policy.** Resume lazily whenever the program has the check. With advice, the pages are
   prefetched before the run and it misses none. Without it, speculation batches what one attempt
   can see, blocks grow from the fifth restart, and the step loads its image whole after the eighth.

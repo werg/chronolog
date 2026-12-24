@@ -1,20 +1,17 @@
 /**
- * What came of every entry of a domain, as one list under its root (docs/STATE_TREE.md §1): `history` → `{ list, edge }`.
+ * What came of every entry of a domain, under its root (docs/STATE_TREE.md §1): `history` is a list with one item for each entry that folded, in the order of
+ * the fold. The list is a state of its own, and its root stands there. An item is the root of one more: the entry's id, and what came of its commands.
  *
- * `list` is a state of its own that stands there by its root. Nobody has to keep its items: whoever goes on with it needs its right edge alone, a few
- * hundred bytes, and that is `edge`. Whoever has the entries can make any path into it.
+ * Nobody has to keep the items. Whoever goes on with the list needs its right edge alone, a few hundred bytes, which stands beside the root.
+ * Whoever has the entries can make any path into it.
+ * In a private domain an item's places are hidden with the entry's own seed, and not with a key of the group: so the list is the same under every key, on a
+ * device that folded an entry when it came as on one that folds it years later.
  */
-import { type Path, type PlaceKey, Tree } from '@chronolog/state-tree'
+import { hexToBytes, utf8 } from '@chronolog/canonical'
+import { hkdfSha256 } from '@chronolog/crypto'
+import type { FoldedEntry } from '@chronolog/kernel'
+import { keyOf, type Path, Tree } from '@chronolog/state-tree'
 
-/** One part of an entry: what was asked of which topic, and what came of it. */
-export type PartOutcome = { readonly topic: string; readonly command: string; readonly input: unknown } & ({ readonly answer: unknown } | { readonly refused: string })
-/** An entry that folded, the refused ones included. */
-export interface EntryOutcome {
-  readonly id: Uint8Array
-  /** Who signed it. */
-  readonly by: Uint8Array
-  readonly parts: readonly PartOutcome[]
-}
 /** The list as far as its next item needs it. */
 export interface HistoryEnd { readonly list: Uint8Array; readonly edge: Uint8Array }
 
@@ -22,27 +19,32 @@ export interface HistoryEnd { readonly list: Uint8Array; readonly edge: Uint8Arr
 const EDGE = { maxBytes: 4_096, maxNodes: 256 }
 const HERE: Path = []
 
+/** The tree of an item. The caller gives it back. */
+export function outcomeTree({ id, seed, parts }: FoldedEntry): Tree {
+  return Tree.of({ id: hexToBytes(id), parts }, seed !== null ? [keyOf(hkdfSha256(seed, hexToBytes(id), utf8('chronolog/outcome'), 32))] : undefined)
+}
+export function outcomeRoot(entry: FoldedEntry): Uint8Array {
+  const tree = outcomeTree(entry)
+  try { return tree.root } finally { tree.release() }
+}
+
 /** What is to be shown of `tree` so that an item can follow its `count`. */
 const edgeOf = (tree: Tree, count: number): Uint8Array => tree.record(at => {
   const next = at.with([{ path: [count], value: null }])
   if (next instanceof Tree) next.release()
 }, { neighbours: true })
-
 const ended = (tree: Tree, count: number): HistoryEnd => ({ list: tree.root, edge: edgeOf(tree, count) })
 
-/** The end of a list without items. `keys`: in a private domain those of the list's place, one for each of the group's keys, the newest last. */
-export function emptyHistory(keys?: readonly PlaceKey[]): HistoryEnd {
-  const tree = Tree.of([], keys)
-  try { return ended(tree, 0) } finally { tree.release() }
-}
-
 /** How many items a list has, by its end. */
-export function historyLength(end: HistoryEnd): number { return opened(end, undefined, (_tree, count) => count) }
+export const historyLength = (end: HistoryEnd): number => opened(end, (_tree, count) => count)
 
-/** The end of the list once `items` follow. */
-export function historyAfter(end: HistoryEnd, items: readonly EntryOutcome[], keys?: readonly PlaceKey[]): HistoryEnd {
-  if (items.length === 0) return end
-  return opened(end, keys, (tree, count) => {
+/** The end of the list once these items follow. `end`: null for a list that begins with them. */
+export function historyAfter(end: HistoryEnd | null, items: readonly Uint8Array[]): HistoryEnd {
+  if (end === null) {
+    const tree = Tree.of(items)
+    try { return ended(tree, items.length) } finally { tree.release() }
+  }
+  return opened(end, (tree, count) => {
     const after = tree.with(items.map((value, i) => ({ path: [count + i], value })))
     if (!(after instanceof Tree)) throw damaged()
     try { return ended(after, count + items.length) } finally { after.release() }
@@ -51,8 +53,8 @@ export function historyAfter(end: HistoryEnd, items: readonly EntryOutcome[], ke
 
 const damaged = (): Error => new Error('DOMAIN_STATE_INVALID: the edge of the history')
 
-function opened<T>({ list, edge }: HistoryEnd, keys: readonly PlaceKey[] | undefined, run: (tree: Tree, count: number) => T): T {
-  const tree = Tree.open(list, edge, EDGE, keys)
+function opened<T>({ list, edge }: HistoryEnd, run: (tree: Tree, count: number) => T): T {
+  const tree = Tree.open(list, edge, EDGE)
   try {
     const whole = tree.get(HERE)
     if (whole.found !== 'list') throw damaged()

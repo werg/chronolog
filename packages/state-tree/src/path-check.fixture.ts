@@ -35,7 +35,7 @@ export function logSigners(lists: readonly (readonly [string, SignerList])[], lo
 }
 export interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string; readonly at?: number }
 /** A step that the passkey asks for and the code says yes to. */
-export function madeStep(changes: readonly SignerChange[], step: StepName, { asks = passkey, says = [code], kinds = {}, word = { yes: {} }, about, log = LOG, domain = 'authority', at = AT }: StepSaid = {}): ShownStep {
+export function madeStep(changes: readonly SignerChange[], step: StepName, { asks = passkey, says = [code], kinds = {}, word = { yes: true }, about, log = LOG, domain = 'authority', at = AT }: StepSaid = {}): ShownStep {
   const parts: EntryPart[] = [['say/0', 'signers_ask', { changes, step: { number: step.number, hash: hash(step) } }]], ask = shown(asks, parts, { log, domain, at })
   return { ask, words: says.map(p => shown(p, [['say/0', 'signers_say', { ask: about ?? idOf(ask, parts), step: { number: step.number, hash: hash(step) }, word }]], { log, domain, at })), kinds }
 }
@@ -50,9 +50,9 @@ export function vote(by: Person, { step = NO_STEP, through = F, authority = A, o
 
 /** What the log itself makes of a step, which knows its keys. */
 export function took(start: LogSigners, changes: readonly SignerChange[], kind: 'device' | 'keyring' = 'device'): LogSigners {
-  const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(start.before) }
+  const state: SignersState = { signers: start.signers, lists: new Map(start.lists), steps: new Map(), asks: new Map(), before: new Map(start.before) }
   askSigners(start.log, state, 'ask', passkey.id, changes, start.signers.step, AT, () => kind)
-  const out = saySigners(start.log, state, 'ask', 'word', code.id, { yes: {} }, start.signers.step, AT, () => kind)
+  const out = saySigners(start.log, state, 'ask', 'word', code.id, { yes: true }, start.signers.step, AT, () => kind)
   if (typeof out === 'string' || !('step' in out) || out.step.number !== start.signers.step.number + 1) throw new Error('that makes no step')
   return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
 }

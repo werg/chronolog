@@ -71,6 +71,8 @@ export interface LogSessionCheckpointsAccess {
   leaveOwnBase(domain: string): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
   publishedBase(domain: string): LogBase | undefined
+  /** Keep how far this device's own reading has got, before a state through that time takes its place (`LogSession.checkBases`). */
+  setAside(domain: string, throughMs: number): void
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the folds of `domain`, one going on included (a device writes while it installs), and the copies reads of the past kept of it. */
@@ -316,11 +318,12 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   candidates: readonly CheckpointCandidate[],
   options?: {
     /**
-     * Domains to start again from the checkpoint though they hold history: ones the service's
-     * kept history moved past (`prunedBehind`), or whose state's content is gone (`lacksContent`). The checkpoint must reach past the domain's cursor;
-     * the history before it is left behind (and this device no longer restores the service).
+     * Domains to start again from the checkpoint though they hold history: ones the service's kept history moved past
+     * (`prunedBehind`) or whose state's content is gone (`lacksContent`), whose history here goes, and ones that lack much under it (`signedAhead`), whose history stays in the store.
      */
     readonly rebase?: ReadonlySet<string>
+    /** Brings what came after the state, before anything of it is shown: whoever looks goes over from one state to the next in one step. */
+    readonly bring?: (domain: string) => Promise<void>
   },
 ): Promise<{ readonly installed: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
   const rebase = options?.rebase ?? new Set<string>()
@@ -338,13 +341,15 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       }
       const checked = await checkCovered(session, candidate), { throughMs } = checked.named.cut
       if (rebase.has(domain)) {
-        if (!session.prunedBehind.has(domain) && !session.lacksContent(domain) || throughMs <= (session.checkpointBases.get(domain)?.cut.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+        if (throughMs <= (session.checkpointBases.get(domain)?.cut.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
       } else if (session.checkpointBases.has(domain)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
       const base = await takeChecked(session, candidate, checked, session.baseSince(domain)), decided = ({ head }: LogEntry): boolean => head.at! <= base.throughMs
+      const gone = session.prunedBehind.has(domain) || session.lacksContent(domain)
       if (rebase.has(domain)) {
         // The facts behind its cut go: never one of this device's whose fate it does not know yet. One may have been written while the content came
         if (session.hasOwnUndecided(domain, base.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
         session.keepRefusals(domain, base.throughMs)
+        if (!gone) session.setAside(domain, base.throughMs)
         for (const entry of session.entries.of(domain)) if (decided(entry)) session.entries.drop(domain, entry.id)
         session.prunedBehind.delete(domain)
         // The published base it leaves stays a starting point for reads of the past, at its own cut. What this device kept over it goes
@@ -364,9 +369,11 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
       session.forgetFolds(domain)
       session.checkpointBases.set(domain, base)
       session.store?.putCheckpointBase(domain, checkpointBaseRecord(base))
-      if (rebase.has(domain)) session.store?.forgetThrough(domain, loadAfter(base))
+      // Where the service still has what is missing, this device keeps what it holds from before
+      if (gone) session.store?.forgetThrough(domain, loadAfter(base))
       session.startVotes(domain, base.throughMs)
       session.startLane(domain, base)
+      await options?.bring?.(domain)
       await session.rebuildDomainEngine(domain)
       installed.push(domain)
     } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

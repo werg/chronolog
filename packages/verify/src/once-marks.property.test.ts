@@ -102,6 +102,9 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     }), { numRuns: 400, examples: [[[
       // The state a device opened stays the one it goes back to, also where it told that one's root first
       { do: 'take', n: 0, ends: 0 }, { do: 'open' }, { do: 'root' }, { do: 'pass', days: 1 }, { do: 'root' }, { do: 'take', n: 0, ends: null }, { do: 'root' }, { do: 'take', n: 0, ends: 0 }, { do: 'root' }, { do: 'back', to: 9 },
+    ]], [[
+      // And where it told that one's root more than once before a day went
+      { do: 'take', n: 0, ends: 0 }, { do: 'open' }, { do: 'back', to: 0 }, { do: 'root' }, { do: 'pass', days: 1 }, { do: 'root' }, { do: 'root' }, { do: 'back', to: 0 }, { do: 'back', to: 1 }, { do: 'pass', days: 0 }, { do: 'back', to: 0 }, { do: 'open' },
     ]]] })
     expect([...seen].sort()).toEqual(['back before a day went', 'counted', 'gone', 'opened'])
   })

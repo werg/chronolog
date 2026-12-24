@@ -52,6 +52,9 @@ jobs:
       - name: Check QuickJS stack boundaries on Node, Chromium, Firefox, WebKit and workerd
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm test:quickjs-stack --require-all
+      - name: Run one log on browsers that pause a step and browsers that start it again
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: pnpm test:paused-reads --require-all
       - name: Qualify authored sessions over real browser and native WebRTC
         if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
         run: pnpm test:session-webrtc

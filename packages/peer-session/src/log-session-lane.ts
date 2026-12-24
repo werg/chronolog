@@ -19,7 +19,13 @@ import type { ResolveRegistry } from './log-session-finality.js'
 import type { OrderingLane, VerifierBinding } from './log-session-types.js'
 import { sequenceProfile } from './program-registry.js'
 import { SequenceRuntime, sequenceBindingRef, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type HeldSince, type SettledBatch, type Since } from './sequence-runtime.js'
-import { isSequencePolicy, sequenceGenesis, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { isSequencePolicy, sequenceGenesis, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+
+/** Whether the chain only waits for its next certificate. One that names an unknown step may be a forgery, and holds nobody up. */
+export const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'step'
+/** Where a batch stands: of two at one place, one is a lie. */
+export const batchPlace = (domain: string, { step, height }: Pick<SequenceBatch, 'step' | 'height'>): string => `${stepPlace(domain, step)}${height}`
+export const stepPlace = (domain: string, step: StepName): string => `${domain}\0${step.hash}\0`
 
 export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
 

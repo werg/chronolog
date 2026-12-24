@@ -1,8 +1,8 @@
 /**
  * Layer 3: the page log's effects and binding configs.
  *
- * 1. Exactly once across crash and replay. Random runs of payment requests (some retried under
- *    the same command id, so signed again as new writes), release requests (some repeated), syncs,
+ * 1. Exactly once across crash and replay. Random runs of payment requests that count once (some retried under
+ *    the same name, so signed again as new writes), release requests (some repeated), syncs,
  *    delivery passes whose sink loses its reply after committing or whose device crashes and
  *    reopens from its store, and replicas that rebuild the log from the service: once every release
  *    is final and delivery runs to quiescence, the sink applied each released request exactly once
@@ -25,7 +25,7 @@ const PAYMENTS = `export default {
     const s = state && state.intentions ? state : { intentions: {} };
     const id = ctx.effectId('pay');
     if (s.intentions[id]) return { ok: true, state: s };
-    return { ok: true, state: { intentions: { ...s.intentions, [id]: { id, topic: 'payments', payload: { amount: tx.payload.amount, request: tx.operationId } } } } };
+    return { ok: true, state: { intentions: { ...s.intentions, [id]: { id, topic: 'payments', payload: { amount: tx.payload.amount, request: tx.payload.request } } } } };
   },
   query(state, input) {
     if (input && input.query === 'intention') return (state && state.intentions && state.intentions[input.arguments.effectId]) || null;
@@ -77,10 +77,10 @@ describe('page-log effects and binding configs (Layer 3)', () => {
         ms += 20
         if (s.kind === 'pay') {
           if (s.resign && paid.has(s.request)) {
-            // Signed again: a new write of the same request
-            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1 }, request: { id: `pay-${s.request}` }, authorTimeMs: app.session.nowMs() + ++at })
+            // Signed again: a new write of the same request, which the domain counts once
+            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1, request: `pay-${s.request}` }, request: app.session.requestNamed(`pay-${s.request}`, null), authorTimeMs: app.session.nowMs() + ++at })
           } else {
-            await app.write('payments', 'pay', { amount: s.request + 1 }, { operationId: `pay-${s.request}` })
+            await app.write('payments', 'pay', { amount: s.request + 1, request: `pay-${s.request}` }, { once: { name: `pay-${s.request}`, ends: null } })
           }
           paid.add(s.request)
         } else if (s.kind === 'release') {

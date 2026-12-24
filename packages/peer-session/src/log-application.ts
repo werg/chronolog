@@ -16,17 +16,19 @@ import type { ReducerSandbox } from '@chronolog/materializer'
 import type { ReducerHost } from '@chronolog/materializer/reducer-host'
 import { defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
-import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
+import { createBuiltinRuntime } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
-import { LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import type { TagRelay } from './log-session-tags.js'
+import type { TagMailer } from './tag-mail.js'
+import { LOG_VOTES_TOPIC, LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
-import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
-import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
+import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
+import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
 import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
-import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
@@ -42,7 +44,7 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
-import { answers, answerWith, askedFor, asksFor, cameOf, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
+import { answers, answerWith, askedFor, asksFor, cameOf, changeSigners, letGo, letIn, stepAtOnce, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
 import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
@@ -307,14 +309,15 @@ const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 export interface LogSimulation {
   readonly outcomes: readonly LogBranchOutcome[]
   readonly states: Readonly<Record<string, unknown>>
-  /**
-   * The operation id and author time the simulation ran under: the caller's, or ones chosen for it.
-   * A `submit` of the same updates right after (no `operationId` or `authorTimeMs`, nothing written
-   * or received since) takes them, so its steps are the ones this simulation already ran. Absent
-   * for a branch's simulation.
-   */
+  /** The operation id and author time the simulation ran under: the caller's, or ones chosen for it. A local branch's has no id. */
   readonly operationId?: string
   readonly authorTimeMs?: number
+}
+
+/** What `LogApplicationSession.simulate` found. `submit({ ...asked, from: trial })` makes it. */
+export interface LogTrial extends LogSimulation {
+  readonly operationId: string
+  readonly authorTimeMs: number
 }
 
 export interface LogSubmission {
@@ -334,6 +337,12 @@ export interface LogSubmission {
    */
   readonly once?: { readonly name: string; readonly ends: number | null }
   readonly authorTimeMs?: number
+  /**
+   * The simulation of this write, to make it now: `submit({ ...asked, from: await app.simulate(asked) })`. It takes over the operation id, and the time as the
+   * clock its programs see (`tx.clockMs`) where their bindings allow one that old (`config.clockBehindMs`), so nothing runs again unless what it read has changed.
+   * It is dated when it goes out. Any number of simulations may wait at once. Submitting one twice makes one write.
+   */
+  readonly from?: Pick<LogTrial, 'operationId' | 'authorTimeMs'>
   /**
    * Carry this write's reducer derivation claims (`chronolog:derive`):
    * - `true`: attach inline execution claims in the entry itself (blocking local preflight).
@@ -689,9 +698,9 @@ export interface LogPeersApi {
   /**
    * Attach an already-opened direct peer connection (e.g. from serverless `createManualPeerOffer` /
    * `acceptManualPeerOffer`) to the session's peer mesh so facts, content, presence and live signals
-   * flow over it immediately. Lazily initializes the mesh if `peers` was not passed at open time.
+   * flow over it immediately. A session opened without `peers` has them from then on. Resolves to what takes it off again.
    */
-  attach(connection: LogPeerLinkConnection, options?: { readonly signal?: AbortSignal }): () => Promise<void>
+  attach(connection: LogPeerLinkConnection, options?: { readonly signal?: AbortSignal }): Promise<() => Promise<void>>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
@@ -718,7 +727,6 @@ export interface LogNetworkApi {
 }
 
 export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
-export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 
 /**
  * The signal stream is a session's only channel to the relay. When it drops, or will not open, the
@@ -942,11 +950,8 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
-])
-const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
-  'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
@@ -960,8 +965,7 @@ const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['domain', 'shared', '
 function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): void {
   const where = 'LogApplicationSession.open'
   assertKnownOptions(options, OPEN_LOG_APPLICATION_OPTIONS, where)
-  assertKnownOptions(options.derive, LOG_DERIVE_OPTIONS, `${where} derive`)
-  assertProcessProofOptions(options.derive?.processProofs, `${where} derive.processProofs`)
+  assertDeriveOptions(options.derive, `${where} derive`)
   assertKnownOptions(options.checkpoints, CHECKPOINT_OPTIONS, `${where} checkpoints`)
   assertKnownOptions(options.peers, PEERS_OPTIONS, `${where} peers`)
   assertKnownOptions(options.peers?.retry, PEERS_RETRY_OPTIONS, `${where} peers.retry`)
@@ -976,6 +980,8 @@ export interface OpenLogApplicationOptions {
   readonly gatherMs?: LogSessionOptions['gatherMs']
   /** Whether this device votes where members vote while they are there; `validate` changes it later. */
   readonly validates?: LogSessionOptions['validates']
+  /** From how many voters on votes go by tag (`LogSessionOptions.tagsFrom`). */
+  readonly tagsFrom?: LogSessionOptions['tagsFrom']
   readonly engine?: LogSessionOptions['engine']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
@@ -1003,7 +1009,7 @@ export interface OpenLogApplicationOptions {
   /**
    * The device's heavy builtins (`chronolog:sqlite`, `chronolog:machine`), loaded when a program
    * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
-   * sandbox's runtime, else `createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })`.
+   * sandbox's runtime, else `createBuiltinRuntime({ providers: [machineProvider()] })`.
    * One runtime may serve every session of a page's worker.
    */
   readonly builtins?: BuiltinRuntime
@@ -1449,6 +1455,7 @@ export class LogApplicationSession {
     lazy: { readonly ApplicationContent: typeof ApplicationContent; readonly casMirrorContentSource: typeof casMirrorContentSourceFn },
   ) {
     this.session = session
+    session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
     this.#attests = attests
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
@@ -1691,6 +1698,8 @@ export class LogApplicationSession {
     // not scan it): a read that faults on one node then reads its neighbours ahead from the store
     // too, so a query over a large state restarts per batch of nodes, not per node
     if (options.cas === undefined) cas.markPartial()
+    // Beside those that follow, and nothing waits for it (`#meshed`)
+    if (options.peers !== undefined) import('./log-peer-mesh.js').catch(() => undefined)
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store.
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
@@ -1701,7 +1710,7 @@ export class LogApplicationSession {
       import('./machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
-      createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
+      createBuiltinRuntime({ providers: [machineProvider()] })
     const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
@@ -1732,6 +1741,7 @@ export class LogApplicationSession {
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
       ...(options.validates !== undefined ? { validates: options.validates } : {}),
+      ...(options.tagsFrom !== undefined ? { tagsFrom: options.tagsFrom } : {}),
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
@@ -1780,6 +1790,7 @@ export class LogApplicationSession {
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
+    app.session.tagRelay = app.#tagRelay
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
@@ -1790,13 +1801,18 @@ export class LogApplicationSession {
       app.#changeWatch = true
       app.#startSignalLoop()
     }
-    if (options.peers !== undefined) app.#startMesh(options.peers)
+    if (options.peers !== undefined) app.#withPeers(options.peers)
     return app
   }
 
   // ── The peer mesh (`peers` option) ──
 
+  /** Of a session with peers: null without them. */
+  #peersOptions: LogPeersOptions | null = null
+  /** It comes in a file of its own, for which nothing waits as the session opens. */
   #mesh: LogPeerMesh | null = null
+  #meshComing: Promise<LogPeerMesh> | null = null
+  readonly #peerListeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
   #peersApi: LogPeersApi | null = null
   #ice: LogPeersIce | undefined
 
@@ -1809,10 +1825,22 @@ export class LogApplicationSession {
     return configuration
   }
 
-  #startMesh(options: LogPeersOptions): void {
-    const app = this
+  #withPeers(options: LogPeersOptions): void {
+    this.#peersOptions = options
     this.#ice = options.ice
-    this.#mesh = new LogPeerMesh({
+    // Asked for again whenever the authority changes, if it didn't come
+    this.#meshed().catch(() => undefined)
+  }
+
+  #meshed(): Promise<LogPeerMesh> {
+    const options = this.#peersOptions
+    if (options === null) return Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' }))
+    return this.#meshComing ??= import('./log-peer-mesh.js').then(({ LogPeerMesh: Mesh }) => this.#startMesh(Mesh, options)).catch((error: unknown) => { this.#meshComing = null; throw error })
+  }
+
+  #startMesh(Mesh: typeof LogPeerMesh, options: LogPeersOptions): LogPeerMesh {
+    if (this.#closed) throw Object.assign(new Error('LOG_PEERS_CLOSED'), { code: 'LOG_PEERS_CLOSED' })
+    const app = this, mesh = this.#mesh = new Mesh({
       id: this.id,
       session: this.session,
       signals: this.#signalsEngine,
@@ -1842,12 +1870,16 @@ export class LogApplicationSession {
     }, options)
     // `status.links` follows the links
     let links = 0
-    this.#mesh.onChange(peers => {
+    mesh.onChange(peers => {
+      for (const listener of this.#peerListeners) {
+        try { listener(peers) } catch { /* A listener's failure is its own */ }
+      }
       if (peers.length === links || this.#closed) return
       links = peers.length
       this.#emitStatus()
     })
-    if (this.#paused) void this.#mesh.pause()
+    if (this.#paused) void mesh.pause()
+    return mesh
   }
 
   /**
@@ -1859,19 +1891,19 @@ export class LogApplicationSession {
     if (this.#peersApi !== null) return this.#peersApi
     const app = this
     return this.#peersApi = {
-      get enabled() { return app.#mesh !== null },
+      get enabled() { return app.#peersOptions !== null },
       list: () => app.#mesh?.list() ?? [],
-      onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
+      onChange: listener => { app.#peerListeners.add(listener); return () => { app.#peerListeners.delete(listener) } },
       connection: (peer, session) => app.#mesh?.connection(principalOf(peer), session),
-      connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(principalOf(peer), options),
-      attach: (connection, options) => {
-        if (app.#mesh === null) app.#startMesh({})
-        return app.#mesh!.attach(connection, options)
+      connect: async (peer, options) => (await app.#meshed()).connect(principalOf(peer), options),
+      attach: async (connection, options) => {
+        if (app.#peersOptions === null) app.#withPeers({})
+        return (await app.#meshed()).attach(connection, options)
       },
-      settled: () => app.#mesh?.settled() ?? Promise.resolve(),
+      settled: async () => { if (app.#peersOptions !== null) await (await app.#meshed()).settled() },
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
       setIce: ice => {
-        if (app.#mesh === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
+        if (app.#peersOptions === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
         app.#ice = ice
       },
     }
@@ -2188,17 +2220,17 @@ export class LogApplicationSession {
    * write happens once on this device however often it is submitted, concurrently or later.
    */
   submit(submission: LogSubmission): Promise<LogOperation> {
-    // Dated by this device's clock (here, or by the simulation it follows), not at a time the caller
-    // asked for: refused as late (it reached the signers after its window), it is written again
-    const datedByClock = submission.authorTimeMs === undefined
-    submission = this.#fromSimulation(submission)
+    // Dated by this device's clock, not at a time the caller asked for: refused as late (it reached
+    // the signers after its window), it is written again
+    const datedByClock = submission.authorTimeMs === undefined, { from } = submission
+    if (from !== undefined && submission.once === undefined) submission = { operationId: from.operationId, ...submission }
     let request: EntryRequest | undefined
     try { request = this.#requestOf(submission) } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))) }
     if (request === undefined) return this.#submit(submission, datedByClock)
     const operationId = request.id
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission, datedByClock, request)
+    const run = this.#submit(submission, datedByClock, request, from?.authorTimeMs)
       .catch(error => { throw operationError(error, operationId, 'submit') })
       .finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
@@ -2220,7 +2252,7 @@ export class LogApplicationSession {
     return now?.outcome === 'rejected' && now.rejectionCode?.startsWith('operation:counted') !== true && this.session.factStatus(domain, factId) === 'final'
   }
 
-  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest): Promise<LogOperation> {
+  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest, ranAtMs?: number): Promise<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     const operationId = request?.id
@@ -2312,6 +2344,7 @@ export class LogApplicationSession {
         input: first.input,
         authorTimeMs,
         ...(datedByClock ? { datedByClock } : {}),
+        ...(ranAtMs !== undefined ? { ranAtMs } : {}),
         ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
         // Programs see it as `tx.operationId`
         ...(request !== undefined ? { request } : {}),
@@ -2352,7 +2385,7 @@ export class LogApplicationSession {
       ...(request?.ends !== undefined ? { ends: request.ends } : {}),
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
-      authorTimeMs: authored.entry.head.at!,
+      authorTimeMs: record.authorTimeMs,
     }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
@@ -2447,6 +2480,9 @@ export class LogApplicationSession {
 
   onGivenUp(listener: (entries: readonly GivenUp[]) => void): () => void { return this.session.onGivenUp(listener) }
 
+  /** How often the voters left out this device's write `factId`, and which of them did so every time (`LogSession.leftOut`). */
+  leftOut(factId: string, domain?: string): ReturnType<LogSession['leftOut']> { return this.session.leftOut(domain ?? this.#defaultDomain(), factId) }
+
   /** The question this device's person has to answer before `domain` goes on (`LogSession.ordererToFollow`); null while there is none. */
   ordererToFollow(domain?: string): ReturnType<LogSession['ordererToFollow']> { return this.session.ordererToFollow(domain ?? this.#defaultDomain()) }
 
@@ -2538,31 +2574,15 @@ export class LogApplicationSession {
     return authored.factId
   }
 
-  /** The last simulation with an id and time chosen for it, until a submit takes or passes it. */
-  #simulated: { readonly key: string; readonly domain: string; readonly operationId: string; readonly authorTimeMs: number } | null = null
-
-  /**
-   * A submit right after a matching simulation (`LogSimulation.operationId`) takes its id and
-   * author time: the same request, so the steps the simulation ran answer it. Any other submit, or
-   * one after anything was authored or held since, leaves the simulation behind.
-   */
-  #fromSimulation(submission: LogSubmission): LogSubmission {
-    const sim = this.#simulated
-    this.#simulated = null
-    if (sim === null || submission.operationId !== undefined || submission.once !== undefined || submission.authorTimeMs !== undefined || typeof submission.approved === 'object') return submission
-    if (simulationKey(submission) !== sim.key || !this.session.authorTimeStillNext(sim.domain, sim.authorTimeMs)) return submission
-    return { ...submission, operationId: sim.operationId, authorTimeMs: sim.authorTimeMs }
-  }
-
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
-   * No fact is stored or sent. With explicit `operationId` and `authorTimeMs`, a matching submit
-   * reuses this simulation’s intent and any still-valid local derivation answers. With `signal`,
+   * No fact is stored or sent. `submit` takes it as `from`, and then runs nothing that this ran and that still
+   * holds. With `signal`,
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogTrial> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
@@ -2577,11 +2597,9 @@ export class LogApplicationSession {
     }
     this.#checkExpectations(domain, submission.expects)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
-    // Without the caller's, an id and a time chosen here: the matching submit can run as this did
-    const request = this.#requestOf(submission), chosen = request === undefined && submission.authorTimeMs === undefined
+    const request = this.#requestOf(submission)
     const operationId = request?.id ?? `sim.${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16)))}`
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
-    this.#simulated = null
     const { outcomes, topicStates } = await this.session.simulateCommand({
       domain, parts, request: request ?? { id: operationId }, authorTimeMs,
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
@@ -2592,8 +2610,6 @@ export class LogApplicationSession {
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     submission.signal?.throwIfAborted()
-    const key = chosen ? simulationKey(submission) : null
-    if (key !== null) this.#simulated = { key, domain, operationId, authorTimeMs }
     return {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
@@ -4037,9 +4053,31 @@ export class LogApplicationSession {
    * Ask to change who signs for the log, with this device or with `with`: a passkey, a recovery code, several of them, this device among them
    * where it says so. Two of the owner's three keys (passkey, code, more than half of the devices) do it at once. With one it holds from
    * `dueMs` on, by itself, unless a device and a key say no before. `insteadOf` names a step it is to take the place of, because somebody else made it.
+   * Whoever lets voters go and leaves too few to close the time up to then names along where each domain goes on (`LogSession.endsWithout`); with `insteadOf` that
+   * comes after it (`goOnWithout`).
    */
-  changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    return changeSigners(this.#signersDesk, changes, options.with ?? [this.identity], options.insteadOf)
+  async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
+    const by = options.with ?? [this.identity]
+    return changeSigners(this.#signersDesk, options.insteadOf === undefined ? await this.#withEnds(changes, by) : changes, by, options.insteadOf)
+  }
+
+  async #withEnds(changes: readonly SignerChange[], by: readonly OwnersKey[]): Promise<readonly SignerChange[]> {
+    const regs = this.#signersDesk.regs(), gone = by[0] === undefined ? null : letGo(regs, changes, 'id' in by[0] ? by[0].id : '')
+    return gone === null ? changes : [...changes, ...await this.#ends(gone, !stepAtOnce(regs, by))]
+  }
+
+  async #ends(gone: ReadonlySet<string>, silent = false): Promise<readonly SignerChange[]> {
+    const goesOn = await this.session.endsWithout(gone, silent)
+    return Object.keys(goesOn).length === 0 ? [] : [{ goesOn }]
+  }
+
+  /**
+   * Go on without voters who are off the page already and never closed the time up to that: nothing has become final since (`finality(domain).waitingOn`).
+   * By the same keys as `changeSigners`. Null: the log doesn't wait for any of them.
+   */
+  async goOnWithout(options: { readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer | null> {
+    const changes = await this.#ends(new Set())
+    return changes.length === 0 ? null : this.changeSigners(changes, options)
   }
 
   /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
@@ -4543,8 +4581,8 @@ export class LogApplicationSession {
   }
 
   /** Install checkpoint candidates (`LogSession.installCheckpoints`) and note what came of each domain. */
-  async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], rebase?: ReadonlySet<string>) {
-    const res = await this.session.installCheckpoints(candidates, rebase !== undefined ? { rebase } : undefined)
+  async #installCheckpointCandidates(candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[], over?: { readonly rebase: ReadonlySet<string>; readonly response: BootResponse }) {
+    const res = await this.session.installCheckpoints(candidates, over)
     for (const r of res.refused) { this.checkpointNotes.set(r.domain, r.reason); perfCount(`session.checkpoint.refused:${r.reason.split(':')[0]}`) }
     perfCount('session.checkpoint.installed', res.installed.length)
     for (const d of res.installed) {
@@ -4730,20 +4768,21 @@ export class LogApplicationSession {
 
   /** The same with a passkey in the approval window. This device and `held` say theirs first, so that it is asked once, for all that is left. */
   async #removedBy(approver: Approver, ids: readonly PrincipalId[], held: readonly LogPrincipalIdentity[], others: readonly Approver[], voter: PrincipalId | null): Promise<Removed> {
-    const desk = this.#signersDesk, changes = this.#withoutThem(ids, held.length + 1), here = this.id in desk.regs().signers.devices ? [this.identity, ...held] : held
+    const desk = this.#signersDesk, here = this.id in desk.regs().signers.devices ? [this.identity, ...held] : held, left = [approver, ...others], all = [...here, ...left]
+    const off = this.#withoutThem(ids, held.length + 1), ends = off === null && stepAtOnce(desk.regs(), all) ? await this.#ends(new Set()) : [], changes = off ?? (ends.length > 0 ? ends : null)
     let ask = changes === null ? null : askedFor(desk.regs(), changes), answer: SignersAnswer | null = null
     if (changes !== null && here.length > 0) {
       answer = await (ask === null ? this.changeSigners(changes, { with: here }) : this.answerSigners(ask, { with: here })).catch((error: unknown) => { notOnSigners(error); return null })
       ask = answer?.ask ?? null
     }
-    const regs = desk.regs(), says = changes === null || (here.length > 0 && ask === null) ? [] : ask === null ? [asksFor(changes, regs.signers.step)] : regs.signersAsks.has(ask) ? [answers(regs, ask)] : []
+    const regs = desk.regs(), says = changes === null || (here.length > 0 && ask === null) ? [] : ask === null ? [asksFor(await this.#withEnds(changes, all), regs.signers.step)] : regs.signersAsks.has(ask) ? [answers(regs, ask)] : []
     const { vote, fact } = await this.session.askForRemoval(approver, ids, says, voter)
     await vote()
     // A word counts under the step it was given under
     const stands = await this.session.removalStands(ids), res = await fact()
     if (res?.ok === true) { ask ??= res.entry.id; answer = others.length > 0 ? await this.answerSigners(ask, { with: others }) : cameOf(desk, ask); if (!res.sent) this.#kick(0) }
     else if (res !== null) throw Object.assign(new Error(res.code), { code: res.code })
-    return { stands, refusedFromMs: changes === null ? this.session.nowMs() : answer?.dueMs ?? null }
+    return { stands, refusedFromMs: off === null ? this.session.nowMs() : answer?.dueMs ?? null }
   }
 
   /**
@@ -4773,7 +4812,11 @@ export class LogApplicationSession {
   /** The step that takes keys off the lists, and from when on every reader has it. */
   async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<{ readonly refusedFromMs: number | null }> {
     const regs = this.#signersDesk.regs(), changes = this.#withoutThem(ids, proofs.length), by = this.#withProofs(proofs), listed = ids.some(id => signsHere(regs, id))
-    if (changes === null) return { refusedFromMs: this.session.nowMs() }
+    if (changes === null) {
+      // Who votes by a role is off with it. Only where the log can't go on without them it takes a step, and these keys may be enough for one
+      if (stepAtOnce(regs, by)) await this.goOnWithout({ with: by })
+      return { refusedFromMs: this.session.nowMs() }
+    }
     if (listed && !(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
     const asked = askedFor(regs, changes)
     const answer = await (asked === null ? this.changeSigners(changes, { with: by }) : this.answerSigners(asked, { with: by })).catch((error: unknown) => { notOnSigners(error); return null })
@@ -5520,7 +5563,8 @@ export class LogApplicationSession {
     if (authority !== this.#authoritySeen) {
       this.#authoritySeen = authority
       this.#signalEngine?.authorityChanged()
-      this.#mesh?.refresh()
+      if (this.#mesh !== null) this.#mesh.refresh()
+      else if (this.#peersOptions !== null) this.#meshed().catch(() => undefined)
     }
   }
 
@@ -6124,13 +6168,21 @@ export class LogApplicationSession {
   }
 
   #checkTimer: ReturnType<typeof setTimeout> | null = null
+  /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
+  #roomMade = false
 
   /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
-    const { checkAfterMs = CHECK_AFTER_MS, checkEntries = CHECK_ENTRIES } = this.#openOptions.checkpoints ?? {}, entries = this.session.entriesUnchecked()
-    if (this.#checkTimer !== null || this.#closed || entries === 0 || entries > checkEntries) return
+    const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
+    if (this.#checkTimer !== null || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
+    const check = async (): Promise<void> => {
+      if (this.#closed) return
+      this.#roomMade = true
+      await this.session.makeRoom()
+      if (this.session.online) await this.session.checkBases()
+    }
     this.#checkTimer = setTimeout(() => {
-      void (this.#closed || !this.session.online ? Promise.resolve() : this.session.checkBases()).catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
+      void check().catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
     }, checkAfterMs)
     ;(this.#checkTimer as { unref?: () => void }).unref?.()
   }
@@ -6318,6 +6370,9 @@ export class LogApplicationSession {
     void this.#showPictures(response)
     const reads = Object.entries(response.bestCheckpoints).some(([domain, cp]) => cp !== null && cp.bundle !== undefined &&
       this.session.heldForCheckpoint(domain) && this.session.checkpointBaseOf(domain) === undefined)
+    // What it shows stays until all of the newer state is here, and then goes over to it at once
+    const ahead = new Set(this.session.signedAhead(response).filter(domain => this.#readable(domain)))
+    if (ahead.size > 0) await this.#startFromCheckpointsNow(response, ahead)
     if (!reads) return this.#startFromCheckpoints(response)
     // One read at a time: a held domain it leaves readable is due again once it ends
     if (this.#checkpointRun !== null) return { installing: this.#checkpointRun }
@@ -6461,7 +6516,7 @@ export class LogApplicationSession {
       if (rebase === undefined || domain === AUTHORITY_DOMAIN || await this.session.settleOwnWrites(domain, throughMs)) candidates.push(result)
     }
     if (candidates.length === 0) return
-    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
+    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase === undefined ? undefined : { rebase, response }))
   }
 
   /**
@@ -6797,12 +6852,7 @@ export class LogApplicationSession {
       isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
-      // One relay send at a time, in order, on the signal stream
-      relay: (_topic, frame, to, withKey) => {
-        const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to, withKey))
-        app.#relayChain = sent.then(() => undefined, () => undefined)
-        return sent.then(() => undefined)
-      },
+      relay: (frame, to) => app.#relayFrame(frame, to),
       wakeRelay: () => app.#startSignalLoop(),
       affinityTopics: () => app.session.interests.joined(),
     }, {
@@ -6816,6 +6866,37 @@ export class LogApplicationSession {
   }
 
   #relayChain: Promise<void> = Promise.resolve()
+
+  /** Votes by tag over the service (tag-mail.ts), for those whom no link leads to. Only who votes with many others loads what they need. */
+  readonly #tagRelay: TagRelay & { take(payload: unknown): Promise<void> } = {
+    online: () => {
+      const { presence } = this.#signalsEngine
+      // Whoever votes so has to be seen, and to listen
+      if (!presence.active) presence.start()
+      return this.#pushed ? new Set(presence.online().map(e => e.device)) : new Set()
+    },
+    send: mail => { void this.#tagMailer().then(mailer => { mailer.send(mail) }).catch(() => undefined) },
+    take: async payload => {
+      const { tags } = this.session
+      if (tags !== null) await tags.receiveMail(this.#tagRelay, (await import('./tag-mail.js')).openTagMail((payload as { m?: unknown } | null)?.m))
+    },
+  }
+  #mailer: Promise<TagMailer> | null = null
+  #tagMailer(): Promise<TagMailer> {
+    return this.#mailer ??= import('./tag-mail.js').then(({ TagMailer }) => new TagMailer({
+      logId: this.logId, identity: this.identity, now: this.#openOptions.now ?? Date.now,
+      relay: async (frame, to) => { if (!this.#paused) await this.#relayFrame(frame, to) },
+    }))
+  }
+  /** One at a time, in order, on the signal stream. The relay may have nothing by this device yet: with the key beside the frame it can check it. */
+  async #relayFrame(frame: Uint8Array, to: PrincipalId | null, withKey = false): Promise<void> {
+    const sent = this.#relayChain.then(() => this.session.relaySignalFrame(frame, to, withKey))
+    this.#relayChain = sent.then(() => undefined, () => undefined)
+    try { await sent } catch (error) {
+      if (withKey || !String((error as Error)?.message).includes('SIGNAL_AUTHOR_UNKNOWN')) throw error
+      await this.#relayFrame(frame, to, true)
+    }
+  }
 
   /**
    * Who may send signals here, as the relay admits them, judged by the latest authority: a reader;
@@ -7058,6 +7139,11 @@ export class LogApplicationSession {
             this.#heardChange(relayed.payload)
             continue
           }
+          if (relayed.topic === LOG_VOTES_TOPIC) {
+            // Nobody waits for it, and what isn't right in it is dropped
+            void this.#tagRelay.take(relayed.payload).catch(() => undefined)
+            continue
+          }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)
           await this.#signalEngine?.receiveRelayed(relayed.payload)
         }
@@ -7127,7 +7213,7 @@ export class LogApplicationSession {
     const app = this
     return this.#signalsApi = {
       available: true,
-      get delivery() { return app.#mesh === null ? 'relay' : 'peers' },
+      get delivery() { return app.#peersOptions === null ? 'relay' : 'peers' },
       get session() { return app.#signalsEngine.session },
       get canSend() { return app.#signalsEngine.canSend },
       send: (topic, payload, options = {}) => app.#signalsEngine.send(topic, payload, options),
@@ -7524,15 +7610,6 @@ export class LogApplicationSession {
     this.#sandbox.dispose()
     this.#emitStatus()
   }
-}
-
-/** What makes a submission the one a simulation ran: its updates and what it relies on (null: not JSON). */
-function simulationKey(submission: Pick<LogSubmission, 'updates' | 'expects' | 'shown'>): string | null {
-  // Its matching write is told apart by what it says alone
-  if (submission.shown !== undefined) return null
-  try {
-    return canonicalJson({ updates: submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })), expects: submission.expects ?? null } as unknown as JsonValue)
-  } catch { return null }
 }
 
 /** Somebody as the authority names them: a key or its id, in hex, becomes `pid:<id>`. */

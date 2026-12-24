@@ -88,7 +88,7 @@ const later = [
   {
     // What only members who vote and may lie need (log-session-members.ts)
     entries: ['index', 'browser', 'worker', 'log-service'],
-    inputs: /^packages\/peer-session\/src\/(?:log-session-(?:member-code|closings|places|presence)|vote-closings?|place-(?:histories|voter)|topic-histories|voting-periods|member-(?:groups|call)|agreement|vote-agreements)\.ts$/u,
+    inputs: /^packages\/peer-session\/src\/(?:log-session-(?:member-code|closings|places|presence|tags)|pair-keys|vote-spread|vote-closings?|place-(?:histories|voter)|topic-histories|voting-periods|member-(?:groups|call)|agreement|vote-agreements)\.ts$/u,
   },
   {
     // A page's tab takes no part in the log by itself
@@ -104,6 +104,11 @@ const later = [
     // What runs processes, and the standard programs' texts
     entries: ['index', 'worker', 'log-service', 'effects'],
     inputs: /^packages\/materializer\/src\/(?:wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|std\/text\/)/u,
+  },
+  {
+    // The verifier of process proofs, over 400 kB: it loads with the first call that needs it
+    entries: ['index', 'browser', 'worker', 'log-service', 'effects', 'proofs', 'reducer-worker', 'rules'],
+    inputs: /^packages\/materializer\/src\/receipt-verifier-wasm\.ts$/u,
   },
   {
     // Who only reads a log's rules gets no session

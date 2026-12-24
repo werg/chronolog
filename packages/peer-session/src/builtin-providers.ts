@@ -74,7 +74,7 @@ export function sqliteProvider(source: SqliteProviderSource = {}): BuiltinProvid
 }
 
 export interface CreateBuiltinRuntimeOptions extends Omit<BuiltinRuntimeOptions, 'providers'> {
-  /** Default: `[sqliteProvider()]`, the installed SQLite-CAS file. */
+  /** In place of the package's own for the same builtin. SQLite-CAS is there without any, from the installed file: a bound program may need it on every device. */
   readonly providers?: readonly BuiltinProvider[]
 }
 
@@ -83,5 +83,6 @@ const CREATE_BUILTIN_RUNTIME_OPTIONS = optionKeys<CreateBuiltinRuntimeOptions>()
 /** A device's heavy-builtin runtime (one per page worker or process is enough; sessions share it). */
 export function createBuiltinRuntime(options: CreateBuiltinRuntimeOptions = {}): BuiltinRuntime {
   assertKnownOptions(options, CREATE_BUILTIN_RUNTIME_OPTIONS, 'createBuiltinRuntime')
-  return new BuiltinRuntime({ ...options, providers: options.providers ?? [sqliteProvider()] })
+  const { providers = [] } = options
+  return new BuiltinRuntime({ ...options, providers: providers.some(p => p.builtin === 'chronolog:sqlite') ? providers : [sqliteProvider(), ...providers] })
 }

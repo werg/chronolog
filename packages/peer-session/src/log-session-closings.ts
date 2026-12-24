@@ -2,11 +2,13 @@
  * Closings in a session (vote-closings.ts): what they add to the decisions of its domains, and its own
  * voice in them, where a policy reckons with voters that lie.
  */
+import { bytesToHex } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { CommitteeClock } from './clock.js'
 import type { FactDecision, DomainDecisions, HeldFact } from './log-anchors.js'
 import type { Settled } from './log-session-members.js'
 import type { SessionVotes } from './log-session-votes.js'
+import type { VoteBook } from './vote-book.js'
 import { Closings, ClosingVoter, type ClosingsHeld } from './vote-closings.js'
 
 export interface SessionClosingsHost {
@@ -43,11 +45,12 @@ export class SessionClosings {
 
   /**
    * Decide `name`, a domain or one stretch of it, by votes and closings in turn: `decide` goes by votes from where the
-   * closings that count so far end, and `held` says what this device has then.
+   * closings that count so far end, and `held` says what this device has then. `said`: a time that is over, of which only these votes say something.
    */
-  decide(domain: string, name: string, decide: (settled: Settled | null) => DomainDecisions, held: (finalThroughMs: number | null) => HeldNow): DomainDecisions {
-    const line = this.#line(domain, name), { closings } = line
-    closings.read(this.#host.votes.agreeing(domain))
+  decide(domain: string, name: string, decide: (settled: Settled | null) => DomainDecisions, held: (finalThroughMs: number | null) => HeldNow, said?: VoteBook): DomainDecisions {
+    const line = this.#line(domain, name, said !== undefined)
+    const { closings } = line, all = this.#host.votes.agreeing(domain)
+    closings.read(said === undefined ? all : all.filter(({ id }) => said.countsHere(bytesToHex(id))))
     // What nobody showed in time is out, whenever it comes
     const of = (fact: HeldFact) => (line.settled.get(fact.id) ?? closings.of(fact.copies, fact.t)) === 'accepted' ? 'accepted' : 'refused'
     for (;;) {
@@ -60,13 +63,13 @@ export class SessionClosings {
     }
   }
 
-  #line(domain: string, name: string): Line {
+  #line(domain: string, name: string, over: boolean): Line {
     const known = this.#lines.get(name)
     if (known !== undefined) return known
     const { votes, clock, engine } = this.#host, closings = new Closings()
     const line: Line = {
       domain, closings, settled: new Map(), held: null,
-      voter: engine === null ? null : new ClosingVoter({ domain, self: votes.self, clock, closings, held: () => line.held, journal: () => votes.journal(), engine, vote: agreements => votes.agree(domain, agreements), given: () => { this.#host.given() } }),
+      voter: engine === null || over ? null : new ClosingVoter({ domain, self: votes.self, clock, closings, held: () => line.held, journal: () => votes.journal(), engine, vote: agreements => votes.agree(domain, agreements), given: () => { this.#host.given() } }),
     }
     this.#lines.set(name, line)
     return line

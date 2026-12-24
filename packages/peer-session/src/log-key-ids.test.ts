@@ -37,28 +37,20 @@ function receiver(listed: Map<unknown, Uint8Array>, now: () => number = () => Da
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
 
 describe('signal frames by key id', () => {
-  it('a device sends by key id, and its key goes beside the frame only to a relay that says it lacks it', async () => {
-    for (const known of [true, false]) {
-      const me = createLogIdentity()
-      const relayed: { frame: Uint8Array; withKey: boolean }[] = []
-      const lifetime = new AbortController()
-      const signals = new LogSignals({
-        logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-        mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: () => null,
-        seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-        relay: async (_topic, frame, _to, withKey) => {
-          relayed.push({ frame, withKey })
-          if (!known && !withKey) throw new Error('SIGNAL_AUTHOR_UNKNOWN')
-        }, wakeRelay: () => undefined,
-      })
-      await signals.send('chat', 'hi')
-      expect(relayed.map(r => r.withKey)).toEqual(known ? [false] : [false, true])
-      expect(relayed[0]!.frame.length).toBeLessThan(3_700)
-      expect(relayed.at(-1)!.frame).toEqual(relayed[0]!.frame)
-      const decoded = decodeLogSignalFrame(relayed[0]!.frame, LOG_ID, keyId => (keyId === me.id ? me.publicKey : null))
-      expect(decoded.frame.author).toBe(me.id)
-      lifetime.abort()
-    }
+  it('a device sends by key id, without its key', async () => {
+    const me = createLogIdentity(), relayed: Uint8Array[] = [], lifetime = new AbortController()
+    const signals = new LogSignals({
+      logId: LOG_ID, id: me.id, signingSeed: me.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: () => null,
+      seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
+      relay: async frame => { relayed.push(frame) }, wakeRelay: () => undefined,
+    })
+    await signals.send('chat', 'hi')
+    expect(relayed).toHaveLength(1)
+    expect(relayed[0]!.length).toBeLessThan(3_700)
+    const decoded = decodeLogSignalFrame(relayed[0]!, LOG_ID, keyId => (keyId === me.id ? me.publicKey : null))
+    expect(decoded.frame.author).toBe(me.id)
+    lifetime.abort()
   })
 
   it('an id the authority does not list is held, taken once the authority lists it, and dropped if it expires first', async () => {

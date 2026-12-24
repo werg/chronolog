@@ -23,6 +23,16 @@ function normalizeWorkflow(state, config) {
   };
 }
 
+/** Until when each transition out of `state` that has a time limit can be made by an item that enters it now. A definition that changes later leaves them. */
+function limitsIn(definition, state, nowMs, ctx) {
+  const limits = {};
+  for (const r of definition.transitions) {
+    if (r.slaMs === undefined || r.slaMs === null || !(Array.isArray(r.from) ? r.from.includes(state) : r.from === state)) continue;
+    limits[r.name] = ctx.deadline(nowMs + Number(r.slaMs));
+  }
+  return limits;
+}
+
 /**
  * Deterministic Workflow / State-Machine & Approval Queue Reducer.
  * Supports role guards, separation of duties (reviewer !== creator), M-of-N item sign-offs,
@@ -60,6 +70,7 @@ export const stateMachineComponent = {
         createdBy: tx.author,
         createdAtMs: nowMs,
         enteredAtMs: nowMs,
+        limits: limitsIn(cur.definition, initialState, nowMs, ctx),
         payload: input.payload === undefined ? null : input.payload,
         approvals: {},
         history: [{ state: initialState, actor: tx.author, ts: nowMs, opId: tx.opId }],
@@ -76,7 +87,8 @@ export const stateMachineComponent = {
         r.name === tName && (Array.isArray(r.from) ? r.from.includes(item.state) : r.from === item.state),
       );
       if (!rule) return { ok: false, code: 'workflow:transition_not_allowed' };
-      if (rule.slaMs !== undefined && rule.slaMs !== null && nowMs > item.enteredAtMs + Number(rule.slaMs)) {
+      const limit = getOwn(item.limits, tName);
+      if (limit !== undefined && !ctx.before(limit)) {
         return { ok: false, code: 'workflow:sla_expired' };
       }
       if (rule.distinctFromCreator === true && tx.author === item.createdBy) {
@@ -120,6 +132,7 @@ export const stateMachineComponent = {
         ...item,
         state: rule.to,
         enteredAtMs: nowMs,
+        limits: limitsIn(cur.definition, rule.to, nowMs, ctx),
         approvals: {},
         ...(input.payload !== undefined ? { payload: input.payload } : {}),
         history: nextHistory,
@@ -136,15 +149,16 @@ export const stateMachineComponent = {
       const item = getOwn(cur.items, id);
       if (!item) return { ok: false, code: 'workflow:item_not_found' };
       const rule = cur.definition.transitions.find(r =>
-        r.slaMs !== undefined && r.slaMs !== null && r.expiredTo &&
+        getOwn(item.limits, r.name) !== undefined && r.expiredTo &&
         (Array.isArray(r.from) ? r.from.includes(item.state) : r.from === item.state),
       );
       if (!rule) return { ok: false, code: 'workflow:no_sla_rule' };
-      if (nowMs <= item.enteredAtMs + Number(rule.slaMs)) return { ok: false, code: 'workflow:not_yet_expired' };
+      if (ctx.before(item.limits[rule.name])) return { ok: false, code: 'workflow:not_yet_expired' };
       cur.items[id] = {
         ...item,
         state: rule.expiredTo,
         enteredAtMs: nowMs,
+        limits: limitsIn(cur.definition, rule.expiredTo, nowMs, ctx),
         approvals: {},
         history: item.history.concat([{ transition: 'expire', from: item.state, state: rule.expiredTo, actor: tx.author, ts: nowMs, opId: tx.opId }]),
       };

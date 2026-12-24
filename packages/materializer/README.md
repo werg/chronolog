@@ -4,7 +4,7 @@ Deterministic QuickJS-NG and pure-WASM sandboxes, derivation evaluation and pinn
 
 ## `QuickJsSandbox` (`quickjs-sandbox.ts`)
 
-- Deep-frozen inputs and `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (for example `ctx.can('writer')` or `ctx.can('scope:billing')`), `ctx.reject()`, `ctx.effectId(slot)`, `ctx.topicLastOpId()`, `ctx.authorLastOpId()`, `ctx.config`. `Date`, `Math.random` and `Intl` are removed.
+- Deep-frozen inputs and `ctx` with `ctx.logId`, `ctx.topic()`, `ctx.query()`, `ctx.can(capability[, actor])` (for example `ctx.can('writer')` or `ctx.can('scope:billing')`), `ctx.reject()`, `ctx.effectId(slot)`, `ctx.before(time)`, `ctx.deadline(time)`, `ctx.topicLastOpId()`, `ctx.authorLastOpId()`, `ctx.config`. `Date`, `Math.random` and `Intl` are removed.
 - Reducers and their nested queries are functions of the operation and explicit visible state. A topic's last write and an author's last write are the heads the fold keeps (`ReducerInvocationInput.foldHeads`); SQL answers the same values.
 - Two-argument scoped loader for `chronolog-pkg/v1` packages (`pkg:<hash>/<path>`, relative imports, package-scoped `dependencies`) with per-package `builtins` attenuation. A missing CAS node raises an uncatchable `MissingDependencyError` until it is fetched.
 - Builtins: `chronolog:crypto` (`crypto@6`: `sha256`, `hmacSha256`, `verifyMLDSA65`, `verifyP256(pub, msg, sig, 'der' | 'compact')`, `canonicalJson`), `chronolog:cas`, `chronolog:sqlite`, `chronolog:wasm`.

@@ -10,17 +10,14 @@ export interface VoteQuestion {
   /** Whose history; `null` is the domain's own, which goes on by closings. */
   readonly topic: string | null
   readonly after: Uint8Array
-  /** The start of the segment whose voters answer, in ms. 0 where the step itself says who they are (`byStep`). */
+  /** The start of the segment whose voters answer, in ms. 0 on the log's next step (`byStep`). */
   readonly from: number
 }
 
 /** Under this topic of the authority several parties settle their log's next step: the answer is its hash. */
 export const STEPS_TOPIC = 'steps'
 
-/**
- * Whether those vote whom the step `under` names, whatever the time: on the next step, or on the closing
- * that everything under this one goes on from. `after` is the step's hash then, and nobody gives a first word.
- */
+/** Whether it is about the log's next step: those vote whom the step `under` names, whatever the time. `after` is that step's hash then, and nobody gives a first word. */
 export const byStep = (q: VoteQuestion): boolean => q.from === 0
 
 /** The voter's first and only word on it: `entry` stands in the topic's history right after `after`. */
@@ -119,6 +116,8 @@ export interface Vote {
   /** The last votes of others that the voter had, of those who voted since its vote before. It lists nothing. */
   readonly seen: readonly Uint8Array[]
   readonly came: CameIn | null
+  /** Copies of the same voter's votes on other domains that this vote's signature stands for too. Only a vote on the authority has any: everybody reads those. */
+  readonly signs: readonly Uint8Array[]
   readonly places: readonly TopicPlace[]
   readonly agreements: readonly AgreementStep[]
 }
@@ -126,6 +125,8 @@ export interface Vote {
 export const MAX_SEEN = 16
 /** So many devices one word puts out at most: as many as one person can have, since somebody goes only with all of theirs. */
 export const MAX_OUT = 1_024
+/** So many of a voter's other votes one signature stands for at most. */
+export const MAX_SIGNS = 256
 const PLACE = entryUse('place'), CLOSING = entryUse('closing'), SETTLED = entryUse('settled')
 /** What stands for an empty history. */
 export const HISTORY_START: Uint8Array = new Uint8Array(32)
@@ -170,7 +171,7 @@ const SAYS = /^(?:(?:list|place|agree)\/|(?:also|closed|root|out|seen|came)$)/
 
 /** The parts of a vote, besides `request` and `after`. Questions under two steps take two votes. */
 export function voteParts(vote: Partial<Vote>): EntryPart[] {
-  const { list = [], also = [], closed = null, root = null, out, seen = [], came = null, places = [], agreements = [] } = vote, questions = [...places, ...agreements]
+  const { list = [], also = [], closed = null, root = null, out, seen = [], came = null, signs = [], places = [], agreements = [] } = vote, questions = [...places, ...agreements]
   const under = vote.under ?? questions[0]?.under ?? NO_STEP
   if (questions.some(q => !sameStep(q.under, under))) throw new Error('VOTE_STEP: one vote is given under one step of the log')
   return [
@@ -182,6 +183,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
     ...out === undefined ? [] : [['out', [...out.devices].sort(compareBytes), out.place] as EntryPart],
     ...seen.length === 0 ? [] : [['seen', [...seen].sort(compareBytes)] as EntryPart],
     ...came === null ? [] : [['came', came.from, came.group, came.span.afterMs, came.span.throughMs, came.digest] as EntryPart],
+    ...signs.length === 0 ? [] : [['signs', [...signs].sort(compareBytes)] as EntryPart],
     ...[...places].sort(compareQuestions).map((p, n): EntryPart => [`place/${n}`, p.topic, p.after, p.from, p.entry]),
     ...[...agreements].sort(compareSteps).map((a, n): EntryPart => [`agree/${n}`, a.topic, a.after, a.from, a.try, a.step, a.answer,
       ...a.step === 'propose' ? [a.backed, [...a.votes].sort(compareBytes), a.settles !== undefined ? settlesValue(a.settles) : a.span === null ? null : [a.span.afterMs, a.span.throughMs]] : []]),
@@ -191,8 +193,7 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
 function readQuestion([topic, after, from]: readonly unknown[], under: StepName, ofAuthority: boolean): VoteQuestion | null {
   if (!(topic === null || (typeof topic === 'string' && topic.length > 0)) || !isDigest(after) || !isCount(from)) return null
   const question = { under, topic, after, from }, onSteps = ofAuthority && topic === STEPS_TOPIC
-  if (!byStep(question)) return onSteps ? null : question
-  return (onSteps || (topic === null && !sameStep(under, NO_STEP))) && bytesToHex(after) === under.hash ? question : null
+  return byStep(question) === onSteps && (!onSteps || bytesToHex(after) === under.hash) ? question : null
 }
 function readStep(values: readonly unknown[], under: StepName, ofAuthority: boolean): AgreementStep | null {
   const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, about] = values
@@ -245,6 +246,12 @@ function readOut(parts: readonly EntryPart[]): VoteOut | null | false {
   return part.length === 3 && isDigests(devices) && devices.length > 0 && devices.length <= MAX_OUT && (place === null || isDigest(place)) ? { devices, place } : false
 }
 
+/** The copies of other votes that this one is signed for too (`Vote.signs`). They count even where another part makes the vote say nothing, as `after` does. */
+export function signsOf({ head, parts }: { readonly head: Pick<EntryHead, 'domain'>; readonly parts: readonly EntryPart[] }): readonly Uint8Array[] {
+  const copies = head.domain === 'votes/authority' ? parts.find(p => p[0] === 'signs')?.[1] : undefined
+  return isDigests(copies) && copies.length <= MAX_SIGNS ? copies : []
+}
+
 /** The root with a cut in a vote and the step it is given under. They count even where another part makes the vote say nothing: only its signer can bring that about, and it did sign this root. */
 export function readVoteRoot(parts: readonly EntryPart[]): { readonly under: StepName; readonly root: VoteRoot & RootAt; readonly out?: VoteOut } | null {
   const out = readOut(parts), under = readUnder(parts), part = parts.find(p => p[0] === 'root'), root = part === undefined ? null : readRoot(part.slice(1))
@@ -258,7 +265,7 @@ export function readVoteRoot(parts: readonly EntryPart[]): { readonly under: Ste
  */
 export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly EntryPart[]): Vote | null {
   const list: VoteListing[] = [], places: TopicPlace[] = [], agreements: AgreementStep[] = [], copies = new Set<string>()
-  let also: readonly Uint8Array[] = [], closed: number | null = null, root: Vote['root'] = null, seen: readonly Uint8Array[] = [], came: CameIn | null = null
+  let also: readonly Uint8Array[] = [], closed: number | null = null, root: Vote['root'] = null, seen: readonly Uint8Array[] = [], came: CameIn | null = null, signs: readonly Uint8Array[] = []
   const ofAuthority = head.domain === 'votes/authority', under = readUnder(parts) ?? (parts.some(([name]) => name === 'under' || SAYS.test(name)) ? null : NO_STEP)
   const out = readOut(parts)
   // It says of the state at a cut who is gone there
@@ -295,8 +302,11 @@ export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly
       // Nothing is final that is later than the voter's own clock
       if (!has(5) || !isCount(from) || !isCount(group) || !isCount(afterMs) || !isCount(throughMs) || !isDigest(digest) || afterMs >= throughMs || throughMs < from || head.at === null || throughMs > head.at) return null
       came = { from, group, span: { afterMs, throughMs }, digest }
+    } else if (name === 'signs') {
+      if (!ofAuthority || !has(1) || !isDigests(a) || a.length === 0 || a.length > MAX_SIGNS) return null
+      signs = a
     }
   }
   if (out !== null && (root === null || root.through === null)) return null
-  return ascending(list, compareListings) && ascending(places, compareQuestions) && ascending(agreements, compareSteps) ? { under, list, also, closed, root, ...(out === null ? {} : { out }), seen, came, places, agreements } : null
+  return ascending(list, compareListings) && ascending(places, compareQuestions) && ascending(agreements, compareSteps) ? { under, list, also, closed, root, ...(out === null ? {} : { out }), seen, came, signs, places, agreements } : null
 }

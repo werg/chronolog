@@ -65,8 +65,9 @@ import {
   hostBytesFuel,
 } from './fuel.js'
 import type { WasmSandbox } from './wasm-sandbox.js'
-import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
+import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
 import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
+import { CommandDeadlines } from './command-deadlines.js'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -412,6 +413,8 @@ export interface ReducerInvocationInput {
     readonly factId?: string
     readonly author: string
     readonly authorTimestampMs: number
+    /** What the author's clock said when this ran for them. Left out: the date. */
+    readonly clockMs?: number
     readonly operationId: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updates?: readonly { readonly topic: string; readonly input: JsonValue }[]
@@ -484,7 +487,7 @@ export interface ReducerInvocationInput {
 }
 
 export type ReducerInvocationResult =
-  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector }
+  | { readonly ok: true; readonly value: JsonValue; readonly usage?: UsageVector; /** What a command asked `ctx.before` and `ctx.deadline`. */ readonly deadlines?: Deadlines }
   | { readonly ok: false; readonly code: string; readonly detail?: string; readonly usage?: UsageVector }
 
 const CRYPTO_MODULE_SHIM = `
@@ -608,7 +611,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
+  (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, before, deadline, config, logId) => _freeze({ logId, topic, query, can, before, deadline, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
     effectId(slot) {
       const result = effectId(slot);
       if (result.code) __reject(result.code);
@@ -706,7 +709,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -789,7 +792,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
-  return input.tx === undefined ? null : { ...input.tx, payload: input.payload }
+  return input.tx === undefined ? null : { ...input.tx, clockMs: input.tx.clockMs ?? input.tx.authorTimestampMs, payload: input.payload }
 }
 
 /**
@@ -2804,7 +2807,7 @@ export class QuickJsSandbox {
                     createdBy: existing !== null && typeof existing.createdBy === 'string' ? existing.createdBy : author,
                     createdAtMs: existing !== null && typeof existing.createdAtMs === 'number' ? existing.createdAtMs : nowMs,
                     updatedBy: author,
-                    updatedAtMs: nowMs,
+                    updatedAtMs: Math.max(nowMs, Number(existing?.updatedAtMs) || 0),
                   })),
                 })
               }
@@ -3187,6 +3190,7 @@ export class QuickJsSandbox {
           return cached
         }
 
+        let deadlines: CommandDeadlines | undefined
         // Host-implemented `ctx` methods dispatched directly without allocating a Map or per-call closures.
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
           switch (name as CtxMemberName) {
@@ -3220,6 +3224,14 @@ export class QuickJsSandbox {
               try { held = programCan(input, capability, actor) } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               return held ? ctx.true : ctx.false
+            }
+            case 'before': case 'deadline': {
+              const timeH = args[0], t = timeH !== undefined && ctx.typeof(timeH) === 'number' ? ctx.getNumber(timeH) : NaN, date = input.tx?.authorTimestampMs
+              try {
+                if (date === undefined) throw new Error(`ctx.${name}: only a command has a date`)
+                const answer = (deadlines ??= new CommandDeadlines(date, input.payload)).ask(name === 'deadline', t)
+                return typeof answer === 'number' ? ctx.newNumber(answer) : answer ? ctx.true : ctx.false
+              } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
             }
             case 'topicLastOpId': {
               const opId = topicLastOpId(vmString(args[0]))
@@ -3478,7 +3490,8 @@ export class QuickJsSandbox {
           const undeclared = contentResourceHashes([value]).find(hash => !contentAdmitted(hash))
           if (undeclared !== undefined) return { ok: false, code: 'content:undeclared', detail: undeclared, ...withUsage }
         }
-        return { ok: true, value, ...withUsage }
+        const asked = deadlines?.asked
+        return { ok: true, value, ...withUsage, ...(asked === undefined ? {} : { deadlines: asked }) }
       } catch (err) {
         // A host-native overflow escaping a QuickJS call unwound its WASM frames without cleanup.
         if (isHostStackOverflow(err)) stack.corrupted = true

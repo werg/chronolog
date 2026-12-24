@@ -62,6 +62,8 @@ describe('an answer of a module', () => {
       signatures: [{ by: H, message: B, signature: B }], asks: [{ fact: 1, module: HEX, message: B }, { fact: 0, module: HEX, message: B, instructions: 5 }], modules: [B],
     })
     expect(read(judged)).toEqual({ kind: 'judged', outcome: { code: 'ok', stage: 'program', fuel: 7, answer: B } })
+    expect(read({ ...judged, lasts: true })).toEqual({ kind: 'judged', outcome: { code: 'ok', stage: 'program', fuel: 7, answer: B, lasts: true } })
+    expect(() => read({ ...judged, lasts: false })).toThrow()
     expect(read(done)).toEqual({
       kind: 'done', topics: [{ topic: 0, root: H }, { topic: 2, root: null }],
       nodes: [{ topic: 1, digest: HEX, bytes: B, level: 2, near: 0xffff, links: [0, { from: HEX, at: 1, count: 1 }, { from: HEX, at: 2, count: 3 }], content: [HEX] }],

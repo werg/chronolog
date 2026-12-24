@@ -119,7 +119,7 @@ export class BatchCalls {
   async sealDeclared(domain: string, hashes: readonly string[]): Promise<readonly string[]> {
     const { places, nodes } = await this.access.states.sealContent(domain, this.access.states.key(domain, this.access.states.epochOf(domain, Number.MAX_SAFE_INTEGER)!), hashes)
     for (const { bytes, links } of nodes) await this.access.programs.options.cas.put(bytes, links, 'public')
-    this.access.states.places(domain).tell(places)
+    this.access.states.places(domain).tell(places, nodes.map(node => node.hash))
     return hashes.map(hash => places.get(hash)!)
   }
 

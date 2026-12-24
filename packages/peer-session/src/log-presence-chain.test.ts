@@ -3,8 +3,8 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import {
-  LOG_SIGNAL_MAX_TTL_MS, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
-  type PresenceChain,
+  LOG_SIGNAL_MAX_TTL_MS, createSignalChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
+  type SignalChain,
 } from './log-signal-frame.js'
 import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignalsHost } from './log-signals.js'
 import { encodeLogWire } from './log-wire.js'
@@ -33,7 +33,7 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
       logId: LOG_ID, id: ids[name].id, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
       mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
-      relay: async (_topic, bytes) => {
+      relay: async bytes => {
         relayed[name].push(bytes)
         for (const copy of filter(bytes, other)) void engines[other].receiveRelayed({ f: copy })
       },
@@ -113,7 +113,7 @@ describe('presence hash chains', () => {
     // 40 s from now (beyond the 30 s skew) is not, though it hashes back
     const d = createLogIdentity(), session = '12'.repeat(16)
     p.keys.set(d.id, d.publicKey)
-    const values = createPresenceChain(64)
+    const values = createSignalChain(64)
     const issuedAtMs = Date.now()
     const anchor = signLogSignalFrame(d.signingSeed, {
       logId: LOG_ID, author: d.id, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 64_000 + 1_500, topic: LOG_PRESENCE_TOPIC, to: null,
@@ -162,10 +162,10 @@ describe('presence hash chains', () => {
     const owner = createLogIdentity()
     const { logId } = await createLog(service, { creator: owner })
     const session = 'ab'.repeat(16)
-    const values = createPresenceChain(4)
+    const values = createSignalChain(4)
     const stepMs = 1_000
     const issuedAtMs = Date.now() - 2_500
-    const chain: PresenceChain = { head: Buffer.from(values[0]!).toString('hex'), steps: 4, stepMs }
+    const chain: SignalChain = { head: Buffer.from(values[0]!).toString('hex'), steps: 4, stepMs }
     const tick = (step: number, value = values[step]!) => encodePresenceTick(logId, owner.id, session, step, value)
     // No anchor yet: the relay knows no chain
     await expect(service.relaySignalFrame(logId, tick(1))).rejects.toThrow('SIGNAL_CHAIN_UNKNOWN')

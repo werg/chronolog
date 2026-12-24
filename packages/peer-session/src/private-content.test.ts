@@ -36,15 +36,20 @@ it('is not sealed or sent again because the key changed, and whoever comes later
   const put = vi.spyOn(p.host, 'putContent'), app = await p.open(p.member)
   await p.run(p.a)
   await p.settle(p.a, app)
-  await p.a.publishCheckpoint('os')
+  const parts = new Set<string>()
+  const publish = async (from: LogApplicationSession) => {
+    for (const { bundle } of await from.publishCheckpoint('os')) for (const root of bundle!.roots) for (const part of [root, ...decodeCasNode((await from.cas.getRaw(root, 'public'))!).links]) parts.add(part)
+  }
+  await publish(p.a)
   await p.rotate(2, p.a, app)
-  // Each file is one node of its size, with a few bytes around it
-  const files = () => put.mock.calls.flatMap(([request]) => request.body.nodes).filter(({ encoded }) => encoded.length >= 60 * KB && encoded.length < 61 * KB)
+  // Each file is one node of its size, with a few bytes around it. The last part of a checkpoint can be as long
+  const files = () => put.mock.calls.flatMap(([request]) => request.body.nodes).filter(({ hash, encoded }) => !parts.has(hash) && encoded.length >= 60 * KB && encoded.length < 61 * KB)
+  expect(parts.size).toBeGreaterThan(1)
   expect(files()).toHaveLength(4)
   put.mockClear()
   await p.run(app, { program: 1 })
   await p.settle(p.a, app)
-  await app.publishCheckpoint('os')
+  await publish(app)
   expect(files().length).toBe(0)
   // It gets the keys of both epochs, and needs the first for what was sealed then
   const later = await p.open(p.member, 2)
@@ -148,9 +153,11 @@ it('is looked for once and then made here, when its author left before sending i
   expect(await lastTree(again)).toBe(tree)
 })
 
+/** 400 kB that a program has ready: quicker made than brought. */
+const ready = Array.from({ length: 400 * KB / 8 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, '0')).join('')
+
 it('is claimed only where bringing it costs less than running it', async () => {
-  // 400 kB that a program has ready are quicker made than brought; a small result of long work is quicker brought
-  const ready = Array.from({ length: 400 * KB / 8 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, '0')).join('')
+  // A small result of long work is quicker brought
   const p = await page(TRUST, [writes('/src/big', ready), fills('/src/f', 1, 40, 1_000_000)])
   await p.run(p.a)
   await p.run(p.a, { program: 1 })
@@ -159,4 +166,16 @@ it('is claimed only where bringing it costs less than running it', async () => {
   await caught(other)
   expect(other.session.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 1 })
   expect(await lastTree(other)).toBe(await lastTree(p.a))
+})
+
+it.each([true, false])('is there for a device that runs nothing where every size is claimed (`claimAnySize`: %s)', async claimAnySize => {
+  const p = await page({ ...TRUST, claimAnySize }, [writes('/src/big', ready)])
+  await p.run(p.a)
+  await p.settle(p.a)
+  const reader = await p.open(p.member, 1, { policy: { mode: 'claims-only', trustedSigners: '*', threshold: 1 } })
+  if (claimAnySize) {
+    await caught(reader)
+    expect(await lastTree(reader)).toBe(await lastTree(p.a))
+  } else expect([...reader.session.interruptedFolds.values()]).toMatchObject([{ reason: 'host-fault', message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') as string }])
+  expect(reader.session.costs()).toMatchObject({ executedSteps: 0 })
 })

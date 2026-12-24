@@ -339,6 +339,14 @@ describe('rotations at a cut', () => {
     expect(fresh.evaluate(DOMAIN, { segment, held, ceiling: 2000 }).order).toEqual([id(1), id(2), id(3)])
   })
 
+  it('takes a batch that goes by an authority from after its own time, and none after it that goes by an earlier one', async () => {
+    const r = await runtime(), [one, two] = chainOf([{ atMs: 1000, authorityMs: 1500, ids: [id(1)] }, { atMs: 1010, authorityMs: 1499, ids: [id(2)] }])
+    const segment = whole(solo), held = [fact(1, 990), fact(2, 995)]
+    for (const b of [one!, two!]) await r.take(sign(alice, b), segment.bindings)
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 1499 })).toMatchObject({ order: [], waiting: { kind: 'authority', throughMs: 1500 } })
+    expect(r.evaluate(DOMAIN, { segment, held, ceiling: 2000 })).toMatchObject({ order: [id(1)], chain: { height: 1, atMs: 1000, authorityMs: 1500 } })
+  })
+
   it('never lowers the floor: a wider window opens no fact an earlier batch closed', async () => {
     const wide = binding(sequencerPolicy(alice.hex, { windowMs: 1000 }), 1001)
     const segment = whole(solo, wide)
