@@ -77,7 +77,7 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
       case 4: return { proofs: Object.fromEntries(some([...PROOFS, ...chance(0.1) ? [HELD, KEYRING, DEVICES[0]!] : []], 0.5).map((p, i) => [p, i % 2 === 0 ? 'passkey' : 'code'])), helpers: chance(0.5) ? null : { weights: Object.fromEntries(some(HELPERS, 0.7).map(h => [h, 1 + below(3)])), threshold: 1 + below(4) } }
       case 5: return { service: pick([...SERVICES, DEVICES[0]!]), with: chance(0.2) ? null : pick([...SERVICES, DEVICES[1]!]) }
       case 6: return { by: pick([...COUNTING, [], [DEVICES[0]!]]), waitMs: pick([0, 1, 3, 5]) * DAY }
-      case 7: return chance(0.5) ? { need: pick([null, 1, 2, 3, 4]) } : { orders: { notes: 'a1616101', später: 'f6' } }
+      case 7: return chance(0.5) ? { need: pick([null, 1, 2, 3, 4]) } : chance(0.5) ? { orders: { notes: 'a1616101', später: 'f6' } } : { goesOn: { notes: [at, some(PROOFS, 0.5).sort()], später: [0, []] } }
       default: return { list: pick(['roots', 'closings', 'list', 'nobody']), settings: settings() }
     }
   }

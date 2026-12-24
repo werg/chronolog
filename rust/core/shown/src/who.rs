@@ -148,6 +148,18 @@ fn change(item: &Item) -> Option<Change> {
             settings: settings(how)?,
         });
     }
+    if let Some([ends]) = item.fields(["goesOn"]) {
+        return Some(Change::GoesOn(by_name(ends, 256, |end| {
+            let [at, votes] = end.list()? else {
+                return None;
+            };
+            let votes = votes.list().filter(|all| all.len() <= MAX_SIGNERS)?;
+            let votes = votes.iter().map(Item::hex).collect::<Option<Vec<_>>>()?;
+            votes
+                .is_sorted_by(|a, b| a < b)
+                .then_some((at.count()?, votes))
+        })?));
+    }
     let [orders] = item.fields(["orders"])?;
     let hex = |text: &str| {
         !text.is_empty()
@@ -163,12 +175,8 @@ pub fn changes(item: &Item) -> Option<Vec<Change>> {
         .list()
         .filter(|all| (1..=MAX_CHANGES).contains(&all.len()))?;
     let read = all.iter().map(change).collect::<Option<Vec<_>>>()?;
-    (read
-        .iter()
-        .filter(|c| matches!(c, Change::Orders(_)))
-        .count()
-        <= 1)
-        .then_some(read)
+    let once = |of: fn(&Change) -> bool| read.iter().filter(|c| of(c)).count() <= 1;
+    (once(|c| matches!(c, Change::Orders(_))) && once(|c| matches!(c, Change::GoesOn(_)))).then_some(read)
 }
 
 /// The votes that a yes brings of those it lets go are for the log itself: here only their form counts.

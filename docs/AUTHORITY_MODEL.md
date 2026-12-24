@@ -637,6 +637,21 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
 replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality
 in each domain that has an order, and its orderer goes on under it ([sovereign domains](SOVEREIGN_DOMAINS.md) §2).
 
+**Where a domain goes on whose voters are too few** is said by a step as well (`goesOn`). Every time is decided by those who had the vote then, also the time up to the removal of one of them. If one of two is gone for good, or
+the only device is lost, nobody closes that time any more. So the step names for each such domain a time T and the last votes there are of those before (`{ goesOn: { app: [T, [vote ids]] } }`):
+
+- **Up to T these votes decide, each with its voter's votes before it, and nothing else does,** as an agreed closing would. A vote of theirs that turns up later, or that somebody with a stolen key signs, changes nothing.
+  If a device lacks one of them, or they don't reach T, nothing after them is final there.
+- **After T those have the vote who have it after the step.** They list what they hold from then on, so what one of those before wrote or listed at the last isn't lost by that.
+- **What a device called final after T by other votes goes back.** It says so (`givenUp(domain)`, `onGivenUp`), and its own writes among it are written again. That happens where the one who is gone went on voting out of everybody's sight.
+- **A domain that isn't named closes the time up to the step by its own voters,** as after every removal. So a step names one only if too few of them are left, and no votes only if nothing was ever closed.
+- T is before the step and never before where the domain went on from earlier. Refused are also domains with an order, which goes on from its last batch, those settled by topics or by members who are present, and those whose orderer the same step names.
+- In every other domain it counts once the step itself is final. In the authority it counts at once, and whoever votes after it decides about the step too: those before it could have closed its time without it.
+
+`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
+only if the log has waited for one of those who go for longer than `intervalMs`. If that one comes back in these days, stop the change and ask anew. `goOnWithout({ with })` is for a log that waits for somebody
+who is off the page already.
+
 **A log of a group.** `signers.need` says whose a log is. `null` is one owner, as above. With a number the log belongs to a group, and `need` of its `devices` make a step at once.
 
 - `need` is more than two thirds of them, in the genesis and after each step: 1 of 1, 2 of 2, 3 of 3, 3 of 4, 5 of 7. One who is gone or silent holds nobody up, and three of four replace them.

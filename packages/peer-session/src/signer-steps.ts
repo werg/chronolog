@@ -1,4 +1,4 @@
-import { askNow, letsIn, type OwnerKeys, type SignerChange, type SignerList, type Signers, type SignersState } from '@chronolog/authority'
+import { askNow, handsOn, keysOf, letsIn, signerChange, type OwnerKeys, type SignerChange, type SignerList, type Signers, type SignersState } from '@chronolog/authority'
 import { NO_STEP, principalOf, type PrincipalId, type StepName } from '@chronolog/canonical'
 import type { AuthorityAssertion, AuthorityRegisters } from './datalog-authority.js'
 import type { AuthorityFactResult } from './log-session-types.js'
@@ -74,6 +74,20 @@ export async function answerWith(desk: SignersDesk, ask: string, by: readonly Ow
   return came(desk, ask)
 }
 
+/** Whether these keys together make a step at once. */
+export function stepAtOnce({ signers }: AuthorityRegisters, by: readonly OwnersKey[]): boolean {
+  // Which passkey the window answers with shows only then: one of the owner's that isn't among these
+  const held: string[] = by.flatMap(key => 'id' in key ? [key.id] : []), passkeys = Object.keys(signers.proofs).filter(id => signers.proofs[id] === 'passkey' && !held.includes(id))
+  const { count: _count, ...keys } = keysOf([...held, ...passkeys.slice(0, by.length - held.length)], signers)
+  return signerChange(keys, 0, 0, signers) !== null
+}
+
+/** Whom these changes let go, as the lists have them, or null where that needs nobody to say where the log goes on: `by` only hands on its place. */
+export function letGo(regs: AuthorityRegisters, changes: readonly SignerChange[], by: string): ReadonlySet<string> | null {
+  const gone = changes.flatMap(c => ('remove' in c ? c.remove.flatMap(key => [key, regs.signers.handed[key] ?? key]) : 'service' in c ? [c.service] : []))
+  return gone.length === 0 || changes.some(c => 'goesOn' in c) || handsOn(by, changes, stateOf(regs)) ? null : new Set(gone)
+}
+
 /** Whether a key is on any list, or one of the devices, or the one that it handed on its place to is. */
 export const signsHere = (regs: AuthorityRegisters, id: string): boolean => id in regs.signers.handed || id in regs.signers.devices || [...regs.signerLists.values()].some(l => id in l.signers)
 
@@ -82,8 +96,9 @@ export const letIn = (regs: AuthorityRegisters, id: string): SignerChange => let
 
 /** The fact that asked for just these changes after the step in force, or null: a second key says yes to it and does not ask again. */
 export function askedFor(regs: AuthorityRegisters, changes: readonly SignerChange[]): string | null {
-  const wanted = plain(changes)
-  return [...regs.signersAsks].find(([, a]) => a.after === regs.signers.step.number && plain(a.changes) === wanted)?.[0] ?? null
+  // Each device names the votes it has where a domain goes on: it is the same change all the same
+  const named = (all: readonly SignerChange[]) => plain(all.filter(c => !('goesOn' in c))), wanted = named(changes)
+  return [...regs.signersAsks].find(([, a]) => a.after === regs.signers.step.number && named(a.changes) === wanted)?.[0] ?? null
 }
 
 /** Changes as one text, whatever order their fields came in. */

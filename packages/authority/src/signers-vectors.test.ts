@@ -57,7 +57,7 @@ const CHAIN: readonly { readonly by: readonly string[]; readonly changes: readon
   { by: [passkey, code], changes: [{ remove: [phone] }, { admit: tablet, lists: { roots: 1 }, until: 30_000_000 }, { admit: desk, lists: { 'closings:später': 300 } }] },
   { by: [passkey, code], changes: [{ proofs: { [passkey]: 'passkey', [paper]: 'code' }, helpers: { weights: { [ann]: 1, [ben]: 2 }, threshold: 2 } }, { by: [service], waitMs: 0 }] },
   { by: [passkey, paper], changes: [{ list: 'roots', settings: { quorum: 1, least: 1, liars: 0, spanMs: 5_000_000_000, tie: 'out' } }, { service, with: another }] },
-  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { by: [], waitMs: USUAL_WAIT_MS }] },
+  { by: [passkey, paper], changes: [{ orders: { notes: 'a1616101', später: 'f6' } }, { goesOn: { notes: [1_900_000_000_000, [desk, phone, tablet].sort()], später: [0, []] } }, { by: [], waitMs: USUAL_WAIT_MS }] },
   { by: [passkey, paper], changes: [{ proofs: {}, helpers: null }, { admit: phone, lists: { roots: 1, closings: 1 } }, { need: 3 }] },
   { by: [phone, desk, tablet], changes: [{ remove: [laptop] }, { need: 3 }] },
   { by: [tablet, phone, desk], changes: [{ need: null }, { proofs: { [passkey]: 'passkey' }, helpers: null }] },

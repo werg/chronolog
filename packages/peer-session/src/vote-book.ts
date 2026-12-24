@@ -445,6 +445,13 @@ export class VoteBook implements Votes {
     return [...out].sort()
   }
 
+  /** Whether the vote `id` counts in this book. */
+  countsHere(id: string): boolean {
+    const v = this.#votes.get(id), chains = v === undefined ? this.#chains.values() : [this.#chain(v.by)]
+    for (const c of chains) if ((c.places.get(id) ?? Number.POSITIVE_INFINITY) < counting(c)) return true
+    return false
+  }
+
   #of(by: string): { readonly c: Chain; readonly n: number } | null {
     const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
@@ -517,6 +524,16 @@ export class VoteBook implements Votes {
       book.#chains.set(v.by, other)
     }
     return missing.size > 0 ? { missing: [...missing] } : book
+  }
+
+  /**
+   * This book with nothing of `voters` but what `said` (`asOf`) has of them. The others left before: what they said decides times before those of
+   * these voters, and counts as it did. `mark` is another text once they say more.
+   */
+  only(said: VoteBook, voters: ReadonlySet<string>): { readonly book: VoteBook; readonly mark: string } {
+    const book = new VoteBook(), others = [...this.#chains].filter(([by]) => !voters.has(by) && !said.#chains.has(by))
+    for (const [by, c] of [...said.#chains, ...others]) book.#chains.set(by, c)
+    return { book, mark: others.map(([by, c]) => `${by}/${counting(c)}/${c.until}`).join() }
   }
 
   /**

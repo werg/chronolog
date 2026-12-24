@@ -135,6 +135,14 @@ export type SignerChange =
    * of all its domains. A key that orders is in no list, only here; a new one never ordered here and never was a device.
    */
   | { readonly orders: Readonly<Record<string, string>> }
+  | { readonly goesOn: EndsNamed }
+
+/**
+ * Where domains go on whose voters are too few by now: for each the time T up to which exactly these votes decide (their ids, one of a voter,
+ * ascending), each with its voter's votes before it. From T + 1 on those decide who vote after the step. Of a domain that isn't named its voters
+ * close the time up to the step themselves. No votes: nothing was ever closed there.
+ */
+export type EndsNamed = Readonly<Record<string, readonly [atMs: number, votes: readonly string[]]>>
 
 /** A yes brings, for each key it lets go, the last votes its signer has of it, by domain (null: none). */
 export type SignersWord =
@@ -210,6 +218,8 @@ export const MAX_HELPERS = 16
 export const MAX_COUNTERS = 8
 /** How many of those named have to say that the days are over: at least half. One: that one. Two: either. Three: two. */
 export const counters = (by: readonly string[]): number => Math.ceil(by.length / 2)
+/** The most votes that a step names for one domain: one of a voter. */
+export const MAX_NAMED_VOTES = MAX_SIGNERS
 /** The most one key of a list counts for: sums of a whole list are exact in every language. */
 export const MAX_WEIGHT = 0xffff_ffff
 /**
@@ -459,10 +469,10 @@ const HANDED = 'this key handed on its place, and stands nowhere again'
 
 export interface SignersRefusal { readonly code: 'SIGNERS_UNAUTHORIZED' | 'SIGNERS_ASK_UNKNOWN' | 'SIGNERS_STEP_TAKEN' | 'SIGNERS_WAITS' | 'SIGNERS_FULL' | 'SIGNERS_INVALID'; readonly reason: string }
 /**
- * What a fact did: it waits, it ended the ask, or it made the step, which may name who orders from now on. `gone`: the steps it took the place of
+ * What a fact did: it waits, it ended the ask, or it made the step, which may name who orders from now on, and where domains go on. `gone`: the steps it took the place of
  * (none, as a rule). What stands on one of them, such as a vote, a batch or a view, counts no more.
  */
-export type SignersOutcome = 'waits' | 'stopped' | { readonly step: StepName; readonly orders: Readonly<Record<string, string>>; readonly gone: readonly StepName[] }
+export type SignersOutcome = 'waits' | 'stopped' | { readonly step: StepName; readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed; readonly gone: readonly StepName[] }
 
 const refuse = (code: SignersRefusal['code'], reason: string): SignersRefusal => ({ code, reason })
 const NO_WORD = refuse('SIGNERS_UNAUTHORIZED', "only the owner's proofs, their helpers and the devices that stand decide who signs")
@@ -635,8 +645,12 @@ function say(log: string, state: SignersState, id: string, fact: string, author:
   state.signers = { step: { ...step, keys }, former: back, ...after.signers }
   // Whoever could stop what still waits may be another one now
   state.asks.clear()
-  return { step, orders: ask.changes.reduce<Readonly<Record<string, string>>>((all, c) => ('orders' in c ? { ...all, ...c.orders } : all), {}), gone: [] }
+  return { step, ...namedIn(ask.changes), gone: [] }
 }
+
+/** Who orders and where domains go on, by these changes. */
+export const namedIn = (changes: readonly SignerChange[]): { readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed } =>
+  ({ orders: changes.find(c => 'orders' in c)?.orders ?? {}, goesOn: changes.find(c => 'goesOn' in c)?.goesOn ?? {} })
 
 function lastVotes(told: readonly Readonly<Record<string, string | null>>[]): Readonly<Record<string, readonly string[]>> {
   const out = new Map<string, Set<string>>()
@@ -677,6 +691,8 @@ export const isSignersNow = (v: unknown): v is SignersNow => isRecord(v) && has(
 
 const isHelpers = (v: unknown): boolean => isRecord(v) && has(v, 'weights', 'threshold') && every(v['weights'], isSignerKey, w => isCount(w, 1) && w <= 0xffff, MAX_HELPERS) && isCount(v['threshold'], 1)
 
+const isEnd = (v: unknown): boolean => Array.isArray(v) && v.length === 2 && isCount(v[0]) && Array.isArray(v[1]) && v[1].length <= MAX_NAMED_VOTES && v[1].every((id, i, all) => isSignerKey(id) && (i === 0 || (all[i - 1] as string) < id))
+
 function isSignerChange(v: unknown): v is SignerChange {
   if (!isRecord(v)) return false
   if ('remove' in v) return has(v, 'remove') && Array.isArray(v['remove']) && v['remove'].length > 0 && v['remove'].length <= MAX_SIGNERS && v['remove'].every(isSignerKey)
@@ -686,11 +702,12 @@ function isSignerChange(v: unknown): v is SignerChange {
   if ('waitMs' in v) return has(v, 'by', 'waitMs') && Array.isArray(v['by']) && v['by'].length <= MAX_COUNTERS && v['by'].every((k, i, all) => isSignerKey(k) && (i === 0 || (all[i - 1] as string) < k)) && isCount(v['waitMs']) && v['waitMs'] <= 366 * DAY
   if ('need' in v) return has(v, 'need') && (v['need'] === null || isCount(v['need'], 1))
   if ('list' in v) return has(v, 'list', 'settings') && isName(v['list']) && isListSettings(v['settings'])
+  if ('goesOn' in v) return has(v, 'goesOn') && every(v['goesOn'], isName, isEnd, 256)
   return has(v, 'orders') && every(v['orders'], isName, x => typeof x === 'string' && /^(?:[0-9a-f]{2})+$/u.test(x), 256)
 }
 
 export const areSignerChanges = (v: unknown): v is readonly SignerChange[] =>
-  Array.isArray(v) && v.length > 0 && v.length <= MAX_SIGNER_CHANGES && v.every(isSignerChange) && v.filter(c => 'orders' in c).length <= 1
+  Array.isArray(v) && v.length > 0 && v.length <= MAX_SIGNER_CHANGES && v.every(isSignerChange) && v.filter(c => 'orders' in c).length <= 1 && v.filter(c => 'goesOn' in c).length <= 1
 
 export function isSignersWord(v: unknown): v is SignersWord {
   if (!isRecord(v)) return false

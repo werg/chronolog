@@ -15,7 +15,7 @@
  * key says nothing any more (`ProtocolStepJournal.lost`), and its holder needs a new one.
  */
 import { bytesToHex, compareBytes, hexToBytes, sameStep, sha256Sync, type StepName } from '@chronolog/canonical'
-import { byStep, encodeKernelCbor, HISTORY_START, overClosing, type AgreementStep, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
+import { byStep, encodeKernelCbor, overClosing, type AgreementStep, type ClosingSpan, type Settles, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { Agreement, agreementPlace, agreementQuorum, ROUND_WINDOW, sameWord, type AgreementKind, type AgreementMessage, type AgreementTiming, type AnswerVerdict } from './agreement.js'
@@ -46,17 +46,12 @@ export interface AgreedAnswer {
   readonly span: ClosingSpan | null
 }
 
-/**
- * What shows that the voters of a newer segment have the say: the closing by which those before ended
- * theirs, or the one that everything under a step goes on from (`byStep`). Without it two sets of
- * voters could each answer for the same time.
- */
+/** What shows that the voters of a newer segment have the say: the closing by which those before ended theirs. Without it two sets of voters could each answer for the same time. */
 export interface SegmentShown {
   /** Those who agreed on it, whom this device follows already. */
   readonly voters: SignerSegment<string>
   readonly question: VoteQuestion
-  /** `null`: a step came before anything was closed, so its voters begin where the log's first ones did. */
-  readonly closing: { readonly span: ClosingSpan; readonly count: number; readonly root: Uint8Array } | null
+  readonly closing: { readonly span: ClosingSpan; readonly count: number; readonly root: Uint8Array }
   readonly votes: readonly AgreeingVote[]
 }
 
@@ -391,11 +386,7 @@ export class VoteAgreements {
     this.#segments.set(segmentKey(options.under, options.voters.from), options.voters)
   }
 
-  /**
-   * `under` names these voters, by a step this device has checked (`NO_STEP`: the log's start does). They
-   * answer the questions `byStep`: where everything under it goes on, and what the next step is. They
-   * have no say on anything else until the first of them is agreed and shown (`follow`).
-   */
+  /** `under` names these voters, by a step this device has checked (`NO_STEP`: the log's start does). They settle what the next step is (`byStep`), and nothing else. */
   named(under: StepName, voters: SignerSegment<string>): void {
     const key = segmentKey(under, 0), known = this.#segments.get(key)
     if (voters.from !== 0 || (known !== undefined && !sameVoters(known, voters))) throw new Error('AGREEMENT_SEGMENT: a step names its voters once, whatever the time')
@@ -408,10 +399,8 @@ export class VoteAgreements {
    */
   follow(voters: SignerSegment<string>, shown: SegmentShown): void {
     const { question, closing } = shown, { under } = question, before = this.#segments.get(segmentKey(under, shown.voters.from)), agreed = agreedBy(question, shown.voters, shown.votes)
-    const answer = closing === null ? HISTORY_START : overClosing(closing.span, closing.count, closing.root), from = closing === null ? this.#options.voters.from : closing.span.throughMs + 1
-    if (before === undefined || !sameVoters(before, shown.voters) || question.topic !== null || voters.from <= before.from || voters.from !== from || agreed === null || compareBytes(agreed.answer, answer) !== 0 ||
-      // Whom a step names begin themselves
-      (byStep(question) && !sameVoters({ ...before, from }, voters))) {
+    if (before === undefined || !sameVoters(before, shown.voters) || question.topic !== null || voters.from <= before.from || voters.from !== closing.span.throughMs + 1 ||
+      agreed === null || compareBytes(agreed.answer, overClosing(closing.span, closing.count, closing.root)) !== 0) {
       throw new Error('AGREEMENT_SEGMENT: new voters begin only behind a closing by the ones before, up to where they start')
     }
     this.#segments.set(segmentKey(under, voters.from), voters)

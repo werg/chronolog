@@ -26,6 +26,8 @@ function chains(): Chain[] {
   const one = took(src.from, SWAP), two = took(one, AGAIN), first = madeStep(SWAP, NO_STEP, { kinds: KINDS, log: src.log }), second = madeStep(AGAIN, one.signers.step, { log: src.log })
   const thiefs: readonly SignerChange[] = [{ admit: tablet.id, lists: { roots: 5 } }], owners: readonly SignerChange[] = [{ remove: [laptop.id] }], others: readonly SignerChange[] = [{ remove: [phone.id] }]
   const bad = took(src.from, thiefs), good = took(src.from, owners), gone = took(src.from, others), begin = { from: src.first, at: src.from }
+  // Where the time before the step ends too
+  const ends: readonly SignerChange[] = [...SWAP, { goesOn: { authority: [F, [fill(1), fill(2)].map(bytesToHex)], notes: [0, []] } }], ended = took(src.from, ends)
   const weak = (changes: readonly SignerChange[], at: number, kinds = {}) => madeStep(changes, NO_STEP, { asks: phone, says: [laptop, passkey], kinds, log: src.log, at })
   return [
     { ...begin, steps: [], under: src.from, by: [phone, laptop, service] }, { ...begin, steps: [first], under: one, by: [phone, tablet, service] }, { ...begin, steps: [first, second], under: two, by: [tablet, service] },
@@ -33,6 +35,7 @@ function chains(): Chain[] {
     { ...begin, steps: [weak(thiefs, AT, KINDS)], under: bad, by: [tablet] }, { ...begin, steps: [madeStep(owners, NO_STEP, { log: src.log })], under: good, by: [phone, service] },
     { ...begin, steps: [weak(owners, AT)], under: good, by: [phone, service] }, { ...begin, steps: [madeStep(others, NO_STEP, { log: src.log, at: AT + 6 * DAY })], under: gone, by: [laptop, service] },
     { ...begin, steps: [madeStep(others, NO_STEP, { log: src.log, at: AT + 8 * DAY })], under: gone, by: [laptop, service] },
+    { ...begin, steps: [madeStep(ends, NO_STEP, { kinds: KINDS, log: src.log })], under: ended, by: [phone, tablet, service] },
   ]
 }
 

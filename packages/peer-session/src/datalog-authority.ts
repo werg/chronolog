@@ -54,6 +54,7 @@ import {
   type SignersAsk, type SignersBefore,
   type SignersRefusal,
   type StepRecord,
+  namedIn,
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
@@ -76,7 +77,7 @@ import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-seq
 import { workerOf, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
 import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, deviceSubjectOf, principalOfSubject, validSeal } from './authority-values.js'
 import { credential, guestName, keyLimit, isWritten, readStatement, writeStatement, type Said } from './authority-relations.js'
-import { applySigners, ordersAfter, seedSigners, withSegment, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
+import { applySigners, endsAfter, ordersAfter, seedSigners, withSegment, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 import { isCircle } from '@chronolog/protocol'
 import { changeCircle, settleCircles, type CircleAssertion, type Circles } from './circles.js'
 import { ageOf, endsAt, heardLongAgo, heardOf, logOf, mayHaveLost, sameSeat, seatShown, seenAgain, SourceRefused, takeSources, type SeatedAssertion, type SeenSeat, type SourceAssertion, type SourceRegister, type TakenSources } from './authority-sources.js'
@@ -1051,7 +1052,13 @@ export type { RegistryKind, RegistrySegment }
 export interface AuthorityHookBody { readonly ref: string; readonly wasm: Uint8Array }
 
 /** A domain's finality binding from `from` on (`domain_finality`, or a step), and the log's last step at that position. */
-export interface FinalitySegment { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
+export interface FinalitySegment {
+  readonly from: number
+  readonly verifier: VerifierBinding
+  readonly step: StepName
+  /** Begun by a step because those who voted before were too few by then: what these votes say decides all before it, and nothing else does. `atMs`: the date of the step. */
+  readonly goesOn?: { readonly votes: readonly string[]; readonly atMs: number }
+}
 /** A domain's privacy from `from` on (`domain_privacy`). */
 export interface PrivacySegment { readonly from: number; readonly privacy: DomainPrivacy }
 /** The registry names a domain uses from `from` on (`domain_uses`; a genesis record may seed the first). */
@@ -4756,21 +4763,28 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             if (refused !== null) return refused
           }
           const out = applySigners(genesis.logId, next, entry.id, me.slice(4), a, nowMs)
-          if (typeof out === 'string') break
+          if (typeof out === 'string') {
+            // What can never be done waits for nobody
+            const ends = a.relation === 'signers_ask' && sameStep(a.step, next.signers.step) ? endsAfter(next, namedIn(a.changes), a.step, nowMs) : null
+            if (ends !== null && 'code' in ends) return reject(ends.code, ends.reason)
+            break
+          }
           if ('code' in out) return reject(out.code, out.reason)
           // Who orders goes back too, to what stood before the steps that are gone
           if (out.gone.length > 0) for (const [domain, segments] of [...next.domainFinality]) {
             const stands = segments.filter(({ step }) => !out.gone.some(gone => sameStep(gone, step)))
             if (stands.length < segments.length) next.domainFinality.set(domain, stands)
           }
-          const finality = ordersAfter(next, out.orders, out.step, nowMs)
-          if ('code' in finality) return reject(finality.code, finality.reason)
-          for (const [domain, segments] of finality) {
+          const orders = ordersAfter(next, out.orders, out.step, nowMs)
+          if ('code' in orders) return reject(orders.code, orders.reason)
+          const ends = endsAfter(next, out, out.step, nowMs)
+          if ('code' in ends) return reject(ends.code, ends.reason)
+          for (const [domain, segments] of [...orders, ...ends]) {
             const refused = Object.hasOwn(out.orders, domain) ? finalityRefusal(next, domain, segments.at(-1)!.verifier, nowMs + 1) : null
             if (refused !== null) return refused
             next.domainFinality.set(domain, segments)
           }
-          if (Object.keys(out.orders).length > 0 || out.gone.length > 0) refinalized = true
+          if (Object.keys(out.orders).length > 0 || ends.size > 0 || out.gone.length > 0) refinalized = true
           break
         }
         case 'refresh': {

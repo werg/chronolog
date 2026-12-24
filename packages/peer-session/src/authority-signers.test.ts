@@ -231,6 +231,37 @@ describe('who signs for a log', () => {
     expect(root(await p.regs())).toBe(here)
   })
 
+  it('says where a domain goes on whose voters are too few, only after what it went on from before, and goes back over that with its step', async () => {
+    const [phone, laptop, passkey, code, order] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+    const finality = { signers: { roles: ['owner'] } } as const, topics = { signers: { roles: ['owner'] }, settles: 'topics' } as const
+    const p = await log(phone, { signers: passkeys(passkey, code), finality, domains: [{ domain: 'app', topics: ['app'], isDefaultDomain: true }, { domain: 'ordered', topics: ['ordered'], finality: sequencerPolicy(order.publicKeyHex) }, { domain: 'topics', topics: ['topics'], finality: topics }, { domain: 'free', topics: ['free'], finality: 'none' }] })
+    const start = { number: 0, hash: '0'.repeat(64) }, vote = '5a'.repeat(32), T = p.now(), ends = async (domain = 'app') => (await p.regs()).domainFinality.get(domain)!.flatMap(({ from, step, goesOn }) => (goesOn === undefined ? [] : [[step.number, from - 1, goesOn.votes]]))
+    const root = (regs: AuthorityRegisters): string => { const tree = AuthorityTree.of(regs); const hex = bytesToHex(tree.root); tree.release(); return hex }
+    // What can never be done isn't even asked for
+    for (const domain of ['nobody', 'ordered', 'topics', 'free']) expect([domain, await p.ask(passkey, { goesOn: { [domain]: [T, [vote]] } })]).toEqual([domain, 'SIGNERS_INVALID'])
+    expect(await p.ask(passkey, { goesOn: { app: [p.now() + DAY, [vote]] } })).toBe('SIGNERS_INVALID')
+    expect(await p.ask(passkey, { orders: { app: bytesToHex(encodeKernelCbor(finalityBinding(sequencerPolicy(order.publicKeyHex)))) } }, { goesOn: { app: [T, [vote]] } })).toBe('SIGNERS_INVALID')
+    expect(await p.waiting()).toEqual([])
+    // Two of the owner's keys, one of them stolen
+    expect([await p.ask(phone, { goesOn: { app: [T, [vote]], authority: [T, []] } }), await p.say(passkey, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
+    expect([await ends(), await ends('authority')]).toEqual([[[1, T, [vote]]], [[1, T, []]]])
+    expect(await p.ask(phone, { goesOn: { app: [T - 1, [vote]] } })).toBe('SIGNERS_INVALID')
+    expect([await p.ask(phone, { goesOn: { app: [T + 500, [vote]] } }), await p.say(passkey, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
+    expect(await ends()).toEqual([[1, T, [vote]], [2, T + 500, [vote]]])
+    for (const regs of [replayAuthority(authorityGenesisOf(p.genesis), p.history).registers, AuthorityRegisters.fromRecord((await p.regs()).toRecord())]) expect(root(regs)).toBe(root(await p.regs()))
+    // Both proofs take the place of the first, and name an earlier time than it did
+    const changes: SignerChange[] = [{ remove: [phone.id] }, { admit: laptop.id, lists: Object.fromEntries([...(await p.regs()).signerLists.keys()].map(purpose => [purpose, 1])) }, { goesOn: { app: [T - 500, []] } }]
+    expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('SIGNERS_INVALID')
+    expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
+    expect(await p.submit(passkey, [{ relation: 'signers_ask', changes, step: start }])).toBe('ok')
+    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: {} }, step: start }])).toBe('ok')
+    expect([await ends(), await ends('authority')]).toEqual([[[1, T - 500, []]], []])
+    const here = root(await p.regs())
+    expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history).registers)).toBe(here)
+    p.reopen()
+    expect(root(await p.regs())).toBe(here)
+  })
+
   it('lets a group govern: as many as it needs make a step and pass a proposal, each person once', async () => {
     const [ann, ben, cem, dee, eva, order, order2] = Array.from({ length: 7 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const four = [ann, ben, cem, dee].map(k => k.id), roots = { keys: four, quorum: 'majority' as const }

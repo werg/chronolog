@@ -42,7 +42,7 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
-import { answerWith, askedFor, changeSigners, letIn, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
+import { answerWith, askedFor, changeSigners, letGo, letIn, stepAtOnce, signersWaiting, signsHere, type SignersAnswer, type SignersDesk, type SignersWaiting, type WhoSigns, type OwnersKey } from './signer-steps.js'
 import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
@@ -4015,9 +4015,26 @@ export class LogApplicationSession {
    * Ask to change who signs for the log, with this device or with `with`: a passkey, a recovery code, several of them, this device among them
    * where it says so. Two of the owner's three keys (passkey, code, more than half of the devices) do it at once. With one it holds from
    * `dueMs` on, by itself, unless a device and a key say no before. `insteadOf` names a step it is to take the place of, because somebody else made it.
+   * Whoever lets voters go and leaves too few to close the time up to then names along where each domain goes on (`LogSession.endsWithout`); with `insteadOf` that
+   * comes after it (`goOnWithout`).
    */
-  changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
-    return changeSigners(this.#signersDesk, changes, options.with ?? [this.identity], options.insteadOf)
+  async changeSigners(changes: readonly SignerChange[], options: { readonly with?: readonly OwnersKey[]; readonly insteadOf?: StepName } = {}): Promise<SignersAnswer> {
+    const by = options.with ?? [this.identity], gone = by[0] === undefined || options.insteadOf !== undefined ? null : letGo(this.#signersDesk.regs(), changes, by[0].id)
+    return changeSigners(this.#signersDesk, [...changes, ...gone === null ? [] : await this.#ends(gone, !stepAtOnce(this.#signersDesk.regs(), by))], by, options.insteadOf)
+  }
+
+  async #ends(gone: ReadonlySet<string>, silent = false): Promise<readonly SignerChange[]> {
+    const goesOn = await this.session.endsWithout(gone, silent)
+    return Object.keys(goesOn).length === 0 ? [] : [{ goesOn }]
+  }
+
+  /**
+   * Go on without voters who are off the page already and never closed the time up to that: nothing has become final since (`finality(domain).waitingOn`).
+   * By the same keys as `changeSigners`. Null: the log doesn't wait for any of them.
+   */
+  async goOnWithout(options: { readonly with?: readonly OwnersKey[] } = {}): Promise<SignersAnswer | null> {
+    const changes = await this.#ends(new Set())
+    return changes.length === 0 ? null : this.changeSigners(changes, options)
   }
 
   /** Say yes to something asked for (`signersWaiting`), or `no`, with this device or with `with`. */
@@ -4692,7 +4709,12 @@ export class LogApplicationSession {
   /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
   async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly OwnersKey[] = []): Promise<{ readonly refusedFromMs: number | null }> {
     const regs = this.#signersDesk.regs(), listed = ids.filter(id => signsHere(regs, id))
-    if (listed.length === 0) return { refusedFromMs: this.session.nowMs() }
+    if (listed.length === 0) {
+      // Who votes by a role is off with it. Only where the log can't go on without them it takes a step, and these keys may be enough for one
+      const by = this.#withProofs(proofs)
+      if (stepAtOnce(regs, by)) await this.goOnWithout({ with: by })
+      return { refusedFromMs: this.session.nowMs() }
+    }
     if (!(this.id in regs.signers.devices) && proofs.length === 0) return { refusedFromMs: null }
     const own = this.#shouldSign(this.id) && !ids.includes(this.id) ? [letIn(regs, this.id)] : [], changes = [...own, { remove: listed }], by = this.#withProofs(proofs)
     const asked = askedFor(regs, changes)

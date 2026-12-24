@@ -699,9 +699,9 @@ Naming it is the log creator's choice, and it changes what can go wrong (`signer
 
 | | Default, no service | `sharedPolicy` |
 | --- | --- | --- |
-| One of two is gone for good | Nothing turns final any more | The log goes on, and they can be removed |
+| One of two is gone for good | Nothing turns final until the owner removes them with two keys, or one and the days | The log goes on, and they can be removed |
 | The service is gone for good | Nothing changes | One owner, or two people who are both there, go on and can name another service |
-| The only owner's only device is lost | Nothing turns final any more | The same ([proposal](SIGNER_REMOVAL.md)) |
+| The only owner's only device is lost | Nothing turns final until the owner takes it off with passkey and code, or one of them and the days | The same |
 | Who can split it: two devices, and each calls something else final for good | One of two administrators, alone, by signing twice | The same, and the service, alone |
 
 A service that sides with one of two administrators can hold off what the other one does, their own
@@ -794,7 +794,9 @@ What a device behind a broken connection wrote in that time is late once the oth
   vote that leaves it out. A service in the policy is such a third
   ([with or without a service](#with-or-without-a-service)). What was final stays final, and writes go on, marked as not final.
   The same goes for a sole signer whose device is lost: the one that takes its place can't close its
-  time. [A proposal](SIGNER_REMOVAL.md) covers both.
+  time. **A step of the owner's keys ends that.** It names the last votes of those before and up to which time they decide, and after that those
+  vote who are left ([where a domain goes on](AUTHORITY_MODEL.md#211-who-signs-for-the-log), `going-on.test.ts`). `removeDevice(device, { proofs })` does it
+  in the same act, `goOnWithout` afterwards.
 - **Joins.** A principal admitted at `t` is a signer only after `t`. Its earlier facts are refused by
   authorization anyway. A self-admission (attestation, invite, open role) is an authority fact of a
   non-signer, so it is accepted only once a quorum of signers covers it in time.

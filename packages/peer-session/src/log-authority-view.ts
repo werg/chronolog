@@ -3,7 +3,7 @@ import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { presentSegment } from './member-presence.js'
-import { staticSignerSegments, withStops, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
 import { SOURCE_TOPICS, type GuestStanding, type LogEntry, type ShownCheck } from '@chronolog/kernel'
@@ -385,9 +385,10 @@ export class LogAuthorityView {
    * The signers of a settlement policy per author time: its keys and every principal holding one of
    * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
    * start where the set changes. `from`: the earliest author time the caller decides; the first
-   * segment holds for every earlier one, which says nothing about a time before this view starts.
+   * segment holds for every earlier one, which says nothing about a time before this view starts. `ends`: where steps went on because
+   * too few voters were left (`FinalitySegment.goesOn`). From there on those sign who do after the step.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights' | 'roleWeight' | 'oneLiarIn'>, from: number, ends: readonly NamedEnd[] = []): SignerSegment[] {
     const { roles, keys } = policy
     if (policy.oneLiarIn !== null) return this.#presentSegments(policy, policy.oneLiarIn, from)
     if (roles.length === 0) return staticSignerSegments(policy)
@@ -410,7 +411,10 @@ export class LogAuthorityView {
       if (last.from === ms + 1) segments[segments.length - 1] = next
       else segments.push(next)
     }
-    return segments
+    return ends.reduce((all, { throughMs, atMs }) => {
+      const after = all.findLast(s => s.from <= atMs + 1)!
+      return [...all.filter(s => s.from <= throughMs && s !== after), { ...after, from: after.from <= throughMs ? after.from : throughMs + 1 }, ...all.filter(s => s.from > atMs + 1)]
+    }, segments)
   }
 
   /**

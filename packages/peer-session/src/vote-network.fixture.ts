@@ -1,6 +1,6 @@
 import { principalIdSync, sha256Sync, bytesToHex, compareBytes, hexToBytes, NO_STEP, utf8, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type ClosingSpan, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
+import { byStep, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, overClosing, readVote, sealEntries, sealHolds, STEPS_TOPIC, voteParts, type AgreementStep, type ClosingSpan, type EntryHead, type EntryPart, type TopicPlace, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -23,10 +23,10 @@ const ROW = 'row', POLICY: VotePolicy = { quorum: 'majority', equivocators: null
 export const named = (question: VoteQuestion, entry: Uint8Array): TopicPlace => ({ ...question, topic: ROW, entry })
 /** The question that a first word is about. */
 export const asks = ({ under, after, from }: TopicPlace): VoteQuestion => ({ under, topic: null, after, from })
-const isClosing = (q: VoteQuestion): boolean => byStep(q) || compareBytes(q.after, HISTORY_START) === 0
+const isClosing = (q: VoteQuestion): boolean => compareBytes(q.after, HISTORY_START) === 0
 interface Missing { readonly votes: string[]; readonly entries: string[]; readonly unjudged: string[] }
-/** Where everything under `under` goes on. */
-export const goesOn = (under: StepName): VoteQuestion => ({ under, topic: null, after: hexToBytes(under.hash), from: 0 })
+/** What the log's next step after `under` is. */
+export const stepAfter = (under: StepName): VoteQuestion => ({ under, topic: STEPS_TOPIC, after: hexToBytes(under.hash), from: 0 })
 
 /** A vote as the driver takes it, with the first words in it. */
 type HeldVote = AgreeingVote & { readonly places: readonly TopicPlace[]; readonly bytes: Uint8Array }
@@ -85,6 +85,8 @@ export class VoteNetwork {
   readonly ahead = new Map<number, number>()
   /** The one closing everybody finds right, for the domain's own history. */
   closing: { readonly answer: Uint8Array; readonly span: ClosingSpan } | null = null
+  /** The next step that everybody finds right, where they vote on the authority. */
+  step: Uint8Array | null = null
   readonly #votes = new WeakMap<Uint8Array, ReturnType<VoteNetwork['read']>>()
   /** How long each message to or from a voter takes, in ms. */
   readonly slow = new Map<number, number>()
@@ -116,7 +118,7 @@ export class VoteNetwork {
 
   /** A vote signed by `voter`, wherever it goes. */
   sign(voter: Voter, vote: Parameters<typeof voteParts>[0]): Uint8Array {
-    const head: EntryHead = { log: LOG_ID, domain: `votes/${DOMAIN}`, by: voter.id, at: this.clock.time }
+    const head: EntryHead = { log: LOG_ID, domain: `votes/${this.step === null ? DOMAIN : 'authority'}`, by: voter.id, at: this.clock.time }
     const parts: EntryPart[] = [['request', `v-${voter.said++}`], ['after', voter.last], ...voteParts(vote)]
     const seed = new Uint8Array(32).fill(voter.said & 255), id = entryId(head, entryRoot(seed, parts))
     voter.last = id
@@ -227,10 +229,12 @@ export class VoteNetwork {
       votes: () => voter.log.values(),
       propose: q => {
         fails('propose')
-        return isClosing(q) ? this.closing && { ...this.closing, votes: byStep(q) ? [] : [voter.log.values().next().value!.id] } : this.#propose(voter, q)
+        if (byStep(q)) return this.step && { answer: this.step, votes: [], span: null }
+        return isClosing(q) ? this.closing && { ...this.closing, votes: [voter.log.values().next().value!.id] } : this.#propose(voter, q)
       },
       judge: (q, proposal, by) => {
         fails('judge')
+        if (byStep(q)) return this.step !== null && bytesToHex(proposal.answer) === bytesToHex(this.step) ? 'valid' : 'invalid'
         if (isClosing(q)) return this.closing !== null && proposal.span?.throughMs === this.closing.span.throughMs && bytesToHex(proposal.answer) === bytesToHex(this.closing.answer) ? 'valid' : 'invalid'
         return this.#judge(voter, q, proposal, by)
       },
