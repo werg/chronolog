@@ -42,7 +42,9 @@ export interface LogSessionAuthoringAccess {
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
   readonly keyOf: LogSession['keyOf']
-  readonly keyInLog: LogSession['keyInLog']
+  readonly wantKeys: LogSession['wantKeys']
+  /** The keys of these are here from now on: something that stays names them. */
+  keepKeys(ids: readonly Uint8Array[]): void
   readonly service: LogServiceApi | null
   readonly online: boolean
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -277,7 +279,7 @@ const idOf = (open: Omit<Entry, 'seal'>): Uint8Array => entryId(open.head, entry
  * Entries of this device, of domains with one label, as everybody gets them: signed, and in a private
  * domain sealed for its readers. Without a key of the group they stay here (`unsealed`) until it comes.
  */
-export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor' | 'keyOf' | 'keyInLog'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
+export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'identity' | 'getGroupKey' | 'privacyAt' | 'pseudonymFor' | 'keyOf'>, own: readonly OwnEntry[]): Promise<KeptEntry[]> {
   const labelOf = (domain: string) => domainLabel(session.domainSpecs.get(domain))!, { signingSeed } = session.identity
   if (own.length === 0) return []
   const label = labelOf(own[0]!.domain), ids = own.map(({ open }) => idOf(open))
@@ -305,8 +307,7 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
-    const id = idOf(open), by = bytesToHex(open.head.by)
-    const contents = entryContents(open.seed, open.parts, session.keyOf, who => who === by || session.keyInLog(who)), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
+    const id = idOf(open), contents = entryContents(open.seed, open.parts, session.keyOf), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
@@ -396,8 +397,16 @@ export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' |
 
 /** What `entry` says, for one that says it again. */
 export function draftOf(entry: LogEntry): EntryDraft {
-  const { request, commands, says, notes, expects, content, approved, along, family, takes } = entry
-  return { request: request!, commands, says, notes, expects, content, approved, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
+  const { request, commands, says, notes, expects, content, approved, along, signers, family, takes } = entry
+  return { request: request!, commands, says, notes, expects, content, approved, along, signers, family, ...(takes === null ? {} : { takes: takes.signed }) }
+}
+
+/** Whoever takes an entry needs the keys of all whom it names, so its author has to have them first. */
+async function haveKeys(session: LogSessionAuthoringAccess, ids: readonly Uint8Array[]): Promise<void> {
+  const lacking = () => ids.filter(id => session.keyOf(id) === null).map(bytesToHex)
+  if (lacking().length > 0) await session.wantKeys(lacking())
+  const [missing] = lacking()
+  if (missing !== undefined) throw new Error(`ENTRY_KEY_UNKNOWN:${missing}: it holds a signature of somebody whose key neither this device nor the service has: give it to passKeys first`)
 }
 
 async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): Promise<AuthoredWrite> {
@@ -411,6 +420,11 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // One request, however often the entry is made anew here
   const draft = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
   let { open, entry } = openOwn(session, domain, draft)
+  const signers = (session.engines.get(domain)?.signersOf(entry) ?? []).filter(id => bytesToHex(id) !== session.identity.id)
+  if (signers.length > 0) {
+    await haveKeys(session, signers)
+    ;({ open, entry } = openOwn(session, domain, { ...draft, signers }))
+  }
   // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
   const said = { ...draftOf(entry), at: draft.at }
   const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
@@ -488,6 +502,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       if (topics.length > 0) session.ownWrite(domain, entry.id, options.origin)
       session.storing.add(entry.id)
       session.entries.hold(domain, row, entry)
+      if (entry.signers.length > 0) session.keepKeys(entry.signers)
       // Others moved the fold since it ran: where that is what its programs read, it claims what they
       // compute there too, once it is folded
       if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(entry.id)

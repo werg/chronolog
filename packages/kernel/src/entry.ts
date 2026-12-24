@@ -95,7 +95,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 /** A part's leaf: what the way starts at, and what `approved` names a command by. */
 export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -406,21 +406,23 @@ export interface SentEntry {
   readonly seal: EntrySeal
 }
 
-/** Who signed something inside an entry besides whoever seals it: whom it names `with` it, and those of an entry it takes over or that a hidden author signed. */
+/** Who signed something inside an entry besides whoever seals it: whom it names in `with` and `signers`, and those of an entry it takes over or that a hidden author signed. */
 const signersInside = (parts: readonly EntryPart[]): Uint8Array[] => parts.flatMap(part => {
-  if (part[0] === 'with') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
+  if (part[0] === 'with' || part[0] === 'signers') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
   if (part[0] !== 'entry') return []
   const by = Array.isArray(part[1]) ? (part[1] as unknown[])[3] : null, inner = part[3]
   return [...isDigest(by) ? [by] : [], ...Array.isArray(inner) && inner.every(Array.isArray) ? signersInside(inner as unknown as EntryPart[]) : []]
 })
 
 /**
- * What gets sealed: the seed, all parts but `content`, and whole keys of those who signed inside, as far as they are here and the log may lack them (`inLog`).
- * Those can't go beside it as elsewhere: the service would learn who they are, and nobody but the group could tell that one is missing.
+ * What gets sealed: the seed, all parts but `content`, and the whole key of everybody who signed inside. Those can't go beside it as elsewhere: the
+ * service would learn who they are. And it could not tell that one is missing, so voters who can't read the domain would order an entry that all others
+ * wait for in vain. Hence each is here, always.
  */
-export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keyOf: KeyOf = () => null, inLog: (id: string) => boolean = () => false): Uint8Array {
+export function entryContents(seed: Uint8Array, parts: readonly EntryPart[], keyOf: KeyOf = () => null): Uint8Array {
   assertNames(parts)
-  const keys = wholeKeys(signersInside(parts).filter(id => !inLog(bytesToHex(id))), keyOf).sort((a, b) => compareBytes(a[1], b[1]))
+  const inside = new Set(signersInside(parts).map(bytesToHex)), keys = wholeKeys(inside, keyOf).sort((a, b) => compareBytes(a[1], b[1]))
+  if (keys.length !== inside.size) throw new EntryError('ENTRY_KEY', `the key of ${[...inside].find(id => keyOf(id) === null)} isn't here, who signed in this entry`)
   return encodeKernelCbor([seed, parts[0]?.[0] === 'content' ? parts.slice(1) : parts, keys])
 }
 
@@ -432,8 +434,8 @@ export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents
     const [seed, sealed, keys] = value as [Uint8Array, EntryPart[], WholeKey[]]
     if (!Array.isArray(keys) || !Array.isArray(sealed) || !sealed.every(Array.isArray) || sealed.some(([name]) => name === 'content')) return null
     const parts = sent.content === null ? sealed : [sent.content.part, ...sealed], inside = new Set(signersInside(parts).map(bytesToHex))
-    // Keys of those who signed in it, each once, and nothing else
-    if (keys.some((key, i) => { const id = idOfKey(key); return id === null || !inside.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], key[1]) >= 0) })) return null
+    // The keys of all who signed in it, each once, and nothing else
+    if (keys.length !== inside.size || keys.some((key, i) => { const id = idOfKey(key); return id === null || !inside.has(id) || (i > 0 && compareBytes(keys[i - 1]![1], key[1]) >= 0) })) return null
     return compareBytes(entryRoot(seed, parts), sent.root) === 0 ? { seed, parts, keys } : null
   } catch { return null }
 }

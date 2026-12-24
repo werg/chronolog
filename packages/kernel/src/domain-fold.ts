@@ -896,6 +896,12 @@ export class DomainFoldEngine {
   /** Whether commands to `topic` count only with their author's approval, as far as this engine's bindings say. */
   approves(topic: string): boolean { return this.#batches.get(this.programAt(topic) ?? '')?.approves === true }
 
+  /** Whose signatures `entry` holds beside its author's, as this engine's batch programs say: it has to name them (`LogEntry.signers`). */
+  signersOf(entry: LogEntry): readonly Uint8Array[] {
+    const command = this.#batchCommand(entry)
+    return command?.input instanceof Uint8Array ? command.program.bound([command.input])[0]?.signers ?? [] : []
+  }
+
   /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
   async batchTopics(): Promise<(readonly [string, TopicTree])[]> {
     await this.mergeAdds()
@@ -1348,7 +1354,13 @@ export class DomainFoldEngine {
     if (assumed !== null) return assumed
     if (batch.refused !== undefined) return batch.refused
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
-    const { by: authorHex } = entry, since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
+    const { by: authorHex } = entry
+    // Without a key nobody can tell whether it signed. The log has those of all whom the entry names
+    if (batch.bound.signers.length > 0) {
+      const named = new Set([authorHex, ...entry.signers.map(bytesToHex)])
+      if (batch.bound.signers.some(id => !named.has(bytesToHex(id)))) return `ENTRY_NEEDS_KEY:${batch.topic}`
+    }
+    const since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
     if (since !== undefined && timeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
     // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
@@ -1533,7 +1545,7 @@ export class DomainFoldEngine {
       needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic))],
       claims: [...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), authorKey(entry.by), HEADS],
       own: [],
-      batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [] }, ...(refused !== undefined ? { refused } : {}) },
+      batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) },
     }
   }
 

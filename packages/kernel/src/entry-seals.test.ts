@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { bytesToHex, blake3Sync, concatBytes, equalBytes, hexToBytes, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, blake3Sync, concatBytes, equalBytes, hexToBytes, KEY_SCHEME, principalIdSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { approvalOf, copyBySealing, decodeKernelCbor, encodeKernelCbor, entryContents, entryCopy, entryId, entryPart, entryRoot, headBytes, partDigest, sealChecks, sealEntries, sealHolds, showPart, shownPartRoot,
+import { approvalOf, copyBySealing, decodeKernelCbor, encodeKernelCbor, entryContents, entryCopy, entryId, entryPart, entryRoot, headBytes, keysBeside, partDigest, sealChecks, sealEntries, sealHolds, showPart, shownPartRoot,
   type Entry, type EntryHead, type EntryPart, type EntrySeal, type EntrySealing, type ShownPart } from './index.js'
 
 // `vectors/entry-seals-v2.json`: what a proof of one step is shown of an entry, for other implementations to check as this one does.
@@ -103,7 +103,7 @@ function vectors(): Vector[] {
   const open = plain(said), sealing = sealed(entryContents(SEED, said))
   // The one within is signed over its id, by its author; the one around it over its copy, by the pseudonym
   const around = { head: headOf(pseudonym.id, null), seed: sha256Sync(utf8('seed of the outer entry')), parts: [entryPart({ ...own, seal: signed([id], ann) })] }
-  const aroundSealing = sealed(entryContents(around.seed, around.parts))
+  const aroundSealing = sealed(entryContents(around.seed, around.parts, keysBeside([[KEY_SCHEME, ann.key]])))
   const outer = shown(around, ['entry'], aroundSealing, pseudonym, signed([entryCopy(idOf(around), aroundSealing)], pseudonym))
   const others = [4, 5].map(n => sha256Sync(new Uint8Array([n])))
   const cases: [string, Shown, Shown | null][] = [

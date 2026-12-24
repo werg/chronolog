@@ -1,8 +1,8 @@
 /** Writes packages/kernel/vectors/entry-v2.json. Signatures are hedged, so every run makes other ones; `entry.test.ts` checks the file against the text of docs/ENTRY_FORMAT.md. */
 import { writeFileSync } from 'node:fs'
-import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex as hex, hexToBytes, KEY_SCHEME, utf8, NO_STEP } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, commandId, commandsBase, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep } from '@chronolog/kernel'
+import { alongMessage, closingDigest, commandId, commandsBase, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, keysBeside, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -14,7 +14,8 @@ const json = (value: unknown) => JSON.stringify(value, (_, v: unknown) => v inst
 const headOf = (over: Partial<EntryHead> = {}): EntryHead => ({ log: fill(0x10), domain: 'notes', by: ada.id, at: 1_766_500_000_000, ...over })
 const values = (h: EntryHead) => ({ log: hex(h.log), domain: h.domain, by: hex(h.by), at: h.at })
 
-interface Sealing { readonly group: number; readonly epoch: number; readonly nonce: number; readonly key: number; readonly instead?: { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] } }
+interface Sealing { readonly group: number; readonly epoch: number; readonly nonce: number; readonly key: number; readonly instead?: { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] }; readonly keys?: readonly typeof ada[] }
+const wholeOf = (who: typeof ada) => [KEY_SCHEME, who.key] as const
 async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: readonly EntryPart[], sealings: readonly (Sealing | null)[], along: readonly typeof ada[] = [], author = ada) {
   const root = entryRoot(seed, parts), id = entryId(head, root)
   const others = along.map(who => signMLDSA65Sync(who.signingSeed, alongMessage(id)))
@@ -22,7 +23,7 @@ async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: rea
   for (const s of sealings) {
     let sealing: EntrySealing | null = null, contents = new Uint8Array()
     if (s !== null) {
-      contents = Uint8Array.from(entryContents(s.instead?.seed ?? seed, s.instead?.parts ?? parts))
+      contents = Uint8Array.from(s.keys === undefined ? entryContents(s.instead?.seed ?? seed, s.instead?.parts ?? parts, keysBeside(signers.map(wholeOf))) : encodeKernelCbor([seed, parts, s.keys.map(wholeOf)]))
       const { nonce, ciphertext } = await encryptEpochPayload(fill(s.key), BigInt(s.epoch), contents, id, fill(s.nonce, 24))
       sealing = { group: fill(s.group), epoch: s.epoch, nonce, ciphertext }
     }
@@ -30,7 +31,7 @@ async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: rea
     const bytes = sealing === null ? encodeEntry({ head, seed, parts, seal: { signatures } })
       : encodeSentEntry({ head, root, content: parts[0]![0] === 'content' ? showPart(seed, parts, 0) : null, sealing, seal: { signatures } })
     copies.push({
-      good: s?.instead === undefined, copy: hex(copy),
+      good: s?.instead === undefined && s?.keys === undefined, copy: hex(copy),
       sealing: sealing === null ? null : { group: hex(sealing.group), epoch: sealing.epoch, nonce: hex(sealing.nonce), key: hex(fill(s!.key)), contents: hex(contents), ciphertext: hex(sealing.ciphertext) },
       signatures: signatures.map(hex), bytes: hex(bytes),
     })
@@ -57,6 +58,9 @@ const entries = [
   await entry('private, two sign along the id alone, sealed twice', headOf({ domain: 'secret' }), fill(0x66), both, [first, second], alongInOrder),
   await entry('private, names content', headOf({ domain: 'secret' }), fill(0x67), [['content', [fill(0x71), fill(0x72)]], ...one], [first]),
 ]
+const signersOf: EntryPart = ['signers', [ben.id, cleo.id].sort((a, b) => hex(a) < hex(b) ? -1 : 1)]
+entries.push(await entry('public, with signatures of two others that its programs check', headOf(), fill(0x6d), [...one, signersOf], [null]),
+  await entry('private, the same: a key too few, a key too many, and then a good one', headOf({ domain: 'secret' }), fill(0x6e), [...one, signersOf], [{ ...first, keys: [ben] }, { ...first, nonce: 0x33, keys: [ada, ben, cleo].sort((a, b) => hex(a.key) < hex(b.key) ? -1 : 1) }, second]))
 const inner = headOf({ domain: 'secret' }), innerCopy = entryId(inner, entryRoot(fill(0x68), one))
 const innerValue: EntryPart = ['entry', [2, inner.log, inner.domain, inner.by, inner.at], fill(0x68), one, [[sealEntries([innerCopy], ada.signingSeed)[0]!.signatures[0]!]]]
 entries.push(await entry('public, naming the one before it, in a domain without chains', headOf(), fill(0x6c), [...one, ['after', fill(0x78)]], [null]))

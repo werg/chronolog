@@ -90,7 +90,7 @@ class Program implements BatchDomainProgram {
     if (++this.reads === this.failAt) throw new Error('disk: read failed')
     return this.number(state)
   }
-  bound(inputs: readonly Uint8Array[]) { return inputs.map(i => { const s = decodeKernelCbor(i) as Step & { fuel?: number }; return s.do === undefined ? null : { fuel: s.fuel ?? 5, uses: usesOf(s) } }) }
+  bound(inputs: readonly Uint8Array[]) { return inputs.map(i => { const s = decodeKernelCbor(i) as Step & { fuel?: number }; return s.do === undefined ? null : { fuel: s.fuel ?? 5, uses: usesOf(s), signers: [] } }) }
   async run(commands: Parameters<BatchDomainProgram['run']>[0], topics: Parameters<BatchDomainProgram['run']>[1], _since: number, done: Parameters<BatchDomainProgram['run']>[3]): Promise<void> {
     this.calls++
     const now = new Map([...topics].map(([t, s]) => [t, this.#read(s)]))

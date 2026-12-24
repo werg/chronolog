@@ -17,6 +17,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 | `tx.opId` is the request's id, the same for all commands of a write | It is one command's id, made by the fold. The request's name is `tx.operationId`; the app gets the ids from `op.commandIds` |
 | `deltaOp` in a process's row, compared with `tx.opId` | `deltaFact`, compared with `tx.factId` |
 | `appliesOf` of `chronolog/proc-tree` | Gone: `reduce` returns `applies`. A program that runs several of its commands puts the lists behind each other |
+| A batch program's `needs.signatures` with whole keys, and a `bound` without `signers` | `{ by, message, signature }` with the key's id, and `bound` always names in `signers` whose signatures it will ask about, the author aside. An empty list is allowed, none isn't |
+| A `BatchHost` that knows no keys | It has `key(by)`: the key with this id |
+| `boundOf` | It also gives `signers`. Whoever makes entries without a session puts them into the draft's `signers`; `ENTRY_NEEDS_KEY:<topic>` where one is missing |
 | `vfs:topic_denied` for a process's files, `proc:applies_itself`, `release:atomic_writes_required`, `registry:nothing_to_apply` | `proc:topic_denied`; the others are gone |
 
 ### Outer shell
@@ -28,6 +31,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - `op.commandIds` has the ids of a write's commands, and `operations.get` finds the write by one.
   - Until the vote, a write under the name of an earlier one by the same person hid that one on other devices, also if it said something else. Now only the same write does.
 - **A batch program alone says who may write.** An entry whose commands are all for batch programs was refused when its author had no `write` in the log, and counted against the guest limits. Neither judges it any more, at the service or in a fold, so nobody can freeze through the page what somebody has in a ledger. A program that doesn't look at the author now lets everybody do everything.
+- **An entry names everybody whose key it takes.** Breaking. If a program checks signatures of others inside a command, their ids stand in the new part `signers`, and their keys travel beside the entry like its author's (docs/ENTRY_FORMAT.md §4). Until now the program carried whole keys in each command, 1,952 bytes for each signature.
+  - *In a private domain* the keys of all who signed inside always stand under the seal, and a copy without exactly those is none. Before, one with an invented signer could be put in order by a voter who can't open it, and whoever could waited for a key that didn't exist. An entry of a hidden author is 1,952 bytes larger in return.
+  - The session fills in `signers` when it writes. It takes a key from the log, from the service, or from `passKeys`.
 - **Passkeys have one module,** `@chronolog/peer-session/passkey`: ask for one or make one, derive a secret for a named purpose, lock and unlock bytes with it, and hear in one word why it didn't work (`unsupported`, `declined`, `exists`, `failed`). It is one small file that imports nothing.
 - **A log that a service lost comes back whole, from more than one device.** Breaking. Whichever device is there first gives its copy back, also the one that made the page if no device that governs was let in yet. A device that governs and holds more adds it by itself with its next sync, also where the older copy doesn't know it; other members hand in their own entries again.
   - `status.hostRestored` says that the service has the log back, `status.onlyHere` how many entries on this device it isn't known to have.

@@ -19,7 +19,7 @@
  * - `WrongNodeError`: the content is here and is not the node that the state names. Loading it again gives the same bytes, so this copy
  *   of the state has to go: take another one, or make it again from an earlier state that is trusted.
  * - `HostFaultError`: this device failed (no memory, a storage error, the engine).
- * - `BatchFaultError`: the call cannot be answered: a config or a state that is not the program's, a key this device lacks, or a topic
+ * - `BatchFaultError`: the call cannot be answered: a config or a state that is not the program's, a key of the state that this device lacks, or a topic
  *   that was not given.
  * - `BatchProgramError`: the module broke the interface: a message that is none, a trap or no end where no fact is judged.
  */
@@ -113,7 +113,8 @@ export interface BatchEntry {
   readonly signatures: readonly BatchSignature[]
 }
 export interface BatchSignature {
-  readonly key: Uint8Array
+  /** The id of the key that is to have made it (32 bytes). */
+  readonly by: Uint8Array
   readonly message: Uint8Array
   readonly signature: Uint8Array
 }
@@ -129,8 +130,15 @@ export interface BatchBound {
   readonly room: number
   /** The topics it uses, sorted by the bytes of their names, each once. None for bytes that the program will refuse as garbage. */
   readonly uses: readonly BatchUse[]
+  /**
+   * Whose signatures it holds beside its author's, evidence included, by the ids of their keys: ascending, each once. The caller runs it only with the keys of
+   * all of them, since without one nobody can tell whether that person signed.
+   */
+  readonly signers: readonly Uint8Array[]
   readonly entry?: BatchEntry
 }
+/** The most signers of one fact. */
+export const MAX_BATCH_SIGNERS = 512
 
 /** The bytes of a fact, as they were signed. */
 export interface BatchBytes {
@@ -352,8 +360,13 @@ export interface BatchAbout {
   readonly approves: boolean
 }
 
-/** What a call may ask of the caller. Both answer at once, or throw one of the errors above. */
+/** What a call may ask of the caller. All answer at once, or throw one of the errors above. */
 export interface BatchHost {
+  /**
+   * The whole key behind an id, of a fact's author or of one of its `signers`; about others nobody asks. Null: it isn't here, so the call can't go on. That
+   * the id is the key's is looked at here.
+   */
+  key?(by: Uint8Array): Uint8Array | null
   /** The content node of this part of a topic, from memory, or null if it is not there. It is only read, never changed. */
   node(part: StatePart, topic: string): CasNode | null
   /**

@@ -11,7 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
+import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, namedIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
@@ -1529,6 +1529,7 @@ export class LogSession {
       localAuthor: this.identity.id,
       batch: new BatchSource(modules.cas, {
         creator: async () => hexToBytes((await this.#logGenesis()).creator),
+        key: this.keyOf,
         label: domain => domainLabel(this.#domainSpecs.get(domain)) ?? 'public',
         topics: domain => this.#states.topics(domain),
         parts: (domain, hashes) => this.#states.nodes(domain, hashes),
@@ -2638,7 +2639,7 @@ export class LogSession {
   heldEntries(domain: string): readonly WholeEntry[] | null {
     this.#assertOpen()
     const whole = (entries: Iterable<LogEntry>): WholeEntry[] => [...entries].map(entry => {
-      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(signersIn(entry), this.keyOf), said: entry }
+      return { ...shownOpenly(this.#rowOf(domain, entry.id)), keys: wholeKeys(namedIn(entry), this.keyOf), said: entry }
     })
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)
@@ -5604,8 +5605,6 @@ export class LogSession {
   /** Whose keys the service has, as far as this device knows: what they signed goes to it without. */
   readonly #keysThere = new Set<string>()
   readonly #keysCame = new Set<() => void>()
-  /** Whether any reader of the log can ask for this key: the service has it, or it is a member's. */
-  readonly keyInLog = (id: string): boolean => this.#keysThere.has(id) || this.#authorityView?.latest().registers.devices.has(id as PrincipalId) === true
 
   /** `ask` is asked for keys that are missing here, until the returned function is called. */
   askForKeys(ask: (ids: readonly PrincipalId[]) => void): () => void {
@@ -12222,7 +12221,8 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       now: this.#now,
       keyOf: this.keyOf,
-      keyInLog: this.keyInLog,
+      wantKeys: ids => this.wantKeys(ids),
+      keepKeys: ids => { for (const id of ids) this.keys.add(this.keyOf(id)!) },
       getGroupKey: (...args) => this.getGroupKey(...args),
       lowestEpochAt: (...args) => this.#lowestEpochAt(...args),
       get authorityView() { return session.#authorityView },

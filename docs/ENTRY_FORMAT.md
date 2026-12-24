@@ -38,6 +38,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `content` | ids of the content its programs may read | everywhere |
 | `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
+| `signers` | ids of those beside the author whose signatures stand in a command for its program to check, ascending, each once, at most 512 | domains with a batch program, section 4 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
 | `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
@@ -277,6 +278,12 @@ sender knows. The receiver hashes each one, so a wrong one is as good as none, a
 - *Over a link:* the first message that needs a key brings it, and later ones don't.
 - *Shown to somebody outside:* a path, a certificate or an export has one list `keys` with exactly the signers in it.
 
+**Signatures that only a program checks** can stand in a command, such as those of several owners under one payment. Whoever takes the entry can't see
+them, and yet the program needs the keys. So the entry names their owners in `signers`, and their keys count like those of `with`: they travel beside it,
+and it waits where one is missing. The program says from the command alone whose signatures it will check (`bound`). If the entry doesn't name one of
+them, it is refused before the program runs, on every device alike and without a fee: `ENTRY_NEEDS_KEY:<topic>`. One too many does no harm. The session
+fills the part in, so an app has nothing to do but have the keys.
+
 **Whoever lacks a key asks for it by id,** with `keys(logId, ids)` at the service and the same question over every link, whatever was signed. Until it comes
 the entry or vote waits like one whose content is missing. Nothing is refused for that, and nobody votes for what they can't check. Who a key belongs to
 is asked of the service only where that tells it nothing: on a log with hidden authors a device asks for all members' keys at once.
@@ -296,11 +303,14 @@ content = [ part, salt, place, way ]                            as any shown par
 ```
 
 - **The ciphertext** holds `[seed, parts, keys]` without `content`, the only open part. It is always the first one, so everybody counts the others alike.
-  `keys` are whole keys of those who signed inside, as far as the log may lack them, ascending by their bytes and mostly none: the service can't see
-  whose they are, so it could never ask for one. A copy with any other key in it is none. They are no part of the entry and don't change its id. It is
+  `keys` are the whole keys of all who signed inside, ascending by their bytes: those of `with` and `signers`, and the author's of an `entry` with those
+  of its own `with` and `signers`. A copy with one too few or one too many is none, for everybody. So whoever can open a copy can check it at once, and
+  nobody waits for a key that its author made up, while a signer who can't open it has put it in order. They are no part of the entry and don't change its id. It is
   encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
+- **Somebody outside can connect nothing by the keys.** Whose they are and how many stands under the seal; only the length of the ciphertext shows, and a
+  hidden author's entry always has at least the one of its author, 1,952 bytes, whether the log knows it or not.
 - **Sealed again** under a newer epoch it is another copy of the same entry, with a new signature by the author. Those who sign along aren't needed.
 - The group stands there, since a domain's record can change and each group counts its epochs by itself. The group `default` is 32 zero bytes.
 - **Somebody outside** can be shown a part without the group's key, since the id covers the parts in clear. They get 32 bytes more, the digest of the

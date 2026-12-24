@@ -49,7 +49,11 @@ describe('vectors/entry-v2.json', () => {
       expect(hex(contents)).toBe(c.sealing.contents)
       const sent = decodeSentEntry(hexToBytes(c.bytes)), read = readContents(sent, contents)
       expect(read !== null).toBe(c.good)
-      if (read !== null) expect(read.parts.map(p => hex(encodeKernelCbor(p)))).toEqual(v.parts.map(p => p.cbor))
+      if (read === null) continue
+      expect(read.parts.map(p => hex(encodeKernelCbor(p)))).toEqual(v.parts.map(p => p.cbor))
+      // The keys of all who signed inside, by their bytes
+      const inside = v.parts.flatMap(({ cbor }) => { const [name, ids] = decodeKernelCbor(hexToBytes(cbor)) as [string, unknown[]]; return name === 'with' || name === 'signers' ? ids as Uint8Array[] : name === 'entry' ? [ids[3] as Uint8Array] : [] }).map(hex)
+      expect(read.keys.map(([scheme, key]) => [scheme, hex(key)])).toEqual(file.signers.filter(s => inside.includes(s.id)).map(s => ['ml-dsa-65', hex(keyOf(s.name))]).sort((a, b) => a[1]! < b[1]! ? -1 : 1))
     }
     for (const s of v.shown) {
       let digest = leaves[leaves.indexOf(hex(keyed('part', hexToBytes(v.parts[s.part]!.salt), blake3(hexToBytes(v.parts[s.part]!.cbor)))))]!

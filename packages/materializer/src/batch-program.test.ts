@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { bytesToHex, encodeCanonicalCbor, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -12,7 +12,7 @@ import {
 } from './batch-program.js'
 import {
   amount, bad, begin, chase, config, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, key, LIMITS, load, many, MODULE, NOW, onto, over, own, pay, people, privately, PUBLIC, put,
-  random, read, recorded, rootsOf, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, until, type Setting, type World,
+  random, read, recorded, rootsOf, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, unnamed, until, type Setting, type World,
 } from './batch-program.test-support.js'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
 import { partName } from './batch-nodes.js'
@@ -311,17 +311,17 @@ describe('what is only added', () => {
 
 describe('an entry of its own', () => {
   it('says whose it is and what is to be checked, and with a wrong seal nothing', () => {
-    const [by, publicKey, signature] = [id(9, 1), key('a key'), key('a signature')]
+    const [by, signer, signature] = [id(9, 1), id(9, 3), key('a signature')]
     const payload = own(by, NOW - 5)
-    const [good, wrong, none] = program.bound(PUBLIC, [{ payload, seal: seal(publicKey, signature) }, { payload, seal: key('?') }, { payload, seal: new Uint8Array(0) }])
-    expect(good!.entry).toMatchObject({ by, datedMs: NOW - 5, chain: { card: by }, signatures: [{ key: publicKey, message: payload, signature }] })
+    const [good, wrong, none] = program.bound(PUBLIC, [{ payload, seal: seal(signer, signature) }, { payload, seal: key('?') }, { payload, seal: new Uint8Array(0) }])
+    expect(good!.entry).toMatchObject({ by, datedMs: NOW - 5, chain: { card: by }, signatures: [{ by: signer, message: payload, signature }] })
     expect([wrong!.entry, none!.entry]).toEqual([undefined, undefined])
-    const after = program.bound(PUBLIC, [{ payload: own(by, NOW, id(9, 2)), seal: seal(publicKey, signature) }])[0]!
+    const after = program.bound(PUBLIC, [{ payload: own(by, NOW, id(9, 2)), seal: seal(signer, signature) }])[0]!
     expect(after.entry!.chain).toEqual({ card: by, after: id(9, 2) })
     // Another seal is the same entry
-    expect(program.bound(PUBLIC, [{ payload, seal: seal(publicKey, key('another')) }])[0]!.entry!.id).toEqual(good!.entry!.id)
+    expect(program.bound(PUBLIC, [{ payload, seal: seal(signer, key('another')) }])[0]!.entry!.id).toEqual(good!.entry!.id)
     const { store, world } = begin(program, people(3))
-    const all = [seal(publicKey, signature), key('?')].map((s, i) => fact(i, payload, NOW, s))
+    const all = [seal(signer, signature), key('?')].map((s, i) => fact(i, payload, NOW, s))
     expect(run(program, world, all, store).outcomes.map(o => o.code)).toEqual(['accepted', 'seal'])
     // A judge sees the seal too
     all.forEach((fact, i) => {
@@ -1118,13 +1118,34 @@ describe('a device that fails', () => {
 })
 
 describe('signatures', () => {
-  it('are checked by the host', () => {
-    const seed = id(9, 1)
-    const publicKey = mldsa65PublicKeyFromSeedSync(seed)
-    const signature = signMLDSA65Sync(seed, key('yes'))
-    const { store, world } = begin(program, people(20))
-    const all = facts([signed(publicKey, key('yes'), signature), signed(publicKey, key('no'), signature), signed(key('short'), key('yes'), signature)])
-    expect(run(program, world, all, store).outcomes.map(o => o.code)).toEqual(['accepted', 'signature', 'signature'])
+  const seed = id(9, 1), publicKey = mldsa65PublicKeyFromSeedSync(seed), signature = signMLDSA65Sync(seed, key('yes'))
+
+  it('are checked by the host, with the key behind the id', () => {
+    const { store, world } = begin(program, people(20)), by = store.meets(publicKey)
+    const all = facts([signed(by, key('yes'), signature), signed(by, key('no'), signature)]), whole = run(program, world, all, store)
+    expect(whole.bounds.map(b => b!.signers)).toEqual([[by], [by]])
+    expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'signature'])
+    // The author's too, whom `bound` need not name
+    expect(run(program, world, [{ ...fact(1, unnamed(by, key('yes'), signature)), author: by }], store).outcomes[0]!.code).toBe('accepted')
+  })
+
+  it('of somebody whose key is not here, or is another one, are no outcome', () => {
+    const { store, world } = begin(program, people(20)), by = principalIdSync(publicKey), one = facts([signed(by, key('yes'), signature)])
+    expect(thrown(() => run(program, world, one, store))).toBeInstanceOf(HostFaultError)
+    store.keys.set(bytesToHex(by), mldsa65PublicKeyFromSeedSync(id(9, 2)))
+    expect(thrown(() => run(program, world, one, store))).toBeInstanceOf(HostFaultError)
+    store.meets(publicKey)
+    expect(run(program, world, one, store).outcomes[0]!.code).toBe('accepted')
+  })
+
+  it('of somebody whom `bound` did not name are none, whether the key is here or not', async () => {
+    const other = await load(WASM)
+    const { store, world } = begin(other, people(20)), one = facts([unnamed(principalIdSync(publicKey), key('yes'), signature)])
+    expect(run(other, world, one, store).outcomes[0]!.code).toBe('signature')
+    store.meets(publicKey)
+    other.forget()
+    expect(run(other, world, one, store).outcomes[0]!.code).toBe('signature')
+    expect(other.judge(PUBLIC, { topics: [], fact: one[0]!, evidence: encodeCanonicalCbor([]) }, store)).toMatchObject({ code: 'signature' })
   })
 })
 
@@ -1265,6 +1286,19 @@ describe('a judge', () => {
       // The log's own judge finds the same
       const evidence = encodeCanonicalCbor([])
       expect(all.map(f => (home.judge(PUBLIC, { topics: [], fact: f, evidence }, store) as { code?: string }).code)).toEqual(codes)
+    })
+
+    it('is heard only by a fact that names all whose signatures the step holds', async () => {
+      const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)], seed = id(9, 1), signature = signMLDSA65Sync(seed, key('yes'))
+      const { store, world } = begin(home, people(5)), by = store.meets(mldsa65PublicKeyFromSeedSync(seed)), evidence = encodeCanonicalCbor([])
+      store.programs.set(OTHER, away)
+      const step = judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, signed(by, key('yes'), signature)), evidence })
+      // Never that the signature is wrong: its own log knew better, and would be convicted
+      const all = declaring(facts([judged(hexToBytes(OTHER), step, 'p1'), judged(hexToBytes(OTHER), step, 'p1', by), judged(hexToBytes(OTHER), step, 'p1'), judged(hexToBytes(OTHER), step, 'p1', id(9, 7))]), OTHER)
+      const codes = ['no_verdict', 'accepted', 'no_verdict', 'no_verdict'], whole = run(home, world, all, store)
+      expect(whole.outcomes.map(o => o.code)).toEqual(codes)
+      expect(readAnswer(whole.outcomes[1]!.answer)).toMatchObject({ verdict: { code: 'accepted' } })
+      for (const cuts of [[1, 1, 1, 1], [2, 2], [1, 3]]) for (const fresh of [true, false]) expect(recorded(inCuts(home, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
     })
 
     it('is none if its content is no program', async () => {

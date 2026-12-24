@@ -38,6 +38,8 @@ export interface LogEntry {
   readonly approved: boolean
   /** Those who sign along, ascending. */
   readonly along: readonly Uint8Array[]
+  /** Whose signatures its programs check beside its author's, by the ids of their keys, ascending. The log looks at none of them, and has all their keys before it takes the entry. */
+  readonly signers: readonly Uint8Array[]
   /** The family's root log, in hex, if its other logs may take the entry over. */
   readonly family: string | null
   /** An entry of another log of the family that this one takes over. Its own seal is the session's to check. */
@@ -48,6 +50,7 @@ export interface LogEntry {
 
 export const MAX_ENTRY_CONTENT = 256
 export const MAX_ENTRY_EXPECTATIONS = 64
+export const MAX_ENTRY_SIGNERS = 512
 
 class WrongValue extends Error {}
 const must = (holds: boolean): void => { if (!holds) throw new WrongValue() }
@@ -102,8 +105,8 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
   const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
-  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], approved: false, along: [], family: null, takes: null }
-  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
+  const nothing = { commands: [], says: [], notes: [], expects: [], content: [], approved: false, along: [], signers: [], family: null, takes: null }
+  let expects: EntryExpectation[] = [], content: string[] = [], approved = false, along: Uint8Array[] = [], signers: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
   if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
   for (const part of parts) {
     const [name] = part, kind = name.slice(0, name.indexOf('/') >>> 0)
@@ -119,6 +122,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
         approved = true
       }
       else if (name === 'with') along = digestsOf(part, MAX_ENTRY_CONTENT)
+      else if (name === 'signers') signers = digestsOf(part, MAX_ENTRY_SIGNERS)
       else if (name === 'family') { const [root] = only(part, 1); must(isDigest(root)); family = bytesToHex(root as Uint8Array) }
       else if (name === 'after') { const [before] = only(part, 1); must(before === null || isDigest(before)) }
       else if (name === 'entry') takes = takenOf(part, parts)
@@ -127,7 +131,7 @@ export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?:
       return { ...base, ...nothing, wrong: name }
     }
   }
-  return { ...base, commands, says, notes, expects, content, approved, along, family, takes, wrong: null }
+  return { ...base, commands, says, notes, expects, content, approved, along, signers, family, takes, wrong: null }
 }
 
 /** What an author wants an entry to say. */
@@ -143,6 +147,8 @@ export interface EntryDraft {
   /** Its author was shown its commands and agreed to them. Never set for what a page alone asked for. */
   readonly approved?: boolean
   readonly along?: readonly Uint8Array[]
+  /** In any order. */
+  readonly signers?: readonly Uint8Array[]
   readonly family?: string | null
   /** The id of the author's entry before this one. */
   readonly after?: Uint8Array | null
@@ -183,6 +189,7 @@ export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
     ...(draft.notes ?? []).map((s, i) => [`note/${i}`, s.relation, s.value] as const),
     ...((draft.expects?.length ?? 0) > 0 ? [['expects', draft.expects!.map(e => [e.topic, e.entry === null ? null : hexToBytes(e.entry)])] as const] : []),
     ...((draft.along?.length ?? 0) > 0 ? [['with', [...draft.along!].sort(compareBytes)] as const] : []),
+    ...((draft.signers?.length ?? 0) > 0 ? [['signers', [...draft.signers!].sort(compareBytes)] as const] : []),
     ...(draft.takes !== undefined ? [entryPart(draft.takes)] : []),
     ...(typeof draft.family === 'string' ? [['family', hexToBytes(draft.family)] as const] : []),
     ...(draft.after !== undefined ? [['after', draft.after] as const] : []),
