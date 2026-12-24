@@ -100,6 +100,7 @@ import {
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, StartingEpochKey, ShownWithKeys } from './log-session-types.js'
+import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -896,7 +897,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'identity', 'orderingKey', 'gatherMs', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
@@ -973,6 +974,8 @@ export interface OpenLogApplicationOptions {
   readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
   readonly syncIntervalMs?: number
+  /** Other hosts that keep the log, for a device that hasn't read yet which ones it lists (`HostChoice`). */
+  readonly hosts?: LogHostsOptions
   readonly now?: () => number
   /**
    * Where writes go by default (`LogSubmission.target`): `family` writes every public-domain
@@ -1691,6 +1694,8 @@ export class LogApplicationSession {
       app.#emitStatus()
     }
     app.builtins = builtins
+    // Before it asks for anything: a call that nobody watches waits as long as the connection lets it
+    await app.#chooseHosts()
     hints = app.#hints = new LogBuiltinHints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
       ...(derive !== undefined ? { derive } : {}),
@@ -5712,6 +5717,23 @@ export class LogApplicationSession {
     this.#kick(0)
   }
 
+  #hosts: HostChoice | null = null
+
+  /** Once the log has another host than the one it was opened at, this device goes there where that one fails it. A log with one host costs nothing. */
+  async #chooseHosts(): Promise<void> {
+    const first = this.#openOptions.host ?? null, { hosts } = this.#openOptions
+    if (this.#hosts !== null || first?.at === undefined || [...this.session.hosts, ...hosts?.also ?? []].every(url => url === first.url)) return
+    const { HostChoice } = await import('./log-host-choice.js')
+    if (this.#hosts === null && !this.#closed) this.session.watchHost(this.#hosts = new HostChoice(this.session, first, hosts))
+  }
+
+  /** This device is at another host: everything is asked and given there anew. */
+  #atOtherHost(): void {
+    this.#serviceLostKeys()
+    this.#keysAsked = ''
+    this.#syncAgain = true
+  }
+
   /** The page or its user asks for the service: also one that said the log is gone is asked again. */
   #asked(): void {
     this.#hostGone = false
@@ -5904,11 +5926,15 @@ export class LogApplicationSession {
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
       this.#hints?.afterSync()
       answered = true
+      await this.#chooseHosts()
+      if (await this.#hosts?.served() === true) this.#atOtherHost()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#historyLost()
       // A loop that ended because the log was gone, or the service spoke another protocol
       if (this.#relayWanted()) this.#startSignalLoop()
       if (undelivered !== null) this.#failed(undelivered)
     } catch (err) {
+      await this.#chooseHosts()
+      if (this.session.outside === null && await this.#hosts?.failed(err) === true) { this.#atOtherHost(); return }
       // Refused because it does not read the log is no fault: `status.standing` says it
       if (this.session.outside === null || adding) { this.#failed(err); this.#silent(); await this.#onLinks(!asked) }
       else this.#heardOutside(known)

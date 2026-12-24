@@ -215,7 +215,7 @@ export const LOG_SERVICE_METHODS = [
   'putCertificates',
   'submitEntries',
   'submitTogether',
-  'reconcileUnsequenced',
+  'compareCopies',
   'entriesNamed',
   'keys',
   'publishExportedView',

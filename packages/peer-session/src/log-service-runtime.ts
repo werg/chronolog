@@ -6,7 +6,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
@@ -50,7 +50,7 @@ import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromN
 import { encodeLogWire } from './log-wire.js'
 import { isLogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, AuthorityRefusal, GivenEntry, JointEntry, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable } from './log-session-types.js'
+import type { AuthorityChange, AuthorityRefusal, GivenEntry, JointEntry, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -3170,27 +3170,17 @@ export class LogService {
   }
 
   /**
-   * Content-Intrinsic Negentropy reconciliation (§11.1):
-   * Keyed STRICTLY by `(date, copy)` (or `(0, copy)` where the author is hidden) —
-   * NEVER by sequencer-assigned positions!
+   * Compare what is here of some domains, and of the votes on them (`votesDomain`), with another copy, all of them in one call. By
+   * `(date, copy)` strictly (`(0, copy)` where the author is hidden), never by a position in a store. One round where both are equal.
    */
-  reconcileUnsequenced(
-    logId: string,
-    domain: string,
-    incoming: NegentropyMessage,
-    options?: LogReader,
-  ): Promise<{
-    readonly nextMessage: NegentropyMessage | null
-    readonly haveIds: readonly string[]
-    readonly needIds: readonly string[]
-    /** The cursor of `domain` where everything here ends. */
-    readonly next: string
-  }> {
+  compareCopies(logId: string, given: CopyMessages, options?: LogReader): Promise<CopiesCompared> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId)
-      await this.#checkDomainRead(log, domain, options?.reader)
-      const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
-      return { ...await this.#negentropy(logId, domain).reconcile(incoming), next: `${log.store}.s${String(seq).padStart(15, '0')}` }
+      const log = await this.#getLog(logId), domains = Object.keys(given)
+      if (domains.length > 2 * logRecordsOf(log.genesis).length) throw new Error('COMPARE_INVALID')
+      for (const domain of domains) await this.#checkDomainRead(log, domain, options?.reader)
+      const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0, out: Record<string, CopyCompared> = {}
+      for (const domain of domains) out[domain] = await this.#negentropy(logId, domain).reconcile(given[domain]!)
+      return { domains: out, next: `${log.store}.s${String(seq).padStart(15, '0')}` }
     })
   }
 
@@ -4529,6 +4519,10 @@ export type LogServiceApi = {
 } & {
   /** Whom requests over this connection are made out to (`SignedHostRequest.to`): the web origin it goes to, or in process the short name of the service's key. */
   readonly address: string
+  /** Where it goes, as a log's list of hosts names it (`hosts`). None in process. */
+  readonly url?: string
+  /** The same kind of connection to another host (`url`). */
+  readonly at?: (url: string) => LogServiceApi
   /**
    * Relay a signed signal frame (`LogService.relaySignalFrame`). Across a network it goes on the
    * open signal stream, never by request. A connection without signals has neither this nor

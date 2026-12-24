@@ -267,21 +267,16 @@ export class NegentropyReconciler {
     return finishFingerprint(count)
   }
 
-  initiate(): NegentropyMessage {
-    if (this.#sorted.length <= this.#idListThreshold) {
-      return {
-        v: 1,
-        ranges: [{ upperBound: INF_BOUND, mode: 'idlist', ids: this.#sorted }],
-      }
-    }
+  /** The first message. `fromMs`: nothing dated before it is compared. */
+  initiate(fromMs = 0): NegentropyMessage {
+    const bound = { timestamp: fromMs, id: '' }, start = fromMs === 0 ? 0 : lowerBoundFrom(this.#sorted, 0, bound), length = this.#sorted.length
     return {
       v: 1,
       ranges: [
-        {
-          upperBound: INF_BOUND,
-          mode: 'fingerprint',
-          fingerprint: this.#fingerprintRange(0, this.#sorted.length),
-        },
+        ...(fromMs === 0 ? [] : [{ upperBound: bound, mode: 'skip' as const }]),
+        length - start <= this.#idListThreshold
+          ? { upperBound: INF_BOUND, mode: 'idlist', ids: this.#sorted.slice(start) }
+          : { upperBound: INF_BOUND, mode: 'fingerprint', fingerprint: this.#fingerprintRange(start, length) },
       ],
     }
   }

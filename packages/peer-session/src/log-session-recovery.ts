@@ -9,7 +9,7 @@ import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
 import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
-import { compareWithHost } from './log-session-reconcile.js'
+import { compareWithHost, entriesNamed, type CopyHere, type NamedEntries } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
 import { genesisRecordOf } from './log-session-genesis.js'
 import type {GivenEntry,StoredLogEntry} from './log-session-types.js'
@@ -33,6 +33,13 @@ export interface LogSessionRecoveryAccess {
   readonly logId: LogSession['logId']
   unrestorable(): string | null
   mayRestore(): boolean
+  /** Up to where a domain starts from a signed state here, or -1. */
+  startsAfter(domain: string): number
+  /** Take what came of a domain and the votes on it, and go on pulling it from `next`. */
+  takeFrom(domain: string, next: string, entries: NamedEntries | null, votes: NamedEntries | null): Promise<void>
+  /** Note what the host in use lacks, by domain, until it is given. */
+  owe(lacked: ReadonlyMap<string, ReadonlySet<string>>): void
+  owed(): ReadonlyMap<string, ReadonlySet<string>> | null
   /** The service lets this device read the log. */
   reads(): boolean
   /** `LogSession.onlyHere`, durably. */
@@ -175,6 +182,43 @@ export async function addToRestored(session: LogSessionRecoveryAccess): Promise<
   return await giveHeld(session, null) !== null
 }
 
+/** What is held here of these domains and the votes on them, to compare with a host's. */
+function copiesHere(session: LogSessionRecoveryAccess, genesis: DomainLogGenesis, loaded: { readonly entries: readonly KeptEntry[]; readonly votes: ReadonlyMap<string, readonly Uint8Array[]> }, domains: readonly string[], votes: boolean): Map<string, CopyHere> {
+  const out = new Map<string, CopyHere>()
+  for (const domain of domains) {
+    const fromMs = session.startsAfter(domain) + 1, items = (rows: readonly StoredLogEntry[]) => rows.map(e => ({ timestamp: e.at, id: e.copy }))
+    out.set(domain, { fromMs, items: items(loaded.entries.filter(e => e.domain === domain)) })
+    if (votes) out.set(votesDomain(domain), { fromMs, items: items(voteRows(session, genesis, domain, loaded.votes.get(domain) ?? [])) })
+  }
+  return out
+}
+
+const voteRows = ({ logId }: LogSessionRecoveryAccess, genesis: DomainLogGenesis, domain: string, votes: readonly Uint8Array[]): StoredLogEntry[] => {
+  const records = votesRecord(genesisRecordOf(genesis, domain)!)
+  return votes.map(entry => entryRow(logId, records, entry).row)
+}
+
+/**
+ * Compare what this device read from one host with what another has: what is missing here is taken, and the pulls go on from where that
+ * host's store ends. What that host lacks is owed to it (`addToRestored`). One request where both are equal. False where nothing is kept here to compare.
+ */
+export async function meetHost(session: LogSessionRecoveryAccess): Promise<boolean> {
+  const { store, genesis } = session
+  if (store === null || genesis === null) return false
+  await store.flush()
+  const loaded = await wholeLog(session, store)
+  if (loaded === null) return false
+  const domains = [AUTHORITY_DOMAIN, ...[...session.domainSpecs.keys()].filter(domain => domain !== AUTHORITY_DOMAIN)]
+  const { lacked, missing, next } = await compareWithHost(session, copiesHere(session, genesis, loaded, domains, true))
+  for (const domain of domains) {
+    const names = missing.get(domain)!, votes = missing.get(votesDomain(domain))!
+    const entries = names.size > 0 ? await entriesNamed(session, domain, [...names]) : null, given = votes.size > 0 ? await entriesNamed(session, votesDomain(domain), [...votes]) : null
+    await session.takeFrom(domain, next, entries, given)
+  }
+  session.owe(lacked)
+  return true
+}
+
 /**
  * Give the host what is held here and it lacks: all of it where this device may (`mayRestore`), its own entries otherwise. `missing`:
  * the genesis, of a log that it doesn't have. Null where nothing can be given now.
@@ -195,15 +239,16 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   const { registers } = evaluateLogAuthority(genesis, authority), gone = new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()])
   await session.syncClock()
   const sign: CopyRequest = step => session.request('give_copy', logId, step)
-  const compared = async <R extends StoredLogEntry>(domain: string, rows: readonly R[]): Promise<R[]> => {
-    const { lacked } = await compareWithHost(session, domain, rows.map(e => ({ timestamp: e.at, id: e.copy })))
-    return rows.filter(e => lacked.has(e.copy))
+  // What a session found as it met this host is known already (`meetHost`)
+  let lacked = missing === null ? session.owed() : null
+  const compared = async (domains: readonly string[]): Promise<void> => {
+    lacked ??= (await compareWithHost(session, copiesHere(session, genesis, loaded, [AUTHORITY_DOMAIN, ...others], mayGive))).lacked
+    for (const domain of domains) lacks.set(domain, held(domain).filter(e => lacked!.get(domain)!.has(e.copy)))
   }
   // One the log doesn't know yet can compare nothing: its authority entries go whole, and show who it is
   if (!knowsMe) session.noteOnlyHere(loaded.entries.length)
-  const lacks = new Map<string, readonly KeptEntry[]>([[AUTHORITY_DOMAIN, knowsMe ? await compared(AUTHORITY_DOMAIN, held(AUTHORITY_DOMAIN)) : held(AUTHORITY_DOMAIN)]])
-  const compareOthers = async () => { for (const domain of others) lacks.set(domain, await compared(domain, held(domain))) }
-  if (knowsMe) await compareOthers()
+  const lacks = new Map<string, readonly KeptEntry[]>([[AUTHORITY_DOMAIN, held(AUTHORITY_DOMAIN)]])
+  if (knowsMe) await compared([AUTHORITY_DOMAIN, ...others])
   const added: KeptEntry[] = []
   const give = async (domain: string) => {
     const rows = lacks.get(domain)!
@@ -227,13 +272,12 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   if (knowsMe) note()
   await give(AUTHORITY_DOMAIN)
   if (missing !== null) for (const domain of others) lacks.set(domain, held(domain))
-  else if (!knowsMe) { await compareOthers(); note() }
+  else if (!knowsMe) { await compared(others); note() }
   for (const domain of others) { await give(domain); note() }
   if (mayGive) for (const [domain, votes] of loaded.votes) {
     if (votes.length === 0) continue
-    const records = votesRecord(genesisRecordOf(genesis, domain)!), rows = votes.map(entry => entryRow(logId, records, entry).row)
-    const lacked = missing === null ? await compared(votesDomain(domain), rows) : rows
-    await session.withHostClock(() => sendCopy(host, logId, domain, { votes: lacked.map(row => row.entry!) }, session.keyOf, sign))
+    const known = lacked?.get(votesDomain(domain)), left = known === undefined ? votes : voteRows(session, genesis, domain, votes).flatMap(row => known.has(row.copy) ? row.entry! : [])
+    if (left.length > 0) await session.withHostClock(() => sendCopy(host, logId, domain, { votes: left }, session.keyOf, sign))
   }
   if (missing !== null) await session.withHostClock(() => endCopy(host, logId, sign))
   if (added.length > 0) await restoreDeclaredContent(session, added, gone)

@@ -110,7 +110,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
     submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
     submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, ...note }] }),
-    reconcileUnsequenced: host => host.reconcileUnsequenced(logId, domain, { v: 1, ranges: [] }, reader()),
+    compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
     publishExportedView: host => host.publishExportedView(logId, req('publish_export', { ...view, cut: {} as never })),
     draftExportedView: host => host.draftExportedView(logId, req('publish_export', view)),
@@ -190,7 +190,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
         boot: () => p.host.boot({ logId: p.logId }), pull: () => p.host.pullAfter(p.logId, 'authority', ''), domain: () => p.host.pullAfter(p.logId, DOMAIN, ''),
         genesis: () => p.host.genesisOf(p.logId), checkpoint: () => p.host.getLatestCheckpoint(p.logId, 'authority'), keys: () => p.host.keys(p.logId, [p.owner.id]),
         certificates: () => p.host.certificatesAfter(p.logId, 'authority', 0), ids: () => p.host.entriesNamed(p.logId, 'authority', []),
-        reconcile: () => p.host.reconcileUnsequenced(p.logId, 'authority', { v: 1, ranges: [] }),
+        reconcile: () => p.host.compareCopies(p.logId, { authority: { v: 1, ranges: [] } }),
       })) {
         const answer = await answerOf(call)
         expect(answer, name).toMatch(/^refused (?:LOG_PRIVATE|PULL_UNAUTHORIZED)/u)

@@ -1263,7 +1263,8 @@ export function connectLogService(
     }
     return response
   }
-  const baseClient = { ...methods, address: new URL(base, globalThis.location?.href).origin, fetchBlob }
+  const at = new URL(base, globalThis.location?.href)
+  const baseClient = { ...methods, address: at.origin, url: at.href, at: (url: string) => connectLogService(url, options), fetchBlob }
   const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return baseClient as unknown as LogServiceApi
   // The open signal streams. One the service answered (its first batch) carries this connection's

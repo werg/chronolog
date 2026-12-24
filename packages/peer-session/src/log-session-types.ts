@@ -12,7 +12,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry, NegentropyMessage } from '@chronolog/kernel'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
@@ -444,6 +444,24 @@ export type SubmitEntryResult =
    * again under the new key.
    */
   | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: string; readonly reason: string }
+
+/** What one copy of a log asks another as they compare (`LogService.compareCopies`), by domain, or by the domain of the votes on one. */
+export type CopyMessages = Readonly<Record<string, NegentropyMessage>>
+
+export interface CopyCompared {
+  /** Null: this one is compared. */
+  readonly nextMessage: NegentropyMessage | null
+  /** Copies there that are missing here. */
+  readonly haveIds: readonly string[]
+  /** Copies here that are missing there. */
+  readonly needIds: readonly string[]
+}
+
+export interface CopiesCompared {
+  readonly domains: Readonly<Record<string, CopyCompared>>
+  /** The cursor where everything there ends, of each domain. */
+  readonly next: string
+}
 
 /** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
 export interface CopyStep {

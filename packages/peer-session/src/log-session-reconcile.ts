@@ -15,8 +15,10 @@ export interface LogSessionReconcileAccess {
   readRequest(): SignedHostRequest<null>
 }
 
+export interface NamedEntries { readonly entries: readonly StoredLogEntry[]; readonly keys: readonly WholeKey[] }
+
 /** Those of the entries of `domain` with these names that the service has. */
-export async function entriesNamed(session: LogSessionReconcileAccess, domain: string, wanted: readonly string[]): Promise<{ readonly entries: StoredLogEntry[]; readonly keys: WholeKey[] }> {
+export async function entriesNamed(session: LogSessionReconcileAccess, domain: string, wanted: readonly string[]): Promise<NamedEntries> {
   const entries: StoredLogEntry[] = [], keys: WholeKey[] = []
   for (let names = wanted; names.length > 0;) {
     const asked = names.slice(0, PULL_PAGE_ENTRIES)
@@ -29,33 +31,44 @@ export async function entriesNamed(session: LogSessionReconcileAccess, domain: s
   return { entries, keys }
 }
 
-/** How a copy of a domain and a host's differ (`compareWithHost`). */
+/** What is here of a domain, to compare. */
+export interface CopyHere {
+  readonly items: readonly NegentropyItem[]
+  /** Where this copy starts from a signed state: what is dated before isn't here, and isn't missing. */
+  readonly fromMs?: number
+}
+
+/** How a copy and a host's differ (`compareWithHost`). */
 export interface HostDifference {
-  /** Copies here that the host lacks. */
-  readonly lacked: ReadonlySet<string>
-  /** Copies there that are missing here. */
-  readonly missing: ReadonlySet<string>
+  /** By domain, copies here that the host lacks. */
+  readonly lacked: ReadonlyMap<string, ReadonlySet<string>>
+  /** By domain, copies there that are missing here. */
+  readonly missing: ReadonlyMap<string, ReadonlySet<string>>
   /** Where that host's store ended before they were compared: with what is `missing`, whoever pulls from here has all of it. */
   readonly next: string
 }
 
-/** Compare the entries of `domain` that are here with a host's, by date and name (`LogService.reconcileUnsequenced`). One round where both are equal. */
-export async function compareWithHost(session: LogSessionReconcileAccess, domain: string, items: readonly NegentropyItem[]): Promise<HostDifference> {
+/** Compare what is here of these domains with a host's, by date and name (`LogService.compareCopies`). One request where both are equal. */
+export async function compareWithHost(session: LogSessionReconcileAccess, here: ReadonlyMap<string, CopyHere>): Promise<HostDifference> {
   if (session.host === null) throw new Error('SESSION_NO_HOST')
-  const here = new NegentropyReconciler(items), lacked = new Set<string>(), missing = new Set<string>()
-  let next: string | null = null
-  let msg: NegentropyMessage | null = here.initiate()
-  for (let round = 0; msg !== null; round++) {
-    if (round === MAX_NEGENTROPY_ROUNDS) throw new Error(`RECONCILE_UNFINISHED: ${domain} differs in more places than ${MAX_NEGENTROPY_ROUNDS} rounds find`)
-    const sent = msg, answer = await session.withHostClock(() => session.host!.reconcileUnsequenced(session.logId, domain, sent, { reader: session.readRequest() }))
+  const sets = new Map([...here].map(([domain, { items }]) => [domain, new NegentropyReconciler(items)]))
+  const lacked = new Map([...here.keys()].map(domain => [domain, new Set<string>()])), missing = new Map([...here.keys()].map(domain => [domain, new Set<string>()]))
+  let messages = Object.fromEntries([...here].map(([domain, { fromMs }]): [string, NegentropyMessage] => [domain, sets.get(domain)!.initiate(fromMs)])), next: string | null = null
+  for (let round = 0; Object.keys(messages).length > 0; round++) {
+    if (round === MAX_NEGENTROPY_ROUNDS) throw new Error(`COMPARE_UNFINISHED: ${Object.keys(messages).join(', ')} in more places than ${MAX_NEGENTROPY_ROUNDS} rounds find`)
+    const sent = messages, answer = await session.withHostClock(() => session.host!.compareCopies(session.logId, sent, { reader: session.readRequest() }))
     next ??= answer.next
-    for (const id of answer.needIds) lacked.add(id)
-    for (const id of answer.haveIds) missing.add(id)
-    if (answer.nextMessage === null) break
-    const mine = here.reconcile(answer.nextMessage)
-    for (const id of mine.haveIds) lacked.add(id)
-    for (const id of mine.needIds) missing.add(id)
-    msg = mine.nextMessage
+    messages = {}
+    for (const domain of Object.keys(sent)) {
+      const { needIds, haveIds, nextMessage } = answer.domains[domain]!, lacks = lacked.get(domain)!, misses = missing.get(domain)!
+      for (const id of needIds) lacks.add(id)
+      for (const id of haveIds) misses.add(id)
+      if (nextMessage === null) continue
+      const mine = sets.get(domain)!.reconcile(nextMessage)
+      for (const id of mine.haveIds) lacks.add(id)
+      for (const id of mine.needIds) misses.add(id)
+      if (mine.nextMessage !== null) messages[domain] = mine.nextMessage
+    }
   }
-  return { lacked, missing, next: next! }
+  return { lacked, missing, next: next ?? '' }
 }

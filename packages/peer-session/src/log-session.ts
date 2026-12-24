@@ -11,7 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
-import { AtHost } from './at-host.js'
+import { AtHost, type HostWatch } from './at-host.js'
 import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type MadeHere, type TakenEntries, type TakeOptions, type Verdict, type SealedCopy, namedIn } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
@@ -747,7 +747,50 @@ export class LogSession {
   }
 
   /** The host in use, and what this device knows of it. */
-  readonly #at: AtHost
+  #at: AtHost
+  /** The host the log was opened at. */
+  readonly #firstHost: LogServiceApi | null
+
+  /** What a host is to this session, which counts what it costs (`costs()`). */
+  readonly #metered = (host: LogServiceApi): LogServiceApi => meteredHost(host, this.#costs, request => {
+    if (request !== undefined && this.#idleRequests.has(request)) return undefined
+    this.#demandReads++
+    this.#idle?.preempt()
+    return () => { if (--this.#demandReads === 0) this.#idle?.poke() }
+  })
+
+  /** The addresses of the hosts that keep all of the log, in the order its authority lists them (`hosts`); none where it has only the one it was opened at. */
+  get hosts(): readonly string[] {
+    return (this.#authorityView?.latest().registers.hosts ?? []).flatMap(h => (h.keeps === 'all' ? [h.address] : []))
+  }
+
+  /**
+   * Go on at another host that keeps the log. What this device knows of the one before doesn't hold there: with the next boot it
+   * compares all that it has with what that host has, in one request, and each gets what it lacks (`meetHost`).
+   */
+  useHost(host: LogServiceApi): void {
+    this.#assertOpen()
+    this.#at.leave()
+    this.#at = new AtHost(this.#metered(host), this.#genesis !== null, () => this.#hostWatch)
+    this.#outside = null
+    this.#entrance = null
+  }
+
+  /** Go no further with the host in use, which keeps silent: what waits for it fails. */
+  leaveHost(): void { this.#at.leave() }
+
+  #hostWatch: HostWatch | null = null
+  /** Tell `watch` of calls that wait long. What takes this device's copy to another host is loaded now: the one that keeps silent then may be the one it comes from. */
+  watchHost(watch: HostWatch): void {
+    this.#hostWatch = watch
+    void recovery()
+  }
+
+  /** `ServiceCursor.host` of what is read now. */
+  get #otherHost(): { readonly host?: string } {
+    const url = this.host?.url
+    return url === undefined || url === this.#firstHost?.url ? {} : { host: url }
+  }
   /** What this session paid since it opened (`costs()`). */
   readonly #costs = new CostMeter()
   /** Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch); null when off or without a host or a store for content. */
@@ -1512,12 +1555,8 @@ export class LogSession {
       if (this.#deferredFoldDomains.size > 0) void this.flushDeferredFolds().catch(() => undefined)
     })
     this.#contentSources = options.contentSources ?? []
-    this.#at = new AtHost(options.host === undefined || options.host === null ? null : meteredHost(options.host, this.#costs, request => {
-      if (request !== undefined && this.#idleRequests.has(request)) return undefined
-      this.#demandReads++
-      this.#idle?.preempt()
-      return () => { if (--this.#demandReads === 0) this.#idle?.poke() }
-    }))
+    this.#firstHost = options.host ?? null
+    this.#at = new AtHost(this.#firstHost === null ? null : this.#metered(this.#firstHost), false, () => this.#hostWatch)
     this.#idle = this.#openIdlePrefetch(options)
     if (options.idlePrefetch !== undefined && options.idlePrefetch !== false && options.idlePrefetch.visible !== undefined) this.#visible = options.idlePrefetch.visible
     if (options.genesis !== undefined) {
@@ -4879,7 +4918,8 @@ export class LogSession {
   get hostRestored(): string | null { return this.#outside === null ? this.#at.restored : this.#outside.restored ?? null }
 
   /** Whether this device still has to compare what it holds with the restored log its service has (`addToRestored`). */
-  get owesRestored(): boolean { return this.hostRestored !== null && this.#store !== null && this.#added?.store !== this.hostRestored }
+  get owesRestored(): boolean { return this.#at.owed !== null || this.#owesCopy }
+  get #owesCopy(): boolean { return this.hostRestored !== null && this.#store !== null && this.#added?.store !== this.hostRestored }
 
   /** Of the entries held here, how many the service lost with its log and isn't known to have again. */
   get onlyHere(): number { return this.#added?.onlyHere ?? 0 }
@@ -4898,8 +4938,11 @@ export class LogSession {
   addToRestored(): Promise<void> {
     return this.#whileOpen(async () => {
       const store = this.hostRestored
-      if (store === null) return
-      if (await (await recovery()).addToRestored(this.#recoveryAccess)) this.#noteAdded({ store, onlyHere: this.onlyHere })
+      if (store === null && this.#at.owed === null) return
+      if (this.#at.met && this.#at.owed === null) { this.#noteAdded({ store: store!, onlyHere: 0 }); return }
+      if (!await (await recovery()).addToRestored(this.#recoveryAccess)) return
+      this.#at.owed = null
+      this.#noteAdded({ store: store ?? '', onlyHere: this.onlyHere })
     })
   }
 
@@ -5614,6 +5657,13 @@ export class LogSession {
     return g === undefined ? held([...byEpoch.keys()].at(-1)) : held(g.currentEpoch) ?? held([...g.epochs.keys()].findLast(e => byEpoch.has(e)))
   }
 
+  /** What was read at another host is compared with this one's first (`meetHost`). One that doesn't know this device yet lets it compare nothing: that is `addToRestored`'s to do. */
+  async #meet(): Promise<void> {
+    if (!this.#at.unmet) return
+    try { this.#at.met = await (await recovery()).meetHost(this.#recoveryAccess) } catch (err) { if (!this.#shutOut(err)) throw err }
+    this.#at.unmet = false
+  }
+
   /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
   bootFromHost(options?: {
     readonly authenticated?: boolean
@@ -5634,7 +5684,7 @@ export class LogSession {
     readonly response: BootResponse
     readonly unwrappedLockboxCount: number
   }> {
-    return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options)).then(async booted => {
+    return this.#whileOpen(async () => { await this.#meet(); return bootFromHost(this.#authorityAccess, options) }).then(async booted => {
       await this.#closings.loaded()
       await this.#places.loaded()
       this.#outside = null
@@ -7050,7 +7100,7 @@ export class LogSession {
       if (page.stopped) break
       cursor = response.next
       this.#at.cursors.set(domain, cursor)
-      this.#store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter })
+      this.#store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter, ...this.#otherHost })
       if (!response.more) break
     }
     await this.#askListed(domain)
@@ -7105,7 +7155,7 @@ export class LogSession {
     }
     if (page.stopped || typeof cursor !== 'string') return
     this.#at.cursors.set(domain, cursor)
-    this.#store?.putServiceCursor(domain, { entries: cursor, votes: this.#at.voteCursors.get(domain) ?? '' })
+    this.#store?.putServiceCursor(domain, { entries: cursor, votes: this.#at.voteCursors.get(domain) ?? '', ...this.#otherHost })
   }
 
   /**
@@ -12812,6 +12862,19 @@ export class LogSession {
       handOut: (...args) => this.#handOut(...args),
       unrestorable: (...args) => this.#unrestorable(...args),
       mayRestore: () => this.#mayRestore(),
+      startsAfter: domain => this.startsAfter(domain),
+      owe: lacked => { this.#at.owed = [...lacked.values()].some(names => names.size > 0) ? lacked : null },
+      owed: () => this.#at.owed,
+      takeFrom: async (domain, next, entries, votes) => {
+        const { stopped } = entries === null ? { stopped: false } : await this.#takeEntries(domain, entries.entries, 'service', { keys: entries.keys })
+        if (votes !== null) await this.#takeVotes(domain, votes.entries, 'service', { keys: votes.keys })
+        // One that stopped waits for a key, and is read from the start again
+        if (stopped) return
+        this.#at.cursors.set(domain, next)
+        this.#at.voteCursors.set(domain, next)
+        this.#store?.putServiceCursor(domain, { entries: next, votes: next, ...this.#otherHost })
+        if (domain !== AUTHORITY_DOMAIN && (entries !== null || votes !== null)) { await this.#rebuildDomainEngine(domain); await this.#pullCertificates(domain) }
+      },
       reads: () => this.#outside === null,
       // Not done yet: it names no store, so the next sync compares again
       noteOnlyHere: count => this.#noteAdded({ store: '', onlyHere: count }),
@@ -13018,6 +13081,8 @@ export class LogSession {
       readyFor: entries => this.#readyFor(entries),
       states: this.#states, checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, get voteCursors() { return session.#at.voteCursors },
       addedToRestored: added => { this.#added = added },
+      get otherHost() { return session.#otherHost.host },
+      readElsewhere: () => { this.#at.unmet = true },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },
       peerCheckpoints: this.#peerCheckpoints,
       foldSnapshots: this.#foldSnapshots,

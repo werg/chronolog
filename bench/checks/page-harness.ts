@@ -100,7 +100,7 @@ export interface HostOptions {
   readonly gate?: { paused: boolean }
 }
 
-const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'compareCopies', 'boot'])
 
 /** A service connection that counts every request with its wire bytes and each stream opened. */
 export function meteredHost(service: LogService, watchers: Watchers, m: Meter, options: HostOptions = {}): LogServiceApi {
