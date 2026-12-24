@@ -44,7 +44,15 @@ A batch program ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)) says from a command's b
 
 ## Derived applies
 
-A reducer part may return `applies: [topic, ...]`. Right after the part, the fold runs `applyFrom { topic: <part topic> }` on each listed topic, as the same author, in the same fact, with the part's meter, seals and postconditions. The author needs `write` on each topic, and each topic must be a bound topic of the domain. The part's outcome covers its applies. If an apply refuses, the part is refused with the apply's reason and the topic's name (`vfs:path_is_dir: topic vfs`), and the fact rolls back as usual. There are no extra outcome indexes or receipts.
+A program may send commands to other topics of its domain with the write it is handling: `applies: [{ topic, commands: [{ command, arguments }, ...] }, ...]` beside `ok` and `state`. Right after the part, the fold runs each named topic once, with the command `applyFrom` and the input `{ command: 'applyFrom', arguments: { commands } }`, in the order the topics are first named. That happens in the same fact, with the part's meter, seals and postconditions. The part's outcome covers its applies.
+
+- **The author's rights count,** as for a direct write: they need `write` on each topic.
+- **A topic says whose commands it takes:** `config.takesFrom` of its binding lists topics (`releases`) or templates (`procs/*`). Without it a topic takes none (`APPLY_NOT_TAKEN:<topic>`). Otherwise any program somebody runs could write anywhere they may.
+- **`tx.from` says who sent them:** `{ topic, program }`, the program by its hash. Only the fold sets it, and it is missing in every other call.
+- **Only the fold hands them over.** An entry that names `applyFrom` itself, as its command or in its input, is refused (`APPLY_ONLY_BY_FOLD:<topic>`).
+- **Nothing is left in the state.** What is sent exists only in this call, so nobody can apply it a second time, whatever they call their request. What has to wait for days, like a proposal, stays in the state as a thing of its own: the approving command names it by its hash, sends it once and marks it as done.
+- **One step far:** a topic that takes commands sends none on (`APPLY_NOT_FINAL`), so programs can't call each other in a circle. A part names at most 64 topics (`APPLY_INVALID`), and what it returns has the size and depth of any answer (16 MiB, 32 levels).
+ If an apply refuses, the part is refused with the apply's reason and the topic's name (`vfs:path_is_dir: topic vfs`), and the fact rolls back as usual. There are no extra outcome indexes or receipts.
 
 The write set of a fact is therefore exact once it has run: its signed parts and their applies. The signed write set is exact before it runs: the parts. Nothing is guessed from command text.
 
@@ -60,7 +68,7 @@ A run may read more than a read set holds (64 KiB, about 700 files). Its read se
 
 ## OS commands (chronolog-os, Tendriller)
 
-A run is signed and submitted at once (submit-first). Its only part is `os/<name> run`, and its local provisional fold gives the user's result. `writes` is a capability, not a declaration. It lists the topics the program may stage writes to, as one stable set per caller, so a simulation and its submit hit the same memo. The OS reducer returns `applies` for the drive when the run wrote files, and for each topic it staged writes to. Commands that a heuristic classifies as read-only (`ls`, `cat`, `grep`, and similar) run as a simulation that is never logged. If one of them turns out to write, it is submitted with the same operation ID and author time, and the submit reuses the simulation's run. Regex write-topic inference and the `.w` retry are gone.
+A run is signed and submitted at once (submit-first). Its only part is `os/<name> run`, and its local provisional fold gives the user's result. `writes` is a capability, not a declaration. It lists the topics the program may stage writes to, as one stable set per caller, so a simulation and its submit hit the same memo. The OS reducer returns in `applies` what the run wrote, for the drive and for each topic, and those topics name it in `takesFrom`. Commands that a heuristic classifies as read-only (`ls`, `cat`, `grep`, and similar) run as a simulation that is never logged. If one of them turns out to write, it is submitted with the same operation ID and author time, and the submit reuses the simulation's run. Regex write-topic inference and the `.w` retry are gone.
 
 ## Results (`result`, `keep`)
 

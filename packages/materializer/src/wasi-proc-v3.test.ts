@@ -412,7 +412,7 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(spawned.exitCode).toBe(0)
     expect(Buffer.from(spawned.stdoutBase64, 'base64').toString('utf8')).toBe('hello-from-child-pkg')
 
-    // Staged VFS writes ready for atomic vfs.applyFrom
+    // What the run writes, ready to be sent to the drive (`applies`)
     expect(out.commands).toEqual([
       { command: 'writeFile', arguments: { path: '/out.txt', base64: Buffer.from('written-from-wasm-v3').toString('base64'), mode: 0o644 } },
     ])

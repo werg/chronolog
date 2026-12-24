@@ -76,7 +76,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: 100_000,
   })
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptor] }, ...limits },
@@ -468,7 +468,7 @@ describe('proc-tree dynamic linking', () => {
     const file = (name: string) => new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))
     const { app, get, send, reopen } = await fixture(context, file('main.wasm'), {}, { maxMemoryBytes: 1024 * 1024 })
     const std = await seedStandardModules(app.cas)
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
     await app.sync()
     const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
     expect(await send('spawn', {

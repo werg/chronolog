@@ -6,8 +6,27 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ## Unreleased
 
+### What an app has to change
+
+| Before | Now |
+| --- | --- |
+| `applies: ['drive']` from a program, with the commands in its state (`staged`, `driveOutput`) and `applyFrom { topic }` | `applies: [{ topic: 'drive', commands: [{ command, arguments }] }]`. Keep nothing in the state |
+| An `applyFrom` beside the write that staged something | Leave it out. An entry that names it is refused with `APPLY_ONLY_BY_FOLD:<topic>` |
+| Any topic can be the target of `applyFrom` | The target's binding names who sends: `config: { takesFrom: ['procs'] }`, or a template such as `procs/*`. Otherwise `APPLY_NOT_TAKEN:<topic>` |
+| `staged.opId === tx.opId` as proof that this very write made something | `tx.from.topic` for what another topic sent. For what this write left in its own topic, `tx.factId` |
+| `tx.opId` is the request's id, the same for all commands of a write | It is one command's id, made by the fold. The request's name is `tx.operationId`; the app gets the ids from `op.commandIds` |
+| `deltaOp` in a process's row, compared with `tx.opId` | `deltaFact`, compared with `tx.factId` |
+| `appliesOf` of `chronolog/proc-tree` | Gone: `reduce` returns `applies`. A program that runs several of its commands puts the lists behind each other |
+| `vfs:topic_denied` for a process's files, `proc:applies_itself`, `release:atomic_writes_required`, `registry:nothing_to_apply` | `proc:topic_denied`; the others are gone |
+
 ### Outer shell
 
+- **Nobody can pass off a write as another's by copying its request's name.** Breaking. Since 04a64a22a, in no release, `tx.opId` was the name an author gave their request. Several standard programs took the same id for proof that this very write had staged something, and what was staged stayed in the state. So whoever could write could read the name, use it themselves and have it applied again: move `main` or `production`, publish a package, write files or rows. Ids made from it could be made to collide.
+  - *`tx.opId` is computed by the fold,* for each command: from its author, the log and domain, their request, and all the entry asks for (docs/ENTRY_FORMAT.md §3). Somebody else's is different, and so is the same author's for something else. A write signed again keeps it, so a late one keeps the names of what it made. Nothing is stored for it.
+  - *A program sends commands to other topics with its answer* (`applies`), and nothing of them is left in the state. The target says whom it takes commands from, and `tx.from` tells it who sent them. See docs/PARALLEL_FOLDS.md, "Derived applies".
+  - *An approval of a release is one command.* `chronolog/release-channel` sends the refs and packages on itself.
+  - `op.commandIds` has the ids of a write's commands, and `operations.get` finds the write by one.
+  - Until the vote, a write under the name of an earlier one by the same person hid that one on other devices, also if it said something else. Now only the same write does.
 - **Passkeys have one module,** `@chronolog/peer-session/passkey`: ask for one or make one, derive a secret for a named purpose, lock and unlock bytes with it, and hear in one word why it didn't work (`unsupported`, `declined`, `exists`, `failed`). It is one small file that imports nothing.
 - **A log that a service lost comes back whole, from more than one device.** Breaking. Whichever device is there first gives its copy back, also the one that made the page if no device that governs was let in yet. A device that governs and holds more adds it by itself with its next sync, also where the older copy doesn't know it; other members hand in their own entries again.
   - `status.hostRestored` says that the service has the log back, `status.onlyHere` how many entries on this device it isn't known to have.

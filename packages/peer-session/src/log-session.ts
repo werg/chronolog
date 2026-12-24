@@ -67,7 +67,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { commandIdOf, prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryExpectation, type EntryStatement, type Vote, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -190,7 +190,7 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, type OwnDraft, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
+  type DerivationModule, type OwnDraft, requestHash, commandsOf, commandTopics } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import { type LogSessionRecoveryAccess, addToRestored, exportHistory, restoreHost } from './log-session-recovery.js'
@@ -10554,8 +10554,8 @@ export class LogSession {
   }
 
   /**
-   * Of `open`, entries of others nobody decided yet, those their author has written again, by the
-   * newer copy held (among `open` or the `settled` ones): the signers refused the old one, and
+   * Of `open`, entries of others nobody decided yet, those their author has written again (the same request
+   * for the same commands: something else under one name is a write of its own), by the newer copy held (among `open` or the `settled` ones): the signers refused the old one, and
    * their statement is only not here yet. A request then shows once while both copies are held.
    */
   #writtenAgain(open: readonly LogRow[], settled: readonly LogRow[]): ReadonlySet<string> {
@@ -10572,7 +10572,7 @@ export class LogSession {
     for (const { id, entry, t } of open) {
       // This device's own: `#movedElsewhere`
       if (this.#origins.has(id)) continue
-      if (entry.request !== null && copies.get(entry.request.id)?.some(c => c.t > t && c.entry.by === entry.by && sameCommands(c.entry, entry)) === true) again.add(id)
+      if (entry.request !== null && copies.get(entry.request.id)?.some(c => c.t > t && c.entry.by === entry.by && commandIdOf(c.entry, 0) === commandIdOf(entry, 0)) === true) again.add(id)
     }
     return again
   }

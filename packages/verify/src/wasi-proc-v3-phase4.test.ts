@@ -479,7 +479,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       maxFuel: 100_000,
     })
 
-    expect((await aliceApp.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await aliceApp.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
     expect((await aliceApp.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     await aliceApp.sync()
 
@@ -648,7 +648,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
       config: { derive: { descriptors: [desc] } },
     })
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
     await app.sync()
     const initial = await app.submit({ updates: [{ topic: 'vfs', input: {
       command: 'writeFile', arguments: { path: '/stream.log', text: 'old' },
@@ -774,7 +774,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       maxMemoryBytes: 256 * 1024,
       maxFuel: 500_000,
     })
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
     expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     await app.sync()
 

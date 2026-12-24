@@ -323,7 +323,7 @@ it('commits a suspended save and reopens the externally edited file', async cont
   const { descriptor } = await fixture(`${write} ${check(`(call $close ${fd})`)} ${wait} ${read}`, 'public', app.cas)
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, descriptor)
   const std = await seedStandardModules(app.cas)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptorRef] } },
@@ -868,7 +868,7 @@ it('applies a link with the step that made it, and the next step reads the files
   const d = await deviceDescriptors(app.cas, linkGuest(request, '/mnt/note/site/sub/b.py', true))
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, { ...d.resident, packages: { wheels: tree.ref } })
   const std = await seedStandardModules(app.cas)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
     domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptorRef] } },

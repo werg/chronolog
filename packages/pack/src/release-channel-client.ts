@@ -5,7 +5,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
  *
  * Places `source`, `builders`, `packages`, and `releases` inside one shared domain (`domain: 'release'`,
  * public on public channels or one shared private key-group domain on private org channels) so
- * multi-topic `applyFrom` promotions transact atomically.
+ * a promotion moves the refs and publishes the packages in the write that decides it (`applies`).
  */
 import { bytesToHex, sha256Sync, utf8, principalOf } from '@chronolog/canonical'
 import type {
@@ -132,7 +132,7 @@ export class ReleaseChannelClient {
       module: imports['chronolog/source']!,
       exportName: 'sourceRepo',
       imports,
-      config: { defaultBranch: 'main', protectedBranches, releaseTopic: 'releases' },
+      config: { defaultBranch: 'main', protectedBranches, releaseTopic: 'releases', takesFrom: ['releases'] },
     })
     await bind({
       domain,
@@ -146,7 +146,7 @@ export class ReleaseChannelClient {
       topic: 'packages',
       module: imports['chronolog/registry']!,
       exportName: 'packageRegistryComponent',
-      config: { releaseTopic: 'releases' },
+      config: { releaseTopic: 'releases', takesFrom: ['releases'] },
       imports,
     })
     await bind({
@@ -164,10 +164,8 @@ export class ReleaseChannelClient {
       const { candidateId } = await this.candidateStatus(String(payload['commitSha']))
       payload = { ...payload, candidateId }
     }
-    const atomic = action === 'approve' || (action === 'stage' && payload['stream'] === RELEASE_STREAMS.staging)
     const op = await this.session.submit({
-      updates: [{ topic: 'releases', command: action, input: payload },
-        ...(atomic ? ['source', 'packages'].map(topic => ({ topic, command: 'applyFrom', input: { action: 'applyFrom', topic: 'releases' } })) : [])],
+      updates: [{ topic: 'releases', command: action, input: payload }],
     })
     const res = await op.materialized()
     if (res.outcome !== 'accepted') {

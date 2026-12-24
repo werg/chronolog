@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
+import { byStep, closingDigest, commandId, commandsBase, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -214,6 +214,16 @@ describe('vectors/entry-v2.json', () => {
     }
   })
 
+  it('what programs know a command by', () => {
+    for (const v of file.commands) {
+      const commands = JSON.parse(v.commands) as [string, string, unknown][], ends = 'ends' in v.request ? [v.request.ends] : []
+      const base = keyed('command', blake3(encodeKernelCbor([hexToBytes(v.log), v.domain, hexToBytes(v.by), v.request.id, ...ends])), blake3(encodeKernelCbor(commands)))
+      expect(hex(keyed('command', base, blake3(encodeKernelCbor(v.place)))), v.name).toBe(v.id)
+      expect(commandId(commandsBase({ log: hexToBytes(v.log), domain: v.domain, by: hexToBytes(v.by) }, v.request, commands), v.place), v.name).toBe(v.id)
+    }
+    expect(new Set(file.commands.map(v => v.id)).size).toBe(7)
+  })
+
   it('requests that count once', () => {
     const { named, marks, dates, parts } = file.requests
     for (const n of named) {
@@ -309,6 +319,7 @@ interface Vectors {
     readonly parts: readonly { readonly name: string; readonly json: string; readonly cbor: string; readonly reads: { readonly id: string; readonly ends?: number | null } | null }[]
     readonly named: readonly { readonly log: string; readonly person: string; readonly name: string; readonly ends: number | null; readonly id: string }[]
   }
+  readonly commands: readonly { readonly name: string; readonly log: string; readonly domain: string; readonly by: string; readonly request: { readonly id: string; readonly ends?: number | null }; readonly commands: string; readonly place: readonly number[]; readonly id: string }[]
   readonly effects: readonly { readonly entry: string; readonly command: number; readonly slot: string; readonly id: string }[]
   readonly votes: {
     readonly histories: readonly { readonly entries: readonly string[]; readonly digest: string }[]

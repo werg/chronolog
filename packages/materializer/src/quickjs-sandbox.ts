@@ -398,11 +398,13 @@ export interface ReducerInvocationInput {
     readonly logId?: string
     readonly intent?: string
     readonly updateIndex?: number
+    /** The command's own id (kernel `commandIdOf`). */
     readonly opId: string
+    /** Which topic's program sent the commands of an `applyFrom`. */
+    readonly from?: { readonly topic: string; readonly program: string }
     /**
      * Page log: the fact id of the write being folded (every part of a multi-part write shares
-     * it), the id `ctx.topicLastOpId` / `ctx.authorLastOpId` name once it is accepted; `opId` is
-     * its intent id.
+     * it), the id `ctx.topicLastOpId` / `ctx.authorLastOpId` name once it is accepted.
      */
     readonly factId?: string
     readonly author: string

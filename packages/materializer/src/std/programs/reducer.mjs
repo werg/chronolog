@@ -43,7 +43,7 @@ export function defineReducer(spec) {
         if (checked === false) ctx.reject('postcondition_failed');
         if (checked && checked.ok === false) return checked;
       }
-      // The topics whose `applyFrom` the fold runs right after this command (docs/PARALLEL_FOLDS.md)
+      // Commands for other topics, which the fold hands them right after this one (docs/PARALLEL_FOLDS.md)
       const applies = object(result) && own(result, 'state') && Array.isArray(result.applies) ? result.applies : [];
       return { ok: true, state: nextState, ...(events.length ? { events } : {}), ...(applies.length ? { applies } : {}) };
     },

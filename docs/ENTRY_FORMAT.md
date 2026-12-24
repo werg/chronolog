@@ -185,7 +185,7 @@ missing or wrong, the entry is not there yet. The names are in a part, so nobody
 
 **A request is named by its id, and by its end if it has one.** `["request", id]` is the normal case, with a random id. `["request", id, ends]` is for a
 thing that may happen only once, however often somebody asks for it (`fee-2026-12`): `ends` is a time in ms, or `null` for good. The same id with another
-end is another request. So wherever something goes by the request (random numbers, the page's list of what is waiting), the end goes in as well. Programs
+end is another request. So wherever something goes by the request (the page's list of what is waiting), the end goes in as well. Programs
 get both with every command.
 
 **The id of a named request** is `K(request)` over `BLAKE3(CBOR([log, person, name, ends])) ‖ zeros`, in hex. `person` is the one the mark names (below).
@@ -229,8 +229,23 @@ device never gets the withdrawn contents. So a withdrawal has two forms:
   that of a refused one blocks further tries, which they could withdraw as well. So a lie gains them nothing, and a new device couldn't check it.
 - The id of a request is what remains to be read after withdrawing. Members can test guesses at its name, as above.
 
-**Two ids remain of three.** Programs and random numbers go by the request (log, domain, author, `request`), everything else by the entry's id. The
-intent id goes. A note inside an entry means that entry and needs no id for it.
+**What programs know a command by** (`tx.opId`, and what random numbers are made from) isn't the request's id, since an author writes that as they
+like: somebody could write another member's, or their own a second time for something else. It is
+
+```
+base = K(command)  over  BLAKE3(CBOR([log, domain, by, id, ends?])) ‖ BLAKE3(CBOR([[topic, command, input], …]))
+id   = K(command)  over  base ‖ BLAKE3(CBOR([place …]))
+```
+
+- The first hash is over the request with its author, its log and its domain; `ends` is there where the request has one. The second is over all commands
+  of the entry, without the fuel their author gives, so a write that ran out may come again with more.
+- `place` is the command's place in the entry (`do/n`). What that command sends on to other topics (docs/PARALLEL_FOLDS.md) has a second number, which
+  counts from the number of the entry's commands on.
+- **Signed again it stays the same,** with another date, seed or expectation. An entry that a log takes over has the ids of the log it was written in.
+- **Every replica computes it,** and nothing is kept for it.
+- **The same entry written twice has the same ids.** That a thing was made by this very write is what the entry's id says (`tx.factId`).
+
+The intent id goes. A note inside an entry means that entry and needs no id for it. Everything else goes by the entry's id.
 
 **What an entry sets off** (an effect, such as a payout) has the id `K(effect)` over the entry's id ‖ `BLAKE3(CBOR([command, slot]))`: `command` is the
 command's place in the entry (`do/n`), `slot` the name its program gives it.

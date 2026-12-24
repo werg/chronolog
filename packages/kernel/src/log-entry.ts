@@ -1,5 +1,5 @@
 import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
-import { approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+import { approvalOf, commandId, commandsBase, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
 
 /** One command of an entry (`do/n`). */
 export interface EntryCommand {
@@ -155,6 +155,21 @@ const random = (): Uint8Array => globalThis.crypto.getRandomValues(new Uint8Arra
 export function writingOf(entry: LogEntry): LogEntry {
   const taken = entry.takes?.entry
   return taken === undefined ? entry : { ...taken, head: { ...taken.head, log: entry.head.log, at: entry.head.at }, family: null }
+}
+
+const BASES = new WeakMap<LogEntry, Uint8Array>()
+
+/**
+ * `tx.opId` of an entry's command, or of the one it sent on at the further places. An entry that was taken over has those of the
+ * log it was written in. The fuel its author gives is no part of it: a write that ran out may come again with more.
+ */
+export function commandIdOf(entry: LogEntry, ...place: readonly number[]): string {
+  const written = entry.takes?.entry ?? entry
+  let base = BASES.get(written)
+  if (base === undefined) {
+    BASES.set(written, base = commandsBase(written.head, written.request!, written.commands.map(c => [c.topic, c.command, c.input])))
+  }
+  return commandId(base, place)
 }
 
 /** The parts that say it, in an entry with this seed. */

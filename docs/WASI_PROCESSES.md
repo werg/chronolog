@@ -85,7 +85,7 @@ still progress concurrently: their claim collectors and cached program instances
 are separate, even when they bind identical code and configuration. Private
 bindings retain their own refusal boundary in either binding order.
 
-Use `tx.opId` for derivation inputs that identify an attested write. Adding an
+Use `tx.opId` for derivation inputs that identify an attested write: it is made from the command, its author and its request. Adding an
 execution claim changes `tx.factId`. The author checks the requests again on the
 final signed bytes, using memoized answers for unchanged requests. If an input,
 read set or output changes, submission fails with `ATTESTATION_REQUEST_CHANGED`
@@ -568,10 +568,11 @@ that are not text or that no log can record get `INVAL` and are not sent. A resi
 waits in between keeps what it has not sent yet, and sends it once: a fork of it does not.
 
 **A resident process sends what it writes with the step that wrote it**, its drive files and its
-commands to topics alike. The step's fact names none of them: `chronolog/proc-tree` names its drive when
-a process wrote files, and each topic one wrote to, and the fold runs their `applyFrom` right after the
-step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). A fact with an `applyFrom` of
-its own from the tree after it is refused (`proc:applies_itself`): it would apply the writes twice. A
+commands to topics alike. The step's fact names none of them: `chronolog/proc-tree` sends them on in its
+`applies`, and the fold hands them to the drive and the topics right after the
+step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). None of them is left in the tree's state. The
+drive and each such topic name the tree in their binding (`config: { takesFrom: ['procs'] }`), or the step is refused
+with `APPLY_NOT_TAKEN:<topic>`. A
 topic that refuses a write (its reason, then the topic's name), one the log does not have
 (`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) or has bound to nothing yet (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
 refuse the whole step: the process stands where it was before it, so it

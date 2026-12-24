@@ -28,7 +28,10 @@ export interface ReducerEvent {
 }
 
 export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue> {
+  /** This command's own id: nobody else's has it, nor one of the same author that does something else. */
   readonly opId: string
+  /** In `applyFrom` alone: the topic that sent these commands (`applies`), and the hash of its program. Only the fold sets it. */
+  readonly from?: { readonly topic: string; readonly program: string }
   readonly factId?: string
   readonly author: string
   readonly authorTimestampMs: number
@@ -103,6 +106,8 @@ export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
       /** What the command answers; the topic keeps the newest (`config.results` of them). */
       readonly result?: ReducerJsonValue
       readonly events?: readonly ReducerEvent[]
+      /** Commands for other topics of the domain, which get them right after this one, or the whole write is refused. */
+      readonly applies?: readonly { readonly topic: string; readonly commands: readonly { readonly command: string; readonly arguments: ReducerJsonValue }[] }[]
     }
   | {
       readonly ok: true

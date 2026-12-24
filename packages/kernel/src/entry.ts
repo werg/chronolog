@@ -60,7 +60,7 @@ export class EntryError extends Error {
 /** The key of one use of BLAKE3 in this format. */
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
 const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'), PROGRAM_ID = entryUse('id/program'),
-  REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
+  REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together'), COMMAND = entryUse('command')
 const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
 export const isDigest = (value: unknown): value is Uint8Array => value instanceof Uint8Array && value.length === DIGEST
@@ -187,6 +187,15 @@ export const MAX_REQUEST_MS = 32 * 24 * 60 * 60_000
  */
 export const requestId = (log: Uint8Array, person: string | Uint8Array, name: string, ends: number | null): string =>
   bytesToHex(hashPair(REQUEST, blake3Sync(encodeKernelCbor([log, person, name, ends])), new Uint8Array(DIGEST)))
+
+/**
+ * What programs know a command by (`tx.opId`): made of who wrote it, in which log and domain, the request it carries and all its
+ * entry's commands. So nobody gets somebody else's, nor their own a second time for something different, and an entry signed again has the
+ * same. `place`: which command it is, then which one that command sent on.
+ */
+export const commandsBase = ({ log, domain, by }: Pick<EntryHead, 'log' | 'domain' | 'by'>, request: EntryRequest, commands: readonly (readonly [topic: string, command: string, input: unknown])[]): Uint8Array =>
+  hashPair(COMMAND, blake3Sync(encodeKernelCbor([log, domain, by, request.id, ...(request.ends === undefined ? [] : [request.ends])])), blake3Sync(encodeKernelCbor(commands)))
+export const commandId = (base: Uint8Array, place: readonly number[]): string => bytesToHex(hashPair(COMMAND, base, blake3Sync(encodeKernelCbor(place))))
 
 /** The part `request`, or null: there is none, or its values are wrong, and the entry is refused. */
 export function readRequest(parts: readonly EntryPart[]): EntryRequest | null {

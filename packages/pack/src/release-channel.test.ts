@@ -146,7 +146,16 @@ describe('Chronolog-as-Git release channels', () => {
       expect(st1.promotionEligible).toBe(false)
 
       await sM2.sync()
-      const st2 = await cM2.approve({ commitSha })
+      // The one approval that decides moves the refs by itself, also where its author used the same request before for something else
+      const { candidateId } = await cM2.candidateStatus(commitSha)
+      const note = { action: 'push', ref: 'refs/notes/derivations', expectedOldSha: commitSha, newSha: commitSha, commits: [] }
+      for (const operationId of ['decides', 'decides:0', 'decides:1', 'decides:2']) {
+        if (operationId !== 'decides') expect((await (await sM2.submit({ operationId, updates: [{ topic: 'source', input: note }] })).materialized()).outcome).toBe('accepted')
+      }
+      const decides = await sM2.submit({ operationId: 'decides', updates: [{ topic: 'releases', command: 'approve', input: { commitSha, candidateId } }] })
+      expect((await decides.materialized()).outcome).toBe('accepted')
+      await sM2.sync()
+      const st2 = await cM2.candidateStatus(commitSha)
       expect(await sM2.query('source', { kind: 'resolve', ref: 'refs/heads/production' })).toMatchObject({ sha: commitSha })
       expect(await sM2.query('packages', { query: 'resolve', name: 'std/notes', version: '1.0.0' }))
         .toMatchObject({ pkgRef: 'cas:sha256-' + pkg1Hash })
@@ -156,6 +165,23 @@ describe('Chronolog-as-Git release channels', () => {
       expect(st2.promotionEligible).toBe(true)
 
       await sM1.sync()
+      // Nobody moves them or publishes on the strength of that approval: neither its author again nor another
+      // maintainer who takes over its request's name, alone or with something harmless beside it
+      expect(JSON.stringify(await sM1.query('releases', { kind: 'config' }))).not.toContain('staged')
+      const forged = { source: { action: 'push', ref: 'refs/heads/production', expectedOldSha: null, newSha: commitSha, commits: [] },
+        packages: { action: 'publish', name: 'std/notes', version: '1.0.1', pkgRef: 'cas:sha256-' + pkg1Hash } }
+      const again = { topic: 'releases', command: 'approve', input: { commitSha, candidateId } }
+      for (const s of [sM2, sM1]) {
+        for (const [topic, code] of [['source', 'source:release_approval_required'], ['packages', 'registry:promotion_required']] as const) {
+          const { action, ...args } = forged[topic]
+          const write = { topic, command: action, input: forged[topic] }, hand = { topic, command: 'applyFrom', input: { action: 'applyFrom', topic: 'releases', commands: [{ command: action, arguments: args }] } }
+          for (const [updates, reason] of [[[write], code], [[again, write], code], [[hand], `APPLY_ONLY_BY_FOLD:${topic}`], [[again, hand], `APPLY_ONLY_BY_FOLD:${topic}`]] as const) {
+            const { provisionalOutcome } = await s.session.authorCommand({ domain: 'release', ...updates[0], more: updates.slice(1), request: { id: 'decides' } })
+            expect(provisionalOutcome).toMatchObject({ status: 'rejected' })
+            expect(s.session.getEngine('release').getOutcome(provisionalOutcome!.factId, updates.length - 1)).toMatchObject({ reason })
+          }
+        }
+      }
       await cM1.publishAdvisory({
         id: 'sec-2026-01',
         kind: 'security',
