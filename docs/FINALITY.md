@@ -142,7 +142,7 @@ where nobody waits.
 
 The request names a time, the entry's date, and goes to linked devices and to the log's service, which tells the signers it reaches in its
 notice. Of an entry that hides its date it says only that it lies before now. It only makes things faster. If it gets lost, the entry is final after `intervalMs` at most, and nobody hears back what became of it. Only whoever orders a domain by batches may hold an entry that the authority's voters
-never hear of ([keys without a right](BATCH_PROGRAMS.md)), so it asks them again, each time after twice as long.
+never hear of, so it asks them again, each time after twice as long.
 
 A signer closes that time also where it holds nothing dated then. So a device learns within a second that a write of its own can't count any more,
 also where nobody else writes ([the wait](#late-writes-keep-their-order)).
