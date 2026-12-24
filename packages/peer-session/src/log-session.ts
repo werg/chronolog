@@ -11966,10 +11966,10 @@ export class LogSession {
       for (const [id, entry] of this.#authorityView?.entries() ?? []) out.push({ timestamp: entry.head.at!, id })
       return out
     }
-    const known = this.#entries.known.get(domain)
-    if (known === undefined) return out
+    // Those it can't open, too: a voter without the key passes on what it lists
+    for (const { row, at } of this.#entries.sealed(domain)) if ((at === null || at > fromMs) && !this.contentGone(domain, row.id)) out.push({ timestamp: row.at, id: row.copy })
     const heldBack = this.#heldBackWrites(domain)
-    for (const [id, entry] of known) {
+    for (const [id, entry] of this.#entries.known.get(domain) ?? []) {
       if (entry.head.at! <= fromMs || heldBack.has(id) || this.#storing.has(id) || this.contentGone(domain, id)) continue
       for (const { entry: bytes, at, copy } of this.#entries.rows(domain, id)) if (bytes !== undefined) out.push({ timestamp: at, id: copy })
     }
@@ -12001,6 +12001,7 @@ export class LogSession {
     }
     const free = asked.filter(({ copy, id }) => !keptBack.has(copy) && !this.contentGone(domain, id)), moved = await this.#handOut(domain, free.map(({ id }) => id))
     const entries = free.flatMap(({ copy, id }) => { const entry = moved.has(id) ? undefined : this.#entries.row(domain, copy)?.entry; return entry === undefined ? [] : [{ copy, entry }] })
+    for (const copy of copies) { const row = this.#entries.sealedCopy(domain, copy); if (row !== undefined && !this.contentGone(domain, row.id)) entries.push({ copy, entry: row.entry! }) }
     return { entries, keys: signerKeys(entries.map(({ entry }) => entry), this.keyOf), keptBack }
   }
 
@@ -12318,7 +12319,7 @@ export class LogSession {
       handOut: (domain, factIds) => this.#handOut(domain, factIds),
       agedAt: (item, at) => this.#agedAt(item, at),
       hostNow: () => this.#hostNow(),
-      refusedWrites: this.#refusedWrites,
+      keepRefusal: (...args) => this.#keepRefusal(...args),
       entries: this.#entries,
       store: this.#store,
       getGroupKey: (...args) => this.getGroupKey(...args),

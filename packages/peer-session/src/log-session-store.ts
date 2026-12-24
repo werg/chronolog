@@ -80,16 +80,16 @@ export interface OwnMove {
 }
 
 /**
- * A write of this device the service refused as past the guest limits (`quota`): kept until the
- * session signed it again in a later window (`requeued`), and after, so the write's operation still
- * finds the entry that replaced it.
+ * A write of this device that was refused for good: its operation says so, and why, also after a restart. One past the
+ * guest limits (`quota`) is kept until the session signed it again in a later window (`requeued`), and after, so the
+ * operation still finds the entry that replaced it.
  */
 export interface StoredQuotaRefusal {
   readonly domain: string
   readonly factId: string
   readonly row: KeptEntry
   readonly requeued: boolean
-  /** Another refusal than the guest limits', kept because a later checkpoint took the entry's place (`LogSession.settleOwnWrites`). */
+  /** Absent for the guest limits'. */
   readonly code?: string
   readonly reason?: string
   /** The entries it was written again as (`LogSessionStore.moveAuthored`). */

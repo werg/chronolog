@@ -138,6 +138,7 @@ it('it lists nobody who may not write there, nor under a key the group doesn\'t 
   const good = await p.signed(p.owner, 'one')
   await give(p.b.session, 'app', [good])
   await p.b.session.publishVotes()
+  // It holds and passes on all of them, as they are for the others to judge
   expect(p.b.session.peerItems('app')).toHaveLength(4)
   expect(listedBy(p.b, p.voter)).toHaveLength(1)
 }, 60_000)
@@ -155,4 +156,6 @@ it('over links alone, with the service off', async () => {
   }, { timeout: 30_000, interval: 200 })
   expect(c.session.getGroupKey(SECRET)).toBeNull()
   expect(await query(a, 'notes')).toEqual(['sealed'])
+  // Nothing is given it twice: each side knows what the other holds
+  expect(c.session.peerItems('secret')).toEqual(a.session.peerItems('secret'))
 }, 120_000)

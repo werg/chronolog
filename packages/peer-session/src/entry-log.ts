@@ -426,6 +426,9 @@ export class EntryLogs {
     }
   }
 
+  /** One of them. */
+  sealedCopy(domain: string, copy: string): KeptEntry | undefined { return this.#unread.get(copy)?.missing === 'group' ? this.row(domain, copy) : undefined }
+
   /** Whose keys those that wait may need. */
   keysMissing(): string[] {
     const ids = new Set([...this.#unread.values()].flatMap(({ missing }) => missing === 'group' ? [] : [missing]))

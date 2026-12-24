@@ -89,7 +89,12 @@ stand in `votes/notes`, with the same readers and sealed for the same group. No 
 
 A signer has one chain of votes for each domain, and its dates go up. A signature stands for every vote before it, so
 whoever takes a chain needs only the last one checked. A list names copies and not ids: an entry sealed twice for two
-keys of its group has two copies, and each counts by itself. A blind signer, which can't open the entries, lists them the same way.
+keys of its group has two copies, and each counts by itself. A blind signer, which can't open the entries, lists them the same way:
+the log's service, and a device that votes on a private domain without its group's key. The service and linked devices give it the sealed
+copies, and it lists those that anybody can see are in order: signed, by somebody who may write there at that date (or, hidden, by one of the
+epoch's pseudonyms), under a key the group still wrote under. Its votes are readable by all, since it knows nothing else. A copy that turns
+out to hold no entry is none for every reader alike, so it holds up nobody, however many votes list it. When the key comes, the device checks
+what it holds, and its earlier votes stay.
 
 Two votes after the same one, or one dated no later than the one it follows, prove that the signer lied. Everybody
 keeps the two as evidence, and from the date of the earlier one on nothing it says counts.
@@ -996,8 +1001,8 @@ All of these say what the fold has worked out (`FoldedCut.decided`), never what 
 | --- | --- |
 | `app.finality(domain?)` | `LogSession.finality` for a domain, by default the default domain |
 | `app.whenFinal(domain?, { signal })` | Resolves once everything this device holds in the domain is final or refused, and shown so: in `finalCommands`, the final state and `finality`, with the change event given. A write of this device that came too late is waited for until it is in anew. What comes by itself is waited for: a connection, a slow answer, content or a key that is on its way, and `status` says what is waited for. Once five syncs in a row were answered and brought nothing, it rejects with `FOLD_INTERRUPTED` (`interruption` says why the fold stopped), `CONTENT_MISSING` (a program nobody has) or `KEY_MISSING` (`missing` names group and epoch); `LOG_GONE` at once. It can be asked again |
-| `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included) |
-| `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'`. One that its signers accepted stays `'provisional'` while the fold here has not got to it |
+| `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included): `rejectionCode`, and in `rejectionReason` what whoever refused it says beside it |
+| `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'`. One that its signers accepted stays `'provisional'` while the fold here has not got to it. One that was accepted here and is refused for good later, by the service or as late, turns `'refused'` with its reason in `materialized`: `operations.subscribe` gives that as its last value, also to whoever subscribes after a restart |
 | `inspect().pending` | What a write without an outcome waits for: what the fold stopped at (`FoldInterruption`), or null for one that is folded, or is in a moment. A fold that stopped goes on by itself |
 | `LogEvent.final` | Whether the event is in the final cut |
 | `view.evidenceForDomain(domain)`, `view.revision.evidence` | What the view's state of a domain rests on, and a digest of it for every domain ([read evidence](#read-evidence)) |

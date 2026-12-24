@@ -366,6 +366,8 @@ export interface LogMaterialized {
   readonly revision: LogRevision
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
+  /** What whoever refused it says beside the code, such as the content that is missing and where was looked for it. */
+  readonly rejectionReason?: string
 }
 
 /** Where one write stands. */
@@ -380,9 +382,9 @@ export interface LogOperationInspection {
   readonly stored: boolean
   /** What its outcome here waits for: a key, content, a step's claim or a runtime that recovers (`interruptedFolds`). Null for one that is folded, or is in a moment. */
   readonly pending: FoldInterruption | null
-  /** Its outcome as folded here (provisional until finalized). */
+  /** Its outcome as folded here (provisional until finalized), or the refusal, also of one that was accepted here first. */
   readonly materialized: LogMaterialized | null
-  /** Inside its domain's final cut and folded in the final prefix. */
+  /** Inside its domain's final cut and folded in the final prefix, or refused for good. */
   readonly finalized: boolean
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
   readonly status: 'provisional' | 'accepted' | 'final' | 'refused'
@@ -2712,7 +2714,7 @@ export class LogApplicationSession {
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.pending?.reason, value.pending?.message, value.pending?.resting]),
+        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.pending?.reason, value.pending?.message, value.pending?.resting]),
         terminal: value => value.finalized,
       })
     },
@@ -2740,7 +2742,7 @@ export class LogApplicationSession {
     const inspect = (): LogOperationInspection => {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
-      const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
+      const refused = withdrawal === 'none' ? this.#refused(record) : null, materialized = withdrawal === 'none' ? refused ?? this.#outcomes(record) : this.#withdrawnOutcome(record)
       return {
         applicationId: this.applicationId,
         author: this.id,
@@ -2751,7 +2753,7 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized === null ? this.#pendingOf(record.domain) : null,
         materialized,
-        finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
+        finalized: refused !== null || (withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final'),
         status: this.#status(record),
         excluded: false,
         revisions,
@@ -2797,9 +2799,16 @@ export class LogApplicationSession {
     return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: 'withdrawn' }
   }
 
+  /** The refusal of a write that never enters the log, or null: also for one that is written again, past the guest limits or late (`requeuePending`). */
+  #refused({ factId }: StoredOperation): LogMaterialized | null {
+    const refused = this.session.refusalOf(factId)
+    if (refused === undefined || this.session.requeuePending(factId)) return null
+    return { opId: factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code, ...(refused.reason === undefined ? {} : { rejectionReason: refused.reason }) }
+  }
+
   /** Where a write of this device stands (`refused`: the service refused it for good, its signers refused it as late, or the log withdrew it). */
   #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
-    if (this.session.refusalOf(record.factId) !== undefined || this.session.withdrawal(record.domain, record.factId) === 'final') return 'refused'
+    if (this.#refused(record) !== null || this.session.withdrawal(record.domain, record.factId) === 'final') return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
   }
@@ -2834,11 +2843,10 @@ export class LogApplicationSession {
       // Withdrawn: the local outcome says so at once, the final one when no signer can refuse the withdrawal any more
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       if (withdrawal !== 'none') return withdrawal === 'final' || waiters === this.#foldWaiters ? this.#withdrawnOutcome(record) : null
-      const refused = this.session.refusalOf(record.factId)
+      const refused = this.#refused(record)
+      if (refused !== null) return refused
       // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
-      if (refused !== undefined && this.session.requeuePending(record.factId)) return null
-      if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
-      return outcome(record)
+      return this.session.refusalOf(record.factId) === undefined ? outcome(record) : null
     }
     if (signal?.aborted) return Promise.reject(new Error('ABORTED'))
     const now = read()

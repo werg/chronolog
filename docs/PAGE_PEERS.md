@@ -164,7 +164,7 @@ A peer that stays silent for `PEER_BODY_TIMEOUT_MS` (10 s) counts as `body-none`
 | The service as storage | Nothing; at most availability | Everything it returns is checked like a peer's. Its cursors are opaque positions in its own storage. If the log's policy names the service's key, its votes count as one signer's |
 | A signal's author | Its own frames | The signature binds the author, session, sequence and time |
 
-**Private domains.** A private domain's entries travel sealed. They are sent only to a peer the log lets read that key group (`holdsGroup`: a reader admitted by the group policy), and only by a device that reads the group itself. A device without the group neither sends nor accepts the domain.
+**Private domains.** A private domain's entries travel sealed. They are sent only to a peer the log lets read that key group (`holdsGroup`: a reader admitted by the group policy) or that votes on the domain, and only by a device that reads the group or votes there itself: a voter without the key lists the sealed copies ([FINALITY.md](FINALITY.md#votes)). A device without the group neither sends nor accepts the domain.
 
 **Finality.** An entry received from a peer is folded provisionally, as a write is before it is final. Finality comes from the votes of the domain's settlement signers ([order and finality](FINALITY.md)), and votes travel over links like entries. A member that holds the entries and votes finalizes the same cut as every other member, whether it got them from peers or from the service; nobody can advance it without the signers.
 
