@@ -227,7 +227,7 @@ describe('taking a recovery code back', () => {
     const held = createAuthorityEntry({ logId: p.genesis.logId, author: p.adaCode, authorTimeMs: Date.now(), assertions: [{ relation: 'propose', nonce: 'b1'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [approve] }] })
     await new Promise(r => setTimeout(r, 5))
     await p.c.sync(); await p.a.sync()
-    expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number }])
+    expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number, agreed: true }])
     expect(await codeOf(p.c.revokeKeyring(p.adaCode.id))).not.toBe('done')
     await p.a.revokeKeyring(p.adaCode.publicKeyHex)
     expect(p.a.keyrings({ accountId: ADA })).toEqual([])

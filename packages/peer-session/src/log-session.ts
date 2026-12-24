@@ -667,13 +667,15 @@ const LINKS_WAIT_MS = 3_000
 const doneWith = ({ mine: _, unsent: __, ...kept }: KeptEntry): KeptEntry => kept
 const receiptOf = ({ id, copy, at }: StoredLogEntry): EntryReceipt => ({ id, copy, at })
 
-interface SubmitAuthorityOptions {
+export interface SubmitAuthorityOptions {
   readonly lockboxes?: readonly GroupLockbox[]
   /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
   readonly authorTimeMs?: number
   readonly epochKeys?: readonly StartingEpochKey[]
   /** The change made here that this one says again, since it came too late (`LogSession.lateChanges`). */
   readonly insteadOf?: string
+  /** Others whose keys this device holds and who sign it, too: a keyring it lets in. */
+  readonly along?: readonly LogPrincipalIdentity[]
 }
 
 /** What `params` binds, as a binding lists it. */
@@ -4874,7 +4876,7 @@ export class LogSession {
       if (!assertions.some(a => a.relation === 'group_epoch' && a.group === k.group && a.epoch === epoch)) throw new Error(`SESSION_EPOCH_KEY_UNASSERTED:${k.group}`)
       return { epoch, start: { group: k.group, key: Uint8Array.from(k.key), ...(k.pseudonymSeed !== undefined ? { pseudonymSeed: Uint8Array.from(k.pseudonymSeed) } : {}) } }
     })
-    const made = createAuthorityEntry({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions })
+    const made = createAuthorityEntry({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions, ...(options?.along === undefined ? {} : { along: options.along }) })
     // Waiting from before the entry can fold
     for (const s of starting) this.#startingKeys.set(s.epoch, s.start)
     const res = await this.#change(made, options)

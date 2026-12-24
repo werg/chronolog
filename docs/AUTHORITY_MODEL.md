@@ -340,6 +340,19 @@ approved for the enrolling device, the device, and when. An account that only th
 device does not count (`LogMember.attested`); the keyring is then nobody's until somebody the page approved
 enrolls it again.
 
+**Whether the keyring agreed.** The keyring signs the entry that enrolls it, together with the device (`enrollKeyring`), or publishes its own wrap key.
+Then `KeyringOwner.agreed` is true. Without it an entry only shows that somebody named this key here, which anybody who knows the key could do: whoever holds
+the keyring asks for `agreed` before believing that a page is theirs.
+
+**One in the place of another.** `enrollKeyring(keyring, { scope, role, insteadOf })` enrolls one keyring and takes back another in the same entry, with everybody that one let in and
+new keys for the page's groups. So there is no moment with both or with neither. The scope says what a keyring is for: what stands before its colon is the kind. One that isn't confirmed yet
+has its own scope (`home:unconfirmed`), and the confirmed one takes its place under `home`. Neither signs for the lists that other pages follow.
+
+**A number to compare.** Two devices that hear of each other only through a service can't tell whether it changed what they said. `@chronolog/peer-session/short-number` gives both the same
+four digits, and a person compares them. It takes three messages: the asking device sends a commitment to its words and a random value (`NumberAsker.commitment`), the other answers with its own
+(`NumberAnswerer.answer`), and only then the asker opens (`NumberAsker.open`, `NumberAnswerer.check`). Whoever is in between has one guess in 10,000. `NumberAttempts` keeps it at one: a number that
+didn't match, or two exchanges in a row that broke off, end it, and only a link or a picture code goes from there. Store its `history`, or opening the page anew gives another guess.
+
 - In a quorum, a keyring counts as its person, never as a second one. It votes for one thing: letting in a
   device that signed in as that person, with no role but the one the request would get anyway. It needs
   `admit` on the page, and its person has to be an approver. So somebody who lost every device comes back

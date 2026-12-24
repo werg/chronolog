@@ -79,7 +79,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntryStatement, type LogEntry } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   GENESIS_POSITION,
@@ -1381,14 +1381,16 @@ export interface AuthoredEntry extends GivenEntry { readonly said: LogEntry }
 /** Author a signed entry of one log's authority. */
 export function createAuthorityEntry(params: {
   readonly logId: string
-  readonly author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+  readonly author: EntrySigner
   readonly authorTimeMs: number
   readonly assertions: readonly AuthorityAssertion[]
   readonly request?: EntryRequest
+  /** Who signs it, too: a keyring that is let in, say (`KeyringOwner.agreed`). */
+  readonly along?: readonly EntrySigner[]
 }): AuthoredEntry {
-  const { logId, author, authorTimeMs: at, assertions, request } = params
-  const [entry] = signDrafts(author, [{ log: hexToBytes(logId), domain: AUTHORITY_DOMAIN, at, says: assertions.map(said), ...(request === undefined ? {} : { request }) }])
-  return { entry: encodeEntry(entry!), keys: [[KEY_SCHEME, author.publicKey]], said: readEntry(entry!) }
+  const { logId, author, authorTimeMs: at, assertions, request, along = [] } = params
+  const [entry] = signDrafts(author, [{ log: hexToBytes(logId), domain: AUTHORITY_DOMAIN, at, says: assertions.map(said), ...(request === undefined ? {} : { request }) }], along)
+  return { entry: encodeEntry(entry!), keys: [author, ...along].map(({ publicKey }) => [KEY_SCHEME, publicKey]), said: readEntry(entry!) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,6 +1657,8 @@ export interface KeyringOwner {
   /** The device that enrolled it, and when (authority time). */
   readonly principalHex: PrincipalId
   readonly atMs: number
+  /** The keyring itself signed that it is one here. Whoever holds it knows by this that it was no service that named it: a new device finds its person's Home so. */
+  readonly agreed?: true
 }
 
 /** Somebody's keyring that is on the page no more: so its person sees that a code went, and by whom. */
@@ -2200,22 +2204,25 @@ export function importSigners(regs: Pick<AuthorityRegisters, 'imports'>, of: { r
   return genesis === undefined ? undefined : deriveInitialQuorumFromGenesis(genesis, of.viewName)
 }
 
+/** What a keyring is kept for, without what its scope says after a colon (`home:unconfirmed` is a `home`). */
+export const keyringKind = (regs: Pick<AuthorityRegistersRecord, 'keyringScopes'>, principalHex: PrincipalId): string | undefined => regs.keyringScopes.get(principalHex)?.split(':', 1)[0]
+
 /**
  * Who signs this log's exported views (a Home's list): the owners' devices, recovery codes and passkeys
- * that hold `bind`, no keyring of a service (`central`) or of another log (`home`). Worked out from the registers alone, so that the service and every device find the same set.
+ * that hold `bind`, no keyring of a service (`central`) or of another log (`home`, confirmed or not). Worked out from the registers alone, so that the service and every device find the same set.
  * A code counts even where its person left it with a service that can open it: without it, a Home whose
  * devices are all lost could never publish again.
  */
 export function viewSigners(genesis: AuthorityGenesis, regs: AuthorityRegisters): PrincipalId[] {
   const state = authorityStateOf(genesis, regs)
-  return [...membersOf(genesis, regs)].filter(p => !['central', 'home'].includes(regs.keyringScopes.get(p) ?? '') && (['govern', 'bind'] as const).every(cap => canOn(state, deviceSubjectOf(p), cap, PAGE, regs.timeMs))).sort()
+  return [...membersOf(genesis, regs)].filter(p => !['central', 'home'].includes(keyringKind(regs, p) ?? '') && (['govern', 'bind'] as const).every(cap => canOn(state, deviceSubjectOf(p), cap, PAGE, regs.timeMs))).sort()
 }
 
 /** Whether an entry by `authorHex` at `at` may remove `principalHex` (`revoke_device`, `revoke_keyring`). */
 export function mayRemove(genesis: AuthorityGenesis, regs: AuthorityRegisters, authorHex: string, principalHex: PrincipalId, at: number): boolean {
   const assertion: AuthorityAssertion = regs.keyringScopes.has(principalHex) ? { relation: 'revoke_keyring', principalHex, keeps: [] } : { relation: 'revoke_device', principalHex }
   // A question only, about whoever signed the request: nothing is written, so it has no id
-  const asked = { id: '0'.repeat(64), by: principalOf(authorHex), says: [said(assertion)] }
+  const asked = { id: '0'.repeat(64), by: principalOf(authorHex), says: [said(assertion)], along: [] }
   return applyStatements(genesis, regs, evaluationOf(genesis, regs), asked, [assertion as Said], Math.max(at, regs.timeMs)).ok
 }
 
@@ -3466,7 +3473,7 @@ function orderingKeyRefusal(genesis: AuthorityGenesis, before: AuthorityRegister
 }
 
 /** What the authority goes by of an entry: its signatures and its log were checked when it was taken. */
-type Stated = Pick<LogEntry, 'id' | 'by' | 'says'>
+type Stated = Pick<LogEntry, 'id' | 'by' | 'says' | 'along'>
 
 /** Judge an entry of the authority, whose signatures hold, against the registers before it. */
 export function applyAuthorityEntry(
@@ -3742,6 +3749,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const governs = (what: string): AuthorityRejected | null =>
       governSealed() ? reject('AUTHORITY_SEALED', 'the authority is sealed') : need('govern', PAGE, what)
     const removes = (device: PrincipalId, what: string): AuthorityRejected | null => need('admit', PAGE, what) ?? dominate(deviceSubjectOf(device), what)
+    const agrees = (keyring: PrincipalId): void => {
+      const owner = next.keyringOwners.get(keyring)
+      if (owner !== undefined && owner.agreed !== true) next.keyringOwners.set(keyring, { ...owner, agreed: true })
+    }
     /**
      * Taking a keyring back, and with it `along`: its person's, or a governor's. One that lets nobody in
      * (the host's, say) goes like any key, and a keyring takes back those it let in: then `along` too
@@ -3845,6 +3856,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
               const accountId = approvedAccount(next, author) ?? next.keyringOwners.get(author)?.accountId
               next.keyringOwners.set(a.principalHex, { ...(accountId !== undefined ? { accountId } : {}), principalHex: author, atMs: nowMs })
             }
+            if (entry.along.some(id => bytesToHex(id) === a.principalHex)) agrees(a.principalHex)
           }
           adoptRequestName(a.principalHex, request)
           break
@@ -4485,6 +4497,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const joinedHere = (selfAdmission || boundRedemption) && !next.revoked.has(author)
           if (!holds('read') && !joinedHere && !next.joinRequests.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'publishing a wrap key needs read')
           next.wrapKeys.set(author, a.wrapKeyHex)
+          agrees(author)
           break
         }
         case 'member_wrap_key': {

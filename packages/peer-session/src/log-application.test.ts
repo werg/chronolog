@@ -6,7 +6,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf, viewSigners, type DelegationGrant } from './datalog-authority.js'
+import { authorityGenesisOf } from './log-session-genesis.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
@@ -1608,6 +1609,38 @@ describe('enrolling a keyring again', () => {
     // This device delivered it before, in this session: it asks the host again rather than trusting that
     expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, sent: true, accountId: null })
     expect(await lockboxOf(keyring.id)).not.toBeNull()
+    await a.close()
+  }, 60_000)
+
+  it('shows whether a keyring itself agreed to be one here: nobody can name it in its place', async () => {
+    const { a } = await keyringLog(), mine = createLogIdentity(seeds(21)), named = createLogIdentity(seeds(23))
+    await a.enrollKeyring(mine, { scope: 'home' })
+    await a.admitMember({ principalHex: named.id, role: 'reader', keyringScope: 'home', wrapKeyHex: bytesToHex(named.wrapPublicKey) })
+    const agreed = () => Object.fromEntries(a.keyrings({ scope: 'home' }).map(k => [k.principalHex, k.keyringOwner?.agreed === true]))
+    expect(agreed()).toEqual({ [mine.id]: true, [named.id]: false })
+    await a.close()
+  }, 60_000)
+
+  it('puts a keyring in the place of another in one entry: whoever that let in is out, and the page has new keys', async () => {
+    const { a, host, genesis, group } = await keyringLog()
+    const wrong = createLogIdentity(seeds(31)), theirs = createLogIdentity(), right = createLogIdentity(seeds(33))
+    await a.enrollKeyring(wrong, { scope: 'home:unconfirmed', role: 'owner' })
+    const store = new MemoryBytesStore(), through = await LogApplicationSession.open({ genesis, identity: wrong, host, store, syncIntervalMs: 0 })
+    await through.sync()
+    await through.admitMember({ principalHex: theirs.id, role: 'writer' })
+    await through.close()
+    await a.sync()
+    // Known to this device, and it goes all the same
+    expect(a.isWriter(theirs.id)).toBe(true)
+    expect(viewSigners(authorityGenesisOf(genesis), a.session.authority!.latest().registers)).not.toContain(wrong.id)
+    const entries = () => a.session.authority!.entries().size, before = entries(), first = newestNo(a.session, group)
+    expect(await a.enrollKeyring(right, { scope: 'home', role: 'owner', insteadOf: wrong.id })).toMatchObject({ created: true, sent: true })
+    expect(entries() - before).toBe(1)
+    expect(a.members().map(m => m.principalHex).sort()).toEqual([a.id, right.id].sort())
+    expect(newestNo(a.session, group)).toBe(first + 1)
+    // The new one has every key, the old ones have none of the new
+    for (const [who, has] of [[right, true], [wrong, false], [theirs, false]] as const) expect(await keptLockbox(host, genesis.logId, group, first + 1, who.id, who).then(lb => lb !== null, () => false), who.id).toBe(has)
+    expect(await a.enrollKeyring(right, { scope: 'home', insteadOf: wrong.id })).toMatchObject({ created: false, repaired: false })
     await a.close()
   }, 60_000)
 

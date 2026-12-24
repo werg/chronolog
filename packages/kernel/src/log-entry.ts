@@ -1,5 +1,6 @@
 import { bytesToHex, compareBytes, equalBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
-import { approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+import { signMLDSA65Sync } from '@chronolog/crypto'
+import { alongMessage, approvalOf, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
 
 /** One command of an entry (`do/n`). */
 export interface EntryCommand {
@@ -177,10 +178,13 @@ export function draftParts(draft: EntryDraft, seed: Uint8Array): EntryPart[] {
   return parts
 }
 
-/** `drafts` as entries in clear by one author, under one signature. */
-export function signDrafts(author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, drafts: readonly (EntryDraft & Omit<EntryHead, 'by'>)[]): Entry[] {
-  const by = principalIdSync(author.publicKey)
-  const open = drafts.map(({ log, domain, at, ...draft }) => { const seed = random(); return { head: { log, domain, by, at }, seed, parts: draftParts(draft, seed) } })
-  const seals = sealEntries(open.map(e => entryId(e.head, entryRoot(e.seed, e.parts))), author.signingSeed)
-  return open.map((e, i) => ({ ...e, seal: seals[i]! }))
+/** Somebody who signs. */
+export interface EntrySigner { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
+
+/** `drafts` as entries in clear by one author, under one signature. Each of `along` signs every one of them, too. */
+export function signDrafts(author: EntrySigner, drafts: readonly (Omit<EntryDraft, 'along'> & Omit<EntryHead, 'by'>)[], along: readonly EntrySigner[] = []): Entry[] {
+  const by = principalIdSync(author.publicKey), others = along.map(({ publicKey, signingSeed }) => ({ id: principalIdSync(publicKey), signingSeed })).sort((a, b) => compareBytes(a.id, b.id))
+  const open = drafts.map(({ log, domain, at, ...draft }) => { const seed = random(); return { head: { log, domain, by, at }, seed, parts: draftParts({ ...draft, along: others.map(o => o.id) }, seed) } })
+  const ids = open.map(e => entryId(e.head, entryRoot(e.seed, e.parts))), seals = sealEntries(ids, author.signingSeed)
+  return open.map((e, i) => ({ ...e, seal: { ...seals[i]!, signatures: [...seals[i]!.signatures, ...others.map(o => signMLDSA65Sync(o.signingSeed, alongMessage(ids[i]!)))] } }))
 }

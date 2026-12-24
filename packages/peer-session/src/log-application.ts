@@ -85,6 +85,7 @@ import {
   type GroupLockbox,
   type LogPrincipalIdentity,
   type LogServiceApi,
+  type SubmitAuthorityOptions,
   type SettledCommand,
   type FoldedCommand,
   type BootCheckpoint,
@@ -1174,7 +1175,7 @@ export interface LogContent {
   readonly store: ApplicationContent
 }
 
-const NO_ONE: ReadonlySet<string> = new Set()
+const NO_ONE: ReadonlySet<PrincipalId> = new Set()
 
 export interface RemovalOptions {
   /** A passkey, a recovery code, or both: they say yes to the step that takes the removed keys off the lists. */
@@ -3058,7 +3059,7 @@ export class LogApplicationSession {
     const circle = at.registers.circles.get(id), was = (who: PrincipalId): boolean => circle?.has(who) === true
     const moves = [...keepers, ...members].some(who => !was(who)) || gone.some(was)
     if (!moves || gone.includes(this.id)) await this.#authority([assertion])
-    else await this.#startEpochs([id], new Set(gone), [assertion], new Set([...keepers, ...members]))
+    else await this.#startEpochs([id], { removed: new Set(gone), before: [assertion], added: new Set([...keepers, ...members]) })
   }
 
   /** Hand every earlier key of a circle that this device holds to `member`: it then reads what was sealed before it came. */
@@ -3280,7 +3281,13 @@ export class LogApplicationSession {
   #mayStart(group: string): boolean { return this.holdsGroup(group) && this.session.getGroupKey(group) !== null }
 
   /** One authority fact starting the next epoch of `groups`, sealed to their entitled members. */
-  async #startEpochs(groups: readonly string[], removed: ReadonlySet<string> = NO_ONE, before: readonly AuthorityAssertion[] = [], added: ReadonlySet<string> = NO_ONE, insteadOf?: string): Promise<void> {
+  async #startEpochs(groups: readonly string[], { removed = NO_ONE, before = [], added = NO_ONE, ...rest }: {
+    readonly removed?: ReadonlySet<string>
+    readonly before?: readonly AuthorityAssertion[]
+    readonly added?: ReadonlySet<string>
+    readonly insteadOf?: string
+    readonly along?: readonly LogPrincipalIdentity[]
+  } = {}): Promise<{ readonly sent: boolean }> {
     const at = this.session.authority!.latest()
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
@@ -3309,8 +3316,9 @@ export class LogApplicationSession {
     }
     // The session holds each key from the fold that shows its epoch (never after: a reader would see
     // this device's own epoch without its key), and not at all when the fact is refused
-    await this.#authority(assertions, lockboxes, started, insteadOf)
+    const { sent } = await this.#authority(assertions, { ...rest, lockboxes, epochKeys: started })
     await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
+    return { sent }
   }
 
   /** How signed-in devices join: on their host attestation, or as requests an admitter approves. */
@@ -3716,9 +3724,8 @@ export class LogApplicationSession {
   }
 
   /** Say something of the authority. `insteadOf`: a change made here that came too late, which it says again. */
-  async #authority(assertions: readonly AuthorityAssertion[], lockboxes?: readonly GroupLockbox[], epochKeys?: readonly StartingEpochKey[], insteadOf?: string): Promise<{ readonly factId: string; readonly sent: boolean }> {
-    const options = { ...(lockboxes !== undefined ? { lockboxes } : {}), ...(epochKeys !== undefined && epochKeys.length > 0 ? { epochKeys } : {}), ...(insteadOf !== undefined ? { insteadOf } : {}) }
-    const res = await this.session.submitAuthority(assertions, Object.keys(options).length > 0 ? options : undefined)
+  async #authority(assertions: readonly AuthorityAssertion[], options: Omit<SubmitAuthorityOptions, 'authorTimeMs'> = {}): Promise<{ readonly factId: string; readonly sent: boolean }> {
+    const res = await this.session.submitAuthority(assertions, options)
     if (!res.ok) {
       const err = new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : '')
       // Under a quorum the same change goes on as a proposal (key epochs follow once it applies)
@@ -3726,7 +3733,7 @@ export class LogApplicationSession {
       throw err
     }
     // Linked members take their keys over the link, after the fact that commits them
-    if (lockboxes !== undefined) this.#mesh?.pushLockboxes(lockboxes)
+    if (options.lockboxes !== undefined) this.#mesh?.pushLockboxes(options.lockboxes)
     this.#emitStatus()
     return res
   }
@@ -4310,7 +4317,7 @@ export class LogApplicationSession {
     for (const view of options.views ?? []) for (const hex of keys) await this.updateViewSigners(view, { without: hex })
     // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
     if (keys.has(this.id)) await this.#authority([removal])
-    else if (keys.size > 0 || !regs.removedPeople.has(accountId)) await this.#remove(keys, removal)
+    else if (keys.size > 0 || !regs.removedPeople.has(accountId)) await this.#remove(removal)
     if (!keys.has(this.id)) for (const view of options.views ?? []) await this.updateViewSigners(view)
     return this.#signsNoMore([...all], options.proofs)
   }
@@ -4334,7 +4341,7 @@ export class LogApplicationSession {
 
   async #removeDevice(principalHex: string): Promise<void> {
     if (this.session.authority?.latest().registers.keyringScopes.has(principalOf(principalHex)) === true) return this.revokeKeyring(principalHex)
-    await this.#remove(new Set([principalOf(principalHex)]), { relation: 'revoke_device', principalHex })
+    await this.#remove({ relation: 'revoke_device', principalHex })
   }
 
   /**
@@ -4343,16 +4350,28 @@ export class LogApplicationSession {
    * device knowing of them is out too: an approval signed before and shown only later does not count.
    */
   async revokeKeyring(principalHex: string): Promise<void> {
-    const known = cameInThrough(this.session.authority?.latest().registers.returned ?? new Map(), principalOf(principalHex))
-    const keeps = [...known].sort()
-    await this.#remove(new Set([principalOf(principalHex)]), { relation: 'revoke_keyring', principalHex, keeps })
+    await this.#remove(this.#takesBack(principalHex, true))
   }
 
-  async #remove(keys: ReadonlySet<PrincipalId>, removal: AuthorityAssertion): Promise<void> {
+  /** The entry that takes a keyring back. `keep`: with whom this device knows it let in; else they go, too. */
+  #takesBack(principalHex: string, keep: boolean): AuthorityAssertion {
+    const known = keep ? cameInThrough(this.session.authority?.latest().registers.returned ?? new Map(), principalOf(principalHex)) : []
+    return { relation: 'revoke_keyring', principalHex: principalOf(principalHex), keeps: [...known].sort() }
+  }
+
+  async #remove(removal: AuthorityAssertion): Promise<void> {
     if (this.session.authority === null) throw new Error('SESSION_NOT_SYNCED')
-    await this.#startEpochs(this.#keyedWithout(keys), keys, [removal])
+    const keys = this.#goneBy(removal)
+    await this.#startEpochs(this.#keyedWithout(keys), { removed: keys, before: [removal] })
     // A device of this person's own took their secret with it
     await this.#tendSeat()
+  }
+
+  /** Whom `removal` takes out by what this device knows. Who takes a keyring back stays, though it came in by it. */
+  #goneBy(removal: AuthorityAssertion): ReadonlySet<PrincipalId> {
+    const gone = new Set<PrincipalId>(this.#takesOut(removal))
+    if (removal.relation === 'revoke_keyring') gone.delete(this.id)
+    return gone
   }
 
   /**
@@ -4389,8 +4408,8 @@ export class LogApplicationSession {
         // A group that this device can't key any more stays marked stale for one who can
         const keyed = new Set([...groups.filter(group => this.#mayStart(group)), ...(says.some(a => a.relation !== 'circle') && gone.size > 0 ? this.#keyedWithout(gone) : [])])
         try {
-          if (gone.has(this.id)) await this.#authority(says, undefined, undefined, id)
-          else await this.#startEpochs([...keyed], gone, says, new Set(says.flatMap(a => a.relation === 'circle' ? [...a.keepers, ...a.members] : [])), id)
+          if (gone.has(this.id)) await this.#authority(says, { insteadOf: id })
+          else await this.#startEpochs([...keyed], { removed: gone, before: says, added: new Set(says.flatMap(a => a.relation === 'circle' ? [...a.keepers, ...a.members] : [])), insteadOf: id })
         } catch (err) {
           if (!(err instanceof ChangeRefused)) throw err
           await this.session.refuseChange(id, { code: err.code, reason: err.reason })
@@ -4424,10 +4443,13 @@ export class LogApplicationSession {
    * `KEYRING_WRAP_KEY_CONFLICT`, `KEYRING_LOCKBOX_CONFLICT`). A delivery the host did not take, or
    * keys it still lacks after one, throw `MEMBER_KEYS_NOT_STORED` (enroll again to retry). A new one with no
    * service in reach is enrolled all the same, and the answer says that none has it yet (`sent`).
+   *
+   * The keyring signs the entry that lets it in (`keyringOwner.agreed`). `insteadOf` names one that goes in the same entry, with
+   * everybody it let in, also those this device knows of: the page gets new keys, and no moment has both or neither.
    */
-  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string }): Promise<KeyringEnrollment> {
+  async enrollKeyring(keyring: LogPrincipalIdentity, options: { readonly scope: string; readonly role?: string; readonly insteadOf?: string }): Promise<KeyringEnrollment> {
     // A keyring is labelled by its scope, never by an account (`keyring:<scope>` names none)
-    if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role? }, not an account label')
+    if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role?, insteadOf? }, not an account label')
     if (!isKeyringScope(options?.scope)) throw keyringError('KEYRING_SCOPE_INVALID', 'name what the keyring is kept for: lowercase letters, digits and . _ : -')
     const principalHex = keyring.id
     const mine = bytesToHex(keyring.wrapPublicKey)
@@ -4435,10 +4457,10 @@ export class LogApplicationSession {
     const created = existing === undefined
     let repaired = false
     if (existing === undefined) {
-      const { sent } = await this.#authority([
-        ...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope),
-        { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine },
-      ])
+      const admitted: AuthorityAssertion[] = [...admitKeyringAs(principalHex, options.role ?? 'reader', options.scope), { relation: 'member_wrap_key', principalHex, wrapKeyHex: mine }]
+      const removal = options.insteadOf === undefined ? null : this.#takesBack(options.insteadOf, false), gone = removal === null ? NO_ONE : this.#goneBy(removal)
+      const { sent } = removal === null ? await this.#authority(admitted, { along: [keyring] })
+        : await this.#startEpochs(this.#keyedWithout(gone), { removed: gone, before: [...admitted, removal], along: [keyring] })
       // Its keys follow with the first sync that reaches a service
       if (!sent) return { created, repaired, sent, accountId: this.#keyringOwner(principalHex) }
     } else if (existing.accountId !== undefined) {
@@ -4447,6 +4469,8 @@ export class LogApplicationSession {
       throw keyringError('KEYRING_SCOPE_CONFLICT', existing.keyringScope === undefined
         ? "the keyring's key is a member, not a keyring"
         : `the keyring is kept for ${existing.keyringScope}, not ${options.scope}`)
+    } else if (options.insteadOf !== undefined && this.members().some(m => m.principalHex === principalOf(options.insteadOf!))) {
+      await this.#remove(this.#takesBack(options.insteadOf, false))
     }
     const onLog = this.session.authority?.latest().registers.wrapKeys.get(principalHex)
     if (onLog === undefined) {
@@ -4728,7 +4752,7 @@ export class LogApplicationSession {
       // The new pseudonyms are listed in the same authority fact that stores their lockboxes
       await this.#authority(
         [...pseudonyms.values()].map(p => ({ relation: 'group_pseudonyms' as const, group: p.group, epoch: p.epoch, pseudonyms: [...p.hashes].sort() })),
-        lockboxes,
+        { lockboxes },
       )
     } else if (lockboxes.length > 0) {
       await this.session.storeLockboxes(lockboxes)
