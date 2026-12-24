@@ -237,6 +237,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   approval_scope: { atOnce: by(owner, { relation: 'approval_scope', scope: 'every' }) },
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
   domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
+  hosts: { atOnce: by(owner, { relation: 'hosts', hosts: [{ address: 'https://one.test/log', keeps: 'all', key: second.id }] }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
   recovery_number: { atOnce: after(asksBack, by(guardian, { relation: 'recovery_number', deviceHex: phone.id, guardianHex: guardian.id, valueHex: hex })) },
   recovery_share: { atOnce: after(asksBack, share) },

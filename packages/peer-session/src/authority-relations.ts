@@ -16,6 +16,7 @@ import {
 } from './authority-values.js'
 import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit } from './datalog-authority.js'
 import { genesisBytes, readGenesis } from './genesis-parts.js'
+import { readHosts, writeHosts } from './log-hosts.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
@@ -285,6 +286,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
+  hosts: record({ hosts: orNull('hosts', { write: writeHosts, read: v => readHosts(v, key.read) ?? undefined }) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
   remove_person: record({ accountId: must('account', account) }),

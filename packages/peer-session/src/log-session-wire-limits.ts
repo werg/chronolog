@@ -21,7 +21,7 @@ export const MAX_EXPORTED_VIEW_READ = 4096
 export const EXPORTED_VIEW_PAGE_BYTES = 1024 * 1024
 
 /** Maximum entries per restore request. */
-export const RESTORE_PAGE_ENTRIES = 1024
+export const COPY_PAGE_ENTRIES = 1024
 
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
@@ -224,10 +224,7 @@ export const LOG_SERVICE_METHODS = [
   'proveExportedViewRange',
   'readExportedView',
   'genesisOf',
-  'beginRestore',
-  'restoreRecords',
-  'completeRestore',
-  'abortRestore',
+  'giveCopy',
   'deleteLog',
   'putContent',
   'getContent',

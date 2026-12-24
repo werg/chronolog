@@ -29,19 +29,33 @@ export async function entriesNamed(session: LogSessionReconcileAccess, domain: s
   return { entries, keys }
 }
 
-/** The names among `items` that the service lacks in `domain` (`LogService.reconcileUnsequenced`, by date and name). */
-export async function lackedByHost(session: LogSessionReconcileAccess, domain: string, items: readonly NegentropyItem[]): Promise<ReadonlySet<string>> {
+/** How a copy of a domain and a host's differ (`compareWithHost`). */
+export interface HostDifference {
+  /** Copies here that the host lacks. */
+  readonly lacked: ReadonlySet<string>
+  /** Copies there that are missing here. */
+  readonly missing: ReadonlySet<string>
+  /** Where that host's store ended before they were compared: with what is `missing`, whoever pulls from here has all of it. */
+  readonly next: string
+}
+
+/** Compare the entries of `domain` that are here with a host's, by date and name (`LogService.reconcileUnsequenced`). One round where both are equal. */
+export async function compareWithHost(session: LogSessionReconcileAccess, domain: string, items: readonly NegentropyItem[]): Promise<HostDifference> {
   if (session.host === null) throw new Error('SESSION_NO_HOST')
-  const here = new NegentropyReconciler(items), lacked = new Set<string>()
+  const here = new NegentropyReconciler(items), lacked = new Set<string>(), missing = new Set<string>()
+  let next: string | null = null
   let msg: NegentropyMessage | null = here.initiate()
   for (let round = 0; msg !== null; round++) {
     if (round === MAX_NEGENTROPY_ROUNDS) throw new Error(`RECONCILE_UNFINISHED: ${domain} differs in more places than ${MAX_NEGENTROPY_ROUNDS} rounds find`)
     const sent = msg, answer = await session.withHostClock(() => session.host!.reconcileUnsequenced(session.logId, domain, sent, { reader: session.readRequest() }))
+    next ??= answer.next
     for (const id of answer.needIds) lacked.add(id)
+    for (const id of answer.haveIds) missing.add(id)
     if (answer.nextMessage === null) break
     const mine = here.reconcile(answer.nextMessage)
     for (const id of mine.haveIds) lacked.add(id)
+    for (const id of mine.needIds) missing.add(id)
     msg = mine.nextMessage
   }
-  return lacked
+  return { lacked, missing, next: next! }
 }

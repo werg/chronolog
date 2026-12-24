@@ -9,14 +9,14 @@ import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
 import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
-import { lackedByHost } from './log-session-reconcile.js'
+import { compareWithHost } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
 import { genesisRecordOf } from './log-session-genesis.js'
 import type {GivenEntry,StoredLogEntry} from './log-session-types.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
-import { restoreLog, sendRecords, type LogHistorySource, type RestoreRequest } from './log-restore.js'
+import { endCopy, sendCopy, type CopyRequest } from './log-restore.js'
 import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 
@@ -33,10 +33,6 @@ export interface LogSessionRecoveryAccess {
   readonly logId: LogSession['logId']
   unrestorable(): string | null
   mayRestore(): boolean
-  /** This device governs the log, as it reads it. */
-  governs(): boolean
-  /** The authority as this device reads it now. */
-  registers(): AuthorityRegisters
   /** The service lets this device read the log. */
   reads(): boolean
   /** `LogSession.onlyHere`, durably. */
@@ -130,7 +126,7 @@ async function restoreDeclaredContent(session: LogSessionRecoveryAccess, entries
   }
 }
 
-/** Restore the locally held entries and votes onto a service, where this device may (`mayRestore`). Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
+/** Give a service that lost the log all of it that is held here, where this device may (`mayRestore`). Checkpoints, other recipients’ lockboxes and exported views are not reconstructed. */
 export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
   const host = session.host
   if (host === null) throw new Error('SESSION_NO_HOST')
@@ -141,28 +137,15 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
     if (!errorMessage(err).startsWith('LOG_NOT_FOUND')) throw err
   }
   const why = session.unrestorable()
-  if (why !== null) throw new Error(`RESTORE_HISTORY_INCOMPLETE: ${why}`)
-  if (!session.mayRestore()) throw new Error('RESTORE_UNAUTHORIZED: a device that governs the page gives its log back')
-  const store = session.store!
-  await store.flush()
-  const loaded = (await wholeLog(session, store))!
-  const entries = loaded.entries.map(e => givenBack(session, e))
-  const signed = [...entries.flatMap(e => e.entry ?? []), ...[...loaded.votes.values()].flat()]
-  const history: LogHistorySource = {genesis:session.genesis!,entries,keys:signerKeys(signed, session.keyOf),votes:loaded.votes}
-  await session.syncClock()
-  const res = await session.withHostClock(() => restoreLog({ service: host, history, signer: session.identity, now: () => session.hostNow() }))
-  // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
-  const authority = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.entry !== undefined ? [readEntry(decodeEntry(e.entry))] : [])
-  await prepareAuthorityHooks({ entries: authority })
-  const { registers } = evaluateLogAuthority(history.genesis, authority)
-  await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()]))
-  return { restored: true, entries: res.entries, lockboxes: await storeOwnKeys(session, registers) }
+  if (why !== null) throw new Error(`COPY_INCOMPLETE: ${why}`)
+  if (!session.mayRestore()) throw new Error('COPY_UNAUTHORIZED: a device that governs the page gives its log back')
+  return { restored: true, ...(await giveHeld(session, session.genesis))! }
 }
 
-/** An entry as it goes back: what the log withdrew or hid, without its body. */
-function givenBack(session: LogSessionRecoveryAccess, row: KeptEntry): StoredLogEntry {
+/** An entry as another copy gets it: what the log withdrew or hid, without its body. */
+function givenBack(row: KeptEntry, gone: ReadonlySet<string>): StoredLogEntry {
   const sent = asSent(row), { entry: _, ...stub } = sent
-  return session.contentGone(row.domain, row.id) ? stub : sent
+  return gone.has(domainFactKey(row.domain, row.id)) ? stub : sent
 }
 
 /** Seal every epoch key this device holds, and the log lists, to itself on the service. Answers how many. */
@@ -189,22 +172,33 @@ async function storeOwnKeys(session: LogSessionRecoveryAccess, registers: Author
 
 /** `LogSession.addToRestored`. False where this device can't add anything now. */
 export async function addToRestored(session: LogSessionRecoveryAccess): Promise<boolean> {
-  const { host, store, genesis } = session
+  return await giveHeld(session, null) !== null
+}
+
+/**
+ * Give the host what is held here and it lacks: all of it where this device may (`mayRestore`), its own entries otherwise. `missing`:
+ * the genesis, of a log that it doesn't have. Null where nothing can be given now.
+ */
+async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGenesis | null): Promise<{ readonly entries: number; readonly lockboxes: number } | null> {
+  const { host, store, genesis, logId } = session
   if (host === null) throw new Error('SESSION_NO_HOST')
-  const governs = session.governs(), knowsMe = session.reads()
-  if (store === null || genesis === null || (!governs && !knowsMe)) return false
+  const mayGive = session.mayRestore(), knowsMe = missing === null && session.reads()
+  if (store === null || genesis === null || (!mayGive && !knowsMe)) return null
   await store.flush()
   const loaded = await wholeLog(session, store)
-  if (loaded === null) return false
-  const { logId } = session, others = [...session.domainSpecs.keys()].filter(domain => domain !== AUTHORITY_DOMAIN)
+  if (loaded === null) return null
+  const others = [...session.domainSpecs.keys()].filter(domain => domain !== AUTHORITY_DOMAIN)
   const held = (domain: string) => loaded.entries.filter(e => e.domain === domain)
+  // What all that is held here says: a session beside this one may have noted a withdrawal that this one hasn't read
+  const authority = held(AUTHORITY_DOMAIN).flatMap(e => e.entry === undefined ? [] : [readEntry(decodeEntry(e.entry))])
+  await prepareAuthorityHooks({ entries: authority })
+  const { registers } = evaluateLogAuthority(genesis, authority), gone = new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()])
   await session.syncClock()
-  const req: RestoreRequest = async step => session.request('restore_log', logId, { step })
+  const sign: CopyRequest = step => session.request('give_copy', logId, step)
   const compared = async <R extends StoredLogEntry>(domain: string, rows: readonly R[]): Promise<R[]> => {
-    const copies = await lackedByHost(session, domain, rows.map(e => ({ timestamp: e.at, id: e.copy })))
-    return rows.filter(e => copies.has(e.copy))
+    const { lacked } = await compareWithHost(session, domain, rows.map(e => ({ timestamp: e.at, id: e.copy })))
+    return rows.filter(e => lacked.has(e.copy))
   }
-  if (governs) await session.withHostClock(async () => host.beginRestore({ genesis, request: await req('begin') }))
   // One the log doesn't know yet can compare nothing: its authority entries go whole, and show who it is
   if (!knowsMe) session.noteOnlyHere(loaded.entries.length)
   const lacks = new Map<string, readonly KeptEntry[]>([[AUTHORITY_DOMAIN, knowsMe ? await compared(AUTHORITY_DOMAIN, held(AUTHORITY_DOMAIN)) : held(AUTHORITY_DOMAIN)]])
@@ -213,13 +207,13 @@ export async function addToRestored(session: LogSessionRecoveryAccess): Promise<
   const added: KeptEntry[] = []
   const give = async (domain: string) => {
     const rows = lacks.get(domain)!
-    if (governs) {
-      await sendRecords(host, logId, domain, { entries: rows.map(e => givenBack(session, e)) }, session.keyOf, req)
+    if (mayGive) {
+      if (rows.length > 0 || (missing !== null && domain === AUTHORITY_DOMAIN)) await session.withHostClock(() => sendCopy(host, logId, domain, { ...(missing === null || domain !== AUTHORITY_DOMAIN ? {} : { genesis: missing }), entries: rows.map(e => givenBack(e, gone)) }, session.keyOf, sign))
       added.push(...rows)
       lacks.set(domain, [])
       return
     }
-    const own = new Set(rows.filter(e => e.entry !== undefined && !session.contentGone(domain, e.id) && bytesToHex(decodeAnyEntry(e.entry).head.by) === session.identity.id))
+    const own = new Set(rows.filter(e => e.entry !== undefined && !gone.has(domainFactKey(domain, e.id)) && bytesToHex(decodeAnyEntry(e.entry).head.by) === session.identity.id))
     const mine = [...own], left = rows.filter(e => !own.has(e))
     for (let i = 0; i < mine.length; i += SUBMIT_BATCH_ENTRIES) {
       const some = mine.slice(i, i + SUBMIT_BATCH_ENTRIES)
@@ -232,21 +226,19 @@ export async function addToRestored(session: LogSessionRecoveryAccess): Promise<
   const note = () => session.noteOnlyHere([...lacks.values()].reduce((n, rows) => n + rows.length, 0))
   if (knowsMe) note()
   await give(AUTHORITY_DOMAIN)
-  if (!knowsMe) { await compareOthers(); note() }
+  if (missing !== null) for (const domain of others) lacks.set(domain, held(domain))
+  else if (!knowsMe) { await compareOthers(); note() }
   for (const domain of others) { await give(domain); note() }
-  if (governs) for (const [domain, votes] of loaded.votes) {
+  if (mayGive) for (const [domain, votes] of loaded.votes) {
     if (votes.length === 0) continue
     const records = votesRecord(genesisRecordOf(genesis, domain)!), rows = votes.map(entry => entryRow(logId, records, entry).row)
-    const missing = await compared(votesDomain(domain), rows)
-    await sendRecords(host, logId, domain, { votes: missing.map(row => row.entry!) }, session.keyOf, req)
+    const lacked = missing === null ? await compared(votesDomain(domain), rows) : rows
+    await session.withHostClock(() => sendCopy(host, logId, domain, { votes: lacked.map(row => row.entry!) }, session.keyOf, sign))
   }
-  if (added.length > 0) {
-    const gone = new Set(added.filter(e => session.contentGone(e.domain, e.id)).map(e => domainFactKey(e.domain, e.id)))
-    await restoreDeclaredContent(session, added, gone)
-  }
-  if (governs) await session.withHostClock(async () => host.completeRestore(logId, await req('complete')))
+  if (missing !== null) await session.withHostClock(() => endCopy(host, logId, sign))
+  if (added.length > 0) await restoreDeclaredContent(session, added, gone)
   // The service lost the keys sealed to this device too
-  await storeOwnKeys(session, session.registers())
+  const lockboxes = await storeOwnKeys(session, registers)
   note()
-  return true
+  return { entries: added.length, lockboxes }
 }

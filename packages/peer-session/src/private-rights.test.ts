@@ -118,10 +118,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     proveExportedViewRange: host => host.proveExportedViewRange(logId, 'v', {}),
     readExportedView: host => host.readExportedView(logId, 'v'),
     genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),
-    beginRestore: host => host.beginRestore({ genesis: { v: 2, logId } } as never),
-    restoreRecords: host => host.restoreRecords(logId, {} as never, req('restore_log', { step: {} as never })),
-    completeRestore: host => host.completeRestore(logId, req('restore_log', { step: {} as never })),
-    abortRestore: host => host.abortRestore(logId, req('restore_log', { step: {} as never })),
+    giveCopy: host => host.giveCopy(logId, { domain, keys: [] }, req('give_copy', { domain, end: 'log' })),
     deleteLog: host => host.deleteLog(req('delete_log', {})),
     putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] })),
     getContent: host => host.getContent(logId, ['a'.repeat(64)]),
@@ -506,8 +503,8 @@ describe('one signed read request serves for the log until it is five minutes ol
       () => p.host.standing(p.logId, taken), () => p.host.fetchLockbox(p.logId, taken), () => p.host.listLockboxes(p.logId, taken),
       () => p.host.lockboxPresence(p.logId, taken), () => p.host.storeLockboxes(p.logId, taken), () => p.host.putContent(taken), () => p.host.deleteLog(taken),
       () => p.host.publishExportedView(p.logId, taken), () => p.host.draftExportedView(p.logId, taken), () => p.service.authorizeSignalWatch(taken),
-      () => p.host.restoreRecords(p.logId, {} as never, taken), () => p.host.completeRestore(p.logId, taken), () => p.host.abortRestore(p.logId, taken),
-    ]) expect(await answerOf(call)).toMatch(/REQUEST_MISMATCH|REQUEST_INVALID|BODY_INVALID|RESTORE_UNAUTHORIZED|RESTORE_NOT_BEGUN/u)
+      () => p.host.giveCopy(p.logId, { domain: DOMAIN, keys: [] }, taken),
+    ]) expect(await answerOf(call)).toMatch(/REQUEST_MISMATCH|REQUEST_INVALID|BODY_INVALID|COPY_UNAUTHORIZED/u)
     expect((await p.host.pullAfter(p.logId, DOMAIN, '', { reader })).entries).toHaveLength(1)
   })
 

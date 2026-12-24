@@ -501,6 +501,7 @@ goes through every row with an act of each kind.
 | `approval_scope` | at once | how one comes to a page, not what one may do there |
 | `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
 | `domain_guest_limits` | at once | a ledger's entries are not counted against them |
+| `hosts` | at once | where the log lies, not what it says |
 | `recovery_request` | at once | it only asks |
 | `recovery_number` | at once | it only lets two people compare |
 | `recovery_share` | at once | it only hands on a share |

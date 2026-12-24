@@ -107,10 +107,9 @@ export {
   // Topics bound on-log to pinned modules, and the authority a participant folds itself
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   // Giving a service that lost a log its history back
-  RESTORE_PAGE_ENTRIES,
-  type RestorePage,
-  type RestoreProgress,
-  type RestoreStep,
+  COPY_PAGE_ENTRIES,
+  type CopyPage,
+  type CopyStep,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
   type LogServiceApi,

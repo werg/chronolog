@@ -445,12 +445,16 @@ export type SubmitEntryResult =
    */
   | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: string; readonly reason: string }
 
-/** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
-export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
+/** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
+export interface CopyStep {
+  readonly domain: string
+  readonly end: 'page' | 'domain' | 'log'
+}
 
-/** Number of distinct entries staged per domain. */
-export type RestoreProgress = Readonly<Record<string, number>>
-export interface RestorePage {
+/** Some of what one copy of a log has of a domain, for another (`LogService.giveCopy`). */
+export interface CopyPage {
+  /** Where the other doesn't have the log yet. */
+  readonly genesis?: DomainLogGenesis
   readonly domain: string
   readonly entries?: readonly StoredLogEntry[]
   /** Votes on `domain`, as they were given. */

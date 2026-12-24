@@ -45,10 +45,10 @@ export const LogStoreKeys = {
   looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
   /** A log's exported views (their trees and values), apart from its content: nobody fetches them by hash. */
   viewNodes: (logId: string) => `log/${logId}/x/`,
-  /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
-  restoring: (logId: string) => `log/${logId}/restoring`,
-  /** The authority entries that one device adds to a restored log, until they show that it governs it (`restoreRecords`). */
-  adding: (logId: string, by: string) => `log/${logId}/adding/${by}/`,
+  /** Entries of the authority that one device or host gives from its copy, until it says that they are all (`giveCopy`). */
+  given: (logId: string, by: string) => `log/${logId}/given/${by}/`,
+  /** Who was giving when, by the hour: what isn't given to the end a day later goes (`sweepContent`). */
+  givenAt: (atMs: number, logId: string, by: string) => `given/${pad(Math.floor(atMs / 3_600_000) * 3_600_000)}/${logId}/${by}`,
   seq: 'service/seq',
 } as const
 
@@ -98,10 +98,11 @@ export interface StoredAuthority {
 export interface StoredLogMeta extends StoredGenesis {
   /** Names this store of the log, drawn as it was opened or restored. Its cursors say it: one given out by an earlier store means nothing here. */
   readonly store: string
-  readonly deleted: boolean
+  /** `filling`: another copy is giving it, and it isn't all here yet (`LogService.giveCopy`). Nobody finds it before. */
+  readonly state: 'open' | 'filling' | 'deleted'
   /**
    * The log was given back by a device, or this service met a vote of its own that it doesn't know: more of it can
-   * be elsewhere. A device that governs adds what its copy has beyond this one (`beginRestore`), and a key of this
+   * be elsewhere. A device that governs adds what its copy has beyond this one (`giveCopy`), and a key of this
    * service that has no journal may have voted here before, so it does no more.
    */
   readonly restored?: true

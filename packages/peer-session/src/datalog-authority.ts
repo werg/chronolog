@@ -80,6 +80,7 @@ import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, S
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
 import { decodeKernelCbor, encodeEntry, encodeKernelCbor, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits } from '@chronolog/kernel'
+import type { LogHost } from './log-hosts.js'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   GENESIS_POSITION,
@@ -715,6 +716,8 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'domain_guest_limits'; readonly domain: string; readonly limits: Partial<GuestLimits> | null }
   | { readonly relation: 'history_retention'; readonly retention: HistoryRetention | null }
+  /** Which hosts keep the log, in order of preference (needs `govern`; null: only the one it was opened at). */
+  | { readonly relation: 'hosts'; readonly hosts: readonly LogHost[] | null }
   /**
    * Stop a key (`pid:<key id>`) or an account (`acct:<id>`) from acting on the page at all (needs `moderate` on the
    * page and dominance over what the subject holds), or lift the ban (`banned: false`).
@@ -1782,6 +1785,8 @@ export interface AuthorityRegistersRecord {
   readonly defaultRole: string | null
   /** By domain, how much whoever has not joined may write there (`domain_guest_limits`). */
   readonly guestLimits: ReadonlyMap<string, Partial<GuestLimits>>
+  /** The hosts that keep the log (`hosts`); null where it has only the one it was opened at. */
+  readonly hosts: readonly LogHost[] | null
   /** The authority time of the last fact applied. */
   readonly timeMs: number
   /** Every fact applied, one after the other, as one digest (`historyAfter`, hex). */
@@ -2438,6 +2443,8 @@ export class AuthorityRegisters {
   defaultRole: string | null = null
   /** By domain, how much whoever has not joined may write there (`domain_guest_limits`): what differs from the defaults. */
   readonly guestLimits: Map<string, Partial<GuestLimits>>
+  /** The hosts that keep the log (`hosts`); null where it has only the one it was opened at. */
+  hosts: readonly LogHost[] | null = null
   /** The authority time of the last fact applied (expiry is judged against it). */
   timeMs = 0
   /**
@@ -2608,6 +2615,7 @@ export class AuthorityRegisters {
     this.cuts = cloneSet(src.cuts)
     this.defaultRole = src.defaultRole
     this.guestLimits = cloneMap(src.guestLimits)
+    this.hosts = src.hosts
     this.timeMs = src.timeMs
     this.history = src.history
     this.groups = new LayeredMap()
@@ -2763,6 +2771,7 @@ export class AuthorityRegisters {
       cuts: this.cuts,
       defaultRole: this.defaultRole,
       guestLimits: this.guestLimits,
+      hosts: this.hosts,
       timeMs: this.timeMs,
       history: this.history,
       groups: this.groups,
@@ -2832,6 +2841,7 @@ export class AuthorityRegisters {
     for (const v of record.cuts) r.cuts.add(v)
     r.defaultRole = record.defaultRole
     for (const [k, v] of record.guestLimits) r.guestLimits.set(k, v)
+    r.hosts = record.hosts
     r.timeMs = record.timeMs
     r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
@@ -4871,6 +4881,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           else next.guestLimits.set(a.domain, a.limits)
           break
         }
+        case 'hosts': {
+          const refused = governs('saying which hosts keep the page')
+          if (refused !== null) return refused
+          next.hosts = a.hosts
+          break
+        }
         case 'history_retention': {
           const refused = governs('setting how much history the page keeps')
           if (refused !== null) return refused
@@ -5797,7 +5813,7 @@ export type HostRequestAction =
   | 'publish_export'
   | 'publish_checkpoint'
   | 'delete_log'
-  | 'restore_log'
+  | 'give_copy'
   | 'put_content'
   | 'signal_poll'
   | 'fetch_lockbox'

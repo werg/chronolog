@@ -93,7 +93,7 @@ describe('a service that lost a log', () => {
 
   it('is told by the page how much only the owner has, as long as it could not be added, also after a reload', async () => {
     const p = await givenBack()
-    p.cut('restoreRecords')
+    p.cut('giveCopy')
     await p.ada.sync()
     expect(p.ada.status.syncError).toContain('NETWORK')
     expect(p.ada.status.onlyHere).toBeGreaterThan(0)
@@ -127,10 +127,9 @@ describe('a service that lost a log', () => {
 
   it('takes nothing from a stranger', async () => {
     const p = await givenBack(), stranger = createLogIdentity(), { logId } = p.genesis
-    const request = (step: 'begin' | 'records' | 'complete') => signHostRequest({ logId, to: HERE, action: 'restore_log', body: { step }, signer: stranger, issuedAtMs: Date.now() })
-    await p.service.beginRestore({ genesis: p.genesis, request: request('begin') })
-    await expect(p.service.restoreRecords(logId, { domain: 'app', entries: [], keys: [] }, request('records'))).rejects.toThrow('RESTORE_UNAUTHORIZED')
-    await expect(p.service.completeRestore(logId, request('complete'))).rejects.toThrow('RESTORE_UNAUTHORIZED')
+    const give = (domain: string) => p.service.giveCopy(logId, { domain, entries: [], keys: [] }, signHostRequest({ logId, to: HERE, action: 'give_copy', body: { domain, end: 'log' }, signer: stranger, issuedAtMs: Date.now() }))
+    await expect(give('app')).rejects.toThrow('COPY_UNAUTHORIZED')
+    await expect(give(AUTHORITY_DOMAIN)).rejects.toThrow('COPY_UNAUTHORIZED')
     await p.ada.sync()
     expect(p.ada.status.onlyHere).toBe(0)
   }, 120_000)

@@ -429,7 +429,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
       return (...args: unknown[]) => {
         calls.set(String(prop), (calls.get(String(prop)) ?? 0) + 1)
         // Lockboxes of a new epoch go along with the entry that starts it
-        if (prop === 'storeLockboxes' || prop === 'submitAuthorityEntry') {
+        if (prop === 'storeLockboxes' || prop === 'submitEntries') {
           const bytes = encodeLogWire(args.slice(1)).length
           sent.all += bytes
           sent.largest = Math.max(sent.largest, bytes)

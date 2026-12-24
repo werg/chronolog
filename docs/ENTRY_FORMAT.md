@@ -643,6 +643,7 @@ enters it in the authority first.
 | `open_join` | |
 | `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account` |
 | `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |

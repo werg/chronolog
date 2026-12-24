@@ -48,8 +48,9 @@ import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane
 import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
+import { isLogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, AuthorityRefusal, GivenEntry, JointEntry, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable } from './log-session-types.js'
+import type { AuthorityChange, AuthorityRefusal, GivenEntry, JointEntry, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -58,9 +59,9 @@ import {
 } from './log-session-identity.js'
 import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxTag, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxTag, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
-import { LogStoreKeys, type StoredGenesis, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
+import { LogStoreKeys, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
 import { contentRootOf } from './content-bytes.js'
 import { PICTURE_MAX_BYTES, type PictureSet } from './picture.js'
@@ -88,7 +89,8 @@ interface HostLogState {
   authorityVersion: string
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
-  deleted: boolean
+  /** `StoredLogMeta.state`: only one that is `open` is there for whoever asks. */
+  state: StoredLogMeta['state']
   /** `StoredLogMeta.restored`. */
   restored: boolean
   /** Whom this service votes as (`#voterOf`). */
@@ -295,8 +297,10 @@ const READS: Readonly<Record<HostRequestAction, boolean>> = {
   read: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
   // It opens a stream, and its relay remembers it (`#checkSignalRequest`)
   signal_poll: false,
-  store_lockboxes: false, publish_checkpoint: false, publish_export: false, delete_log: false, restore_log: false, put_content: false,
+  store_lockboxes: false, publish_checkpoint: false, publish_export: false, delete_log: false, give_copy: false, put_content: false,
 }
+
+const MAY_NOT_GIVE = 'COPY_UNAUTHORIZED: a device that governs the log gives a copy, or a host that it lists'
 
 /** The date an entry shows, or null where its author is hidden. */
 function shownAuthorTime({ entry, at }: StoredLogEntry): number | null {
@@ -531,7 +535,7 @@ function claimsDecided(log: HostLogState, entry: LogEntry): boolean {
 
 /** One to store, read: with the keys of who signed it, and what it says, if everybody may know. */
 type NewEntry = Omit<PendingEntry, 'pendingIndex'>
-/** An entry of the authority that waits until its device shows that it governs the log (`LogStoreKeys.adding`). */
+/** An entry of the authority that waits until its giver has given all of them (`LogStoreKeys.given`). */
 interface WaitingEntry { readonly row: StoredLogEntry; readonly keys: readonly WholeKey[] }
 /** What somebody gave, read; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
 interface ReadEntry { readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly said: LogEntry | null; readonly keys: readonly WholeKey[] }
@@ -801,13 +805,8 @@ export class LogService {
     return ofThisBuild(await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId)))
   }
 
-  /** The log being restored under this id, if one is. */
-  async #restoring(logId: string): Promise<OfThisBuild<StoredGenesis> | null> {
-    return ofThisBuild(await this.#get<StoredGenesis>(LogStoreKeys.restoring(logId)))
-  }
-
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, deleted: log.deleted, ...(log.restored ? { restored: true } : {}) }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, state: log.state, ...(log.restored ? { restored: true } : {}) }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -910,7 +909,7 @@ export class LogService {
   async #getLog(logId: string): Promise<HostLogState> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (log === null || log.deleted) throw new Error(`LOG_NOT_FOUND:${logId}`)
+    if (log === null || log.state !== 'open') throw new Error(`LOG_NOT_FOUND:${logId}`)
     if (log.authorityEvalFor !== log.authority) {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
@@ -945,7 +944,7 @@ export class LogService {
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
       )
       meta = loadedMeta
-      if (meta === null || meta.deleted) return null
+      if (meta === null || meta.state === 'deleted') return null
       auth = loadedAuth
       ingress = loadedIngress
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
@@ -966,8 +965,8 @@ export class LogService {
       }
     } else {
       meta = await this.#meta(logId)
-      // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
-      if (meta === null || meta.deleted) return null
+      // A deleted log keeps only its meta record: it is not found until restored (`giveCopy`)
+      if (meta === null || meta.state === 'deleted') return null
       const [loadedAuth, loadedIngress, loadedRegisters] = await readTogether(
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
@@ -990,7 +989,7 @@ export class LogService {
       fold: cachedFold,
       authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
-      deleted: meta.deleted,
+      state: meta.state,
       restored: meta.restored === true,
     }
     this.#storedRegisters.set(log, authority)
@@ -1060,10 +1059,9 @@ export class LogService {
     }
     if (
       this.#logs.has(genesis.logId) ||
-      (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null ||
-      (await this.#getBytes(LogStoreKeys.restoring(genesis.logId))) !== null
+      (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null
     ) {
-      throw new Error('LOG_EXISTS: a log with this genesis is already open or being restored')
+      throw new Error('LOG_EXISTS: a log with this genesis is already open')
     }
     const window = genesis.ingressRateLimit?.windowMs
     if (window !== undefined && (!Number.isSafeInteger(window) || window <= 0)) {
@@ -1079,7 +1077,7 @@ export class LogService {
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
       genesis, store: newStoreName(), authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
-      authorityVersion: '', ingressEvents: [], deleted: false, restored: false,
+      authorityVersion: '', ingressEvents: [], state: 'open', restored: false,
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
@@ -1676,7 +1674,7 @@ export class LogService {
 
   /**
    * A log's entries of the authority as stored (any order). Each was checked once, when it was admitted
-   * (`#submitAuthorityEntry`, `restoreRecords`): folds take them on the store's word, bound to the
+   * (`#submitAuthorityEntry`, `giveCopy`): folds take them on the store's word, bound to the
    * id they are stored under (a record whose entry has another id is left out).
    */
   async #authorityEntries(logId: string): Promise<LogEntry[]> {
@@ -1749,6 +1747,8 @@ export class LogService {
    * under the latest authority, now. The evaluation is the one kept with the registers.
    */
   #allows(log: HostLogState, principalHex: PrincipalId, cap: string, resource: string): boolean {
+    // Another host of the log may fetch whatever this one has. It gets no key
+    if (cap === 'read' && isLogHost(log.authority.hosts, principalHex)) return true
     return canOn(authorityStateOf(authorityGenesisOf(log.genesis), log.authority, log.authorityEval), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
   }
 
@@ -2052,7 +2052,7 @@ export class LogService {
         // Unauthenticated public boot is strictly read-only: await committed writes and read concurrently.
         await this.#awaitCommitted()
         const cached = this.#logs.get(request.logId)
-        log = cached !== undefined && !cached.deleted ? cached : await this.#run(() => this.#getLog(request.logId))
+        log = cached !== undefined && cached.state === 'open' ? cached : await this.#run(() => this.#getLog(request.logId))
         seqNow = this.#seq ?? (await this.#getCommitted<number>(LogStoreKeys.seq)) ?? 0
       } else {
         const auth = await this.#run(async () => {
@@ -2262,7 +2262,7 @@ export class LogService {
   ): Promise<SubmitEntryResult[]> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (!log || log.deleted) return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
+    if (!log || log.state !== 'open') return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
     const spec = genesisRecordOf(log.genesis, domain), on = votedOn(domain)
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
@@ -2649,7 +2649,7 @@ export class LogService {
       return (async () => {
         await this.#awaitCommitted()
         let log = this.#logs.get(logId)
-        if (log === undefined || log.deleted) log = await this.#run(() => this.#getLog(logId))
+        if (log === undefined || log.state !== 'open') log = await this.#run(() => this.#getLog(logId))
         await this.#checkDomainRead(log, domain, undefined)
         return this.#pullAfterPage(log, domain, cursor, options, true)
       })()
@@ -2911,7 +2911,7 @@ export class LogService {
   #scheduleVote(logId: string, delayMs: number): void {
     if (!this.#autoVote) return
     const log = this.#logs.get(logId)
-    if (log === undefined || log.deleted || !this.#signsFor(log)) return
+    if (log === undefined || log.state !== 'open' || !this.#signsFor(log)) return
     this.#wakeVote(logId, delayMs)
   }
 
@@ -3183,11 +3183,14 @@ export class LogService {
     readonly nextMessage: NegentropyMessage | null
     readonly haveIds: readonly string[]
     readonly needIds: readonly string[]
+    /** The cursor of `domain` where everything here ends. */
+    readonly next: string
   }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
-      return this.#negentropy(logId, domain).reconcile(incoming)
+      const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
+      return { ...await this.#negentropy(logId, domain).reconcile(incoming), next: `${log.store}.s${String(seq).padStart(15, '0')}` }
     })
   }
 
@@ -3444,89 +3447,131 @@ export class LogService {
     })
   }
 
-  async #checkRestoreRequest(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }> | undefined, step: RestoreStep): Promise<PrincipalId> {
-    if (request === undefined) throw new Error('RESTORE_UNAUTHORIZED: a signed restore_log request is required')
-    const problem = request.body?.step !== step ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'restore_log', logId)
-    if (problem !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${problem}`)
-    const signerHex = idOf(request.signer)
-    const nonceKey = `restore:${logId}:${signerHex}:${request.nonce}`
-    const refused = await this.#checkFresh(request.issuedAtMs, nonceKey)
-    if (refused !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${refused}`)
-    this.#useNonce(nonceKey, request.issuedAtMs)
-    return signerHex
-  }
-
-  async #restoreProgress(genesis: DomainLogGenesis): Promise<RestoreProgress> {
-    const counts: Record<string,number> = {}
-    for (const {domain} of logRecordsOf(genesis)) counts[domain] = (await this.#scan(EntryKeys.entries(genesis.logId,domain))).length
-    return counts
-  }
-
-  beginRestore(params: {
-    readonly genesis: DomainLogGenesis
-    readonly request: SignedHostRequest<{ readonly step: RestoreStep }>
-  }): Promise<RestoreProgress> {
-    return this.#run(async () => {
-      const genesis = asRead(params.genesis), logId = genesis.logId
-      assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
-      assertForkBaseBeforeGenesis(genesis)
-      await this.#checkRestoreRequest(logId, params.request, 'begin')
-      const existing = await this.#restoring(logId)
-      if (existing !== null) {
-        return this.#restoreProgress(existing.genesis)
-      }
-      const meta = await this.#meta(logId)
-      // What this device has beyond a restored log is added to it. Nobody hears yet how much is there
-      if (meta?.restored === true && !meta.deleted) return {}
-      const cached = this.#logs.get(logId)
-      if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
-        throw new Error('LOG_EXISTS: this service holds the log')
-      }
-      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
-        if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
-      }
-      this.#put(LogStoreKeys.restoring(logId), { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis)
-      return this.#restoreProgress(genesis)
-    })
-  }
-
   /**
-   * Verify every presented entry (`checkedEntry`) and vote before staging it at a fresh storage position;
-   * repeating a page is idempotent. One sealed for an epoch that is over by now was given in time: it goes back as it is.
+   * Take what another copy of the log holds, a page at a time: from a device that governs the log, or from another host that its
+   * authority lists. That copy has these entries already, so nothing is decided on their arrival (`submitEntries`): each one and each
+   * vote is only verified and stored, and a page given twice changes nothing.
+   *
+   * The entries of the authority come first and wait apart until the giver says that these were its last: only all of them together
+   * say what holds, and whether it may give at all. A log that isn't here isn't found by anybody else before the giver has given all
+   * of it. Then it opens, as one of which more can be elsewhere (`StoredLogMeta.restored`).
    */
-  restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
-    return this.#run(async () => {
-      const by = await this.#checkRestoreRequest(logId,request,'records')
-      const staged = await this.#restoring(logId)
-      if (!staged) {
-        const log = await this.#restored(logId)
-        if (log === null) throw new Error('RESTORE_NOT_BEGUN')
-        return this.#addRecords(log, page, by)
+  async giveCopy(logId: string, page: CopyPage, request: SignedHostRequest<CopyStep>): Promise<void> {
+    const refused = await this.#run(async () => {
+      const by = await this.#checkCopyRequest(logId, page, request), { end } = request.body
+      this.#touched.add(logId)
+      const there = async () => { const log = this.#logs.get(logId) ?? await this.#load(logId); return log === null || log.state === 'deleted' ? null : log }
+      let held = await there()
+      const genesis = held?.genesis ?? this.#givenGenesis(logId, page.genesis)
+      // Before anything of the page is read: whoever may not give isn't told which domains there are
+      if (held !== null && page.domain !== AUTHORITY_DOMAIN && !this.#mayGive(held, by)) throw new Error(MAY_NOT_GIVE)
+      const { entries, votes } = await this.#checkedPage(genesis, page), waits = page.domain === AUTHORITY_DOMAIN && entries.length > 0
+      if (waits || held?.state !== 'open') this.#put(LogStoreKeys.givenAt(this.#now(), logId, by), 1)
+      // (Its votes come in pages of their own, once its entries are here)
+      if (page.domain === AUTHORITY_DOMAIN && votes.length === 0) {
+        for (const { row, keys } of entries) if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, row.copy) === null) this.#put(LogStoreKeys.given(logId, by) + row.copy, { row, keys } satisfies WaitingEntry)
+        const no = end === 'page' ? null : await this.#takeAuthority(held, genesis, by)
+        if (no !== null || end !== 'log') return no
+        held = await there()
+      } else if (waits) throw new Error('COPY_PAGE_INVALID')
+      if (held === null) throw new Error('LOG_NOT_FOUND: the entries of its authority come first')
+      const log = held
+      if (!this.#mayGive(log, by)) throw new Error(MAY_NOT_GIVE)
+      if (page.domain !== AUTHORITY_DOMAIN) {
+        const { withdrawn, hidden } = log.authority
+        const bare = entries.map((entry): NewEntry => {
+          const { entry: body, ...stub } = entry.row, at = domainFactKey(page.domain, stub.id)
+          if (withdrawn.has(at)) return { row: stub, said: null, keys: [] }
+          if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('COPY_ENTRY_INVALID')
+          return entry
+        })
+        for (const entry of await this.#storeCopies(genesis, bare)) await this.#noteGuest(log, entry)
       }
-      const { entries, votes } = await this.#checkedPage(staged.genesis, page)
-      await this.#storeRestored(staged.genesis, votes)
-      await this.#storeRestored(staged.genesis, entries)
-      return this.#restoreProgress(staged.genesis)
+      const added = await this.#storeCopies(genesis, votes), key = this.#voterKey(log)
+      if (log.state === 'open') {
+        if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
+      } else if (end === 'log') {
+        log.state = 'open'
+        this.#saveMeta(log)
+        this.#appended.add(logId)
+        const opened = this.#announce(logId)
+        opened.entries = null
+        opened.sealed = null
+      }
+      return null
     })
+    if (refused !== null) throw new Error(refused)
+  }
+
+  async #checkCopyRequest(logId: string, page: CopyPage, request: SignedHostRequest<CopyStep> | undefined): Promise<PrincipalId> {
+    if (request === undefined) throw new Error('COPY_UNAUTHORIZED: a signed give_copy request is required')
+    const problem = request.body?.domain !== page?.domain || !['page', 'domain', 'log'].includes(request.body.end) ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'give_copy', logId)
+    if (problem !== null) throw new Error(`COPY_UNAUTHORIZED: ${problem}`)
+    const by = idOf(request.signer), nonceKey = `copy:${logId}:${by}:${request.nonce}`
+    const refused = await this.#checkFresh(request.issuedAtMs, nonceKey)
+    if (refused !== null) throw new Error(`COPY_UNAUTHORIZED: ${refused}`)
+    this.#useNonce(nonceKey, request.issuedAtMs)
+    return by
+  }
+
+  /** The genesis that came with a page of a log that isn't here. */
+  #givenGenesis(logId: string, given: DomainLogGenesis | undefined): DomainLogGenesis {
+    if (given === undefined) throw new Error('LOG_NOT_FOUND: its genesis comes with it')
+    const genesis = asRead(given)
+    if (genesis.logId !== logId) throw new Error('COPY_PAGE_INVALID')
+    assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
+    assertForkBaseBeforeGenesis(genesis)
+    return genesis
+  }
+
+  /** Whether `by` may give this log what its own copy has: a device by `mayRestore`, or a host that the authority lists. */
+  #mayGive({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
+    return isLogHost(authority.hosts, by) || (!this.#isSuspended({ genesis, authority }, by) && mayRestore(authorityGenesisOf(genesis), authority, by, this.#now()))
+  }
+
+  /** All that `by` had of the authority is here: it joins what the log has, or begins the log, if together they let it. Otherwise what it gave goes, and this answers why. */
+  async #takeAuthority(log: HostLogState | null, genesis: DomainLogGenesis, by: PrincipalId): Promise<string | null> {
+    const { logId } = genesis, rows = await this.#scan(LogStoreKeys.given(logId, by))
+    if (log !== null && rows.length === 0) return this.#mayGive(log, by) ? null : MAY_NOT_GIVE
+    const given = rows.map(({ value }): NewEntry => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: row.entry === undefined ? null : readEntry(decodeEntry(row.entry)) } })
+    const { registers } = await this.#authorityAt({ genesis }, undefined, given.flatMap(({ said }) => said ?? []))
+    for (const { key } of rows) this.#del(key)
+    if (!this.#mayGive({ genesis, authority: registers }, by)) return MAY_NOT_GIVE
+    if (log !== null) { await this.#addAuthority(log, given); return null }
+    // Whoever deleted it here decided that. Only a person's device takes that back, no other host
+    if ((await this.#meta(logId))?.state === 'deleted' && isLogHost(registers.hosts, by)) return 'LOG_DELETED: this host deleted the log'
+    this.#put(LogStoreKeys.meta(logId), { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), store: newStoreName(), state: 'filling', restored: true } satisfies StoredLogMeta)
+    await this.#storeCopies(genesis, given)
+    await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
+    this.#putAuthority(logId, null, registers)
+    this.#logs.delete(logId)
+    return null
+  }
+
+  /** Drop what somebody began to give and didn't give to the end: what waits of the authority, and a log that never opened. */
+  async #dropGiven(logId: string, by: string): Promise<void> {
+    const log = this.#logs.get(logId) ?? await this.#load(logId)
+    if (log?.state === 'filling') { await this.#deleteLog(log); this.#del(LogStoreKeys.meta(logId)); this.#logs.delete(logId) }
+    else for (const key of await this.#keys(LogStoreKeys.given(logId, by))) this.#del(key)
   }
 
   /** The page's entries, and the votes on them as entries of their own domain, with the keys of who signed them: every one verified. */
-  async #checkedPage(genesis: DomainLogGenesis, page: RestorePage): Promise<{ readonly entries: readonly NewEntry[]; readonly votes: readonly NewEntry[] }> {
+  async #checkedPage(genesis: DomainLogGenesis, page: CopyPage): Promise<{ readonly entries: readonly NewEntry[]; readonly votes: readonly NewEntry[] }> {
     const spec = logRecordsOf(genesis).find(d=>d.domain===page.domain)
     const entries = page.entries ?? [], votes = page.votes ?? []
-    if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
+    if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > COPY_PAGE_ENTRIES) throw new Error('COPY_PAGE_INVALID')
     const records = votesRecord(spec), keyOf = keysBeside(page.keys)
     const whole = ({ row, entry: said }: CheckedEntry): NewEntry => ({ row, said, keys: signerKeys([row.entry!], keyOf) })
     return {
       votes: (votes as readonly Uint8Array[]).map(entry => {
         const checked = checkedEntry(genesis, records, entry, keyOf)
-        if (checked === null) throw new Error('RESTORE_ENTRY_INVALID')
+        if (checked === null) throw new Error('COPY_ENTRY_INVALID')
         return whole(checked)
       }),
       entries: (entries as readonly StoredLogEntry[]).map(entry => {
         // Of one whose content the log took back there is the place alone
         const checked = entry?.entry instanceof Uint8Array ? checkedEntry(genesis, spec, entry.entry, keyOf) : null
-        if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('RESTORE_ENTRY_INVALID')
+        if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('COPY_ENTRY_INVALID')
         if (checked !== null) return whole(checked)
         const { domain, label, id, copy, at } = entry
         return { row: { domain, label, id, copy, at, ...(entry.pruned === true ? { pruned: true as const } : {}) }, said: null, keys: [] }
@@ -3535,7 +3580,7 @@ export class LogService {
   }
 
   /** Store the checked ones that aren't here yet, each at a fresh position; answers with those. */
-  async #storeRestored(genesis: DomainLogGenesis, entries: readonly NewEntry[]): Promise<StoredLogEntry[]> {
+  async #storeCopies(genesis: DomainLogGenesis, entries: readonly NewEntry[]): Promise<StoredLogEntry[]> {
     const { logId } = genesis, fresh: StoredLogEntry[] = []
     for (const entry of entries) {
       const { domain, copy } = entry.row
@@ -3544,58 +3589,9 @@ export class LogService {
     return fresh
   }
 
-  /** The log, if it is one that a device gave back and that still takes what others have beyond it. */
-  async #restored(logId: string): Promise<HostLogState | null> {
-    const log = this.#logs.get(logId) ?? await this.#load(logId)
-    return log !== null && !log.deleted && log.restored ? log : null
-  }
-
-  #governs({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
-    return !this.#isSuspended({ genesis, authority }, by) && capable(authorityGenesisOf(genesis), authority, by, 'govern', PAGE, this.#now())
-  }
-
-  /** Whether `by` may open or drop a staged log, by the authority in it (`mayRestore`). */
-  #mayRestore({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
-    return !this.#isSuspended({ genesis, authority }, by) && mayRestore(authorityGenesisOf(genesis), authority, by, this.#now())
-  }
-
-  /**
-   * Add a page to a restored log, from a device that governs it. The log may have been given back by an older copy that
-   * doesn't know this device yet. Then its authority entries wait apart, for this device alone, until together with the
-   * log's own they show that it governs: they join the log then, and the other domains follow.
-   */
-  async #addRecords(log: HostLogState, page: RestorePage, by: PrincipalId): Promise<RestoreProgress> {
-    const { genesis } = log, { logId } = genesis, waiting = LogStoreKeys.adding(logId, by)
-    const { entries, votes } = await this.#checkedPage(genesis, page)
-    if (!this.#governs(log, by)) {
-      if (page.domain !== AUTHORITY_DOMAIN) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
-      for (const { row, keys } of entries) if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, row.copy) === null) this.#put(waiting + row.copy, { row, keys } satisfies WaitingEntry)
-      const rows = await this.#scan(waiting)
-      const added = rows.map(({ value }) => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: readEntry(decodeEntry(row.entry!)) } })
-      const { registers } = await this.#authorityAt(log, undefined, added.map(({ said }) => said))
-      if (!this.#governs({ genesis, authority: registers }, by)) return {}
-      for (const row of rows) this.#del(row.key)
-      await this.#addAuthority(log, added)
-    } else if (page.domain === AUTHORITY_DOMAIN) {
-      await this.#addAuthority(log, entries)
-    } else {
-      const { withdrawn, hidden } = log.authority
-      const bare = entries.map((entry): NewEntry => {
-        const { entry: body, ...stub } = entry.row, at = domainFactKey(page.domain, stub.id)
-        if (withdrawn.has(at)) return { row: stub, said: null, keys: [] }
-        if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
-        return entry
-      })
-      for (const entry of await this.#storeRestored(genesis, bare)) await this.#noteGuest(log, entry)
-    }
-    const added = await this.#storeRestored(genesis, votes), key = this.#voterKey(log)
-    if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
-    return this.#restoreProgress(genesis)
-  }
-
-  /** Authority entries that a restored log lacked, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
+  /** Authority entries that another copy has, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
   async #addAuthority(log: HostLogState, entries: readonly NewEntry[]): Promise<void> {
-    if ((await this.#storeRestored(log.genesis, entries)).length === 0) return
+    if ((await this.#storeCopies(log.genesis, entries)).length === 0) return
     const before = log.authority, { registers } = await this.#authorityAt(log)
     log.authority = registers
     log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), registers)
@@ -3614,7 +3610,7 @@ export class LogService {
     }
   }
 
-  /** Note the sign-in that a guest's entry from a restore carries (signals). */
+  /** Note the sign-in that a guest's entry from another copy carries (signals). */
   async #noteGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
     const { genesis } = log, { logId } = genesis, spec = genesisRecordOf(genesis, row.domain)
     if (row.entry === undefined || spec === undefined || domainLabel(spec) !== 'public') return
@@ -3625,80 +3621,6 @@ export class LogService {
     if (signedIn === null) return
     const key = EntryKeys.signedInGuest(logId, entry.by)
     this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
-  }
-
-  /**
-   * Open the staged log, as one that takes what other devices have beyond it (`StoredLogMeta.restored`). This service votes on in
-   * it only if all it signed there is back (`#voterOf`). For a device that added to such a log it is the end of that: nothing is staged.
-   */
-  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<DomainLogGenesis> {
-    return this.#run(async () => {
-      const staged = await this.#restoring(logId)
-      const added = staged === null ? await this.#restored(logId) : null
-      if (staged === null && added === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
-      const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
-      if (added !== null) {
-        for (const row of await this.#scan(LogStoreKeys.adding(logId, signerHex))) this.#del(row.key)
-        if (!this.#governs(added, signerHex)) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
-        return added.genesis
-      }
-      const { genesis } = staged!
-      const state = await this.#authorityAt({genesis})
-      if (!this.#mayRestore({ genesis, authority: state.registers }, signerHex)) {
-        throw new Error('RESTORE_UNAUTHORIZED: only who governs the restored log opens it, or who made it while nobody who governs it was there')
-      }
-      for (const {domain} of genesis.domains) {
-        for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
-          const entry = decodeRecord<StoredLogEntry>(row.value)
-          const at = domainFactKey(domain, entry.id)
-          if (state.registers.withdrawn.has(at)) {
-            this.#stripBody(row.key, entry)
-            await this.#nameContent(logId, contentNamer.entry(entry.copy), [])
-          } else if (entry.entry === undefined && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
-        }
-      }
-      await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
-      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), store: newStoreName(), deleted: false, restored: true } satisfies StoredLogMeta)
-      this.#putAuthority(logId, null, state.registers)
-      this.#logs.delete(logId)
-      this.#del(LogStoreKeys.restoring(logId))
-      this.#appended.add(logId)
-      const restored = this.#announce(logId)
-      restored.entries = null
-      restored.sealed = null
-      const log = await this.#getLog(logId)
-      for (const spec of genesis.domains) {
-        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#noteGuest(log, decodeRecord<StoredLogEntry>(row.value))
-      }
-      return genesis
-    })
-  }
-
-  /**
-   * Drop a staged restore, a batch of records per call: call again until it answers `done`. Asked
-   * by this service or by an admin as the staged authority says.
-   */
-  abortRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<{ readonly done: boolean }> {
-    return this.#run(async () => {
-      const staged = await this.#restoring(logId)
-      if (staged === null) throw new Error('RESTORE_NOT_BEGUN: no restore of this log is staged')
-      const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
-      if (signerHex !== this.identity.id) {
-        const state = await this.#authorityAt(staged)
-        if (!this.#mayRestore({ genesis: staged.genesis, authority: state.registers }, signerHex)) {
-          throw new Error('RESTORE_UNAUTHORIZED')
-        }
-      }
-      let removed = 0
-      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
-        if (e.key === LogStoreKeys.restoring(logId) || e.key === LogStoreKeys.meta(logId)) continue
-        this.#del(e.key)
-        if (++removed >= 5_000) return { done: false }
-      }
-      await this.#deleteContent(logId)
-      this.#del(LogStoreKeys.restoring(logId))
-      return { done: true }
-    })
   }
 
   // --- The content a log holds, and who names it ---
@@ -3851,8 +3773,8 @@ export class LogService {
   }
 
   /**
-   * Delete nodes put more than a day ago that no root took in: uploads broken off. A host runs it now
-   * and then. What an entry named goes when the last entry naming it is withdrawn, without a sweep.
+   * Delete what was broken off more than a day ago: nodes that no root took in, and entries of an authority that its giver didn't
+   * give to the end (`giveCopy`). A host runs it now and then. What an entry named goes when the last entry naming it is withdrawn, without a sweep.
    */
   sweepContent(): Promise<{ readonly deleted: number }> {
     return this.#run(async () => {
@@ -3861,6 +3783,13 @@ export class LogService {
         const [, at, logId] = key.split('/') as [string, string, string]
         if (Number(at) > this.#now() - LOOSE_CONTENT_MS) break
         deleted += await this.#dropContent(logId, decodeRecord<readonly string[]>(value), true)
+        this.#del(key)
+      }
+      const begun = (await this.#scan('given/')).map(({ key }) => ({ key, at: Number(key.split('/')[1]), who: key.split('/').slice(2).join('/') }))
+      const going = new Set(begun.filter(({ at }) => at > this.#now() - LOOSE_CONTENT_MS).map(({ who }) => who))
+      for (const { key, at, who } of begun) {
+        if (at > this.#now() - LOOSE_CONTENT_MS) break
+        if (!going.has(who)) await this.#dropGiven(...who.split('/') as [string, string])
         this.#del(key)
       }
       return { deleted }
@@ -3881,13 +3810,18 @@ export class LogService {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'delete_log', 'govern')
       if (!checked.ok) throw new Error(checked.reason)
-      for (const key of await this.#keys(LogStoreKeys.log(logId))) this.#del(key)
-      this.#del(EntryKeys.nextVote(logId))
-      log.deleted = true
-      this.#saveMeta(log)
-      const { deleted, shared } = await this.#deleteContent(logId)
+      const { deleted, shared } = await this.#deleteLog(log)
       return { deletedLogId: logId, deletedNodes: deleted, sharedNodes: shared }
     })
+  }
+
+  async #deleteLog(log: HostLogState): Promise<{ readonly deleted: number; readonly shared: number }> {
+    const { logId } = log.genesis
+    for (const key of await this.#keys(LogStoreKeys.log(logId))) this.#del(key)
+    this.#del(EntryKeys.nextVote(logId))
+    log.state = 'deleted'
+    this.#saveMeta(log)
+    return this.#deleteContent(logId)
   }
 
   /**
@@ -4073,7 +4007,7 @@ export class LogService {
     return (async () => {
       await this.#awaitCommitted()
       const loaded = this.#logs.get(logId)
-      if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
+      if (loaded?.state !== 'open') await this.#run(() => this.#getLog(logId))
       if (unique.length === 0) return { held: [] }
       const lost = lostIn((await readBytesMany(this.store, [LogStoreKeys.lostContent(logId)]))[0] ?? null)
       const flags = await this.#vouchedWrongly(lost) ? [] : await this.#sharedManyWhole(unique), held = new Set(unique.filter((_, i) => flags[i]))
@@ -4106,7 +4040,7 @@ export class LogService {
       await this.#awaitCommitted()
       options?.signal?.throwIfAborted()
       const loaded = this.#logs.get(logId)
-      if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
+      if (loaded?.state !== 'open') await this.#run(() => this.#getLog(logId))
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
@@ -4449,7 +4383,7 @@ export class LogService {
     for (const w of this.#watchers) {
       if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
       // Who was removed since hears no more, also of that
-      if (log === undefined || log.deleted) { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) w.push(this.#signalFor(log, w.signerHex, signal))
+      if (log === undefined || log.state !== 'open') { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) w.push(this.#signalFor(log, w.signerHex, signal))
     }
   }
 

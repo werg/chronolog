@@ -11,6 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
+import { AtHost } from './at-host.js'
 import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type MadeHere, type TakenEntries, type TakeOptions, type Verdict, type SealedCopy, namedIn } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
@@ -441,9 +442,8 @@ export {
   type ExportedViewPage,
   type ExportedViewLookupBundle,
   type SubmitEntryResult,
-  type RestoreStep,
-  type RestoreProgress,
-  type RestorePage,
+  type CopyStep,
+  type CopyPage,
   type TransferredCasNode,
   type RelayedSignal,
   type LogServiceInfo,
@@ -518,7 +518,7 @@ export {
   MAX_LOCKBOX_PRESENCE,
   MAX_EXPORTED_VIEW_READ,
   EXPORTED_VIEW_PAGE_BYTES,
-  RESTORE_PAGE_ENTRIES,
+  COPY_PAGE_ENTRIES,
   DEFAULT_INGRESS_WINDOW_MS,
   REQUEST_FRESHNESS_MS,
   PULL_PAGE_ENTRIES,
@@ -743,10 +743,11 @@ export class LogSession {
   readonly orderingKey: OrderingKey | null
   /** The service this session syncs with. */
   get host(): LogServiceApi | null {
-    return this.#host
+    return this.#at.api
   }
 
-  readonly #host: LogServiceApi | null
+  /** The host in use, and what this device knows of it. */
+  readonly #at: AtHost
   /** What this session paid since it opened (`costs()`). */
   readonly #costs = new CostMeter()
   /** Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch); null when off or without a host or a store for content. */
@@ -1469,7 +1470,6 @@ export class LogSession {
   /** Verified foreign lookup results indexed by `${alias}@${cutTimeMs}:${keyHex}` -> boolean. */
   #rewrappedTotal = 0
   #online = true
-  #lastBootResponse: BootResponse | null = null
   readonly #authorityRoots = new AuthorityRoots()
   /** This session's own fold of the log's authority domain (from the host), once it has the genesis. */
   #authorityView: LogAuthorityView | null = null
@@ -1512,12 +1512,12 @@ export class LogSession {
       if (this.#deferredFoldDomains.size > 0) void this.flushDeferredFolds().catch(() => undefined)
     })
     this.#contentSources = options.contentSources ?? []
-    this.#host = options.host === undefined || options.host === null ? null : meteredHost(options.host, this.#costs, request => {
+    this.#at = new AtHost(options.host === undefined || options.host === null ? null : meteredHost(options.host, this.#costs, request => {
       if (request !== undefined && this.#idleRequests.has(request)) return undefined
       this.#demandReads++
       this.#idle?.preempt()
       return () => { if (--this.#demandReads === 0) this.#idle?.poke() }
-    })
+    }))
     this.#idle = this.#openIdlePrefetch(options)
     if (options.idlePrefetch !== undefined && options.idlePrefetch !== false && options.idlePrefetch.visible !== undefined) this.#visible = options.idlePrefetch.visible
     if (options.genesis !== undefined) {
@@ -1648,11 +1648,11 @@ export class LogSession {
           // (DerivationTable restricts private domains to public program/image/package hashes only)
           prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
             request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
-          ...(this.#host?.fetchBlob !== undefined ? {
+          ...(this.host?.fetchBlob !== undefined ? {
             fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
-              this.#host!.fetchBlob!(this.logId, rootHash, opts),
+              this.host!.fetchBlob!(this.logId, rootHash, opts),
           } : {}),
-          onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
+          onHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
           earlierAnswer: fn => this.#latestAnswer(fn),
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
@@ -2281,7 +2281,7 @@ export class LogSession {
   }
 
   get lastBootResponse(): BootResponse | null {
-    return this.#lastBootResponse
+    return this.#at.lastBoot
   }
 
   getEngine(domain: string): DomainFoldEngine {
@@ -2479,7 +2479,7 @@ export class LogSession {
     let cursor = ''
     for (let pages = 0; ; pages++) {
       if (this.#closing !== null) throw new Error('SESSION_CLOSED')
-      const page = await this.#pull(AUTHORITY_DOMAIN, { entries: cursor, votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' })
+      const page = await this.#pull(AUTHORITY_DOMAIN, { entries: cursor, votes: this.#at.voteCursors.get(AUTHORITY_DOMAIN) ?? '' })
       const given = page.entries.flatMap(({ entry, at }) => entry !== undefined && at <= base.throughMs ? [entry] : [])
       const keyOf = keysBeside(page.keys)
       await this.#prewarm(checksOf(this.logId, spec, given, page.keys), 'ingest')
@@ -2563,8 +2563,8 @@ export class LogSession {
       this.#lanePositions.delete(domain)
     }
     this.#checkpointBases.delete(domain)
-    this.#serviceCursors.delete(domain)
-    this.#voteCursors.delete(domain)
+    this.#at.cursors.delete(domain)
+    this.#at.voteCursors.delete(domain)
     this.#startVotes(domain, undefined)
     this.#cutReached.delete(domain)
     this.#decisions.delete(domain)
@@ -2596,7 +2596,7 @@ export class LogSession {
   }
 
   #authorityPosition(): ServiceCursor {
-    return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
+    return { entries: this.#at.cursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#at.voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
   #pullAfterAuthorityWrite(from: ServiceCursor, result: Extract<SubmitEntryResult, { ok: true }>): Promise<number> {
@@ -2606,17 +2606,15 @@ export class LogSession {
       ? { from, page } : undefined)
   }
 
-  /** Domains whose unread history the service dropped (`HISTORY_PRUNED`): they start again from a checkpoint. */
-  readonly #prunedBehind = new Set<string>()
 
   /** Domains this device fell behind the service's kept history on: install a newer checkpoint with `rebase`. */
   prunedBehind(): readonly string[] {
     // A batch waits for an entry whose content the log hid since: nobody hands that out any more
     for (const domain of this.#domainSpecs.keys()) {
       const waiting = this.#laneRecord(domain)?.waiting
-      if (waiting?.kind === 'facts' && waiting.missing.some(id => this.#authorityView?.hidden(domain, id) !== undefined)) this.#prunedBehind.add(domain)
+      if (waiting?.kind === 'facts' && waiting.missing.some(id => this.#authorityView?.hidden(domain, id) !== undefined)) this.#at.prunedBehind.add(domain)
     }
-    return [...this.#prunedBehind]
+    return [...this.#at.prunedBehind]
   }
 
   /** Whether nobody hands out the content of the entry or entry `id` of `domain` any more: the log withdrew it or hid its content. */
@@ -2702,7 +2700,7 @@ export class LogSession {
     if (domain === AUTHORITY_DOMAIN) return whole(this.#authorityView?.entries().values() ?? [])
     const known = this.#entries.known.get(domain)
     if (known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    if (this.#checkpointBases.has(domain) || this.#prunedBehind.has(domain)) return null
+    if (this.#checkpointBases.has(domain) || this.#at.prunedBehind.has(domain)) return null
     return whole(known.values())
   }
 
@@ -3309,7 +3307,7 @@ export class LogSession {
         expectedBytes,
         (hash, opts) => host.fetchBlob!(this.logId, hash, opts),
         'public',
-        { onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) } },
+        { onHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) } },
       )
       if (warm === null) return false
       if (this.#closing === null) {
@@ -3671,7 +3669,7 @@ export class LogSession {
           let freshBytes = 0
           for (let i = 0; i < batch.length; i++) {
             const node = batch[i]!
-            this.#hostHolds.add(node.hash)
+            this.#at.holds.add(node.hash)
             if (existing[i] !== null) continue
             fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
             freshBytes += node.encoded.byteLength
@@ -3955,7 +3953,7 @@ export class LogSession {
           }
           const cachedNode = cachedNodes.get(at)
           if (cachedNode !== undefined) {
-            this.#hostHolds.add(n.hash)
+            this.#at.holds.add(n.hash)
             if (closure) for (const link of cachedNode.links) allowed.add(link)
             answered.add(n.hash)
             seen.add(n.hash)
@@ -3971,7 +3969,7 @@ export class LogSession {
           }
           // Named by its hash just above, and the store decodes it in full: here only its links are read
           const nodeLinks = trustedCasNodeLinks(bytes)
-          this.#hostHolds.add(n.hash)
+          this.#at.holds.add(n.hash)
           if (closure) for (const link of nodeLinks) allowed.add(link)
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
@@ -4326,7 +4324,7 @@ export class LogSession {
         if (answer.nodes.length === 0 && answer.absent.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
         this.#contentHeard(answer)
         for (const n of answer.nodes) {
-          if (n.partition === 'public') this.#hostHolds.add(n.hash)
+          if (n.partition === 'public') this.#at.holds.add(n.hash)
         }
         return answer
       })
@@ -4350,7 +4348,7 @@ export class LogSession {
 
   /** Record public CAS hashes already confirmed held whole by the host (e.g. from `holdsContent`). */
   noteHostHolds(hashes: Iterable<string>): void {
-    for (const h of hashes) this.#hostHolds.add(h)
+    for (const h of hashes) this.#at.holds.add(h)
   }
 
   /** Put public content (each root and everything it links) on the host for the log. */
@@ -4432,7 +4430,7 @@ export class LogSession {
   async #publishContentChecked(cas: ContentToSend, host: LogServiceApi, roots: readonly string[]): Promise<number> {
     // A machine's next state shares all but a few pages with the one the host already took, so the walk stops at every
     // subtree it took before. A large new graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
-    const { here, elsewhere } = await contentToPublish(cas, roots, this.#hostHolds, this.#contentProbe(host))
+    const { here, elsewhere } = await contentToPublish(cas, roots, this.#at.holds, this.#contentProbe(host))
     let sent = 0
     for (let named: NamedContent | null = null, next = here; ;) {
       try {
@@ -4440,7 +4438,7 @@ export class LogSession {
         sent += next.length
         await this.#putNodes(cas, host, next, roots)
         // Closed under links: the host found all that lies under the roots
-        for (const hash of [...here, ...elsewhere]) this.#hostHolds.add(hash)
+        for (const hash of [...here, ...elsewhere]) this.#at.holds.add(hash)
         return sent
       } catch (err) {
         const missing = namedMissing(err)
@@ -4448,7 +4446,7 @@ export class LogSession {
         named ??= this.#named(cas, roots)
         const more = await named.take(missing, this.#contentProbe(host))
         if ('why' in more) throw new Error(`${errorMessage(err)}; ${more.why}`, { cause: err })
-        this.#hostHolds.clear()
+        this.#at.holds.clear()
         next = more
       }
     }
@@ -4470,7 +4468,7 @@ export class LogSession {
     if (host === null) return 'there is no service'
     const more = await named.take(hashes, this.#contentProbe(host))
     if ('why' in more) return more.why
-    this.#hostHolds.clear()
+    this.#at.holds.clear()
     try {
       await this.#requested(() => this.#putNodes(named.cas, host, more, []))
       return null
@@ -4549,7 +4547,7 @@ export class LogSession {
     const MAX_INLINE_NODES = 512
     const MAX_INLINE_BYTES = 512 * 1024
     let walked: Awaited<ReturnType<typeof walkContent>>
-    try { walked = await walkContent(cas, roots, this.#hostHolds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
+    try { walked = await walkContent(cas, roots, this.#at.holds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
     if (walked.capped) return { kind: 'separate' }
     const order = walked.here
     const nodes: TransferredCasNode[] = []
@@ -4859,7 +4857,7 @@ export class LogSession {
     if (this.#store === null) return 'no device store keeps the history'
     if (this.#genesis === null) return 'the genesis is not held'
     for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
-      if (this.#publishedBase(domain) !== undefined || this.#prunedBehind.has(domain)) return `${domain}: no history from genesis`
+      if (this.#publishedBase(domain) !== undefined || this.#at.prunedBehind.has(domain)) return `${domain}: no history from genesis`
       if (this.#entries.unread(domain) !== undefined) return `${domain}: waiting for a key`
     }
     return null
@@ -4875,11 +4873,10 @@ export class LogSession {
     return this.#whileOpen(async () => (await recovery()).restoreHost(this.#recoveryAccess))
   }
 
-  #hostRestored: string | null = null
   #added: AddedToRestored | null = null
 
   /** The service got this log back from a device and signs nothing in it, so nothing new becomes final: the name of its store (`StoredLogMeta.store`), or null. */
-  get hostRestored(): string | null { return this.#outside === null ? this.#hostRestored : this.#outside.restored ?? null }
+  get hostRestored(): string | null { return this.#outside === null ? this.#at.restored : this.#outside.restored ?? null }
 
   /** Whether this device still has to compare what it holds with the restored log its service has (`addToRestored`). */
   get owesRestored(): boolean { return this.hostRestored !== null && this.#store !== null && this.#added?.store !== this.hostRestored }
@@ -4891,7 +4888,7 @@ export class LogSession {
   get onlyHereMoved(): boolean { return this.onlyHere > 0 && this.#countedAt !== this.#cursorsNow() }
 
   #countedAt = ''
-  #cursorsNow(): string { return JSON.stringify([...this.#serviceCursors]) }
+  #cursorsNow(): string { return JSON.stringify([...this.#at.cursors]) }
 
   /**
    * Give a log that its service got back from another copy (`hostRestored`) what this device has beyond it. One that
@@ -5010,7 +5007,7 @@ export class LogSession {
         try { answer = await this.#handInChange(this.#entries.row(AUTHORITY_DOMAIN, id)!) } catch (err) {
           if (this.closed) throw err
           answer = null
-          this.#serviceAnswers = false
+          this.#at.answers = false
         } finally { clearTimeout(letOut) }
         if (answer?.ok === false && this.#isOnlyHere(this.#entries.row(AUTHORITY_DOMAIN, id))) {
           if (before === undefined) { await this.#takeBack(id); return answer as AuthorityRefusal }
@@ -5511,7 +5508,7 @@ export class LogSession {
           }, 'tree', {
             closure: true,
             onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
-              if (fetched) this.#hostHolds.add(h)
+              if (fetched) this.#at.holds.add(h)
               shown?.node(h, bytes, links, fetched)
             },
             ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
@@ -5660,8 +5657,8 @@ export class LogSession {
       // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
       if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
       const cursor = response.cursors?.[domain]
-      const page = this.#serviceCursors.has(domain) ? undefined : bootFirstPage(response, domain)
-      if (!page && cursor !== undefined && !this.#serviceCursors.has(domain)) {
+      const page = this.#at.cursors.has(domain) ? undefined : bootFirstPage(response, domain)
+      if (!page && cursor !== undefined && !this.#at.cursors.has(domain)) {
         await this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
       }
       await this.#pullDomain(domain, page)
@@ -5764,7 +5761,7 @@ export class LogSession {
   /** The log's genesis, checked against its id (from the boot, else read once from the service). */
   async #logGenesis(): Promise<DomainLogGenesis> {
     if (this.#genesis !== null) return this.#genesis
-    this.#takeGenesis(this.#lastBootResponse?.genesis ?? (await this.#withHostClock(() => this.host!.genesisOf(this.logId, this.#reader(AUTHORITY_DOMAIN)))))
+    this.#takeGenesis(this.#at.lastBoot?.genesis ?? (await this.#withHostClock(() => this.host!.genesisOf(this.logId, this.#reader(AUTHORITY_DOMAIN)))))
     return this.#genesis!
   }
 
@@ -5775,11 +5772,8 @@ export class LogSession {
     this.#store?.putGenesis(genesis)
   }
 
-  /** How far the service's clock is ahead of this device's: requests are signed in its time. */
-  #skewMs = 0
-
   #hostNow(): number {
-    return this.#now() + this.#skewMs
+    return this.#now() + this.#at.skewMs
   }
 
   /** This device's clock (what it authors with and dates expiries by; no service clock is trusted). */
@@ -5819,8 +5813,8 @@ export class LogSession {
       const at = err instanceof Error ? /\b(?:SIGNAL_)?REQUEST_STALE:(\d+)/u.exec(err.message)?.[1] : undefined
       if (at === undefined) throw err
       // The refusal tells the service's time: signed anew by that, once
-      this.#skewMs = Number(at) - this.#now()
-      this.#reading = null
+      this.#at.skewMs = Number(at) - this.#now()
+      this.#at.reading = null
       return call()
     }
   }
@@ -5895,8 +5889,6 @@ export class LogSession {
   readonly #keyHolders = new Set<(ids: readonly PrincipalId[]) => void>()
   readonly #keysWanted = new Set<PrincipalId>()
   readonly #keysAskedThere = new Set<PrincipalId>()
-  /** Whose keys the service has, as far as this device knows: what they signed goes to it without. */
-  readonly #keysThere = new Set<string>()
   readonly #keysCame = new Set<() => void>()
 
   /** `ask` is asked for keys that are missing here, until the returned function is called. */
@@ -5939,7 +5931,7 @@ export class LogSession {
     try {
       for (let from = 0; from < ids.length; from += MAX_KEYS_ASKED) {
         const answer = await this.#withHostClock(() => this.host!.keys(this.logId, ids.slice(from, from + MAX_KEYS_ASKED), this.#reader(AUTHORITY_DOMAIN)))
-        for (const key of answer) { const id = idOfKey(key); if (id !== null) this.#keysThere.add(id) }
+        for (const key of answer) { const id = idOfKey(key); if (id !== null) this.#at.keys.add(id) }
         await this.#takeKeys(answer)
       }
       for (const id of ids) this.#keysAskedThere.add(id)
@@ -5962,14 +5954,11 @@ export class LogSession {
     if (!this.host) return
     const sentAt = this.#now()
     const info = await this.host.info()
-    this.#skewMs = info.nowMs - Math.round((sentAt + this.#now()) / 2)
+    this.#at.skewMs = info.nowMs - Math.round((sentAt + this.#now()) / 2)
   }
 
   /** Who asks for `domain`, where not anybody may read it (`isOpen`). */
   reader(domain: string): LogReader { return this.#reader(domain) }
-
-  /** The signed read request in use: only here, never in the store or in a message. */
-  #reading: SignedHostRequest<null> | null = null
 
   #reader(domain: string): LogReader {
     return this.#genesis !== null && isOpen(this.#genesis, domain) ? {} : { reader: this.#readRequest() }
@@ -5977,9 +5966,9 @@ export class LogSession {
 
   /** What this device reads the log with, signed anew a little before the service would refuse it. */
   #readRequest(): SignedHostRequest<null> {
-    const age = this.#hostNow() - (this.#reading?.issuedAtMs ?? 0)
-    if (this.#reading === null || this.#reading.to !== this.host?.address || age < 0 || age >= REQUEST_FRESHNESS_MS * 0.9) this.#reading = this.#request('read', this.logId, null)
-    return this.#reading
+    const age = this.#hostNow() - (this.#at.reading?.issuedAtMs ?? 0)
+    if (this.#at.reading === null || this.#at.reading.to !== this.host?.address || age < 0 || age >= REQUEST_FRESHNESS_MS * 0.9) this.#at.reading = this.#request('read', this.logId, null)
+    return this.#at.reading
   }
 
   #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
@@ -6319,7 +6308,7 @@ export class LogSession {
     this.#assertOpen()
     if (afterBoot === undefined) this.#boxless.clear()
     return this.#requested(async () => {
-      const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
+      const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined)
       // Steps left pending past `deferUnclaimedMs` run here now
       await this.#resolveDuePending()
       // What the fold ran for others, attested and sent in the same sync
@@ -6367,12 +6356,12 @@ export class LogSession {
       try {
         round = await publishOutbox(this.#syncAccess, await this.#checkLateWrites())
       } catch (err) {
-        this.#serviceAnswers = false
+        this.#at.answers = false
         throw err
       }
       const { agedMeanwhile, ...sent } = sum === null ? { ...round, rejected: [...refused, ...round.rejected] } : round
-      if (sent.rejected.some(r => r.factId.startsWith('domain:'))) this.#serviceAnswers = false
-      else if (sent.pushedCount > 0) this.#serviceAnswers = true
+      if (sent.rejected.some(r => r.factId.startsWith('domain:'))) this.#at.answers = false
+      else if (sent.pushedCount > 0) this.#at.answers = true
       sum = sum === null ? sent : { ...sent, pushedCount: sum.pushedCount + sent.pushedCount, rewrappedCount: sum.rewrappedCount + sent.rewrappedCount, rejected: [...sum.rejected, ...sent.rejected] }
       if (!agedMeanwhile) return sum
     }
@@ -6407,17 +6396,6 @@ export class LogSession {
   #publishDeclaredContent(domain: string, entries: readonly LogEntry[]): Promise<void> {
     return publishDeclaredContent(this.#authoringAccess, domain, entries)
   }
-
-  /**
-   * Content the host has: what this session put there (`publishContent`), what the
-   * host said it holds whole (`holdsContent`), and the nodes it served. Later publications send only what
-   * lies outside it. That it served a node says nothing of what the node links: the host may still be filling
-   * that graph. What this device lacks itself it doesn't send and doesn't ask about (a demand-faulted machine
-   * tree fetches a few branches and publishes its next state without its untouched siblings). Where any of
-   * this is wrong, the host names the missing nodes when it refuses (`CONTENT_UNAVAILABLE`, `putContent` or
-   * `submitEntries`): the set is cleared and they are sent (`NamedContent`).
-   */
-  readonly #hostHolds = new Set<string>()
 
   /** This device's entries by the request they carry (`ownEntryFor`, `revisedWrite`): several where one was written again. */
   readonly #ownRequests = new Map<string, Map<string, { readonly domain: string; readonly t: number }>>()
@@ -6516,10 +6494,6 @@ export class LogSession {
     this.#store?.putVoidEntry(domain, copy)
   }
 
-  /** Per domain, the service's own page cursor (it only pages: nothing rests on it). */
-  readonly #serviceCursors = new Map<string, string>()
-  /** Per domain, the service's cursor over its votes. */
-  readonly #voteCursors = new Map<string, string>()
   readonly #checkpointBases = new Map<string, LogBase>()
   /** What was voted on each domain (the authority domain included), and this device's own chains. */
   readonly #votes: SessionVotes
@@ -6645,8 +6619,8 @@ export class LogSession {
   #start(domain: string): { readonly atMs: number; readonly authorityMs: number; readonly throughMs: number } | null {
     const lane = this.#laneRecord(domain)
     if (lane === undefined || lane.policy === null || lane.chain.height > 0 || lane.finalThroughMs !== null || lane.waiting?.kind !== 'certificate') return null
-    if (this.host !== null && this.#online && !this.#pulledCertificates.has(domain)) return null
-    if (this.#serviceTips.get(domain) != null || this.sequenceCertificates(domain).length > 0 || this.#lanes.runtime.holdsUnjudged(domain)) return null
+    if (this.host !== null && this.#online && !this.#at.certificates.has(domain)) return null
+    if (this.#at.tips.get(domain) != null || this.sequenceCertificates(domain).length > 0 || this.#lanes.runtime.holdsUnjudged(domain)) return null
     const atMs = this.#boundSince(domain)
     return atMs === null ? null : { atMs, authorityMs: this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null), throughMs: atMs - lane.policy.windowMs - 1 }
   }
@@ -6881,7 +6855,7 @@ export class LogSession {
       if (this.#goesWithout(domain, one as StoredLogEntry)) continue
       // No service drops these: nothing is judged without them
       if (domain === AUTHORITY_DOMAIN) throw new Error('AUTHORITY_ENTRY_WITHOUT_BODY')
-      this.#prunedBehind.add(domain)
+      this.#at.prunedBehind.add(domain)
       // Who can't open the domain shows no state that lacks it, and votes on what comes after
       if (this.#blindOn(domain)) continue
       stopped = true
@@ -6974,12 +6948,9 @@ export class LogSession {
     try { await prewarmSignatures(this.#computePool, checks, priority) } catch { /* every signature is still checked here */ }
   }
 
-  /** What this device handed to the service and didn't get back yet, by the domain it goes with, then by copy: a pull leaves out its bytes. */
-  readonly #handedIn = new Map<string, Map<string, Uint8Array>>()
-
   #handIn(domain: string, copy: string, entry: Uint8Array): void {
-    const on = votedOn(domain) ?? domain, own = this.#handedIn.get(on) ?? new Map<string, Uint8Array>()
-    this.#handedIn.set(on, own.set(copy, entry))
+    const on = votedOn(domain) ?? domain, own = this.#at.handedIn.get(on) ?? new Map<string, Uint8Array>()
+    this.#at.handedIn.set(on, own.set(copy, entry))
   }
 
   /**
@@ -6991,7 +6962,7 @@ export class LogSession {
     const given = items.map(item => this.#withoutKnown(item)), results = [...await send(given, false)]
     const again = [...results.keys()].filter(i => { const res = results[i]!; return !res.ok && res.code === 'KEY_NEEDED' && given[i]!.keys.length < items[i]!.keys.length })
     if (again.length > 0) {
-      for (const i of again) for (const key of items[i]!.keys) this.#keysThere.delete(idOfKey(key)!)
+      for (const i of again) for (const key of items[i]!.keys) this.#at.keys.delete(idOfKey(key)!)
       for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
     }
     const giveContent = async (of: readonly number[]): Promise<void> => {
@@ -7014,13 +6985,13 @@ export class LogSession {
 
   /** `given` without the keys the service has, as far as this device knows. */
   #withoutKnown<G extends GivenEntry>(given: G): G {
-    return { ...given, keys: given.keys.filter(key => !this.#keysThere.has(idOfKey(key)!)) }
+    return { ...given, keys: given.keys.filter(key => !this.#at.keys.has(idOfKey(key)!)) }
   }
 
   /** The service took an entry with these keys. It answers without them, so one that came from here, such as a keyring's, is kept now. */
   #noteThere({ keys }: GivenEntry): void {
     this.passKeys(keys)
-    for (const key of keys) this.#keysThere.add(idOfKey(key)!)
+    for (const key of keys) this.#at.keys.add(idOfKey(key)!)
   }
 
   /** Hand entries to the service. */
@@ -7033,14 +7004,14 @@ export class LogSession {
 
   /** One page of `domain` from the service, after these cursors. What this device handed in itself comes back as a row alone, and gets its bytes here. */
   async #pull(domain: string, from: Pick<ServiceCursor, 'entries' | 'votes'>): Promise<PullAfterResponse> {
-    const own = this.#handedIn.get(domain), have = [...own?.keys() ?? []].slice(0, PULL_HAVE_MAX)
+    const own = this.#at.handedIn.get(domain), have = [...own?.keys() ?? []].slice(0, PULL_HAVE_MAX)
     const page = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, from.entries, { limit: PULL_PAGE_ENTRIES, votesAfter: from.votes, ...(have.length > 0 ? { have } : {}), ...this.#reader(domain) }))
     return this.#withOwn(domain, page, have)
   }
 
   /** `page` with the bytes of the entries this device handed in. `asked`: the pull went to the end with these, so whatever of them didn't come lies before it. */
   #withOwn(domain: string, page: PullAfterResponse, asked: readonly string[]): PullAfterResponse {
-    const own = this.#handedIn.get(domain)
+    const own = this.#at.handedIn.get(domain)
     if (own === undefined) return page
     const whole = (rows: readonly StoredLogEntry[]) => rows.map(row => {
       const entry = own.get(row.copy)
@@ -7050,7 +7021,7 @@ export class LogSession {
     })
     const filled = { ...page, entries: whole(page.entries), votes: whole(page.votes) }
     if (!page.more) for (const copy of asked) own.delete(copy)
-    if (own.size === 0) this.#handedIn.delete(domain)
+    if (own.size === 0) this.#at.handedIn.delete(domain)
     return filled
   }
 
@@ -7060,14 +7031,14 @@ export class LogSession {
     if (this.#heldForCheckpoint.has(domain)) return 0
     // An entry here waits for the group's key: ask for it, in case somebody sealed it to this device since
     if (this.#entries.unread(domain) !== undefined) await this.#lookAgain(true)
-    let cursor: string = this.#serviceCursors.get(domain) ?? ''
-    let votesAfter = this.#voteCursors.get(domain) ?? ''
+    let cursor: string = this.#at.cursors.get(domain) ?? ''
+    let votesAfter = this.#at.voteCursors.get(domain) ?? ''
     let added = 0
     for (;;) {
       const response = initialPage ?? await this.#pull(domain, { entries: cursor, votes: votesAfter })
       initialPage = undefined
       checkPullProgress(response, cursor, votesAfter)
-      this.#hostRestored = response.restored ?? null
+      this.#at.restored = response.restored ?? null
       const page = await this.#takeEntries(domain, response.entries, 'service', { keys: response.keys })
       perfCount('session.pull.pages')
       perfCount('session.pull.entries', response.entries.length)
@@ -7075,15 +7046,15 @@ export class LogSession {
       // After the entries: the authority's name who signs
       await this.#takeVotes(domain, response.votes, 'service', { keys: response.keys })
       votesAfter = response.nextVotes
-      this.#voteCursors.set(domain, votesAfter)
+      this.#at.voteCursors.set(domain, votesAfter)
       if (page.stopped) break
       cursor = response.next
-      this.#serviceCursors.set(domain, cursor)
+      this.#at.cursors.set(domain, cursor)
       this.#store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter })
       if (!response.more) break
     }
     await this.#askListed(domain)
-    this.#pulledVotes = true
+    this.#at.pulledVotes = true
     this.#votesMoved.delete(domain)
     this.#rereading.delete(domain)
     await this.#keysComing
@@ -7130,11 +7101,11 @@ export class LogSession {
     // None where the answer went on from this device's cursor: the pull brings them
     if (from !== 'cursor' && votes !== undefined && typeof nextVotes === 'string') {
       await this.#takeVotes(domain, votes, 'service', { keys: response.keys })
-      this.#voteCursors.set(domain, nextVotes)
+      this.#at.voteCursors.set(domain, nextVotes)
     }
     if (page.stopped || typeof cursor !== 'string') return
-    this.#serviceCursors.set(domain, cursor)
-    this.#store?.putServiceCursor(domain, { entries: cursor, votes: this.#voteCursors.get(domain) ?? '' })
+    this.#at.cursors.set(domain, cursor)
+    this.#store?.putServiceCursor(domain, { entries: cursor, votes: this.#at.voteCursors.get(domain) ?? '' })
   }
 
   /**
@@ -7700,13 +7671,13 @@ export class LogSession {
   /** The votes on `domain` the service holds past those read, without its entries. */
   async #pullVotes(domain: string): Promise<void> {
     if (this.host === null) return
-    const entries = this.#serviceCursors.get(domain) ?? ''
+    const entries = this.#at.cursors.get(domain) ?? ''
     for (;;) {
-      const votesAfter = this.#voteCursors.get(domain) ?? ''
+      const votesAfter = this.#at.voteCursors.get(domain) ?? ''
       const page = await this.#pull(domain, { entries, votes: votesAfter })
       await this.#takeVotes(domain, page.votes, 'service', { keys: page.keys })
       if (page.nextVotes === votesAfter) return
-      this.#voteCursors.set(domain, page.nextVotes)
+      this.#at.voteCursors.set(domain, page.nextVotes)
     }
   }
 
@@ -7899,8 +7870,6 @@ export class LogSession {
   readonly #unsent = new Map<string, string>()
   /** Writes of this device that came back from the service or a link: somebody else holds them. */
   readonly #heldElsewhere = new Set<string>()
-  /** Whether the service answered this session's last requests: only then does a new write count as given to it at once. */
-  #serviceAnswers = true
 
   #noteHeld(domain: string, factId: string): void {
     if (!this.#origins.has(factId) || this.#heldElsewhere.has(factId)) return
@@ -7913,7 +7882,7 @@ export class LogSession {
     const { id: factId, head } = entry
     this.#unsent.set(factId, domain)
     if (this.#mayWriteFrom(domain, entry) > 0) return true
-    if (this.host === null || !this.#online || !this.#serviceAnswers || this.#heldBackTimes(domain).has(head.at!)) return true
+    if (this.host === null || !this.#online || !this.#at.answers || this.#heldBackTimes(domain).has(head.at!)) return true
     this.#unsent.delete(factId)
     return false
   }
@@ -7955,9 +7924,9 @@ export class LogSession {
     if (this.host === null || !this.#online) return at
     const old = new Set(this.#pendingOutbox.filter(item => this.#agedAt(item, at)).map(item => item.domain))
     // A request that says nothing about the writes goes first: while it fails, none of them counts as given away
-    if (old.size > 0 || (!this.#serviceAnswers && this.#pendingOutbox.length > 0)) {
+    if (old.size > 0 || (!this.#at.answers && this.#pendingOutbox.length > 0)) {
       const reads = await this.#refreshAuthority()
-      this.#serviceAnswers = true
+      this.#at.answers = true
       // The service refuses each write by itself: nothing of the log can be read first
       if (!reads) return at
     }
@@ -7967,7 +7936,7 @@ export class LogSession {
       } catch (err) {
         if (!isReadRefused(err)) throw err
       }
-      if (!this.#prunedBehind.has(domain) && !this.#heldForCheckpoint.has(domain)) continue
+      if (!this.#at.prunedBehind.has(domain) && !this.#heldForCheckpoint.has(domain)) continue
       await this.#pullVotes(domain)
       await this.#rebuildDomainEngine(domain)
     }
@@ -8564,7 +8533,7 @@ export class LogSession {
       },
       computation: base === undefined ? { kind: 'local-replay' }
         : { kind: 'checkpoint-trusted', throughMs: base.throughMs, stateRoot: base.stateRoot, entryCount: base.log.count },
-      availability: this.#prunedBehind.has(domain) ? { kind: 'pruned' }
+      availability: this.#at.prunedBehind.has(domain) ? { kind: 'pruned' }
         : base === undefined ? { kind: 'history-complete' } : { kind: 'checkpoint', throughMs: base.throughMs },
     }
   }
@@ -9408,10 +9377,6 @@ export class LogSession {
     return policy?.kind === 'sequencer' && this.#seatIn(policy) === 0 ? policy : null
   }
 
-  /** Domains whose certificates the service was asked for since this session opened. */
-  readonly #pulledCertificates = new Set<string>()
-  /** Where each domain's certificates end at the service, as it last said (`CertificatePage.tip`). */
-  readonly #serviceTips = new Map<string, ChainEnd | null>()
 
   /**
    * Settle what is due in the domains this device sequences, one batch each. A batch is on this
@@ -9423,7 +9388,7 @@ export class LogSession {
     const signed: SequenceCertificate[] = []
     for (const domain of this.#domainSpecs.keys()) {
       const policy = this.#sequences(domain)
-      if (policy === null || (this.host !== null && !this.#pulledCertificates.has(domain))) continue
+      if (policy === null || (this.host !== null && !this.#at.certificates.has(domain))) continue
       if (this.#now() < this.#laneRecord(domain)!.chain.atMs + Math.max(1, policy.intervalMs) || this.#writingBehind(domain)) continue
       if (this.#signingBatch.has(domain)) continue
       this.#signingBatch.add(domain)
@@ -9565,20 +9530,20 @@ export class LogSession {
         try { return [unpackCertificate(this.logId, domain, c)] } catch { return [] }
       })
       // First, so that what it brings doesn't count as something the service lacks (`owedCertificate`)
-      this.#serviceTips.set(domain, page.tip)
+      this.#at.tips.set(domain, page.tip)
       await this.ingestCertificates(certificates)
       // A page may end between two certificates of one height
       const last = page.certificates.at(-1)?.height ?? from
       asked = page.more && last > from ? Math.max(from + 1, last - 1) : this.#lanes.runtime.lacks(domain, page.tip, from)
     }
-    this.#pulledCertificates.add(domain)
+    this.#at.certificates.add(domain)
     if (this.#start(domain) !== null && this.#evidenceMoved(domain)) this.#notifyChange([domain])
   }
 
   /** Read the service's certificates of every domain on the lane not read since this session opened (a boot answer carries none). */
   async pullCertificates(): Promise<void> {
     for (const domain of this.#domainSpecs.keys()) {
-      if (this.#pulledCertificates.has(domain) || this.#laneSegments(domain) === null) continue
+      if (this.#at.certificates.has(domain) || this.#laneSegments(domain) === null) continue
       try { await this.#pullCertificates(domain) } catch (err) { if (!isReadRefused(err)) throw err }
     }
   }
@@ -9588,7 +9553,7 @@ export class LogSession {
    * lacks as far as it knows, and this device's place among the members; else null.
    */
   owedCertificate(domain: string): { readonly head: string; readonly member: number } | null {
-    const served = this.#serviceTips.get(domain), lane = this.#laneRecord(domain)
+    const served = this.#at.tips.get(domain), lane = this.#laneRecord(domain)
     if (served === undefined || lane?.policy == null || this.#lanes.runtime.owes(domain, served) === null) return null
     const member = this.#seatIn(lane.policy)
     return member < 0 ? null : { head: lane.chain.head, member }
@@ -9611,7 +9576,7 @@ export class LogSession {
       }
       return { whole: true, lacks }
     }
-    for (const [domain, tip] of this.#serviceTips) {
+    for (const [domain, tip] of this.#at.tips) {
       for (const c of runtime.evidence(domain)) if (!this.#served.has(c.digest)) { await put(domain, [c]); this.#served.add(c.digest) }
       // Down from the end of the chain, twice as deep each time, until the service holds what the lowest of them goes on from
       for (let from = runtime.owes(domain, tip); from !== null;) {
@@ -9620,7 +9585,7 @@ export class LogSession {
         const { whole, lacks } = await put(domain, owed)
         if (!whole) break
         const { height } = end.certificate.batch
-        this.#serviceTips.set(domain, { height, head: end.digest })
+        this.#at.tips.set(domain, { height, head: end.digest })
         from = lacks === null || lacks > from ? null : Math.max(0, lacks - 1 - 2 * (height - lacks))
       }
     }
@@ -10334,7 +10299,7 @@ export class LogSession {
   }
 
   /** Whether the votes of this key that others hold were read once: with a service, by a boot or a pull. A device whose store was lost would otherwise begin a second chain. */
-  get #votesRead(): boolean { return this.host === null || this.#lastBootResponse !== null || this.#pulledVotes }
+  get #votesRead(): boolean { return this.host === null || this.#at.lastBoot !== null || this.#at.pulledVotes }
 
   /** Why this device votes no more (`SessionVotes.error`), or why it only lists and closes and takes no part in agreeing (`SessionClosings.error`, `SessionPlaces.error`). Null while all is well. */
   get votingError(): string | null { return this.#votes.error ?? this.#closings.error ?? this.#places.error }
@@ -10349,9 +10314,6 @@ export class LogSession {
       evidence: (domain, e) => { this.#verifiers.evidence(domain, e) },
     }
   }
-
-  /** Whether the service's votes were read by a pull (`#votesRead`). */
-  #pulledVotes = false
 
   /** The author time this device signs a new fact of `domain` with: its clock, kept above all that voters have closed and its last write. */
   /** An explicit author time must not precede the genesis: every replica would refuse the fact (`before_genesis`). */
@@ -10713,7 +10675,7 @@ export class LogSession {
 
   /** The state of `engine`, which folded `count` entries since the base, the last of them `entries`, as this device's own base; null where something before the cut may still change. */
   #makeOwnBase(domain: string, facts: readonly FoldItem[], count: number, engine: DomainFoldEngine, throughMs: number | null, before: OwnBase | undefined): { readonly record: OwnBase; readonly base: LogBase } | null {
-    if (throughMs === null || this.#entries.unread(domain) !== undefined || this.#prunedBehind.has(domain) || this.#rereading.has(domain) || this.#checkpointStale.has(domain) || this.#lacksHistory(domain) !== null || this.hasOwnUndecided(domain, throughMs)) return null
+    if (throughMs === null || this.#entries.unread(domain) !== undefined || this.#at.prunedBehind.has(domain) || this.#rereading.has(domain) || this.#checkpointStale.has(domain) || this.#lacksHistory(domain) !== null || this.hasOwnUndecided(domain, throughMs)) return null
     const log = this.#logRows(domain, count), { cut, positionMs } = standingAt(this.#authorityView!, domain, throughMs, log)
     if (cut.authorityMs > (this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
     if (this.#lagsBehind(engine, domain, positionMs)) return null
@@ -12178,7 +12140,7 @@ export class LogSession {
       keyOf: this.keyOf,
       learn: (ids, keyOf, there) => {
         for (const id of ids) {
-          if (there) this.#keysThere.add(bytesToHex(id))
+          if (there) this.#at.keys.add(bytesToHex(id))
           if (this.keys.stays(id)) continue
           const key = keyOf(id)
           if (key !== null) this.keys.add(key)
@@ -12688,7 +12650,7 @@ export class LogSession {
       groupKeys: this.#groupKeys,
       pseudonymSeeds: this.#pseudonymSeeds,
       get host() { return session.host },
-      noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
+      noteHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
       familyRootIfCopy: (...args) => this.#familyRootIfCopy(...args),
       logGenesis: () => this.#logGenesis(),
     }
@@ -12767,8 +12729,8 @@ export class LogSession {
       sealForNow: items => sealForNow(this.#authoringAccess, items),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: (domain, entries) => this.#prepareInlineDeclaredContent(domain, entries),
-      noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
-      clearHostHolds: () => { this.#hostHolds.clear() },
+      noteHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
+      clearHostHolds: () => { this.#at.holds.clear() },
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
       refreshAuthority: () => this.#refreshAuthority(),
       get outside() { return session.outside },
@@ -12793,7 +12755,7 @@ export class LogSession {
       takeBootDelta: (domain, response, from) => this.#takeBootDelta(domain, response, from),
       repairServiceVotes: (domain, given) => this.#entries.again(votesDomain(domain), given),
       authorNow: domain => this.#authorNow(domain),
-      serviceCursors: this.#serviceCursors,
+      get serviceCursors() { return session.#at.cursors },
       get host() { return session.host },
       ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       logGenesis: (...args) => this.#logGenesis(...args),
@@ -12812,11 +12774,11 @@ export class LogSession {
       identity: this.identity,
       hostNow: (...args) => this.#hostNow(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
-      get lastBootResponse() { return session.#lastBootResponse },
-      set lastBootResponse(value) { session.#lastBootResponse = value },
+      get lastBootResponse() { return session.#at.lastBoot },
+      set lastBootResponse(value) { session.#at.lastBoot = value },
       takeCheckpointContent: nodes => this.takeCheckpointContent(nodes),
-      get skewMs() { return session.#skewMs },
-      set skewMs(value) { session.#skewMs = value },
+      get skewMs() { return session.#at.skewMs },
+      set skewMs(value) { session.#at.skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
       readRequest: () => this.#readRequest(),
       boxesListed: boxes => { this.#boxesListed(boxes) },
@@ -12837,7 +12799,7 @@ export class LogSession {
     return this.#recoveryAccessView = {
       store: this.#store,
       cas: this.#modulePrograms?.options.cas,
-      hostHolds: this.#hostHolds,
+      get hostHolds() { return session.#at.holds },
       publishContent: roots => this.publishContent(roots),
       holdFact: id => this.holdFact(id),
       get genesis() { return session.#genesis },
@@ -12850,8 +12812,6 @@ export class LogSession {
       handOut: (...args) => this.#handOut(...args),
       unrestorable: (...args) => this.#unrestorable(...args),
       mayRestore: () => this.#mayRestore(),
-      governs: () => this.#authorityAllowsMe('govern'),
-      registers: () => this.#authorityView!.latest().registers,
       reads: () => this.#outside === null,
       // Not done yet: it names no store, so the next sync compares again
       noteOnlyHere: count => this.#noteAdded({ store: '', onlyHere: count }),
@@ -12905,7 +12865,7 @@ export class LogSession {
     if (this.#checkpointsAccessView !== undefined) return this.#checkpointsAccessView
     const session = this
     return this.#checkpointsAccessView = {
-      prunedBehind: this.#prunedBehind, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, entries: this.#entries, keyOf: this.keyOf, keys: this.keys,
+      get prunedBehind() { return session.#at.prunedBehind }, checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, entries: this.#entries, keyOf: this.keyOf, keys: this.keys,
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
       logRows: (domain, count) => this.#logRows(domain, count),
@@ -12974,7 +12934,7 @@ export class LogSession {
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       identity: this.identity,
       logId: this.logId,
-      get service() { return session.#host },
+      get service() { return session.host },
       get online() { return session.#online },
       withDomainLock: (...args) => this.#withDomainLock(...args),
       writing: (domain, authorTime) => this.#startWriting(domain, authorTime),
@@ -13031,7 +12991,7 @@ export class LogSession {
       assertBoundAt: (domain, topics, authorTimeMs) => this.#assertBoundAt(domain, topics, authorTimeMs),
       pseudonymFor: (...args) => this.#pseudonymFor(...args),
       modulePrograms: this.#modulePrograms,
-      hostHolds: this.#hostHolds,
+      get hostHolds() { return session.#at.holds },
       publishContent: (...args) => this.publishContent(...args),
     }
   }
@@ -13056,7 +13016,7 @@ export class LogSession {
     const session = this
     return this.#persistenceAccessView = {
       readyFor: entries => this.#readyFor(entries),
-      states: this.#states, checkpointBases: this.#checkpointBases, serviceCursors: this.#serviceCursors, voteCursors: this.#voteCursors,
+      states: this.#states, checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, get voteCursors() { return session.#at.voteCursors },
       addedToRestored: added => { this.#added = added },
       takeStoredVotes: async (domain, votes) => { if (votes.length > 0) await this.#entries.take(votesDomain(domain), votes, 'store') },
       peerCheckpoints: this.#peerCheckpoints,
