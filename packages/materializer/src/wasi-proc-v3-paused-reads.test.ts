@@ -1,14 +1,16 @@
 // A step that reads content its device does not hold pauses in the call and goes on where it is, so
 // nothing it did is repeated. Whether it paused, started again (an engine that cannot keep the stack)
 // or had everything in memory: the output, the fuel and the reads are the same.
+import { readFileSync } from 'node:fs'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { CAS_BLOB_CHUNK_BYTES, ContentAddressedStore, computeBlobDagHash, MemoryBytesStore, parseCasRef, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
 import { afterEach, expect, it } from 'vitest'
 import { HostFaultError } from './sandbox-errors.js'
-import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { compileWasmContinuation, compileWasmContinuationSide } from './wasm-continuation-compiler.js'
+import { sideBuildKey } from './program-builds.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { device, wat } from './wasi-proc-v3-test-fixture.js'
 
 const LIMITS = { maxMemoryBytes: 32 * 65_536, stackMemoryBytes: 1 << 20 }
@@ -218,4 +220,41 @@ it('an answer from the web whose body is not loaded yet is read once it is, and 
   expect(cold).toMatchObject({ status: 'exited', exitCode: 0 })
   expect(cold.stdout).toContain(new TextDecoder().decode(body))
   expect(cold).toEqual(await step(d.cas, next))
+})
+
+it('a program that loads libraries pauses in each dlopen for a build it lacks, and answers as with all of them compiled', async () => {
+  const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), libraries = ['liba.so', 'libb.so']
+  const main = await compileWasmContinuation(fixture('main.wasm'), { maxMemoryBytes: 4 << 20, stackMemoryBytes: 64 << 10, allowWasi: true })
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 4 << 20, maxFuel: 20_000_000,
+    program: await putWasmContinuationProgram(cas, main, 'public'),
+    packages: { lib: (await putTreeDag(cas, Object.fromEntries(libraries.map(name => [name, fixture(name)])), 'public')).ref },
+  }
+  const kept = new Map(await Promise.all(libraries.map(async name => {
+    const side = compileWasmContinuationSide(main, fixture(name))
+    return [sideBuildKey(main, side.sourceHash), await putWasmContinuationProgram(cas, side, 'public')] as const
+  })))
+  const run = async (find: (key: string) => Promise<string | undefined>) => {
+    clearPureWasiProcV3Memo()
+    resetPerfCounters()
+    const result = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, programBuilds: { find, built: async () => {} },
+      inputs: { quantum: { entry: '_start', tty: { raw: true }, env: { LD_LIBRARY_PATH: '/pkg/lib' }, stdin: 'abXtsq' } } })
+    return { result, pauses: perfCounters()['wasi-proc-v3.compile-pause'] ?? 0, restarts: perfCounters()['wasi-proc-v3.compile-restart'] ?? 0 }
+  }
+  const startingAgain = async (find: (key: string) => Promise<string | undefined>) => {
+    delete engine.Suspending
+    try { return await run(find) } finally { engine.Suspending = Suspending }
+  }
+  const built = (key: string) => Promise.resolve(kept.get(key)), none = () => Promise.resolve(undefined)
+  for (const find of [built, none]) {
+    clearSideBuilds()
+    const paused = await run(find)
+    expect(paused.result.output).toMatchObject({ stdout: expect.stringMatching(/^start\na: liba count=1007/u) })
+    expect(paused).toMatchObject({ pauses: 2, restarts: 0 })
+    clearSideBuilds()
+    const again = await startingAgain(find)
+    expect(again.result).toEqual(paused.result)
+    expect(again).toMatchObject({ pauses: 0, restarts: 2 })
+  }
 })

@@ -1,5 +1,5 @@
-// A call that reads content this device does not hold pauses the program until it is loaded, and is
-// then made again: nothing the step did before is repeated (docs/WASI_PROCESSES.md, "Loading packages
+// A call that reads content this device does not hold, or loads a library that is not compiled yet,
+// pauses the program until it is there, and is then made again: nothing the step did before is repeated (docs/WASI_PROCESSES.md, "Loading packages
 // and drive files"). The engine keeps the stack (`WebAssembly.Suspending`, `WebAssembly.promising`:
 // Chrome 137, Firefox 153, Safari 27, Node 24); where it cannot, the step starts again instead.
 
@@ -16,6 +16,8 @@ const PAUSING_CALLS: Readonly<Record<string, Readonly<Record<string, string>>>> 
     fd_pread: 'iiiIi', fd_read: 'iiii', fd_readdir: 'iiiIi', path_filestat_get: 'iiiii', path_open: 'iiiiiIIii', path_readlink: 'iiiiii',
   },
   wasi_ext: { path_stat: 'iiiii' },
+  // Loads a library: it changes nothing before all it needs is read and compiled
+  env: { dlopen: 'ii' },
 }
 /** What the host answers for a call that has to be made again: no errno is negative. */
 const AGAIN = -(2 ** 31)
