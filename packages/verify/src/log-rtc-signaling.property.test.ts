@@ -11,7 +11,7 @@
  * message arrives, in order. That is what makes the SDP, and the DTLS fingerprints in it, come from
  * the named member in this attempt, whichever process (a page's Worker or a native agent) signs.
  */
-import type { KeyHex, PrincipalId } from '@chronolog/canonical'
+import type { PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { LogSignals, createLogIdentity, decodeLogSignalFrame, signLogSignalFrame, verifyLogSignalFrame, type LogSignalsHost } from '@chronolog/peer-session'
@@ -27,13 +27,13 @@ const LOG_ID = 'ab'.repeat(32)
 const SIGNATURE_BYTES = 3309
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 /** The device keys the log's authority lists (Mallory's too: listed is not allowed), by key id. */
-const listed = new Map<string, KeyHex>()
-const list = (who: Identity) => { listed.set(who.id, who.publicKeyHex) }
-const resolveKey = (id: string): KeyHex | null => listed.get(id) ?? null
+const listed = new Map<unknown, Uint8Array>()
+const list = (who: Identity) => { listed.set(who.id, who.publicKey) }
+const keyOf = (id: unknown): Uint8Array | null => listed.get(id) ?? null
 
 /** `frame` with its fields changed (`change`) under its original signature, or re-signed by `signer` with the author kept. */
 function forge(bytes: Uint8Array, change: (text: string) => string, signer?: Identity): Uint8Array {
-  const { frame } = decodeLogSignalFrame(bytes, LOG_ID, resolveKey)
+  const { frame } = decodeLogSignalFrame(bytes, LOG_ID, keyOf)
   const text = frame.body.kind === 'clear' ? frame.body.text : ''
   const altered = signLogSignalFrame(signer?.signingSeed ?? createLogIdentity().signingSeed, {
     logId: frame.logId, author: frame.author, session: frame.session, seq: frame.seq, issuedAtMs: frame.issuedAtMs,
@@ -74,7 +74,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
       case 'impersonate': {
         // Named as the sender, signed by a device the log does not let read; and Mallory as herself
         deliver({ ...frame, bytes: forge(frame.bytes, rewriteBody, mallory) })
-        const own = verifyLogSignalFrame(frame.bytes, LOG_ID, resolveKey)
+        const own = verifyLogSignalFrame(frame.bytes, LOG_ID, keyOf)
         deliver({ ...frame, bytes: signLogSignalFrame(mallory.signingSeed, { ...own, author: mallory.id, body: { kind: 'clear', text: own.body.kind === 'clear' ? own.body.text.replaceAll(own.author, mallory.id) : '' } }).bytes })
         deliver(frame); return
       }
@@ -90,10 +90,10 @@ function relay(actions: readonly Action[], mallory: Identity) {
     app(identity: Identity, readers: ReadonlySet<string>, lifetime: AbortSignal): LogApplicationSession {
       list(identity)
       const host: LogSignalsHost = {
-        logId: LOG_ID, id: identity.id, publicKeyHex: identity.publicKeyHex, signingSeed: identity.signingSeed, lifetime,
+        logId: LOG_ID, id: identity.id, signingSeed: identity.signingSeed, lifetime,
         now: () => Date.now(),
         mayUseSignals: key => readers.has(key),
-        resolveKey, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true,
+        keyOf, missesKey: () => undefined,
         isReader: key => readers.has(key),
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),
@@ -105,7 +105,6 @@ function relay(actions: readonly Action[], mallory: Identity) {
       inboxes.set(identity.id, frame => { void engine.receiveRelayed({ f: frame.bytes }) })
       return {
         id: identity.id,
-        publicKeyHex: identity.publicKeyHex,
         identity,
         logId: LOG_ID,
         signal: lifetime,

@@ -100,7 +100,7 @@ beforeAll(async () => {
 }, 120_000)
 
 const genesis: AuthorityGenesis = {
-  logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
+  logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
   authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
   grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
 }

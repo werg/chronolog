@@ -4,6 +4,7 @@
  * (`watchSignals`, a hibernating WebSocket in a deployment), counting byte stores (store reads and
  * writes of the service and of each member device) and the in-memory WebRTC links' frames.
  */
+import type { WholeKey } from '../../packages/peer-session/src/log-keys.js'
 import { MemoryBytesStore, type BytesStoreEntry, type BytesStoreMutation, type BytesStoreCondition, type BytesStoreWriteOptions } from '../../packages/records/src/index.js'
 import { LOG_SERVICE_METHODS, type LogService, type LogServiceApi, type RelayedSignal } from '../../packages/peer-session/src/log-session.js'
 import { encodeLogWire } from '../../packages/peer-session/src/log-wire.js'
@@ -123,11 +124,11 @@ export function meteredHost(service: LogService, watchers: Watchers, m: Meter, o
   }]))
   // Frames go up the member's signal stream, the only signal channel (057f37dc): without it no
   // rendezvous reaches a peer and no link forms. Metered as stream frames, not HTTP requests
-  methods.relaySignalFrame = async (logId: string, frame: Uint8Array, to: string | null = null) => {
+  methods.relaySignalFrame = async (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
     m.relayed += 1
     // The stream message the client sends (log-service.ts `relaySignalFrame`): the frame and its recipient
-    m.relayedBytes += wireBytes({ relay: m.relayed, args: [logId, frame, to] })
-    return service.relaySignalFrame(logId, frame, to)
+    m.relayedBytes += wireBytes({ relay: m.relayed, args: [logId, frame, ...rest] })
+    return service.relaySignalFrame(logId, frame, ...rest)
   }
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     m.upgrades += 1

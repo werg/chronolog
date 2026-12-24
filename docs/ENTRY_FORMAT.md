@@ -3,7 +3,7 @@
 The hashes, ids, seals and bytes below are in `packages/kernel/src/entry.ts` (votes in `vote.ts`, what a program's domain reads of an entry in
 `log-entry.ts`), with vectors in `packages/kernel/vectors/entry-v2.json`. `entry-seals-v2.json` beside it has what a proof of one step is shown of an entry:
 some parts with their way to the root, head, seal and key, right ones and wrong ones. It replaces
-every signed form a log holds today: the fact, the batch proof, the envelope with its outer signature, and later the anchor statement and the checkpoint
+the signed forms a log held before: the fact, the batch proof, the envelope with its outer signature, the anchor statement and the checkpoint
 claim. There is one entry, one way to sign it and one id.
 
 ## 1. An entry
@@ -34,12 +34,12 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `do/0`, `do/1` … | topic, command, input, and a fuel limit if there is one | domains with programs |
 | `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority |
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
-| `expects` | topic and last write, for each topic whose state the author relies on | as today `assumes` |
-| `content` | ids of the content its programs may read | as today |
+| `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
+| `content` | ids of the content its programs may read | everywhere |
 | `approved` | the leaf (section 2) of each `do/n`, in their order: the author was shown these commands and agreed to them | domains whose program asks for it |
 | `with` | ids of those who sign along, ascending | section 3 |
 | `entry` | a whole entry: taken over from another log of the family, or the one inside a hidden author's | |
-| `family` | the family's root log: the entry may be taken over into its other logs | as today the target `family` |
+| `family` | the family's root log: the entry may be taken over into its other logs | public domains |
 | `after` | the id of the same author's entry before it, sections 3 and 6 | everywhere, required in chained domains |
 | `under`, `list/0` …, `also`, `closed`, `root`, `seen`, `place/0` …, `agree/0` … | section 11 | votes |
 
@@ -88,7 +88,7 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 
 | Part | Holds |
 |---|---|
-| `creator` | The public key that made the log |
+| `creator` | The id of the key that made the log |
 | `account` | The account it signed in as |
 | `created` | The date in ms |
 | `rules`, `roles` | The hashes of the rules and of the roles it starts with |
@@ -116,11 +116,11 @@ a small implementation of our own.
 
 **An author signs** `chronolog/entries/v2 ‖ count (u32) ‖ root over what is signed together`. For each entry that is its id, and in a private domain
 `K(sent)` over its id ‖ `BLAKE3(CBOR([group, epoch, nonce, BLAKE3(ciphertext)]))` (section 5). For a single entry `count` is 1, the root is the digest
-itself, and there is no path. So there is one check and no second form for batches. Up to 1,024 entries can be signed together, as today, in the tree
+itself, and there is no path. So there is one check and no second form for batches. Up to 1,024 entries can be signed together, in the tree
 of RFC 6962 (the larger left half is a power of two) with pairs under `K(together)`. All of them have the same author.
 
 **The id covers neither the signature nor the sealing.** So one entry keeps one id if it is signed again with the same content and `seed`, or sealed
-again after a change of the group's key. Today both give a second id.
+again after a change of the group's key.
 
 **The id says what counts, the copy says which bytes.** In a public domain both are the same. In a private one a copy's digest is the `K(sent)` above:
 it fixes every byte of the ciphertext.
@@ -245,21 +245,29 @@ command's place in the entry (`do/n`), `slot` the name its program gives it.
 ## 4. The author's id and key
 
 `by = SHA-256("chronolog/principal/v2" ‖ CBOR([scheme, key]))`, with the scheme's name, today `ml-dsa-65`. So one id can never stand for two kinds of
-signature. Today only the key's bytes are hashed.
+signature.
 
-**The authority names people by id too,** in every relation (section 12). Whole keys stand only where a signature has to be checked before anybody can look
-one up: in the genesis, in a policy given to a pure verifier (sequencer, committee), beside the signatures under another log's view, and in an invitation,
-whose key signs once and belongs to nobody.
+**Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
+its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
+members of an ordering policy (a pure verifier checks their batches, whose certificates name them by their place there), and an invitation, whose key signs
+once and belongs to nobody.
 
-**Keys travel beside entries and not in them.** Whoever sends entries adds the keys of those authors whose keys they haven't sent on this connection.
-The receiver hashes a key, compares it with `by`, and keeps it once for the log. An entry shown to somebody outside carries its key along.
+**Keys travel beside, each once.** Whoever sends something signed adds a list of whole keys, `[scheme, key]`: those the other side lacks as far as the
+sender knows. The receiver hashes each one, so a wrong one is as good as none, and keeps it once for the log.
 
-**If the key is missing:**
+- *A device to the service:* a key goes along with the first thing it signed. If the service lacks one after all, for example since it was put back from an
+  older copy, it answers `KEY_NEEDED`, and the device sends that entry again with its keys. It says so only to who may know that the entry's author is on
+  the log. To anybody else it answers what it answers a stranger.
+- *The service to a device:* an answer brings the keys whose first entry lies after the asker's cursor. Whoever read on from there has the others.
+- *Over a link:* the first message that needs a key brings it, and later ones don't.
+- *Shown to somebody outside:* a path, a certificate or an export has one list `keys` with exactly the signers in it.
 
-- *The authority knows the id:* the entry waits like one whose content is missing, and the key is asked for. Only members can cause that, and their
-  limits hold.
-- *It doesn't:* **nothing is held.** The entry is dropped and not remembered as seen, so the next comparison offers it again, and the answer to the
-  sender says which key was missing. Newcomers and guests always send their key along.
+**Whoever lacks a key asks for it by id,** with `keys(logId, ids)` at the service and the same question over every link, whatever was signed. Until it comes
+the entry or vote waits like one whose content is missing. Nothing is refused for that, and nobody votes for what they can't check. Who a key belongs to
+is asked of the service only where that tells it nothing: on a log with hidden authors a device asks for all members' keys at once.
+
+**An entry by somebody the authority doesn't know** isn't held without its key. It is dropped and not remembered as seen, so the next comparison offers it
+again.
 
 **Who keeps the keys:** whoever keeps something signed by a key, or a checkpoint that names its id, keeps the key as long, removed devices included.
 
@@ -273,7 +281,7 @@ content = [ part, salt, place, way ]                            as any shown par
 ```
 
 - **The ciphertext** holds `[seed, parts]` without `content`, the only open part. It is always the first one, so everybody counts the others alike. It is
-  encrypted as today (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
+  encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
 - **Sealed again** under a newer epoch it is another copy of the same entry, with a new signature by the author. Those who sign along aren't needed.
@@ -287,7 +295,7 @@ content = [ part, salt, place, way ]                            as any shown par
   service, which can't see that they belong together.
 
 **If what is inside doesn't give the root in clear,** the author has signed something wrong, and the service can't notice. Every member finds the same
-once they have the key, and this copy is none. A member who doesn't have the key yet waits for it, as today.
+once they have the key, and this copy is none. A member who doesn't have the key yet waits for it.
 
 ## 6. Chained domains
 
@@ -356,7 +364,7 @@ The program's function gives the topics from the signed bytes, and what an autho
 be a second list that can contradict the first.
 
 - **Batch programs** (the ledger) name everything beforehand. Using a topic that isn't named refuses the entry: `topic:not_named`.
-- **Page programs** read what they want. The fold notes it while they run, as today.
+- **Page programs** read what they want. The fold notes it while they run.
 - **Both end in one record for each run:** topics with read, write or add. What has to run again after a late entry follows from this record alone.
 - **Adds to one topic are applied in the order of the log,** never reordered or combined, and after a late entry again from the last settled state.
   For a balance the order makes no difference, for a list that grows at its end it does. An add to a topic without a state may create nothing.
@@ -366,10 +374,10 @@ be a second list that can contradict the first.
 
 ## 9. What it costs
 
-Bytes for each entry, stored or sent. Today: measured with 6b74d1a0. Afterwards: the form above, filled with made-up values and encoded. The key, 1,952
-bytes, comes once for each author on top.
+Bytes for each entry, stored or sent. Before: the old forms, measured with 6b74d1a0. Now: the form above, filled with made-up values and encoded. The key, 1,952
+bytes, comes on top once for each author and reader (§4).
 
-| | Today, 1 part | Afterwards | Today, 10 parts | Afterwards |
+| | Before, 1 part | Now | Before, 10 parts | Now |
 |---|---:|---:|---:|---:|
 | Public, no input | 5,495 | 3,485 | 5,900 | 3,638 |
 | Public, 80 characters in each part | 5,582 | 3,572 | 6,770 | 4,508 |

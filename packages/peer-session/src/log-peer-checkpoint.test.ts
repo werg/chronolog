@@ -1,4 +1,5 @@
 import { bytesToHex, concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonical'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -30,7 +31,7 @@ const counted = (key: string) => perfCounters()[`mldsa65.verify:${key}`] ?? 0
  * A page of an owner (0) and a writer (1) whose service anchors alone. The window is short, but longer
  * than a loaded machine stands still: a write that reaches the service after it is refused as late.
  */
-const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 10_000, intervalMs: 0 }) })
+const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { slackMs: 10_000, intervalMs: 0 }) })
 
 /** Write `n` entries to `topic` as `app`, uploading as it goes. */
 async function write(app: LogApplicationSession, topic: 'feed' | 'notes', n: number, tag: string): Promise<void> {
@@ -91,12 +92,14 @@ describe('checkpoints from peers', () => {
     // carries the two sets apart), the signed roots are checked, each vote that came, and no entry behind the cuts
     expect(reduces()).toBeGreaterThanOrEqual(10)
     expect(reduces()).toBeLessThanOrEqual(2 * 10 + 3)
-    const came = votes.mock.calls.flatMap(([, those], i) => votes.mock.contexts[i] === joiner.session ? those.map(bytesToHex) : [])
+    const came = votes.mock.calls.flatMap(([, those], i) => votes.mock.contexts[i] === joiner.session ? those : [])
     votes.mockRestore()
     expect(came.length).toBeGreaterThan(0)
     // Each came once
-    expect(new Set(came).size).toBe(came.length)
-    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + came.length)
+    expect(new Set(came.map(bytesToHex)).size).toBe(came.length)
+    // The votes that show a checkpoint's root come with it, and then needn't come again by themselves
+    const shown = (await Promise.all(['authority', 'feed', 'secret'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes ?? [])
+    expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + new Set([...came.map(decodeAnyEntry), ...shown].map(({ seal }) => bytesToHex(seal.signatures[0]!))).size)
     // What it started from, it offers its own peers
     expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
 
@@ -134,7 +137,7 @@ describe('checkpoints from peers', () => {
     const root = (ref as { hash: string }).hash
     const forgedNodes: { hash: string; encoded: Uint8Array; partition: 'public' }[] = []
     for (const hash of await owner.cas.reachableExcept([root], new Set())) forgedNodes.push({ hash, encoded: (await owner.cas.getTransferBody(hash, 'none'))!.body, partition: 'public' })
-    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, nodes: forgedNodes } : null
+    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, keys: real.keys, nodes: forgedNodes } : null
 
     const joiner = await coldJoin(page, { serviceWaitMs: 1_500 })
     await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_STATE_INVALID'), { timeout: 30_000, interval: 100 })

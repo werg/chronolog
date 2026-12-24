@@ -16,7 +16,7 @@
 - [Verified observations on page logs](PAGE_OBSERVATIONS.md): sharing a page's result with another page or an outsider, checked by replay of the exact signed facts or by a zero-knowledge proof over them, with the source log's signed consent and no trusted notary.
 - [Verified sharing through pinned execution](VERIFIED_SHARING.md): the common execution and evidence architecture behind observations: a source computation is verified by its exact interpretation, programs and requests, by replay or by proof.
 - [Peer-to-peer page logs](PAGE_PEERS.md): linking a page log's members directly over WebRTC to carry facts, signed signals and presence, with the service as an untrusted store and fallback relay.
-- [Order and finality without a trusted clock](FINALITY.md): authored order, anchor statements from the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
+- [Order and finality without a trusted clock](FINALITY.md): authored order, votes of the log's own signers (admins, a committee or an optional notary), bounded backdating and the final cut.
 - [Browser storage](browser-storage.md): how a browser profile keeps its data in IndexedDB, shared safely across tabs.
 - [Parallel folds](PARALLEL_FOLDS.md): how a domain fold runs independent facts at once with serial results, derived applies, and OS runs executed once.
 - [Batch programs](BATCH_PROGRAMS.md): a WebAssembly module that keeps its own state tree and decides a whole batch of facts at once, such as a ledger.
@@ -52,14 +52,14 @@ These describe intended changes. Parts may not be implemented yet; each document
 
 - [`@chronolog/prolly`](../packages/prolly/src/index.ts): history-independent prolly trees, O(Δ) diffs and `hash-keyed` / `order-keyed` inclusion and absence proofs.
 - [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, and prolly-tree commitment proofs.
-- [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed facts, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
+- [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): ML-DSA-65 signed derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.
 - [`@chronolog/materializer`](../packages/materializer/README.md): the kernel, the JavaScript and WebAssembly sandboxes, fuel and stack limits, derivations and the standard modules.
 - [`chronolog-db`](../packages/sqlite-cas/README.md): Merkle-paged SQLite with full-text and vector search, and its deterministic profile.
 - [`@chronolog/authority`](../packages/authority/README.md) (internal, not published): signed records, application descriptions, admission evidence and host attestations. A host that only signs or verifies loads `@chronolog/peer-session/signing`.
 - [`@chronolog/crypto`](../packages/crypto/README.md): signatures, key encapsulation, envelope encryption and secret sharing.
-- [`@chronolog/protocol`](../packages/protocol/README.md): genesis, operations, encrypted envelopes and canonical order.
+- [`@chronolog/protocol`](../packages/protocol/README.md): ML-DSA-65 signing, canonical JSON, claims and effect identities.
 - [`@chronolog/canonical`](../packages/canonical/README.md): canonical CBOR and domain-separated hashing.
 - [`@chronolog/records`](../packages/records/README.md): byte stores, the content-addressed store and framed channels.
 - [`@chronolog/transport-webrtc`](../packages/transport-webrtc/README.md): WebRTC data-channel and media transport.

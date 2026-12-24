@@ -8,8 +8,7 @@ export * from './effect-release.js'
 export * from './effect-delivery.js'
 /**
  * The ids `ctx.effectId` gives a program, for a reader that holds the signed request and no session.
- * The request's topic is `application`; its `commandId` is the one the fact signs, or the fact's
- * intent id (`computeIntentId`) when it signs none.
+ * The request's topic is `application`; its `commandId` is the id of the entry's request.
  */
 export { applicationEffectId, commandRequestKey, type CommandRequestIdentity } from '@chronolog/protocol'
 

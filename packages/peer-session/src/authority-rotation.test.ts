@@ -1,6 +1,6 @@
 import { give } from './entries.fixture.js'
 import { expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeEntry, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
@@ -32,10 +32,15 @@ async function log(old: readonly Identity[], young: readonly Identity[]) {
     creator: owner, createdAtMs: clock.t, finality: policyOf(old), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }],
     initialAuthority: [...old, ...young].flatMap(k => admitAs(k.publicKeyHex, 'writer')),
   })
-  const open = (identity: Identity, store?: MemoryBytesStore) => new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
-    initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
-  })
+  const open = (identity: Identity, store?: MemoryBytesStore) => {
+    const session = new LogSession({
+      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
+      initialBindings: [{ domain: 'd', topic: 'list', programHash: LIST.hash, initialState: [] }], ...(store !== undefined ? { store } : {}),
+    })
+    // As a link does before it gives votes or a checkpoint
+    session.passKeys([owner, ...old, ...young].map(({ publicKey }) => [KEY_SCHEME, publicKey]))
+    return session
+  }
   const own = open(owner), olds = old.map(k => open(k)), youngs = young.map(k => open(k))
   await give(own, 'authority', facts)
   /** Everyone syncs through the first and signs what is due, twice. */
@@ -291,14 +296,14 @@ it('an offline certificate follows the rotation from the genesis alone; the repl
   const opened = (await own.openedVotes('authority')).filter(theirs), late = clock.t + 100_000
   const goesOn = (o: Identity, after?: string) => signedVote(o, { logId: genesis.logId, domain: 'authority', at: late, after, closed: late - SLACK })
   const more = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).at(-1)?.id)))
-  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry, keys }) => ({ entry, key: keys[0]![1], sealing: null }))] })
+  const stale = await certifyDomain(cas, { ...held, domain: 'authority', votes: [], authorityVotes: [...opened, ...more.map(({ entry }) => ({ entry, sealing: null }))] })
   expect(stale.certificate.cut).toEqual({ lane: 'authored-order', finalThroughMs: at })
 
   // Second votes that never list the rotation, after those before it: a reader with the genesis alone cannot tell
   const hiding = await Promise.all(olders.map(o => goesOn(o, votesBy(own, 'authority', o.publicKeyHex).filter(v => v.head.at! < at).at(-1)?.id)))
   const hidden = await certifyDomain(cas, {
     ...held, domain: 'authority', authorityFacts: before, votes: [],
-    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry, keys }) => ({ entry, key: keys[0]![1], sealing: null }))],
+    authorityVotes: [...opened.filter(v => decodeEntry(v.entry).head.at! < at), ...hiding.map(({ entry }) => ({ entry, sealing: null }))],
   })
   expect(hidden.certificate.segments).toHaveLength(1)
   expect((hidden.certificate.cut as { finalThroughMs: number }).finalThroughMs).toBeGreaterThan(at)

@@ -1,4 +1,4 @@
-import type { KeyHex } from '@chronolog/canonical'
+import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
@@ -23,15 +23,15 @@ const until = async (check: () => boolean, ms: number) => {
 /** Two sessions whose only path is a relay that runs `filter` over each frame; `skew` sets each one's clock off. */
 function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes => [bytes], skew: Record<'a' | 'b', number> = { a: 0, b: 0 }, presenceTtlMs = 1_500) {
   const ids = { a: createLogIdentity(), b: createLogIdentity() }
-  const keys = new Map<string, KeyHex>(Object.values(ids).map(id => [id.id, id.publicKeyHex]))
+  const keys = new Map<unknown, Uint8Array>(Object.values(ids).map(id => [id.id, id.publicKey]))
   const lifetime = new AbortController()
   const engines = {} as Record<'a' | 'b', LogSignals>
   const relayed: Record<'a' | 'b', Uint8Array[]> = { a: [], b: [] }
   for (const name of ['a', 'b'] as const) {
     const other = name === 'a' ? 'b' : 'a'
     const host: LogSignalsHost = {
-      logId: LOG_ID, id: ids[name].id, publicKeyHex: ids[name].publicKeyHex, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
+      logId: LOG_ID, id: ids[name].id, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async (_topic, bytes) => {
         relayed[name].push(bytes)
@@ -112,7 +112,7 @@ describe('presence hash chains', () => {
     // Genuine steps of another device's chain: one due within the clock skew is taken, one due
     // 40 s from now (beyond the 30 s skew) is not, though it hashes back
     const d = createLogIdentity(), session = '12'.repeat(16)
-    p.keys.set(d.id, d.publicKeyHex)
+    p.keys.set(d.id, d.publicKey)
     const values = createPresenceChain(64)
     const issuedAtMs = Date.now()
     const anchor = signLogSignalFrame(d.signingSeed, {
@@ -137,10 +137,10 @@ describe('presence hash chains', () => {
     // A third session that saw nothing: a tick alone tells it nothing
     const c = createLogIdentity()
     const lifetime = new AbortController()
-    const keys = new Map<string, KeyHex>([p.ids.a, p.ids.b, c].map(id => [id.id, id.publicKeyHex]))
+    const keys = new Map<unknown, Uint8Array>([p.ids.a, p.ids.b, c].map(id => [id.id, id.publicKey]))
     const third = new LogSignals({
-      logId: LOG_ID, id: c.id, publicKeyHex: c.publicKeyHex, signingSeed: c.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
+      logId: LOG_ID, id: c.id, signingSeed: c.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, keyOf: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined,
     }, { presenceTtlMs: 1_500 })
@@ -173,7 +173,8 @@ describe('presence hash chains', () => {
       logId, author: owner.id, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 4 * stepMs + 1_500,
       topic: LOG_PRESENCE_TOPIC, to: null, body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: [], links: [] }) }, chain,
     })
-    await service.relaySignalFrame(logId, anchor.bytes)
+    // Nothing the owner signed came before, so their key comes along
+    await service.relaySignalFrame(logId, anchor.bytes, undefined, [[KEY_SCHEME, owner.publicKey]])
     await expect(service.relaySignalFrame(logId, tick(2, values[3]))).rejects.toThrow('SIGNAL_REQUEST_INVALID')
     await expect(service.relaySignalFrame(logId, tick(2))).resolves.toMatchObject({ seq: 2 })
     await expect(service.relaySignalFrame(logId, tick(2))).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')

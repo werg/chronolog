@@ -134,7 +134,7 @@ describe('a key that orders a domain', () => {
   it('is refused by the service that is to hold such a log', async () => {
     const host = new LogService({ identity: service, store: new MemoryBytesStore(), now: () => T0 })
     const { genesis } = logOf(orders.publicKeyHex)
-    await expect(host.openLog({ genesis: { ...genesis, creatorPublicKeyHex: orders.publicKeyHex } })).rejects.toThrow()
+    await expect(host.openLog({ genesis: { ...genesis, creator: orders.id } })).rejects.toThrow()
     await expect(host.openLog({ genesis })).resolves.toBeDefined()
   })
 })

@@ -20,7 +20,7 @@ import { domainOptionsOf } from './domain-records.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
 
 const COUNTER_MODULE = `
 export default {
@@ -58,7 +58,7 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // `host-notary`: a deployed page's notary window, so a write stays provisional for minutes
-  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().voterKeyHex, { slackMs: 300_000 }) : quickFinality(host)
+  const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().voterId, { slackMs: 300_000 }) : quickFinality(host)
   const genesis = await createLog(host, { finality,
     creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],

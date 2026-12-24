@@ -22,7 +22,7 @@ async function notesLog(clock?: { t: number }) {
   const owner = createLogIdentity()
   const peer = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
     ...(clock !== undefined ? { createdAtMs: clock.t } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],

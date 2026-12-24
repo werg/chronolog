@@ -4,10 +4,10 @@ Status: proposal, not built. It comes after 0.4.0, and a TLA+ model comes before
 
 ## The problem
 
-Finality needs the signers' statements. Each time is decided by those who held a signer's role just
+Finality needs the signers' votes. Each time is decided by those who held a signer's role just
 before it ([policies](FINALITY.md#policies)), so the time up to a removal, and the removal itself, need
 the one who is removed. If that signer never signs again and the others can't reach the quorum without
-it, nothing from its last statement on ever turns final. Writes and reads go on, marked as not final.
+it, nothing from its last vote on ever turns final. Writes and reads go on, marked as not final.
 Without finality there is no new checkpoint either.
 
 0.4.0 leaves two cases:
@@ -107,10 +107,10 @@ into a new one.
 
 ## What it touches
 
-- `revoke_device`, `revoke_grant` and `recover` facts: the chain heads of the removed signer per domain.
+- `revoke_device`, `revoke_grant` and `recover` facts: the last votes of the removed signer per domain.
 - `LogAuthorityView.signerSegments`: the segments before a removal, without the removed signer from its
-  named head on. The pinned verifier takes segments and statements as they are now, so it doesn't change.
-- `AnchorBook`: a chain that ends at a named statement.
+  named head on. The pinned verifier takes segments and votes as they are now, so it doesn't change.
+- `VoteBook` (`vote-book.ts`): a chain that ends at a named vote.
 - The service's check on admission of a removal.
 - Checkpoints: the named heads belong to the registers at the cut.
 

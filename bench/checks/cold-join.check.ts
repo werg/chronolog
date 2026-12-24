@@ -53,7 +53,7 @@ async function join(page: Page, trust?: 'none') {
   return {
     app, ms: Math.round(ms),
     reduces: c['vm.reduce'] ?? 0,
-    factVerifies: c['mldsa65.verify:chronolog/fact/v1'] ?? 0,
+    factVerifies: c['mldsa65.verify:chronolog/entries/v2'] ?? 0,
     claimVerifies: c['mldsa65.verify:chronolog/log-checkpoint/v1'] ?? 0,
     checkpointBytes: app.peers.list().reduce((n, p) => n + p.facts.checkpointBytesReceived, 0),
     authorityFacts: app.session.authority?.size ?? 0,
@@ -62,7 +62,7 @@ async function join(page: Page, trust?: 'none') {
 
 describe('a peers-only cold join', () => {
   it(`starts from a linked peer's checkpoint and folds only the tail (${FACTS} facts, tail ${TAIL})`, async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_500, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { slackMs: 1_500, intervalMs: 0 }) })
     const owner = page.apps[0]!
     await write(owner, FACTS - TAIL, 'before')
     await finalAt(owner, FACTS - TAIL)

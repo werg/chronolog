@@ -20,7 +20,7 @@
 \* A parent fact reaches the copy in any order and any number of times:
 \* - as itself (service or peer link): only a `lineage` fact, the copy being in its lineage, not
 \*   dated before the copy's genesis (`BEFORE_GENESIS`), in an open window, once (`DUPLICATE_FACT`).
-\*   A `family` command enters as itself only its home log (`FAMILY_NOT_HOME`): here the parent.
+\*   A `family` command enters as itself only its home log (`ENTRY_ELSEWHERE`): here the parent.
 \* - as an import (`importFamilyFacts`): a `family` command not dated before the copy's genesis, in
 \*   an import a copy device signs now. Its place is the import's, after every window the copy's
 \*   signer closed, so an import is never late, however long ago the command was written. Any number
