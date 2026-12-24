@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateNode } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
 import { DomainStates } from './log-session-states.js'
+import { TopicNodes } from './topic-nodes.js'
 
 const id = (n: number): string => n.toString(16).padStart(64, '0')
 const AUTHOR = id(0xa)
@@ -153,7 +154,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const saved = tree.save(after)
     parts.put(saved.nodes)
     expect(parts.size.since).toBeGreaterThan(0)
-    const stayed = tree.onlyKept(after)
+    const stayed = tree.onlyKept([saved.ref.hash])
     parts.keep([saved.ref.hash], async () => [], stayed)
     const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map(node => { if (node === null) throw new Error('gone'); return node })
     const { rows: opened } = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(saved.ref)
@@ -166,6 +167,49 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const { rows: back } = await new DomainTree(key, { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }).open(old)
     await (back.states.raw('big-1') as TopicPage).hydrate()
     expect(back.states.get('big-1')).toEqual(topics['big-1'])
+  })
+
+  it.each(['made here', 'opened from the store'])('goes on over many sweeps with saves before they are done, and the store has all of it: %s', async how => {
+    for (let seed = 1; seed <= 6; seed++) {
+      let last = Promise.resolve(), n = seed
+      const random = (below: number): number => { n = (n * 48_271) % 0x7fffffff; return n % below }
+      const bytes = new MemoryBytesStore(), parts = new KeptParts(bytes, id(1), 'app', { write: op => { last = last.then(op) }, written: () => last })
+      const read = async (hashes: readonly string[]) => (await parts.read(hashes)).map(node => { if (node === null) throw new Error('gone'); return node })
+      const nodes = { all: read, here: parts.read.bind(parts), bad: parts.bad.bind(parts) }
+      let tree = new DomainTree(key, nodes), rows = rowsOf(topicsOf(4)), saved = tree.save(rows)
+      parts.put(saved.nodes)
+      for (let step = 0; step < 30; step++) {
+        if (how !== 'made here' && step % 10 === 0) { tree = new DomainTree(key, nodes); rows = (await tree.open(saved.ref)).rows }
+        const topic = `big-${random(4)}`, row = `t${topic.slice(4)}-${random(400)}`, page = rows.states.raw(topic)
+        if (page instanceof TopicPage) await page.hydrate()
+        const next = { ...rows, states: rows.states.snapshot() }
+        // Now and then a row is again what it was at first, so parts come back that a sweep took
+        next.states.set(topic, { ...stateOf(rows, topic) as object, [row]: random(2) === 0 ? (big(`t${topic.slice(4)}`))[row] : { n: step } })
+        rows = next
+        saved = tree.save(rows)
+        parts.put(saved.nodes)
+        // Nobody waits for the sweep
+        if (random(3) === 0) parts.keep([saved.ref.hash], async () => [], tree.onlyKept([saved.ref.hash]))
+      }
+      const opened = (await new DomainTree(key, nodes).open(saved.ref)).rows, whole = async (of: DomainRows) => {
+        for (const topic of of.states.keys()) { const page = of.states.raw(topic); if (page instanceof TopicPage) await page.hydrate() }
+        return Object.fromEntries(of.states)
+      }
+      expect(await whole(opened)).toEqual(await whole(rows))
+    }
+  })
+
+  it('forgets where content lies with the parts that named it, but not what it was told since', () => {
+    const tree = new DomainTree(key), topics = new TopicNodes(), content = id(0xc0), sealed = id(0xc1)
+    for (const places of [tree, topics]) {
+      places.tell([[content, sealed]])
+      const stayed = places.onlyKept([])
+      places.tell([[content, sealed]])
+      stayed(new Set())
+      expect(places.placeOf(content)).toBe(sealed)
+      places.onlyKept([])(new Set())
+      expect(places.placeOf(content)).toBeUndefined()
+    }
   })
 })
 

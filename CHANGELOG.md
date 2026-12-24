@@ -336,6 +336,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *A new orderer gathers for ten minutes* before its first batch (`gatherMs`), and first enters what fell away.
   - *A service keeps the bodies of an ordered domain* for the log's waiting time at least, also if `minAgeMs` of its retention is shorter.
 
+- **A fold that can't be saved ends no process and is said.** `status.unsavedFolds` names the domain and why, the fault goes to `reportError` where there is one and to the console else, and the next change saves all of it anew. Nothing written is lost by it.
+
 - **A device checks what the signers of roots say.** It compares every root that others sign with the state its own entries give, and in idle time it reads the entries under a state it started from. `status.wrongRoots` names each root that the log doesn't come to, and who signed it; a device that had started there folds the log from the start. `checkpoints.checkAfterMs` and `checkpoints.checkEntries` set when, and up to how many entries.
   - Gone: `authorityCheckpointWarnings`, `authorityCheckpointChecked` and `onAuthorityCheckpointChecked`, which did it for the authority alone.
 - **A genesis says who signs the roots, and a log can belong to a group.** Breaking.

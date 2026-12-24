@@ -63,6 +63,7 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
+import { reportFault } from './report-fault.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, principalOf, type PrincipalId, hexToBytes, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
@@ -2167,6 +2168,10 @@ export class LogSession {
   async flush(): Promise<void> {
     this.#assertOpen()
     await this.#saveFoldsWhole()
+    if (this.#foldingAnew.size > 0) {
+      await Promise.all(this.#foldingAnew.values())
+      await this.#saveFoldsWhole()
+    }
     await this.#store?.flush()
   }
 
@@ -10314,14 +10319,59 @@ export class LogSession {
     const authority = this.#foldAuthority()
     for (const domain of this.#foldCaptures) {
       this.#foldCaptures.delete(domain)
+      if (this.#foldBroken.has(domain)) { this.#saveAnew(domain); continue }
       try { this.#saveFold(domain, authority) } catch (error) {
-        if (!(error instanceof ContentPlaceMissing)) throw error
+        if (!(error instanceof ContentPlaceMissing)) { this.#foldNotSaved(domain, error); continue }
         // A private state names new content, which has to be sealed first: then the fold is saved as it stands by then
         const placing = this.#states.placeContent(domain).then(() => { this.#captureFold(domain) }, () => { perfCount('session.fold-snapshot.content-missing') })
           .finally(() => { this.#placing.delete(placing) })
         this.#placing.add(placing)
       }
     }
+  }
+
+  readonly #unsavedFolds = new Map<string, string>()
+  readonly #unsavedFoldListeners = new Set<() => void>()
+  /** Domains whose last save failed: what is in memory of their state's parts may be wrong. */
+  readonly #foldBroken = new Set<string>()
+  readonly #foldingAnew = new Map<string, Promise<void>>()
+
+  /** By domain, why this device couldn't save its fold. The entries are all kept, and what is shown is right. Until a save succeeds the log opens slower here: from the last fold that was saved, or from the start. */
+  get unsavedFolds(): ReadonlyMap<string, string> { return this.#unsavedFolds }
+
+  onUnsavedFold(listener: () => void): () => void {
+    this.#unsavedFoldListeners.add(listener)
+    return () => { this.#unsavedFoldListeners.delete(listener) }
+  }
+
+  #noteUnsaved(domain: string, why: string | null): void {
+    if (why === null ? !this.#unsavedFolds.delete(domain) : this.#unsavedFolds.get(domain) === why) return
+    if (why !== null) this.#unsavedFolds.set(domain, why)
+    for (const listener of [...this.#unsavedFoldListeners]) {
+      try { listener() } catch { /* A listener's failure is its own */ }
+    }
+  }
+
+  /** A fault of ours, which must end neither a process that has other logs too nor go unseen. */
+  #foldNotSaved(domain: string, error: unknown): void {
+    this.#foldBroken.add(domain)
+    this.#foldSaved.delete(domain)
+    this.#keptOutcomes.delete(domain)
+    this.#noteUnsaved(domain, error instanceof Error ? error.message : String(error))
+    reportFault(error)
+  }
+
+  /** Folds `domain` once more from its base and saves that. Where this fails too, the next change tries again, and nothing before it. */
+  #saveAnew(domain: string): void {
+    if (this.#closing !== null || this.#foldingAnew.has(domain)) return
+    const run = this.#withDomainLock(domain, async () => {
+      this.#foldBroken.delete(domain)
+      this.#pastKept.delete(domain)
+      const release = this.#states.renew(domain)
+      try { await this.#foldAnew(domain) } finally { release() }
+      this.#captureFold(domain)
+    }).catch((error: unknown) => { if (this.#closing === null) this.#foldNotSaved(domain, error) }).finally(() => { this.#foldingAnew.delete(domain) })
+    this.#foldingAnew.set(domain, run)
   }
 
   /** Content being sealed for folds that wait to be saved (`#saveFolds`). */
@@ -10372,12 +10422,14 @@ export class LogSession {
     }
     const settled = part(settledDigest, cached.engine, count, finalMs, 0)
     const live = liveDigest === undefined ? undefined : part(liveDigest, held.engine, held.items.length - settledItems.length, Number.MAX_SAFE_INTEGER, 1)
-    this.#foldSaved.set(domain, key)
     const snapshot: LogFoldSnapshot = { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, ...(own !== undefined ? { own: own.record } : {}), settled, ...(live !== undefined ? { live } : {}),
       steps: this.#keepSteps((standing ? held.items : settledItems).slice(before)), size: parts.size }
     this.#store?.putFoldSnapshot(domain, snapshot)
+    this.#foldSaved.set(domain, key)
+    this.#noteUnsaved(domain, null)
     perfCount('session.fold-snapshot.saved')
-    this.#states.sweep(domain, cached.engine.rows(), finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain)], async () => await this.#store?.namedParts(domain) ?? [])
+    // A live fold that isn't saved is folded anew soon, and saved then. Until then its parts are only in this store
+    if (live !== undefined || held.items.length === cached.applied) this.#states.sweep(domain, finalMs, [...partsNamed(snapshot), ...this.#checkpointParts(domain)], async () => await this.#store?.namedParts(domain) ?? [])
   }
 
   // --- This device's own base: where it starts a domain when it opens (`OwnBase`) ---
