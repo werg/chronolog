@@ -5,9 +5,9 @@ import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, createAuthorityEntry, delegationViewEntries, delegationViewRoot, signHostRequest, type AuthorityAssertion, type DelegationGrant } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { activateForeignImport, createLog, createLogIdentity, LogService, publishExportedView, type LogPrincipalIdentity } from './log-session.js'
+import { activateForeignImport, createLog, createLogIdentity, LogService, publishExportedView, type BootResponse, type LogPrincipalIdentity } from './log-session.js'
 import { signExportedViewCutQuorum, signQuorumRotationCert, verifyExportedViewCutQuorum, type ExportedViewCutQuorumAuth } from './log-signatures.js'
-import { encodeLogWire } from './log-wire.js'
+import { encodeLogValue } from './log-wire.js'
 
 const [ADA, BEN] = ['acct:ada', 'acct:ben']
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)
@@ -139,8 +139,8 @@ describe('a list other pages follow', () => {
   const viewName = 'home/delegation'
   const list = (...roles: [string, DelegationGrant['role']][]): DelegationGrant[] => roles.map(([accountId, role]) => ({ accountId, role }))
   /** Ada's Home, and a page of another service that follows its list. */
-  async function homes(options: Parameters<typeof page>[0] = {}) {
-    const home = await page(options), other = await page({ slackMs: 1_500 })
+  async function homes(options: Parameters<typeof page>[0] = {}, slackMs = 1_500) {
+    const home = await page(options), other = await page({ slackMs })
     await home.a.publishDelegationView(list([ADA, 'admin'], [BEN, 'writer']), { viewName })
     await other.a.importView({ alias: 'home', sourceHost: home.host, sourceLogId: home.genesis.logId, viewName })
     const follow = async () => { await other.a.importView({ alias: 'home', sourceHost: home.host }); return [...other.a.session.authority!.latest().registers.imports.get('home')!.grants!.values()].map(g => g.accountId) }
@@ -342,18 +342,19 @@ describe('a list other pages follow', () => {
     await other.close()
   }, 180_000)
 
-  it('costs a new device with a checkpoint the present set, however often it changed', async () => {
-    const h = await homes()
+  it('costs a new device with a checkpoint the present set, however often it changed, and the votes of the last window', async () => {
+    // Its window is longer than all the changes below take: the worst case, with a vote for each of them after the checkpoint's cut
+    const slackMs = 6_000, h = await homes({}, slackMs)
     const { a: laptop, phone } = h.home, { a: owner, host, genesis } = h.other
     const more = [await h.home.signIn(ADA), await h.home.signIn(ADA)]
     /** Open a new device while the history stays unanswered: what it loads until it knows the signers. */
     const opened = async () => {
       await owner.sync()
-      await new Promise(resolve => { setTimeout(resolve, 2_500) })
+      await new Promise(resolve => { setTimeout(resolve, slackMs + 1_000) })
       await host.vote()
       await owner.sync()
       expect((await owner.publishCheckpoint()).length).toBeGreaterThan(0)
-      let bytes = 0, history = 0
+      let bytes = 0, history = 0, voted = 0, votesBytes = 0
       let answer = () => {}
       const later = new Promise<void>(resolve => { answer = resolve })
       const metered = new Proxy(host, { get(target, name) {
@@ -365,7 +366,17 @@ describe('a list other pages follow', () => {
           // The history is read from the start; the authority's new entries from the checkpoint on
           const past = name === 'pullAfter' && args[1] === AUTHORITY_DOMAIN && args[2] === ''
           return result.then(async (x: unknown) => {
-            const size = encodeLogWire(x).length
+            // Of the votes only those from after the cut, and those the checkpoint names
+            if (name === 'boot') {
+              const { votes, bestCheckpoints } = x as BootResponse
+              for (const [domain, those] of Object.entries(votes)) {
+                const { throughMs, before = [] } = bestCheckpoints[domain]!, named = new Set(before.map(([, copy]) => copy))
+                expect(those.filter(v => v.at <= throughMs && !named.has(v.copy))).toEqual([])
+                voted += those.length
+              }
+              votesBytes += encodeLogValue(votes).length
+            }
+            const size = encodeLogValue(name === 'boot' ? { ...x as BootResponse, votes: {} } : x).length
             if (past) { await later; history += size } else if (name === 'boot' || name === 'getContent') bytes += size
             return x
           })
@@ -375,17 +386,18 @@ describe('a list other pages follow', () => {
       await app.sync()
       expect(history).toBe(0)
       expect(app.session.authority!.latest().registers.imports.get('home')!.quorum).toEqual(h.signers())
-      const until = bytes, registers = encodeLogWire([...app.session.authority!.latest().registers.imports]).length
+      const until = bytes, registers = encodeLogValue([...app.session.authority!.latest().registers.imports]).length
       answer()
       await app.caughtUp()
       expect(app.session.wrongRoots).toEqual([])
       await app.close()
-      return { until, history, registers }
+      return { until, history, registers, voted, votesBytes }
     }
     await laptop.updateViewSigners(viewName)
     await h.follow()
     const once = await opened()
-    for (let i = 0; i < 4; i++) {
+    const changes = 8
+    for (let i = 0; i < changes / 2; i++) {
       await laptop.updateViewSigners(viewName, { without: phone.publicKeyHex }); await h.follow()
       await laptop.updateViewSigners(viewName); await h.follow()
     }
@@ -394,6 +406,11 @@ describe('a list other pages follow', () => {
     // Beside the ids of the new entries, nothing grew: a step is some 30 KB
     expect(Math.abs(often.registers - once.registers)).toBeLessThan(16)
     expect(often.until - once.until).toBeLessThan(8_000)
+    // The votes come on top, and only those of the last window. At worst each change was listed and closed by votes of its own, in both domains,
+    // and each domain has one that names its state: 26 votes, 104 KB. Changes this close together share them: 11 votes, 42 KB
+    const worst = 3 * changes + 2
+    expect(often.voted).toBeLessThanOrEqual(worst)
+    expect(often.until + often.votesBytes).toBeLessThan(once.until + 8_000 + worst * 4_000)
     // The history, read in the background once, holds every step
     expect(often.history - once.history).toBeLessThan(8 * 45_000)
     for (const app of more) await app.close()
