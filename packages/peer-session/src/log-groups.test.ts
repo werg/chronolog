@@ -8,7 +8,7 @@ import { give } from './entries.fixture.js'
 import { settlementOf, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
-import { groupsOf } from './member-groups.js'
+import { groupsOf, openersAt } from './member-groups.js'
 import { loadCommitteeEngine } from './native.js'
 import { CALL_MS, VOTING_PERIODS } from './periods.js'
 import { said } from './votes.fixture.js'
@@ -55,8 +55,12 @@ describe('a log whose voters are enough for two groups', () => {
     for (let i = 0; i <= 4; i++) {
       const fixed = NEXT + i * HOUR - noticeMs
       await run(fixed - CALL_MS, HOUR / 2)
+      // At the last draw one of the eight keeps its number to itself
+      const { registers } = sessions[0]!.authority!.latest(), eight = openersAt(registers, { signers: k.map(x => x.id).sort(), liars: 1 }, NEXT + i * HOUR, VOTING_PERIODS), silent = i < 4 ? -1 : k.findIndex(x => x.id === eight[0])
+      await run(fixed, 5_000)
+      await run(fixed + 65_000, 5_000, sessions.filter((_, j) => j !== silent))
       await run(fixed + 70_000, 5_000)
-      expect(sessions.map(s => spoken(s).length)).toEqual(sessions.map(() => 12 + 8 * i))
+      expect([eight.length, ...sessions.map(s => spoken(s).length)]).toEqual([i === 0 ? 0 : 8, ...sessions.map(() => 12 + 8 * i - (i < 4 ? 0 : 1))])
     }
     clock.t = NEXT + 4 * HOUR + 60_000
     /** Each of `who` writes in a topic of its own, all at once: how long it took until all of them were in, and lasted, and in how many votes and bytes. */

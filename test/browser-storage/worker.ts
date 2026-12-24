@@ -43,8 +43,8 @@ async function exercise(store: BytesStore): Promise<void> {
   await store.put('evicted', new Uint8Array(65536))
   await store.delete('evicted'); await store.delete('evicted')
   check(await store.get('evicted') === null, 'local eviction removes exactly its key')
-  await fails(store.put('', Uint8Array.of(1)), 'OPFS_KEY_INVALID')
-  await fails(store.get('x'.repeat(4097)), 'OPFS_KEY_INVALID')
+  await fails(store.put('', Uint8Array.of(1)), 'RECORD_KEY_INVALID')
+  await fails(store.get('x'.repeat(4097)), 'RECORD_KEY_INVALID')
 }
 async function idbCompareAndSwap(name: string): Promise<void> {
   let a = await IndexedDbBytesStore.open(name), b = await IndexedDbBytesStore.open(name)
@@ -182,7 +182,7 @@ async function idbConformance(name: string): Promise<void> {
 
   // Corrupt envelope detection
   const database = await new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('chronolog-data:' + name, 5)
+    const request = indexedDB.open('chronolog-data:' + name)
     request.onsuccess = () => { resolve(request.result) }
     request.onerror = () => { reject(request.error) }
   })
