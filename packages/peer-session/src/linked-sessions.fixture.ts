@@ -19,10 +19,12 @@ const START = 1_766_400_000_000
 type Identity = ReturnType<typeof createLogIdentity>
 export interface Device { readonly identity: Identity; readonly store: MemoryBytesStore; session: LogSession; readonly stops: Map<Device, () => void> }
 
-export async function linkedSessions(n: number, others = 0, linked: (a: number, b: number) => boolean = () => true, options: Pick<LogSessionOptions, 'validates' | 'tagsFrom'> = {}, topics: readonly string[] = ['one', 'two']) {
+export async function linkedSessions(n: number, others = 0, linked: (a: number, b: number) => boolean = () => true, options: Pick<LogSessionOptions, 'validates' | 'tagsFrom'> & { readonly roots?: boolean } = {}, topics: readonly string[] = ['one', 'two']) {
+  const { roots = false, ...sessionOptions } = options
   const clock = { t: START }, owner = createLogIdentity(), k = Array.from({ length: n }, () => createLogIdentity()).sort((a, b) => (a.id < b.id ? -1 : 1)), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t,
+    ...(roots ? { signers: { roots: { keys: k.map(x => x.id), quorum: 'majority' } } } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
     initialAuthority: k.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'writer', `voter-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
     finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
@@ -30,7 +32,7 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
   const sent: { readonly from: Identity; readonly to: Identity; readonly message: PeerFactMessage; readonly bytes: number }[] = []
   const open = async (identity: Identity, store = new MemoryBytesStore()): Promise<Device> => {
     const session = await LogSession.open({
-      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store, ...options, now: () => clock.t, engine: loadCommitteeEngine,
+      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store, ...sessionOptions, now: () => clock.t, engine: loadCommitteeEngine,
       initialBindings: genesis.domains.flatMap(d => d.topics.map(topic => ({ domain: d.domain, topic, programHash: LIST.hash, initialState: [] }))),
     })
     return { identity, store, session, stops: new Map() }

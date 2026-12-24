@@ -23,7 +23,7 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 4, digest: '3190e8081a758d6842ae6ac93aad53d6af8861979e490f3c69c0a092d19da3ed' }
+const RECORDED = { protocol: 4, digest: 'e855e2d88f258ddb4630a85e9580435bf5a9a8908a167155808282dd2cbb9f66' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)
@@ -34,6 +34,7 @@ it('has another number once anything two builds must agree on is another', () =>
   const [seal] = sealEntries([entryId(head, entryRoot(seed, parts))], seed), entry = { head, seed, parts, seal: seal! }
   const digest = bytesToHex(sha256Sync(concatBytes(
     file('packages/state-tree/vectors/tree-v1.json'),
+    file('packages/peer-session/vectors/statements-v1.json'),
     file('test/fixtures/sequence/headers.json'),
     // A signature has random bytes in it, so what counts is all but them
     encodeEntry({ ...entry, seal: { ...entry.seal, signatures: entry.seal.signatures.map(s => new Uint8Array(s.length)) } }),

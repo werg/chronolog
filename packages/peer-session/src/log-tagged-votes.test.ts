@@ -150,4 +150,40 @@ describe('votes by tag in sessions', () => {
     expect(chains).toEqual(devices.map(() => chains[0]))
     for (const d of devices) await d.session.close()
   }, 60_000)
+
+  it('signs no root before the closing is final for it, also after a restart', async () => {
+    const { devices, open, link, until, quiet, clock } = await linkedSessions(5, 0, undefined, { tagsFrom: 4, roots: true })
+    // Write an entry and let it become accepted by tags, before its minute closes
+    const id = await write(devices[0]!, 'one', 'early')
+    await until(all(devices, 'accepted', id))
+    expect(devices.map(({ session }) => session.factStatus('notes', id))).toEqual(devices.map(() => 'accepted'))
+    // None of them can export/sign a root before the closing is final
+    for (const d of devices) expect(await d.session.exportCheckpoint('notes')).toBeNull()
+    // Even if one signer prematurely votes a root for the unclosed cut, none of the others co-sign it
+    clock.t += 1
+    const premature = clock.t + 59_999
+    expect(await devices[0]!.session.voteRoot('notes', { through: premature, authority: premature, root: new Uint8Array(32).fill(7) })).not.toBeNull()
+    await quiet()
+    const ownRoots = (d: Device) => d.session.votesOn('notes').filter(v => bytesToHex(v.head.by) === d.identity.id && v.parts.some(([name]) => name === 'root'))
+    for (const d of devices.slice(1)) expect(ownRoots(d)).toEqual([])
+    // Restart one voter while the closing is still open and the premature root is already stored
+    const [gone] = devices.splice(4, 1) as [Device]
+    for (const stop of gone.stops.values()) stop()
+    await gone.session.close()
+    const back = await open(gone.identity, gone.store)
+    for (const d of devices) link(d, back)
+    devices.push(back)
+    await quiet()
+    expect(back.session.factStatus('notes', id)).toBe('accepted')
+    expect(await back.session.exportCheckpoint('notes')).toBeNull()
+    expect(ownRoots(back)).toEqual([])
+    // Once the closing settles as final, the reopened voter exports and signs the root cleanly
+    await until(all(devices, 'final', id), 5_000)
+    const bundle = await back.session.exportCheckpoint('notes')
+    expect(bundle).not.toBeNull()
+    clock.t += 1
+    expect(await back.session.signCheckpoint(bundle!.base)).not.toBeNull()
+    expect(ownRoots(back).length).toBeGreaterThan(0)
+    for (const d of devices) await d.session.close()
+  }, 60_000)
 })
