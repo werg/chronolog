@@ -35,6 +35,7 @@ export {
   compareSemver,
   checkRuntimeManifestCompatibility,
 } from '@chronolog/protocol'
+export type { OwnVote } from './own-votes.js'
 export type {
   ChronologRuntimeInfo,
   ParsedSemver,
