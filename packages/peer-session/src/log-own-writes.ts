@@ -39,6 +39,9 @@ export interface LogRefusal {
   readonly withdrawn?: true
 }
 
+/** A refusal as stored, with what it takes to sign the write again. */
+type StoredRefusal = LogRefusal & { readonly own: OwnWriteRecord }
+
 /** What a followed write is, across its attempts. */
 export type OwnWriteState =
   | { readonly kind: 'pending' }
@@ -64,6 +67,8 @@ export interface OwnWriteRecord {
   readonly content?: readonly string[]
   /** What it shows of other logs (`LogSubmission.shown`), wire-encoded. */
   readonly shown?: string
+  /** When the request ends, if it counts once (`LogSubmission.once`): signed again it keeps that. */
+  readonly ends?: number | null
   /** Its first outcome in this device's fold (null: none yet). */
   readonly first: 'accepted' | 'rejected' | null
   /** Its facts, oldest first: the first signed, then each rebase or rewrite. */
@@ -99,6 +104,7 @@ export function rebaseMatches(codes: readonly string[], code: string): boolean {
 
 const decode = (bytes: Uint8Array): unknown => decodeLogWire(new TextDecoder().decode(bytes))
 const encode = (value: unknown): Uint8Array => utf8(encodeLogWire(value))
+const refusalIn = (bytes: Uint8Array): LogRefusal => { const { own: _own, ...refusal } = decode(bytes) as StoredRefusal; return refusal }
 const same = (a: Uint8Array | null, b: Uint8Array | null): boolean =>
   a === b || (a !== null && b !== null && a.byteLength === b.byteLength && a.every((x, i) => x === b[i]))
 
@@ -172,9 +178,36 @@ export class OwnWrites {
     const out: LogRefusal[] = []
     for (const key of await this.#keys(`la/${this.#access.logId}/refused/`)) {
       const bytes = await this.#access.store.get(key)
-      if (bytes !== null) out.push(decode(bytes) as LogRefusal)
+      if (bytes !== null) out.push(refusalIn(bytes))
     }
     return out.sort((a, b) => a.authorTimeMs - b.authorTimeMs || (a.operationId < b.operationId ? -1 : a.operationId > b.operationId ? 1 : 0))
+  }
+
+  /**
+   * Its person wants the refused write after all: sign it again on the current state, under its operation id. False where nothing is refused for good, the
+   * log withdrew it, or another tab does the same now.
+   */
+  async signAgain(operationId: string): Promise<boolean> {
+    await this.settled()
+    const store = this.#access.store, key = this.#refusedKey(operationId), bytes = await store.get(key)
+    if (bytes === null) return false
+    const { own, code, final } = decode(bytes) as StoredRefusal
+    if (!final || code === 'withdrawn' || this.#open.has(operationId)) return false
+    const record: OwnWriteRecord = { ...own, first: null, claim: { attempt: own.attempts.length, at: Date.now() } }, claimed = encode(record)
+    if (store.compareAndSwap === undefined) await store.put(this.#ownKey(operationId), claimed)
+    else if (!await store.compareAndSwap(this.#ownKey(operationId), null, claimed)) return false
+    // Followed only once it is signed: until then the refusal stands
+    let factId: string
+    try { factId = await this.#access.rebase(own, { factId: own.attempts.at(-1)!, code }) } catch (error) {
+      await store.delete?.(this.#ownKey(operationId))
+      throw error
+    }
+    const next = { ...own, first: null, attempts: [...own.attempts, factId] }
+    this.#open.set(operationId, { record, bytes: claimed })
+    await this.#claim(operationId, claimed, next)
+    await this.#withdraw(next)
+    this.schedule()
+    return true
   }
 
   /** The app showed the refusal: it leaves the list, and the write is no longer followed. */
@@ -268,15 +301,13 @@ export class OwnWrites {
       else if (record !== held.record) await this.#claim(operationId, held.bytes, record)
       return state.final ? undefined : 'accepted'
     }
-    const rebases = record.attempts.length - 1
+    // One tab signs each attempt again: the one whose claim of the record holds
+    const now = Date.now(), attempt = record.attempts.length, rebases = attempt - 1
+    if (record.claim?.attempt === attempt && now - record.claim.at < REBASE_CLAIM_MS) {
+      if (record !== held.record) await this.#claim(operationId, held.bytes, record)
+      return undefined
+    }
     if (late && record.onLateRefusal === 'rebase' && rebaseMatches(record.rebaseOn, state.code) && rebases < MAX_REBASES) {
-      // One tab rebases each attempt: the one whose claim of the record holds
-      const now = Date.now()
-      const attempt = record.attempts.length
-      if (record.claim?.attempt === attempt && now - record.claim.at < REBASE_CLAIM_MS) {
-        if (record !== held.record) await this.#claim(operationId, held.bytes, record)
-        return undefined
-      }
       record = { ...record, claim: { attempt, at: now } }
       if (!await this.#claim(operationId, held.bytes, record)) return undefined
       const claimed = this.#open.get(operationId)!
@@ -317,7 +348,7 @@ export class OwnWrites {
       rebased: record.attempts.filter(id => id !== state.factId),
       authorTimeMs: record.authorTimeMs,
     }
-    const bytes = encode(refusal)
+    const { claim: _claim, ...own } = record, bytes = encode({ ...refusal, own } satisfies StoredRefusal)
     const before = await store.get(key)
     if (same(before, bytes)) return
     // Recorded once, by the tab whose write of it holds; a changed record (final now) says nothing new
@@ -339,7 +370,7 @@ export class OwnWrites {
     if (store.delete === undefined) throw new Error('OWN_WRITES_STORE_UNDELETABLE')
     await store.delete(key)
     this.#reported.delete(record.operationId)
-    this.#emit({ ...(decode(before) as LogRefusal), withdrawn: true })
+    this.#emit({ ...refusalIn(before), withdrawn: true })
   }
 
   #emit(refusal: LogRefusal): void {

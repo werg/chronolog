@@ -54,8 +54,8 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
   const state: SignersState = { signers: undefined as never, lists: new Map(), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map() }
   const list = (keys: readonly string[], quorum: ListSettings['quorum'] = 'majority', weight = 1): SignerList =>
     signerList('rules', { ...USUAL_LIST, quorum }, Object.fromEntries(keys.map(k => [k, { weight, until: NO_END, since: 0 }]))) as SignerList
-  state.signers = firstSigners(group ? { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: {}, helpers: null, by: [], waitMs: 3 * DAY, need: 3 }
-    : { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: chance(0.8) ? { [PROOFS[0]!]: 'passkey', [PROOFS[1]!]: 'code' } : {}, helpers: chance(0.3) ? { weights: { [HELPERS[0]!]: 1, [HELPERS[1]!]: 2 }, threshold: 2 } : null, by: pick(COUNTING), waitMs: 3 * DAY, need: null },
+  state.signers = firstSigners(group ? { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: {}, helpers: null, by: [], waitMs: 3 * DAY, need: 3, handed: {} }
+    : { devices: Object.fromEntries(first.map(d => [d, 0])), proofs: chance(0.8) ? { [PROOFS[0]!]: 'passkey', [PROOFS[1]!]: 'code' } : {}, helpers: chance(0.3) ? { weights: { [HELPERS[0]!]: 1, [HELPERS[1]!]: 2 }, threshold: 2 } : null, by: pick(COUNTING), waitMs: 3 * DAY, need: null, handed: {} },
   [['roots', list(first, group ? 3 : 'any')], ['closings', list([...first, SERVICES[0]!])], ['closings:später', list(first, 'all', 0xffff_ffff)], ['list', list(first, group ? 3 : 'any')]], state)
   const start = structuredClone({ signers: (({ step: _step, former: _former, ...now }) => now)(state.signers), lists: Object.fromEntries(state.lists) })
 
@@ -72,7 +72,7 @@ export function randomChain(seed: number, facts = 40, deep = false): Chain {
     }
     const lists = Object.fromEntries(some(['roots', 'closings', 'closings:später', 'list'], 0.6).map(p => [p, chance(0.8) ? 1 : 1 + below(5)]))
     switch (below(9)) {
-      case 0: case 1: return { remove: some([...Object.keys(state.signers.devices), ...chance(0.2) ? SERVICES : []], 0.4).concat(pick(DEVICES)).filter((k, i, all) => all.indexOf(k) === i) }
+      case 0: case 1: return { remove: some([...Object.keys(state.signers.devices), ...chance(0.2) ? SERVICES : [], ...Object.keys(state.signers.handed)], 0.4).concat(pick(DEVICES)).filter((k, i, all) => all.indexOf(k) === i) }
       case 2: case 3: return { admit: pick([...DEVICES, KEYRING, HELD, ...chance(0.2) ? [STRANGER, ORDERS] : []]), lists: chance(0.1) ? { ...lists, nobody: 1 } : lists, ...chance(0.2) ? { until: 30_000_000 } : {} }
       case 4: return { proofs: Object.fromEntries(some([...PROOFS, ...chance(0.1) ? [HELD, KEYRING, DEVICES[0]!] : []], 0.5).map((p, i) => [p, i % 2 === 0 ? 'passkey' : 'code'])), helpers: chance(0.5) ? null : { weights: Object.fromEntries(some(HELPERS, 0.7).map(h => [h, 1 + below(3)])), threshold: 1 + below(4) } }
       case 5: return { service: pick([...SERVICES, DEVICES[0]!]), with: chance(0.2) ? null : pick([...SERVICES, DEVICES[1]!]) }

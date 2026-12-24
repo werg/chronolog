@@ -19,7 +19,7 @@ import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
-import { signQuorumRotationCert, verifyQuorumRotationCert, signMLDSA65Sync, LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { signMLDSA65Sync, LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
 import type { LogPrincipalIdentity } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
@@ -191,23 +191,4 @@ it('a protected main stays at its reviewed target across direct and stale writes
     expect(await write({ action: 'mergeMain', ref, from, issued, message, signature })).toBe(head === CHAIN[1]!.sha ? 'accepted' : 'rejected')
   }
   expect(await session.query('app', 'source', { kind: 'resolve', ref })).toMatchObject({ sha: CHAIN[1]!.sha })
-})
-
-it('checks release rotation against the exported view verifier', async () => {
-  const { session, members, imports, genesis } = await pageLog(['admin', 'admin', 'admin'])
-  const ids = members.map(m => m[1])
-  const keys = ids.map(who => who.id)
-  expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/release-channel']!, exportName: 'releaseChannel', imports })).ok).toBe(true)
-  let at = Date.now()
-  const write = async (command: string, input: Record<string, unknown>) =>
-    (await session.authorCommand({ domain: 'app', topic: 'releases', command, input, authorTimeMs: at += 10 })).provisionalOutcome!.status
-  const held = { authoritySeq: 0, signers: keys.slice(0, 3).sort(), threshold: 2 }
-  expect(await write('configure', { maintainers: held.signers, quorumThreshold: 2 })).toBe('accepted')
-  for (const voters of [[ids[0]!, ids[3]!], ids.slice(0, 2)]) {
-    const cert = signQuorumRotationCert(voters, { logId: genesis.logId, authoritySeq: 1, nextSigners: keys.slice(1).sort(), nextThreshold: 2, effectiveAtMs: at })
-    const check = verifyQuorumRotationCert(genesis.logId, held, cert)
-    const input = { ...cert, signatures: cert.signatures.map(s => ({ key: Buffer.from(s.key).toString('hex'), signature: Buffer.from(s.signature).toString('hex') })) }
-    expect(await write('rotate', input)).toBe(check.ok ? 'accepted' : 'rejected')
-    if (check.ok) expect(await session.query('app', 'releases', { kind: 'config' })).toMatchObject({ config: { maintainers: check.next.signers } })
-  }
 })

@@ -158,7 +158,7 @@ describe('a run of a descriptor that names an image', () => {
   it('a device that votes opens the page with the requests and the bytes of one that does not', async () => {
     const { img, source } = await sharedImage()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [source] }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
-    const finality = { signers: { roles: ['owner'] }, slackMs: 600_000, intervalMs: 0 } as const
+    const finality = { signers: { roles: ['owner'] }, quietMs: 600_000, intervalMs: 0 } as const
     const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'], finality }] })
     const { session, cas } = await device(host, genesis, owner, seen)
     await bindOs(session, cas, img.root)

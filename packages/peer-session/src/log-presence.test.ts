@@ -155,13 +155,13 @@ describe('a log whose members vote while they are there', () => {
     const { clock, ids, sessions } = await world(4)
     await run(clock, sessions, CALL - 1_000, HOUR / 4)
     // All that wakes a quiet device is the call
-    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL + 2_000))
+    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL + 500))
     await settle(clock, sessions)
     for (const s of sessions) {
       expect(presentEntries(s)).toEqual([])
       expect(votersAt(s, NEXT)).toEqual([...ids].sort())
     }
-    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL + HOUR + 2_000))
+    expect(sessions.map(s => s.nextVoteDueAt())).toEqual(sessions.map(() => CALL + HOUR + 500))
   }, 60_000)
 
   it('does not list an entry that leaves out somebody who is there, and settles it rightly all the same', async () => {

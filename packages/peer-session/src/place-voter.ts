@@ -201,6 +201,8 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
       if (place === null) { keeps = true; continue }
       topics.set(topic, { place, held: [...topics.get(topic)?.held ?? [], entry] })
       if (entry.atMs > place.closesMs && !mayStand(place, entry, times)) { wantsMs = Math.max(wantsMs, closingBefore(host, entry.atMs)); keeps = true; continue }
+      // It could have stood before a closing that is due by now, and this voter didn't name it in time: it comes after it
+      if (entry.atMs > place.closesMs && place.closesMs <= dueMs && !mine.has(entry.id)) { wantsMs = Math.max(wantsMs, place.closesMs); keeps = true; continue }
       const says = may(entry, place)
       if (says === false) never = true
       // One that nobody here can judge keeps the closing no longer than it keeps others from their place

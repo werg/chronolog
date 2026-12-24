@@ -95,7 +95,7 @@ Execution invariants:
 - `chronolog-pkg/v1` packages enforce scoped dependency resolution (eliminating diamond conflicts), package-local `./`/`../` relative imports, and per-package `builtins` capability attenuation.
 - Pure WASM reducers (`runtime: 'wasm-pure'`, `chronolog-wasm/v1` ABI) and `chronolog:wasm` libraries reject non-`chronolog` host imports and cache compiled `WebAssembly.Module` instances per `cas:sha256-...` hash. A pure WASM reducer is handed `topics` with the states of the topics its entry names (its commands' and those of `expects`); a write that needs another one's state names it there. Its `query` sees its own topic's state alone.
 - Missing CAS chunks, modules, packages, or SQLite pages trigger an **uncatchable host-level `MissingDependencyError`** that user JS `try/catch` cannot swallow; replay halts cleanly before that operation until the missing dependency arrives (from the host, a linked peer or another host of the log).
-- External Chronolog logs are never live-queried; a page log brings in another log's state as a view or relation import at a settled position ([page observations](PAGE_OBSERVATIONS.md)).
+- External Chronolog logs are never live-queried; a page log goes by rows of another log's state that its signers signed ([SHOWN](SHOWN.md)).
 
 ## 4. Fold State and Checkpoints
 
@@ -131,7 +131,7 @@ Opening a log must not take longer because the log got longer. So a device keeps
 - **Only what can't change any more goes into it:** every fact up to its time is final here, and so is the authority up to there. It leaves out the last 32 facts, so a list of the latest needs none from before. A new one is made after 64 more settled facts.
 - **It is nobody else's word.** Read evidence goes on saying `local-replay`, and what a published checkpoint is asked (what it covers, whether a newer one is due) is still answered by the published one below it.
 - **It gives way.** The device takes its history instead if the authority says something else about that time than it did, if a fact was withdrawn whose id it can't rule out, if a part of the state is gone from the store, or if an answer that was folded in proves false. It reads the entries from its own store and folds again from the start, or from the published checkpoint below.
-- **Who asks for the past gets it.** `history()`, `snapshotAt()`, observations, exports and forks read the older entries first (`holdEarlier`), which costs what reading them costs. Folding them again isn't needed, because what became of each was kept. The outcome of an own operation is found by its id alone.
+- **Who asks for the past gets it.** `history()`, `snapshotAt()`, exports and forks read the older entries first (`holdEarlier`), which costs what reading them costs. Folding them again isn't needed, because what became of each was kept. The outcome of an own operation is found by its id alone.
 
 ### Page-log folds: a fault of the device never decides a fact
 

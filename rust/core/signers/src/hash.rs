@@ -153,6 +153,7 @@ pub fn now_hash(n: &Now) -> Id {
         ("by", list(n.by.iter().map(hex).collect())),
         ("waitMs", number(n.wait_ms)),
         ("need", or_null(&n.need, |n| number(*n))),
+        ("handed", by_id(&n.handed, hex)),
     ]);
     hashed("chronolog/signers/v1", value)
 }
@@ -184,12 +185,10 @@ pub fn changes_hash(changes: &[Change]) -> Id {
         Change::Service { key, with } => {
             fields([("service", hex(key)), ("with", or_null(with, hex))])
         }
-        Change::Days { by, wait_ms } => {
-            fields([
-                ("by", list(by.iter().map(hex).collect())),
-                ("waitMs", number(*wait_ms)),
-            ])
-        }
+        Change::Days { by, wait_ms } => fields([
+            ("by", list(by.iter().map(hex).collect())),
+            ("waitMs", number(*wait_ms)),
+        ]),
         Change::Need(need) => fields([("need", or_null(need, |n| number(*n)))]),
         Change::List { list, settings: s } => {
             fields([("list", text(list)), ("settings", settings(s))])

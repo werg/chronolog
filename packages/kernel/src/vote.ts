@@ -55,7 +55,7 @@ export type AgreementStep = VoteQuestion & {
   readonly backed: number | null
   /** The first votes it rests on, one of each voter. For a closing they say what is in it. None `byStep`. */
   readonly votes: readonly Uint8Array[]
-  /** What the closing is about, where a domain is closed by windows. */
+  /** What the closing is about, where a domain isn't settled by topic. */
   readonly span: ClosingSpan | null
   /** What a settlement says, where voters name what comes next in each topic. */
   readonly settles?: Settles

@@ -52,7 +52,7 @@ const PROGRAMS = {
 
 async function fixture(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 2_500, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'db', 'vfs'] }] })
   const open = async (derive: 'execute' | 'trust', attest: boolean) => {
     const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,

@@ -41,7 +41,7 @@ async function setup() {
   const identity = createLogIdentity()
   const genesis = await createLog(service, {
     creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 't2'] }, { domain: 'later', topics: ['u'] }],
-    finality: { signers: { roles: ['owner', 'admin'] }, slackMs: 1_000, intervalMs: 0 },
+    finality: { signers: { roles: ['owner', 'admin'] }, quietMs: 1_000, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const sandbox = new QuickJsSandbox()

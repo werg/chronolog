@@ -1,5 +1,5 @@
 import { handIn, give, given, written } from './entries.fixture.js'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -31,7 +31,7 @@ async function counted(run: () => Promise<unknown>): Promise<readonly [signature
 it('on a device: an entry has as many signatures checked, votes read and policies checked after 1,000 closings as after 10', async () => {
   const clock = { t: START }, owner = createLogIdentity(), reader = createLogIdentity()
   const { genesis, entries: facts } = buildLogGenesis({
-    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [DOMAIN],
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }), domains: [DOMAIN],
     initialAuthority: admitAs(reader.publicKeyHex, 'reader'),
   })
   const open = (identity: Identity) => new LogSession({
@@ -84,7 +84,7 @@ it('on a service that signs: an entry has the same rows read, signatures checked
   } })
   const wake = () => new LogService({ identity, store: counting, now: () => clock.t, autoVote: false })
   let host = wake()
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [DOMAIN] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.publicKeyHex, { quietMs: 10, intervalMs: 0 }), domains: [DOMAIN] })
   let closings = 0
   const entry = async () => {
     clock.t += 20
@@ -107,7 +107,7 @@ it('on a service that signs: an entry has the same rows read, signatures checked
 
 it('new signers count from their rotation on, and the old ones no more, though the old policy was remembered', async () => {
   const clock = { t: START }, first = createLogIdentity(), second = createLogIdentity()
-  const policy = (key: Identity) => notaryPolicy(key.publicKeyHex, { slackMs: 10, intervalMs: 0 })
+  const policy = (key: Identity) => notaryPolicy(key.publicKeyHex, { quietMs: 10, intervalMs: 0 })
   const { genesis, entries: facts } = buildLogGenesis({ creator: first, createdAtMs: clock.t, finality: policy(first), domains: [DOMAIN], initialAuthority: admitAs(second.publicKeyHex, 'writer') })
   const open = (identity: Identity) => new LogSession({
     logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], now: () => clock.t,
@@ -134,4 +134,30 @@ it('new signers count from their rotation on, and the old ones no more, though t
   await give(late, AUTHORITY_DOMAIN, facts)
   await reconcilePeerSessions(a, late)
   expect([before, after].map(id => late.factStatus('d', id))).toEqual(['final', 'final'])
+}, 60_000)
+
+it('a service that signs looks once what it owes for all writes of half a second', async () => {
+  vi.useFakeTimers({ now: START, toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  try {
+    const identity = createLogIdentity(), owner = createLogIdentity(), store = new MemoryBytesStore(), looks: number[] = [], get = store.get.bind(store)
+    store.get = key => { if (key.endsWith('/d/d/duty')) looks.push(Date.now()); return get(key) }
+    const host = new LogService({ identity, store, now: () => Date.now() })
+    const genesis = await createLog(host, { creator: owner, createdAtMs: START, finality: notaryPolicy(identity.publicKeyHex, { quietMs: 500, intervalMs: 10_000 }), domains: [DOMAIN] })
+    await vi.advanceTimersByTimeAsync(30_000)
+    const write = async () => {
+      expect(await handIn(host, genesis.logId, { domain: 'd', ...written(owner, { logId: genesis.logId, domain: 'd', at: Date.now(), commands: [{ topic: 'd', command: 'add', input: 1 }] }) })).toMatchObject({ ok: true })
+    }
+    looks.length = 0
+    await write()
+    await vi.advanceTimersByTimeAsync(30_000)
+    // One write, one look, half a second after it: the vote is given then
+    expect(looks).toEqual([START + 30_500])
+    looks.length = 0
+    const from = Date.now()
+    for (let i = 0; i < 10; i++) { await write(); await vi.advanceTimersByTimeAsync(40) }
+    await vi.advanceTimersByTimeAsync(30_000)
+    // More came meanwhile: once more, half a second after the last of them
+    expect(looks).toEqual([from + 500, from + 860])
+    expect(await host.nextVoteAt(genesis.logId)).toBeNull()
+  } finally { vi.useRealTimers() }
 }, 60_000)

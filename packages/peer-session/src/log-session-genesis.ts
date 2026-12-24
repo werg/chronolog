@@ -6,7 +6,7 @@ import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityG
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
 import { signerKeys, votedOn, votesRecord } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
-import type { FamilyEntry } from './log-session-foreign.js'
+import type { FamilyEntry } from './log-session-family.js'
 import { isGenesisOf } from './genesis-parts.js'
 import { STANDARD_USES } from './program-registry.js'
 import { pseudonymHash } from './log-session-identity.js'
@@ -114,7 +114,7 @@ export function forkBaseThroughMs(base: ForkBase): number | null {
  * (`forkBaseThroughMs`). The base is every parent fact through its last tail fact in authored
  * order, so each one is dated before the copy and refused there as any fact dated before its
  * genesis (`BEFORE_GENESIS`): a base fact the copy folded into its initial bindings never enters it
- * again, by a family import or by direct delivery. Refused at `openLog`, `beginRestore` and by
+ * again, by a family import or by direct delivery. Refused at `openLog`, `giveCopy` and by
  * every session (`FORK_BASE_AFTER_GENESIS`).
  */
 export function assertForkBaseBeforeGenesis(genesis: Pick<DomainLogGenesis, 'createdAtMs' | 'origin'>): void {

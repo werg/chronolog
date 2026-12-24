@@ -15,7 +15,7 @@ import type { LogRows } from './log-rows.js'
 import { openBody, sealedEpoch } from './log-sealed-content.js'
 import type { DomainStates } from './log-session-states.js'
 import type { BatchBindRefused, BatchFinalState, BatchPayloadBound, FinalCut, LogSessionSnapshot } from './log-session-types.js'
-import { exactNames, syncTrackedBinding } from './release-migration.js'
+import { exactNames, syncBinding } from './binding-sync.js'
 
 /** What the calls need of their session. */
 export interface BatchCallsAccess {
@@ -140,7 +140,7 @@ export class BatchCalls {
     const program = { module, exportName, imports, builtins, ...(config === undefined || config === null ? {} : { config }), interpreterRef }
     return {
       ...program, topics, domain, interpreter, programHash: bindingProgramHash(program), initialState: a.initialState === undefined ? bound?.initialState : a.initialState,
-      revision: bound === undefined ? 0 : bound.revision + 1, boundMs: topics.map(() => 0), sinceMs: Number.MAX_SAFE_INTEGER, ...(bound === undefined ? {} : earlierBindings(bound, interpreterRef)),
+      revision: bound === undefined ? 0 : bound.revision + 1, boundMs: topics.map(() => 0), sinceMs: Number.MAX_SAFE_INTEGER, ...(bound === undefined ? {} : earlierBindings(bound, { interpreterRef, ...(!('release' in a) || a.release === undefined ? {} : { follows: bound.follows!, takes: a.release }) })),
     }
   }
 
@@ -152,7 +152,7 @@ export class BatchCalls {
     const next = this.#next(a, domain, bound), engine = this.access.live(domain)?.clone(), names = next.topics.join(', '), { programs } = this.access
     // A private domain whose readers have no key yet has no state either
     if (engine === undefined || this.access.states.epochs(domain)?.length === 0) return null
-    await syncTrackedBinding(engine, next, programs, exactNames(this.access.bindings()), b => this.access.programFor(b))
+    await syncBinding(engine, next, programs, exactNames(this.access.bindings()), b => this.access.programFor(b))
     const refused = engine.followed.get(next.topics[0]!)?.refused ?? null, program = programs.get(next.programHash, domain)
     if (refused !== null) return { ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: `${names} can't go on with this program: ${refused}` }
     if (!isBatch(program) || (await engine.batchTopics()).some(([topic]) => engine.programAt(topic) === program.hash)) return null

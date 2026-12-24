@@ -19,7 +19,7 @@ async function page() {
     return (service[m] as (...a: unknown[]) => unknown).apply(service, args)
   }])), address: HERE } as unknown as LogServiceApi
   const genesis = await createLog(service, {
-    finality: notaryPolicy(service.info().voterId, { slackMs: 0, intervalMs: 0 }), creator: agentKey, creatorAccountId: 'acct:agent', grants: [],
+    finality: notaryPolicy(service.info().voterId, { quietMs: 0, intervalMs: 0 }), creator: agentKey, creatorAccountId: 'acct:agent', grants: [],
     trustedIssuers: [identity.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const open = async (who: LogPrincipalIdentity, store = new MemoryBytesStore()) => {

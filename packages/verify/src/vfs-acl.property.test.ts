@@ -13,7 +13,7 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
     { domain: 'fs', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
   ] })
   const open = async (identity: typeof owner) => {
@@ -65,7 +65,7 @@ it('a VFS read assertion fences a sibling write across unrelated changes and reo
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { creator: identity,
-    finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     domains: [{ domain: 'fs', isDefaultDomain: true, topics: ['source', 'out'] }],
   })
   const open = async () => {

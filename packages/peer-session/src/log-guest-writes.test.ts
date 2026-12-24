@@ -19,7 +19,7 @@ import { claimNote } from '@chronolog/derivations'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 })
 
 /** A few settlement windows: a write here is final well within it, or the cut is held. */
 const FINAL_WITHIN_MS = 4 * SLACK_MS
@@ -614,7 +614,7 @@ describe('guest limits in the fold', () => {
     const host = new LogService({ identity: sequencer, store, now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
+      finality: finality === 'owners' ? { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().voterId, { quietMs: 1_000, intervalMs: 0 }),
       creator: owner,
       // Closed to anyone who has not joined: a guest writes only the topic `openGuests` opens
       grants: [],
@@ -817,6 +817,10 @@ describe('guest limits in the fold', () => {
     clock.t = again + WINDOW + 5
     signIn('acct:visitor')
     const late = await app.write('book', 'sign', 'c')
+    clock.t += 10
+    await owned.write('book', 'sign', 'the owner')
+    await owned.sync()
+    await host.vote()
     clock.t += WINDOW + 5
     await host.vote()
     await app.sync()
@@ -827,7 +831,7 @@ describe('guest limits in the fold', () => {
     await app.sync()
     expect(await late.materialized()).toMatchObject({ outcome: 'accepted' })
     await owned.sync()
-    expect(await texts(owned)).toEqual(['a', 'b', 'c'])
+    expect(await texts(owned)).toEqual(['a', 'b', 'the owner', 'c'])
     await Promise.all([app.close(), owned.close()])
   }, 60_000)
 
@@ -862,7 +866,7 @@ describe('guest limits in the fold', () => {
     const fresh = await open(createLogIdentity())
     const base = fresh.session.checkpointBaseOf('app')
     expect(base).toBeDefined()
-    expect(base!.throughMs).toBeGreaterThan(clock.t - 1_500)
+    expect(base!.throughMs).toBe(clock.t - 1_500)
     // Still in the window of a and b, which lie behind the checkpoint
     expect(Math.floor(clock.t / WINDOW)).toBe(Math.floor(base!.throughMs / WINDOW))
     const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t })
@@ -1105,7 +1109,8 @@ describe('guest limits in the fold', () => {
     await Promise.all([d1.sync(), owned.sync()])
     // Authored order decides: d2's first two, wherever they were folded
     expect(await texts(owned)).toEqual(['d2-1', 'd2-2'])
-    const written = clock.t
+    // The last one is past the limit, so its device gives it to nobody
+    const written = clock.t - 10
     await host.vote()
     clock.t += 1_500
     await host.vote()
@@ -1128,7 +1133,7 @@ const SIGNED_BOOK = `export default {
 it('each domain counts its own guests, and one that is behind holds back no other', async () => {
   const clock = { t: 1_000_000 }, now = () => clock.t
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const [owner, notary] = [createLogIdentity(), createLogIdentity()], policy = { slackMs: 1_000, intervalMs: 0 } as const
+  const [owner, notary] = [createLogIdentity(), createLogIdentity()], policy = { quietMs: 1_000, intervalMs: 0 } as const
   const genesis = await createLog(host, {
     finality: { signers: { roles: ['owner'] }, ...policy }, creator: owner, grants: [],
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }, { domain: 'side', topics: ['note'], finality: notaryPolicy(notary.publicKeyHex, policy) }],
@@ -1155,8 +1160,8 @@ it('each domain counts its own guests, and one that is behind holds back no othe
   await guest.sync()
   await owned.sync()
   expect([await owned.query('book', null), await owned.query('note', null)]).toEqual([['a', 'b'], ['a']])
-  // Only `app` is closed: whoever closes `side` hasn't shown up
-  const written = clock.t
+  // Only `app` is closed: whoever closes `side` hasn't shown up. The last one, on `side`, is past the limit and with its author alone
+  const written = clock.t - 10
   for (let i = 0; i < 2; i++) { clock.t += 1_500; await owned.session.publishVotes(); await owned.sync() }
   expect(owned.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(written)
   expect(owned.session.finality('side').finalThroughMs ?? 0).toBeLessThan(written)

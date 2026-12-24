@@ -47,19 +47,22 @@ function judge(s: Step, get: (t: string) => number, write: (t: string, n: number
   }
 }
 
-interface Entry { readonly fact: LogEntry; readonly id: string; readonly step: Step; readonly at: number; readonly assumes: string | null | undefined }
+interface Entry { readonly fact: LogEntry; readonly id: string; readonly step: Step; readonly at: number; readonly assumes: string | null | undefined; /** A request that counts once for its author. */ readonly once?: string | undefined }
 
 /** The ledger in plain maps. */
 function ledger(entries: readonly Entry[], begin: ReadonlyMap<string, number>) {
   const held = new Map(begin), last = new Map<string, string>(), waiting: Record<string, number[]> = {}
-  const outcome = new Map<string, string>(), read = new Map<string, string>()
-  for (const { id, step, assumes } of entries) {
+  const outcome = new Map<string, string>(), read = new Map<string, string>(), counted = new Map<string, string>()
+  for (const { fact, id, step, assumes, once } of entries) {
+    const request = `${fact.by} ${once}`, earlier = once === undefined ? undefined : counted.get(request)
+    if (earlier !== undefined) { outcome.set(id, `operation:counted:${earlier}`); read.set(id, 'refused'); continue }
     const uses = usesOf(step), first = uses[0]!.name
     const saw = uses.filter(u => u.how !== 'add').map(u => held.get(u.name) ?? 0)
     if (assumes !== undefined && (last.get(first) ?? null) !== assumes) { outcome.set(id, `ASSUMPTION_FAILED:${first}`); read.set(id, 'refused'); continue }
     const code = judge(step, t => held.get(t) ?? 0, (t, n) => { held.set(t, n) }, (t, n) => { if (n === STUCK) (waiting[t] ??= []).push(n); else held.set(t, (held.get(t) ?? 0) + n) })
     outcome.set(id, code)
     read.set(id, JSON.stringify(saw))
+    if (code === 'accepted' && once !== undefined) counted.set(request, id)
     if (code === 'accepted') for (const u of uses) if (u.how === 'write') last.set(u.name, id)
   }
   return { held: Object.fromEntries([...held].filter(([, n]) => n !== 0).sort(([a], [b]) => a < b ? -1 : 1)), last: Object.fromEntries([...last].sort(([a], [b]) => a < b ? -1 : 1)), waiting, outcome, read }
@@ -133,7 +136,7 @@ function device(random: () => number, start: ReadonlyMap<string, number> = begin
   e.bindBatch(NAMES, LEDGER, [...start].map(([t, n]) => [t, new TopicTree(program.tree(n))] as const))
   return { e, program }
 }
-const factOf = (at: number, step: unknown, more: Pick<EntryDraft, 'expects'> = {}, topic?: string, by = people[at % 3]!): LogEntry => written(by, {
+const factOf = (at: number, step: unknown, more: Pick<EntryDraft, 'expects' | 'request'> = {}, topic?: string, by = people[at % 3]!): LogEntry => written(by, {
   logId: LOG_ID, domain: 'd', at, commands: [{ topic: topic ?? usesOf(step as Step)[0]!.name, command: 'do', input: encodeKernelCbor(step) }], ...more,
 }).said
 function entryOf(random: () => number, at: number, before: readonly Entry[]): Entry {
@@ -143,8 +146,9 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
     : kind < 0.7 ? { do: 'match', from, like: pick(others.filter(o => o !== FEES)) } : { do: kind < 0.88 ? 'use' : 'drop', object: pick(OBJECTS), by: from }
   const first = usesOf(step)[0]!.name
   const assumes = random() < 0.15 ? random() < 0.3 ? null : ledger(before, begin).last[first] ?? null : undefined
-  const fact = factOf(at, step, assumes === undefined ? {} : { expects: [{ topic: first, entry: assumes }] })
-  return { fact, id: fact.id, step, at, assumes }
+  const own = mulberry(at * 7919 + [...JSON.stringify(step)].reduce((sum, c) => sum * 31 % 7919 + c.charCodeAt(0), 0)), once = own() < 0.1 ? `r${Math.floor(own() * 3)}` : undefined
+  const fact = factOf(at, step, { ...(assumes === undefined ? {} : { expects: [{ topic: first, entry: assumes }] }), ...(once === undefined ? {} : { request: { id: once, ends: once === 'r0' ? null : 1_000_000 } }) })
+  return { fact, id: fact.id, step, at, assumes, once }
 }
 const held = async (e: DomainFoldEngine, program: Program) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.state !== null).map(([t, tree]) => [t, program.number(tree.state)]))
 const waits = async (e: DomainFoldEngine) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.waiting.length > 0).map(([t, tree]) => [t, tree.waiting.map(add => decodeKernelCbor(add))]))
@@ -152,7 +156,7 @@ const row = (entry: LogEntry, folded?: FoldedFact, committed?: (f: FoldedFact) =
 
 describe('a program over several topics', () => {
   it('folds as the entries one by one, whatever arrives late or goes, and runs again only who read something else', async () => {
-    let left = 0, again = 0, needless = 0, possible = 0, waited = 0
+    let left = 0, again = 0, needless = 0, possible = 0, waited = 0, counted = 0
     for (let seed = 1; seed <= 80; seed++) {
       const random = mulberry(seed)
       let entries: Entry[] = []
@@ -181,6 +185,7 @@ describe('a program over several topics', () => {
         expect(await held(e, program), where).toEqual(now.held)
         // Each once and in the order of the log, whenever and with whatever else it was merged
         expect(await waits(e), where).toEqual(now.waiting)
+        counted += outcomes.filter(o => o.reason?.startsWith('operation:counted') === true).length
         waited += Object.values(now.waiting).filter(w => w.length > 1).length
         expect(Object.fromEntries([...e.foldHeads().topics].sort(([a], [b]) => a < b ? -1 : 1)), where).toEqual(now.last)
         expect(outcomes.map(o => o.reason ?? o.status), where).toEqual(entries.map(x => now.outcome.get(x.id)))
@@ -197,7 +202,7 @@ describe('a program over several topics', () => {
       }
     }
     // Most stay, hardly one runs that reads the same (another way to the same sum shows only once it is merged), and some refused ones become possible
-    expect([left > 2 * again, needless < again / 20, possible > 20, waited > 20], JSON.stringify({ left, again, needless, possible, waited })).toEqual([true, true, true, true])
+    expect([left > 2 * again, needless < again / 20, possible > 20, waited > 20, counted > 100], JSON.stringify({ left, again, needless, possible, waited, counted })).toEqual([true, true, true, true, true])
   }, 240_000)
 
   it('runs all commands that wait in one call, those that share topics too, and merges what was added once', async () => {

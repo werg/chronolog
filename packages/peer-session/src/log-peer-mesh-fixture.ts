@@ -10,6 +10,7 @@ import { assertKnownOptions, optionKeys, utf8, type PrincipalId } from '@chronol
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
+import { loadCommitteeEngine } from './native.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
@@ -41,6 +42,8 @@ export interface Gate {
   streams?: number
   /** Hold each relay send this long before the service takes it (a slow connection). */
   relayDelayMs?: number
+  /** What this device sends the service takes so long to get there (a slow line). */
+  delayMs?: number
   /** This device's relay sends: frames, their bytes, and the most in flight at once. */
   relayed: { frames: number; bytes: number; inFlight: number; maxInFlight: number }
   /** Every service call this device made, by method, in order (signal streams and relay sends included). */
@@ -76,7 +79,8 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    return (service[m] as (...a: unknown[]) => unknown)(...args)
+    const call = (): unknown => (service[m] as (...a: unknown[]) => unknown)(...args)
+    return (gate.delayMs ?? 0) > 0 ? new Promise(done => setTimeout(done, gate.delayMs)).then(call) : call()
   }]))
   // Frames go on the device's signal stream
   methods.relaySignalFrame = (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
@@ -179,7 +183,7 @@ export interface MeshPageOptions {
   readonly closed?: boolean
   /** How far everybody's clock, the service's too, is past the real one: a test moves it on instead of waiting. */
   readonly passed?: { ms: number }
-  /** `syncIntervalMs` of every member (0, none, unless given). */
+  /** How often sessions look at the service by themselves (default 0: only when told to), as pages do: they then vote and send again on their own. */
   readonly syncIntervalMs?: number
 }
 
@@ -256,6 +260,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
     async open(i, peers = options.mesh !== false, checkpoints) {
       const app = await LogApplicationSession.open({
+        engine: loadCommitteeEngine,
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: options.syncIntervalMs ?? 0, ...clockOf(i),
         ...(checkpoints !== undefined ? { checkpoints } : {}),
         ...(options.firstQueries !== undefined ? { firstQueries: options.firstQueries } : {}),
@@ -270,6 +275,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     async openSession(i, name) {
       const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 }, requests: [] }
       const app = await LogApplicationSession.open({
+        engine: loadCommitteeEngine,
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: options.syncIntervalMs ?? 0, ...clockOf(i),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         peers: { createPeerConnection: network.createPeerConnection(name), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 },

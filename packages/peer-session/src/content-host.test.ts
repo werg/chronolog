@@ -8,7 +8,7 @@ import { contentAt, contentFrom, contentInStore, contentWhile, type ContentHost 
 import { signHostRequest } from './datalog-authority.js'
 import { pageWithHosts, type TestHost } from './hosts.fixture.js'
 import { connectLogService, createLogServiceHandler, decodeCompactContentQuery, openLogServiceHost } from './log-service.js'
-import { createLogIdentity } from './log-session.js'
+import { createLogIdentity, LogService } from './log-session.js'
 
 /** An image of 12 packages with 20 files each, and a host for it. */
 async function images() {
@@ -89,6 +89,11 @@ it('several hosts are one: the next is asked for what the one before lacks, and 
   let may = true
   const lent = contentWhile(a.host, async () => may)
   expect([has(await lent.read([a.image], 'none')), await lent.whole([a.image])]).toEqual([[true], [true]])
+  // Somebody who names no log gets what is given for good: caches keep it for all
+  const service = (content: readonly ContentHost[]) => new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content })
+  const got = async (one: LogService) => [(await one.getContent(null, [a.image])).nodes.length, (await one.holdsContent(null, [a.image])).held.length]
+  expect(await got(service([a.host]))).toEqual([1, 1])
+  expect(await got(service([lent]))).toEqual([0, 0])
   may = false
   expect([has(await lent.read([a.image], 'none')), await lent.whole([a.image])]).toEqual([[false], [false]])
 })

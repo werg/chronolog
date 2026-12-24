@@ -28,7 +28,7 @@ async function saved(length: number) {
   const identity = createLogIdentity(), key = generateEpochKey()
   const genesis = await createLog(service, {
     creator: identity, createdAtMs: t, initialGroups: [groupEpoch(GROUP, key)],
-    finality: notaryPolicy(service.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    finality: notaryPolicy(service.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

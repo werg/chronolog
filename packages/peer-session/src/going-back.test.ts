@@ -9,6 +9,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { createLog, createLogIdentity, encodeCheckpointBundle, LogService, LogSession, type LogServiceApi } from './log-session.js'
+import { giveVotes } from './votes.fixture.js'
 import type { LogSessionOptions } from './log-session-types.js'
 import { finalTexts, LIST, orderedLog, TIMES } from './ordered-log.fixture.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
@@ -18,8 +19,6 @@ import { sequencerPolicy } from './settled-sequence.js'
 /** A device whose log goes on from before what was final here: when it follows by itself, when it asks, and what it tells. */
 
 const DAY = 86_400_000
-/** `to` hears what `from` holds of the votes on the authority, and nothing else. */
-const votesOf = async (from: LogSession, to: LogSession) => to.ingestPeerVotes(AUTHORITY_DOMAIN, (await from.openedVotes(AUTHORITY_DOMAIN)).map(vote => vote.entry))
 
 const back = (s: LogSession) => s.finality('notes').sequence!.waiting
 
@@ -37,9 +36,9 @@ async function split(options: Partial<LogSessionOptions> = {}) {
   await write(a, 'after')
   /** The thief orders what `w` has; from the owner both have the closings alone. */
   const thief = async () => {
-    clock.t += TIMES.slackMs + 10
+    clock.t += TIMES.quietMs + 10
     await a.publishVotes()
-    for (const s of [w, q]) await votesOf(a, s)
+    for (const s of [w, q]) await giveVotes(a, s)
     await gossip(w, q)
     await q.publishBatches()
     await gossip(w, q)
@@ -109,7 +108,7 @@ describe('a log that goes on from before what was final here', () => {
     const start = async () => {
       const s = open(createLogIdentity())
       await give(s, AUTHORITY_DOMAIN, facts)
-      await votesOf(a, s)
+      await giveVotes(a, s)
       expect(await s.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
       return s
     }
@@ -149,11 +148,11 @@ describe('a log that goes on from before what was final here', () => {
       initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }],
     })
     const [a, w, q, n] = [open(owner), open(writer), open(orderer), open(next, null)]
-    const sync = async (...on: LogSession[]) => { for (let i = 0; i < 4; i++) { clock.t += TIMES.slackMs + 10; for (const s of on) await s.syncWithHost() } }
+    const sync = async (...on: LogSession[]) => { for (let i = 0; i < 4; i++) { clock.t += TIMES.quietMs + 10; for (const s of on) await s.syncWithHost() } }
     /** `n` hears of the log from the owner's device, which keeps the thief's batches from it. */
     const tell = async () => {
       await give(n, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
-      await votesOf(a, n)
+      await giveVotes(a, n)
       await give(n, 'notes', a.heldEntries('notes')!)
     }
     const write = (s: LogSession, text: string) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })
@@ -176,7 +175,7 @@ describe('a log that goes on from before what was final here', () => {
     const bundle = (await w.exportCheckpoint('notes'))!, checkpoint = await saidBy(owner, bundle.base)
     const fresh = open(createLogIdentity())
     await give(fresh, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
-    await votesOf(a, fresh)
+    await giveVotes(a, fresh)
     expect((await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
     await sync(fresh)
     // One that the service answers no more by then, and that hears of the change from a peer
@@ -186,7 +185,7 @@ describe('a log that goes on from before what was final here', () => {
       return typeof value !== 'function' ? value : (...args: unknown[]) => gone ? Promise.reject(new Error('offline')) : (value as (...a: unknown[]) => unknown).apply(target, args)
     } }))
     await give(alone, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
-    await votesOf(a, alone)
+    await giveVotes(a, alone)
     expect((await alone.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
     await sync(alone)
     gone = true
@@ -298,9 +297,9 @@ describe('the next orderer', () => {
     await write(n, 'new')
     await write(w, 'one')
     await write(a, 'two')
-    clock.t += TIMES.slackMs + 10
+    clock.t += TIMES.quietMs + 10
     await a.publishVotes()
-    for (const s of [w, q, twin]) await votesOf(a, s)
+    for (const s of [w, q, twin]) await giveVotes(a, s)
     await gossip(w, q)
     await gossip(a, twin)
     for (const s of [q, twin]) await s.publishBatches()

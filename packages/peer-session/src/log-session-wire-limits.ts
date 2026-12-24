@@ -1,5 +1,4 @@
 import { bytesToHex, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { DelegationGrant, DelegationViewChanges } from './datalog-authority.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogService } from './log-service-runtime.js'
 import type { GroupLockbox } from './log-session-identity.js'
@@ -8,17 +7,8 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
 
-/** The view name a log publishes its delegation view as, unless told otherwise. */
-export const DEFAULT_DELEGATION_VIEW = 'delegation'
-
 /** Recipients one `lockboxPresence` request asks about at most. */
 export const MAX_LOCKBOX_PRESENCE = 4096
-
-/** Entries one `readExportedView` page holds at most. */
-export const MAX_EXPORTED_VIEW_READ = 4096
-
-/** Bytes of keys and values one `readExportedView` page holds at most (beyond its first entry). */
-export const EXPORTED_VIEW_PAGE_BYTES = 1024 * 1024
 
 /** Maximum entries per restore request. */
 export const COPY_PAGE_ENTRIES = 1024
@@ -110,7 +100,6 @@ export function lockboxChunks(lockboxes: readonly GroupLockbox[], maxBytes: numb
   return out
 }
 
-export const isGrantList = (g: readonly DelegationGrant[] | Pick<DelegationViewChanges, 'set' | 'removed'>): g is readonly DelegationGrant[] => Array.isArray(g)
 
 /** A final command as `LogSession.finalCommands` reads it. */
 /** The topic of the service's notice that a log settled new facts (see `LogService.signalListener`). */
@@ -171,9 +160,8 @@ const TAG_BLOCK_LOGS = 1024
  *  - `lockboxes`: for readers only, the tags of the key lockboxes it stored (`lockboxTag`), so a member that
  *    could deliver the same keys knows without asking that they are there; absent when there are none, `null`
  *    past `NOTICE_MAX_ENTRIES`;
- *  - `votes`: when it stored votes or certificates. Where they aren't named: one that only a
- *    voter and the service hold reaches no link, so a linked member that took no new one
- *    since the notice syncs for it. The flag says no more than the notice's coming does.
+ *  - `votes`: when it stored certificates, which aren't named: a linked member that took no new vote since the notice syncs for them;
+ *  - `asked`: for readers only, the entries somebody waits for, by domain and copy (`askClosing`): who votes there votes soon.
  * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
  * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
  * nor how many entries they took. A member with links that holds every tag need not sync: its
@@ -185,9 +173,10 @@ export interface LogChangeNotice {
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: readonly string[] | null
   readonly votes?: true
+  readonly asked?: readonly (readonly [domain: string, copy: string])[]
 }
 
-/** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`. */
+/** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`, nothing `asked`. */
 export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
   return { mark: notice.mark, entries: notice.entries, ...(notice.votes === true ? { votes: true } : {}) }
 }
@@ -210,6 +199,7 @@ export const LOG_SERVICE_METHODS = [
   'standing',
   'getLatestCheckpoint',
   'publishCheckpoint',
+  'askClosing',
   'pullAfter',
   'certificatesAfter',
   'putCertificates',
@@ -218,11 +208,6 @@ export const LOG_SERVICE_METHODS = [
   'compareCopies',
   'entriesNamed',
   'keys',
-  'publishExportedView',
-  'draftExportedView',
-  'proveExportedViewLookup',
-  'proveExportedViewRange',
-  'readExportedView',
   'genesisOf',
   'giveCopy',
   'deleteLog',

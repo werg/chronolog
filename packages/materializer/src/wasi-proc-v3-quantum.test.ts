@@ -312,7 +312,7 @@ it('commits a suspended save and reopens the externally edited file', async cont
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'editor', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const app = await LogApplicationSession.open({
@@ -873,7 +873,7 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
 it('applies a link with the step that made it, and the next step reads the files from the drive', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'installer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const app = await LogApplicationSession.open({
@@ -916,7 +916,7 @@ it('applies a link with the step that made it, and the next step reads the files
 
 it('gives a process that sets no budget more than 20 steps, and one with a budget of its own no more than that', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'worker', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs'] }] })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
   context.onTestFinished(() => app.close())

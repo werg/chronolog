@@ -6,8 +6,8 @@
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
 import { principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
-import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, delegatedGrants, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { fromOf, keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
+import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
@@ -33,9 +33,6 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   rebind: { waits: 'the program of a topic, and its config' },
   registry_entry: { waitsIf: 'the domain uses the name', otherwise: 'no program of the domain names it' },
   domain_uses: { waits: 'which interpreters and ways of finality the domain may use' },
-  track: { waitsIf: 'the rule follows programs or ways of finality', otherwise: 'it follows pages or notes only' },
-  track_activate: { waitsIf: 'what it installs is a program or a way of finality', otherwise: 'it installs a page' },
-  import: { waitsIf: 'a tracked channel installs a program with it, or it names somebody whom the page lets change the rules only as anybody signed in', otherwise: "a ledger's program reads no other log" },
   // Who orders, and what is seen
   domain_finality: { waits: 'who makes the domain final' },
   signers_ask: { atOnce: 'it only asks: it takes another key, or days, to make a step of it' },
@@ -53,7 +50,8 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   revoke_grant: { waitsIf: 'the role may change the rules, or the page names somebody no longer who may then change them as anybody signed in', otherwise: 'it takes no say over the rules and gives none' },
   group_member: { waitsIf: 'the group may change the rules', otherwise: 'the group has no say over the rules' },
   target_policy: { waitsIf: 'it cuts off a say over the rules, or lets it through', otherwise: 'it cuts off no say over the rules' },
-  delegate: { waitsIf: 'the other log could name somebody who may change the rules, or names somebody who may as anybody signed in', otherwise: 'the other log can give no say over the rules and takes none' },
+  source: { waitsIf: 'whom the other log names in an audience may change the rules', otherwise: 'the page gives no audience of that log a say' },
+  seated: { carriesOut: "what the page gave the other log's audience, which waited if it had to" },
   invite: { waitsIf: 'whoever takes it may change the rules, or could before as anybody signed in', otherwise: 'it gives no say over the rules and takes none' },
   approve_join: { waitsIf: 'the role it gives may change the rules, or the page names by it somebody who may change them as anybody signed in', otherwise: "it gives no say, and a device signs in a ledger by the ledger's own list" },
   ban: { waitsIf: "one alone bans somebody with a say over the rules; the governors' quorum does it at once", otherwise: "it does not count for a ledger's entries" },
@@ -105,9 +103,6 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
 
 /** The capabilities with which somebody can change the rules, or sign for what is final. */
 const SAY = ['anchor', 'bind', 'govern', 'seal'] as const
-/** What a tracked channel can install besides pages and notes. */
-const PROGRAM_SCOPES: ReadonlySet<string> = new Set(['std', 'pkg', 'migration', 'verifier'])
-
 /** Somebody with a say over the rules: a device, an account, or whoever another service names (`org:`, `@anyone`). */
 interface Governor {
   readonly subject: string
@@ -129,14 +124,14 @@ export interface DomainRules {
   readonly registry: readonly (readonly [string, RegistrySegment])[]
   readonly authorityRules: unknown
   readonly retention: AuthorityRegisters['historyRetention']
-  readonly tracks: readonly (readonly [string, unknown])[]
   readonly seals: readonly string[]
   readonly quorum: AuthorityRegisters['quorum']
   readonly guardians: AuthorityRegisters['guardians']
   readonly governors: readonly Governor[]
   /** Governors who are banned: they keep their place and cannot use it. */
   readonly silenced: readonly string[]
-  readonly delegations: readonly (readonly [string, unknown])[]
+  /** The other logs that say who is in a group with a say, and by which rule. */
+  readonly sources: readonly (readonly [string, unknown])[]
 }
 
 const byName = <T>(entries: Iterable<readonly [string, T]>): (readonly [string, T])[] => [...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
@@ -172,8 +167,7 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
   else if (approvers !== undefined && !approvers.startsWith('holders:')) take(approvers, 'approver', 'page', undefined, new Set())
   const governors = [...out].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, g]) => g)
   if (!governors.some(everybodys)) return governors
-  const except = [...new Set([...[...regs.grants.values()].map(g => [g.subject, g.target] as const), ...delegatedGrants(regs).map(([subject, , target]) => [subject, target] as const)]
-    .filter(([subject, target]) => target === PAGE && subject.startsWith('acct:')).map(([subject]) => subject))].sort()
+  const except = [...new Set([...regs.grants.values()].filter(({ subject, target }) => target === PAGE && subject.startsWith('acct:')).map(({ subject }) => subject))].sort()
   return governors.map(g => (everybodys(g) ? { ...g, except } : g))
 }
 
@@ -189,7 +183,6 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
   const uses = regs.domainUses.get(domain)?.at(-1)?.uses ?? []
   const governors = governorsOf(regs, domain, topics)
   const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && names(topics, target.slice(6)))
-  const roles = new Set(governors.map(g => g.role))
   return {
     programs,
     finality: regs.domainFinality.get(domain)?.at(-1)?.verifier,
@@ -199,14 +192,13 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     registry: uses.flatMap(name => { const entry = regs.registry.get(name)?.at(-1); return entry === undefined ? [] : [[name, entry] as const] }),
     authorityRules: regs.authorityRules.at(-1),
     retention: regs.historyRetention,
-    tracks: byName([...regs.tracks].filter(([, t]) => t.rule.scopes.some(s => PROGRAM_SCOPES.has(s))).map(([id, t]) => [id, t.rule] as const)),
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),
     quorum: regs.quorum,
     guardians: regs.guardians,
     governors: governors.map(g => ({ ...g, caps: sayOf(regs, g.role) })),
     silenced: [...new Set([...governors.map(g => g.subject).filter(s => regs.banned.has(s)),
       ...[...regs.banned].filter(b => b.startsWith('acct:') && hasSay(governors, b.slice(5)))])].sort(),
-    delegations: byName([...regs.delegations].filter(([, d]) => Object.values(d.map).some(r => roles.has(r) || sayOf(regs, r).length > 0))),
+    sources: byName([...regs.sources].filter(([name]) => governors.some(g => fromOf(g.subject)?.source === name)).map(([name, s]) => [name, (s.record as { readonly rule: unknown }).rule] as const)),
   }
 }
 

@@ -18,7 +18,7 @@ async function page(options: { readonly code?: boolean; readonly passkey?: boole
   const [laptop, passkey, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const proofs = { ...(options.passkey === false ? {} : { [passkey.id]: 'passkey' as const }), ...(options.code === true ? { [code.id]: 'code' as const } : {}) }
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
+    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { subject: 'acct:acct:ben', role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }], signers: { proofs },
   })
   const all: LogApplicationSession[] = []
@@ -133,6 +133,21 @@ describe('who signs for a page, with every other device away', () => {
     // The laptop is half of the devices, and with the passkey that makes two
     expect(await laptop.answerSigners(mine()[0]!.ask, { with: [p.laptop, p.passkey] })).toMatchObject({ step: { number: 1 } })
     expect(await p.devices(phone)).toEqual([p.laptop.id, phone.id].sort())
+    await p.close()
+  }, 120_000)
+
+  it('a device that hands on its place waits for a yes that somebody gives: no other device says it by itself', async () => {
+    const p = await page({ code: true }), laptop = await p.open(p.laptop), phone = await p.signIn()
+    await phone.letSign(phone.id, { proofs: [p.passkey, p.code] })
+    const next = await p.signIn(), lists = Object.fromEntries([...phone.whoSigns().lists].flatMap(([purpose, l]) => (phone.id in l.signers ? [[purpose, l.signers[phone.id]!.weight]] : [])))
+    await phone.sync()
+    expect((await phone.changeSigners([{ remove: [phone.id] }, { admit: next.id, lists }])).step).toBe(null)
+    const asked = () => laptop.signersWaiting().filter(w => w.by === phone.id)
+    for (let i = 0; i < 3; i++) { await laptop.sync(); await p.pass(1000) }
+    expect([asked().map(w => w.yes), await p.devices(laptop)]).toEqual([[[phone.id]], [p.laptop.id, phone.id].sort()])
+    // Theirs is enough, at once
+    expect((await laptop.answerSigners(asked()[0]!.ask)).step?.number).toBe(2)
+    expect(await p.devices(laptop)).toEqual([p.laptop.id, next.id].sort())
     await p.close()
   }, 120_000)
 

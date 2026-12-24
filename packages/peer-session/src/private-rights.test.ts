@@ -11,7 +11,7 @@ import { signLogSignalFrame } from './log-signal-frame.js'
 import { LogEntrance, type LogEntered } from './log-entrance.js'
 import {
   createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession,
-  LogService, LogSession, publishExportedView, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
+  LogService, LogSession, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
   type AuthorityAssertion, type HostRequestAction, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
@@ -91,9 +91,9 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
   const authority = (assertions: readonly AuthorityAssertion[]) => createAuthorityEntry({ logId, author: who, authorTimeMs: at, assertions })
   const note = written(who, { logId, domain, at, commands: [{ topic: 'salaries', command: 'add', input: 1 }] })
   const node = { hash: computeCasHash(utf8('mine')), encoded: encodeCasNode(utf8('mine')), partition: 'public' as const }
-  const view = { domain, viewName: 'v', entries: [] }
   return {
     info: host => host.info(),
+    askClosing: host => host.askClosing(logId, req('ask_closing', { domain, copy: 'ab'.repeat(32) })),
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
     boot: host => host.boot({ logId, reader: req('read', null) }),
@@ -113,11 +113,6 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, ...note }] }),
     compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
-    publishExportedView: host => host.publishExportedView(logId, req('publish_export', { ...view, cut: {} as never })),
-    draftExportedView: host => host.draftExportedView(logId, req('publish_export', view)),
-    proveExportedViewLookup: host => host.proveExportedViewLookup(logId, 'v', utf8('k')),
-    proveExportedViewRange: host => host.proveExportedViewRange(logId, 'v', {}),
-    readExportedView: host => host.readExportedView(logId, 'v'),
     genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),
     giveCopy: host => host.giveCopy(logId, { domain, keys: [] }, req('give_copy', { domain, end: 'log' })),
     deleteLog: host => host.deleteLog(req('delete_log', {})),
@@ -284,13 +279,6 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     expect(tells(textOf(boot), 'ben-franklin')).toBe(true)
     expect(boot.deltaEntries[DOMAIN]).toBeUndefined()
     await expect(p.host.pullAfter(p.logId, DOMAIN, '')).rejects.toThrow('PULL_UNAUTHORIZED')
-  }, 60_000)
-
-  it('what a page exports shows its genesis to whoever asks for the view', async () => {
-    const p = await page()
-    await publishExportedView(p.host, p.logId, p.owner, { domain: DOMAIN, viewName: 'v', keyMode: 'order-keyed', entries: [['k', utf8('shown')]] })
-    expect((await p.host.readExportedView(p.logId, 'v')).genesis.logId).toBe(p.logId)
-    await expect(p.host.genesisOf(p.logId)).rejects.toThrow('PULL_UNAUTHORIZED')
   }, 60_000)
 })
 
@@ -505,7 +493,7 @@ describe('one signed read request serves for the log until it is five minutes ol
     for (const call of [
       () => p.host.standing(p.logId, taken), () => p.host.fetchLockbox(p.logId, taken), () => p.host.listLockboxes(p.logId, taken),
       () => p.host.lockboxPresence(p.logId, taken), () => p.host.storeLockboxes(p.logId, taken), () => p.host.putContent(taken), () => p.host.deleteLog(taken),
-      () => p.host.publishExportedView(p.logId, taken), () => p.host.draftExportedView(p.logId, taken), () => p.service.authorizeSignalWatch(taken),
+      () => p.service.authorizeSignalWatch(taken),
       () => p.host.giveCopy(p.logId, { domain: DOMAIN, keys: [] }, taken),
     ]) expect(await answerOf(call)).toMatch(/REQUEST_MISMATCH|REQUEST_INVALID|BODY_INVALID|COPY_UNAUTHORIZED/u)
     expect((await p.host.pullAfter(p.logId, DOMAIN, '', { reader })).entries).toHaveLength(1)

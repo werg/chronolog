@@ -1,13 +1,12 @@
-import { give, said } from './entries.fixture.js'
+import { give } from './entries.fixture.js'
 import * as effectIdentity from './log-effects.js'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf, viewSigners, type DelegationGrant } from './datalog-authority.js'
-import { authorityGenesisOf } from './log-session-genesis.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityEntry, deviceSubjectOf } from './datalog-authority.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
@@ -39,7 +38,7 @@ afterEach(async () => {
 })
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: 1_000, intervalMs: 0 })
 
 /** Learn what the others published (wrap keys, joins), let the authority settle, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {
@@ -722,11 +721,10 @@ describe('background sync scheduling', () => {
   it('publishes before the interval once the tail reaches CHECKPOINT_TAIL_BOUND times publishEvery facts', async () => {
     const SLACK = 1_000
     const host = new LogService(), owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
+    const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 }, creator: owner })
     let ahead = 0
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       now: () => Date.now() + ahead, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
-    // Voters close time in steps of a twentieth of the window (`roundMs`)
     const settle = async () => { await app.sync(); ahead += SLACK + 60; await app.sync(); await app.sync() }
     try {
       await app.sync()
@@ -752,7 +750,7 @@ describe('background sync scheduling', () => {
 async function pushedNotesLog() {
   const { QuickJsSandbox } = await import('@chronolog/materializer')
   const { utf8 } = await import('@chronolog/canonical')
-  const slackMs = 1_500
+  const quietMs = 1_500
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const listeners = new Set<{ readonly signerHex: string; readonly ring: string; readonly onSignals: (batch: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void }>()
   service.signalListener = (_logId, signal) => {
@@ -776,20 +774,20 @@ async function pushedNotesLog() {
     },
   }) as unknown as LogServiceApi
   const owner = createLogIdentity()
-  const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
-  return { owner, service, genesis, host, listeners, slackMs }
+  return { owner, service, genesis, host, listeners, quietMs }
 }
 
 describe('an idle owner device publishes the checkpoint it owes once its facts turn final', () => {
   // The service's closing statement comes with a notice of its own: the owner syncs on it and
   // publishes, with no write, no timer and nobody awaiting finality (Tendriller pages rely on it)
   it('syncs on the notice of the closing statement and publishes', async () => {
-    const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
+    const { owner, service, genesis, host, listeners, quietMs } = await pushedNotesLog()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 4 } })
     try {
       await app.sync()
@@ -798,12 +796,12 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       await app.sync()
       // Nothing is final yet, so nothing is published, and nobody awaits finality or writes again
       expect(await service.getLatestCheckpoint(genesis.logId, 'notes')).toBeNull()
-      await expect.poll(async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null, { timeout: 4 * slackMs + 6_000, interval: 250 }).not.toBeNull()
+      await expect.poll(async () => (await service.getLatestCheckpoint(genesis.logId, 'notes'))?.throughMs ?? null, { timeout: 4 * quietMs + 6_000, interval: 250 }).not.toBeNull()
     } finally { await app.close() }
   }, 30_000)
 
   it('publishes what the interval held back once it ends, with no write or notice then', async () => {
-    const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
+    const { owner, service, genesis, host, listeners, quietMs } = await pushedNotesLog()
     const minIntervalMs = 6_000, publishedAt: number[] = []
     const publish = service.publishCheckpoint.bind(service)
     vi.spyOn(service, 'publishCheckpoint').mockImplementation(async (logId, request) => {
@@ -816,12 +814,12 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       await app.sync()
       await expect.poll(() => listeners.size).toBe(1)
       for (let i = 0; i < 2; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(() => publishedAt.length, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(1)
+      await expect.poll(() => publishedAt.length, { timeout: 4 * quietMs + 6_000, interval: 50 }).toBe(1)
       // One write or both: the authority's checkpoint asks for this one as soon as anything is final
       const covered = app.checkpointedCount('notes')
       // Two more turn final inside the interval: held back, and nothing comes after them
       for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
-      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 50 }).toBe(4)
+      await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * quietMs + 6_000, interval: 50 }).toBe(4)
       await expect.poll(() => publishedAt.length, { timeout: minIntervalMs + 10_000, interval: 50 }).toBe(2)
       expect(publishedAt[1]! - publishedAt[0]!).toBeGreaterThanOrEqual(minIntervalMs - 100)
       expect(app.checkpointedCount('notes') - covered).toBeGreaterThanOrEqual(2)
@@ -830,7 +828,7 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
 })
 
 describe('notices of new facts pushed by the service', () => {
-  it.each([500, 1_500])('syncs on the service\'s notice instead of a timer while its pushed stream is open (slack %i ms)', async slackMs => {
+  it.each([500, 1_500])('syncs on the service\'s notice instead of a timer while its pushed stream is open (slack %i ms)', async quietMs => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -859,7 +857,7 @@ describe('notices of new facts pushed by the service', () => {
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -869,7 +867,7 @@ describe('notices of new facts pushed by the service', () => {
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000 })
     const a = await open(owner)
     await a.sync()
-    if (slackMs > 500) {
+    if (quietMs > 500) {
       // Finality comes with the service's closing statement once the window passes, which no notice
       // announces: the session waits on its own timer while someone awaits it, then goes quiet
       try {
@@ -877,7 +875,7 @@ describe('notices of new facts pushed by the service', () => {
         const op = await a.write('notes', 'add', { text: 'only write' })
         expect((await op.materialized()).outcome).toBe('accepted')
         expect(a.session.factStatus('notes', op.id)).not.toBe('final')
-        expect((await op.finalized({ signal: AbortSignal.timeout(slackMs + 3500) })).outcome).toBe('accepted')
+        expect((await op.finalized({ signal: AbortSignal.timeout(quietMs + 3500) })).outcome).toBe('accepted')
         const before = pulls
         await new Promise(resolve => setTimeout(resolve, 750))
         expect(pulls).toBe(before)
@@ -1485,7 +1483,7 @@ describe('keyrings', () => {
   // through an account or @signed-in).
   it('brings a new device of the owner into a Home requiring approval with a recovery code, and the device writes', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
-    const { utf8, hexToBytes } = await import('@chronolog/canonical')
+    const { hexToBytes } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch, deriveLogPrincipal } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
@@ -1640,7 +1638,6 @@ describe('enrolling a keyring again', () => {
     await a.sync()
     // Known to this device, and it goes all the same
     expect(a.isWriter(theirs.id)).toBe(true)
-    expect(viewSigners(authorityGenesisOf(genesis), a.session.authority!.latest().registers)).not.toContain(wrong.id)
     const entries = () => a.session.authority!.entries().size, before = entries(), first = newestNo(a.session, group)
     expect(await a.enrollKeyring(right, { scope: 'home', role: 'owner', insteadOf: wrong.id })).toMatchObject({ created: true, sent: true })
     expect(entries() - before).toBe(1)
@@ -1811,7 +1808,7 @@ describe('members and keys over a log service', () => {
     const carol = createLogIdentity()
     const group = 'a'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterId, { quietMs: 1_000, intervalMs: 0 }),
       creator: owner,
       domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
@@ -1832,7 +1829,8 @@ describe('members and keys over a log service', () => {
     }
 
     // Bob is admitted and keyed at once: nothing is final yet, and nobody waits for it
-    clock.t += 10
+    clock.t += 100
+    const bobAt = clock.t
     await a.admitMember({ principalHex: bob.id, role: 'writer', wrapKeyHex: bytesToHex(bob.wrapPublicKey) })
     expect(a.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? 0).toBeLessThan(clock.t - 10)
     expect(await lockboxes(1)).toEqual(['bob'])
@@ -1840,10 +1838,8 @@ describe('members and keys over a log service', () => {
     await b.sync()
     expect(b.holdsGroup(group)).toBe(true)
 
-    // The signer closes a window (a statement past it) before Carol's admission, authored inside
-    // that window, reaches it: it never lists the admission, which every replica refuses as late
-    clock.t += 10
-    const windowAt = clock.t
+    // The signer closes past Bob's admission before Carol's, dated earlier, reaches it: it never lists
+    // that one, which every replica refuses as late
     await service.vote(genesis.logId)
     clock.t += 1_500
     await service.vote(genesis.logId)
@@ -1851,7 +1847,7 @@ describe('members and keys over a log service', () => {
     expect((await a.session.submitAuthority([
       ...admitAs(carol.publicKeyHex, 'reader'),
       { relation: 'member_wrap_key', principalHex: carol.id, wrapKeyHex: bytesToHex(carol.wrapPublicKey) },
-    ], { authorTimeMs: windowAt + 1 })).ok).toBe(true)
+    ], { authorTimeMs: bobAt - 50 })).ok).toBe(true)
     await a.sync()
     // Seen and valid here: Carol is keyed straight away
     expect(a.members().some(m => m.principalHex === carol.id)).toBe(true)
@@ -2250,168 +2246,24 @@ describe('approval mode and the owner account', () => {
   }, 120_000)
 })
 
-describe('delegation from a Home log', () => {
-  it('gives the devices a Home lists roles on a page log, and takes them back when it drops them', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
-      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    const home = await open(homeGenesis, person)
-    const page = await open(pageGenesis, person)
-    await home.sync()
+describe('closing', () => {
+  it('ends the log session; a reopen on the same store holds the same state and writes again', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), person = createLogIdentity(), store = new MemoryBytesStore()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const open = () => LogApplicationSession.open({ genesis, identity: person, host, store, syncIntervalMs: 0 })
+    const page = await open()
     await page.sync()
-
-    const agent = createLogIdentity()
-    await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'writer' }, { accountId: 'acct:ada', role: 'admin' }])
-    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 2 })
-    await page.setDelegation('home', 'admin')
-    // Each source role maps to itself on the page, up to admin (owner is beyond it)
-    expect(page.delegations()).toMatchObject([{
-      alias: 'home', max: 'admin', map: { admin: 'admin', courier: 'courier', reader: 'reader', writer: 'writer' },
-      sourceLogId: homeGenesis.logId, viewName: 'delegation',
-    }])
-
-    // The agent is a member on its listed key alone: no join, no approval
-    const onPage = await open(pageGenesis, agent)
-    await onPage.sync()
-    expect(onPage.isWriter()).toBe(true)
-    expect(onPage.isAdministrator()).toBe(false)
-    expect(page.members().find(m => m.principalHex === agent.id)).toMatchObject({ role: 'writer' })
-
-    // The Home drops the agent; following the delegation (any member may) takes its role away
-    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
-    expect(await onPage.followDelegation('home', host)).toMatchObject({ grants: 1 })
-    await onPage.sync()
-    expect(onPage.isReader()).toBe(false)
-    await page.sync()
-    expect(page.members().some(m => m.principalHex === agent.id)).toBe(false)
-
-    // A view that gives a narrower role narrows it on the page
-    await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'reader' }, { accountId: 'acct:ada', role: 'admin' }])
-    expect(await page.followDelegation('home', host)).toMatchObject({ grants: 2 })
-    await onPage.sync()
-    expect(onPage.isReader()).toBe(true)
-    expect(onPage.isWriter()).toBe(false)
-    for (const s of [home, page, onPage]) await s.close()
-  }, 120_000)
-  it('close ends the log session; a reopen on the same store holds the same state and writes again', async () => {
-    const serviceStore = new MemoryBytesStore()
-    const host = new LogService({ identity: createLogIdentity(), store: serviceStore })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageStore = new MemoryBytesStore()
-    const open = (genesis: typeof homeGenesis, store = new MemoryBytesStore()) =>
-      LogApplicationSession.open({ genesis, identity: person, host, store, syncIntervalMs: 0 })
-    const home = await open(homeGenesis)
-    const page = await open(pageGenesis, pageStore)
-    await home.sync()
-    await page.sync()
-    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
-    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 1 })
-    await page.setDelegation('home', 'admin')
-
-    const state = page.delegations()
+    await page.setSource('home', { logId: 'ab'.repeat(32) })
+    const state = page.sources()
     await page.close()
     expect(page.session.closed).toBe(true)
     expect(() => page.session.getEngine('notes')).toThrow('SESSION_CLOSED')
     await expect(page.session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 1 })).rejects.toThrow('SESSION_CLOSED')
-    const reopened = await open(pageGenesis, pageStore)
-    expect(reopened.delegations()).toEqual(state)
-    await reopened.setDelegation('home', 'writer')
-    expect(reopened.delegations()).toMatchObject([{ alias: 'home', max: 'writer' }])
-    for (const s of [home, reopened]) await s.close()
-  }, 120_000)
-  it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const open = (genesis: typeof homeGenesis) =>
-      LogApplicationSession.open({ genesis, identity: person, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    const home = await open(homeGenesis)
-    const page = await open(pageGenesis)
-    await home.sync()
-    await page.sync()
-
-    // More accounts than one page of the view holds (MAX_EXPORTED_VIEW_READ), and device keys past one import fact
-    const roster: DelegationGrant[] = Array.from({ length: 5_000 }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
-    const devices = Array.from({ length: 6_000 }, (_, i) => bytesToHex(sha256Sync(utf8(`device ${i}`))))
-    await home.publishDelegationView([...roster, ...devices.map(deviceHex => ({ deviceHex, role: 'reader' as const }))])
-    const reads = vi.spyOn(host, 'readExportedView')
-    const submit = vi.spyOn(host, 'submitEntries')
-    const imports = () => submit.mock.calls.filter(([, { domain, items }]) => domain === AUTHORITY_DOMAIN && items.some(one => said(one.entry).says.some(s => s.relation === 'import'))).length
-    expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 11_000 })
-    expect(reads.mock.calls.length).toBeGreaterThan(1)
-    expect(imports()).toBeGreaterThan(1)
-    await page.setDelegation('home', 'admin')
-    expect(page.delegations()[0]!.grants).toHaveLength(11_000)
-
-    // A roster change publishes and imports only what changed
-    submit.mockClear()
-    await home.publishDelegationView({ set: [{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }], removed: ['acct:acct:member-2'] })
-    reads.mockClear()
-    expect(await page.followDelegation('home', host)).toMatchObject({ grants: 11_000 })
-    expect(imports()).toBe(1)
-    const entries = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<LogService['readExportedView']>))
-    expect(entries.flatMap(e => e.entries)).toHaveLength(3)
-    const grants = new Map<string, DelegationGrant['role']>(page.delegations()[0]!.grants.map(g => [g.accountId ?? g.deviceHex, g.role]))
-    expect(grants.get('acct:member-1')).toBe('reader')
-    expect(grants.get('acct:newcomer')).toBe('writer')
-    expect(grants.has('acct:member-2')).toBe(false)
-    submit.mockRestore()
-    reads.mockRestore()
-    for (const s of [home, page]) await s.close()
-  }, 300_000)
-  it('with no grant to signed-in accounts, a Home drop takes a signed-in account\'s role away entirely', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity()
-    const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host),
-      creator: person, creatorAccountId: 'acct:ada', domains, trustedIssuers: [host.identity.publicKeyHex],
-    })
-    const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
-      LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    const attested = (id: ReturnType<typeof createLogIdentity>, accountId: string) =>
-      ({ accountId, attestation: host.issueJoinAttestation(pageGenesis.logId, { deviceHex: id.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
-    const home = await open(homeGenesis, person)
-    const page = await open(pageGenesis, person)
-    await home.sync()
-    await page.sync()
-    expect(page.grants()).toContainEqual({ subject: SIGNED_IN, role: 'writer', target: 'page' })
-    await page.revokeGrant({ subject: SIGNED_IN, role: 'writer' })
-    expect(page.grants().some(g => g.subject === SIGNED_IN)).toBe(false)
-
-    await home.publishDelegationView([{ accountId: 'acct:bob', role: 'writer' }])
-    await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })
-    await page.setDelegation('home', 'writer')
-    const [bob, eve] = [createLogIdentity(), createLogIdentity()]
-    const onBob = await open(pageGenesis, bob)
-    await onBob.join(attested(bob, 'acct:bob'))
-    expect(onBob.isWriter()).toBe(true)
-    // An account nothing names waits; approved to inherit, it holds what its sources give (none yet)
-    const onEve = await open(pageGenesis, eve)
-    await onEve.join(attested(eve, 'acct:eve'))
-    expect(onEve.isMember()).toBe(false)
-    await page.sync()
-    expect(page.joinRequests().map(r => [r.accountId, r.role])).toEqual([['acct:eve', null]])
-    await page.approveJoin(eve.publicKeyHex)
-    expect(page.joinRequests()).toEqual([])
-    await home.publishDelegationView([{ accountId: 'acct:eve', role: 'writer' }])
-    await page.followDelegation('home', host)
-    await onEve.sync()
-    expect(onEve.isWriter()).toBe(true)
-    // The Home no longer lists bob: no grant is left behind
-    await onBob.sync()
-    expect(onBob.isReader()).toBe(false)
-    expect(page.members().some(m => m.principalHex === bob.id)).toBe(false)
-    for (const s of [home, page, onBob, onEve]) await s.close()
+    const again = await open()
+    expect(again.sources()).toEqual(state)
+    await again.setSource('home', null)
+    expect(again.sources()).toEqual([])
+    await again.close()
   }, 120_000)
 })
 

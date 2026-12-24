@@ -315,8 +315,6 @@ Status:
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 3 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
 | `peer-session/src/log-session.ts:3409-3478`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
 | `peer-session/src/log-session.ts:2957-2967` `#refold` | Any authority change refolds every domain | later: mark stale, fold on observation |
-| `peer-session/src/log-observations.ts:459-500` `PageFollower` | Boots a full session of the source log and folds all its public domains to read one outbox topic | later: observe only the outbox domain |
-| `peer-session/src/log-observations.ts:121-137` | The first `get(name)` re-verifies every stored packet | later: verify per packet on first use |
 | QuickJS load at open (`materializer/src/quickjs-sandbox.ts:990`) | Loads the QuickJS Wasm when the sandbox is built | kept: a page has one domain and folds it at once; the load is shared |
 
 ### Content

@@ -18,9 +18,18 @@ export interface ContentHost {
   readonly whole: (hashes: readonly string[]) => Promise<readonly boolean[]>
   /** How many bytes each of `hashes` takes with everything under it, or null where it doesn't know. */
   readonly size?: (hashes: readonly string[]) => Promise<readonly (number | null)[]>
+  /**
+   * What it gives may be taken back (`contentWhile`). Then only a request that names a log gets it: one that names none is
+   * answered to anybody, and caches keep the answer for all.
+   */
+  readonly passing?: true
 }
 
-/** Content in a store with the layout of a `ContentAddressedStore` (`cas/pub/<hash>`), such as an operator's images. */
+/**
+ * Content in a store with the layout of a `ContentAddressedStore` (`cas/pub/<hash>`), such as an operator's images. All of the
+ * store is given to anybody who asks for it by its hash, for good. So only what was published for everybody may lie in it, and
+ * `whole` says yes for nothing else: never for what a private page also happens to hold. A no doesn't say why.
+ */
 export function contentInStore({ store, whole, size }: { readonly store: BytesStore } & Pick<ContentHost, 'whole' | 'size'>): ContentHost {
   const cas = new ContentAddressedStore({ store })
   return { whole, ...(size === undefined ? {} : { size }), read: (hashes, compression, options) => cas.getTransferBodies(hashes, compression, options) }
@@ -87,9 +96,10 @@ export function contentAt(host: Pick<LogServiceApi, 'getContent' | 'holdsContent
   }
 }
 
-/** `host`, for as long as `may` says yes: it is asked anew each time. */
+/** `host`, for as long as `may` says yes: it is asked anew each time, and only for a request that names a log. */
 export function contentWhile(host: ContentHost, may: () => Promise<boolean>): ContentHost {
   return {
+    passing: true,
     read: async (hashes, ...how) => (await may() ? host.read(hashes, ...how) : hashes.map(() => ({ ok: true, value: null }))),
     whole: async hashes => (await may() ? host.whole(hashes) : hashes.map(() => false)),
     size: async hashes => (host.size !== undefined && await may() ? host.size(hashes) : hashes.map(() => null)),

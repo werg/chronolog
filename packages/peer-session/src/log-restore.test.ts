@@ -19,7 +19,6 @@ import {
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
-  publishExportedView,
   rotateGroupEpoch,
   sealGroupLockbox,
   type DomainLogGenesis,
@@ -156,8 +155,6 @@ beforeAll(async () => {
   await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key2), newLockboxes: [await seal(member, 2, key2), await seal(owner, 2, key2)] })
   ownerSession.setGroupKey(group, key2)
   memberSession.setGroupKey(group, key2)
-  // An exported view, mid-history
-  await publishExportedView(original, logId, owner, { domain: 'feed', viewName: 'v', entries: [['k', new Uint8Array([1])]] }, { nowMs: now })
   clock.ms += LINK_LAG_MS
   await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'team-3' } })
   await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'feed-3' } })
@@ -223,7 +220,7 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     // The service is the log's only settlement signer (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })
     const device = await deviceSession(host.api, g, owner, new MemoryBytesStore())
@@ -260,7 +257,7 @@ describe('restoring a log onto its service', () => {
   it('a device holding later votes than the restoring one hands the service those votes back', async () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }), domains: [
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })
     const stale = await deviceSession(host.api, g, owner, new MemoryBytesStore())
@@ -310,7 +307,7 @@ describe('restoring a log onto its service', () => {
 
   it('a signing device that lost its store signs no more: what else it signed nobody can say', async () => {
     const service = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
-    const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
+    const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 }, domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
     ] })
     const device = await deviceSession(service, g, owner, new MemoryBytesStore())
@@ -340,7 +337,7 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now })
     const host = swappable(first)
     // The owner's device anchors the log with a short window (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 }, domains: [
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 }, domains: [
       { domain: 'public', isDefaultDomain: true, topics: ['notes'] },
     ] })
     const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({

@@ -1,7 +1,7 @@
 /**
  * The service side of `page-load.bench.ts`, in its own process: `LogService` over SQLite (as a
  * Durable Object holds it) behind the HTTP wire on loopback. Its CPU stays out of the measured
- * device's counters, and the device's waits on it are real requests.
+ * device's counters, and the device's waits on it are real requests. Its change notices go out over sockets.
  *
  *   pnpm tsx bench/page-load-host.ts [--port 0] [--delay-ms 0]
  *
@@ -19,6 +19,7 @@ import {
   createSqlLogStorage,
   openLogServiceHost,
 } from '@chronolog/peer-session/log-service'
+import { serveLogSignalSockets } from '../tools/lib/log-signal-sockets.js'
 
 const arg = (name: string): string | undefined => {
   const i = process.argv.indexOf(`--${name}`)
@@ -73,6 +74,7 @@ const server = createServer((req, res) => {
   serve(req, res).catch(err => { if (!res.headersSent) res.writeHead(500); res.end(String(err?.stack ?? err)) })
 })
 server.keepAliveTimeout = 60_000
+serveLogSignalSockets(server, '/log/signals', opened)
 server.listen(Number(arg('port') ?? 0), '127.0.0.1', () => {
   const address = server.address()
   const port = typeof address === 'object' && address !== null ? address.port : 0

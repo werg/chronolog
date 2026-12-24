@@ -14,7 +14,8 @@ import type { RecoveryAnswer, RecoveryNumber, RecoveryNumbers } from './log-reco
 import { isGenesisOf } from './genesis-parts.js'
 import type { GroupLockbox, LogPrincipalIdentity } from './log-session-identity.js'
 import type { NewSeatSecret } from './seat-secrets.js'
-import type { DomainLogGenesis, GivenEntry, SelfAdmitted, SubmitRefusal } from './log-session-types.js'
+import type { SaidWithRows } from './seats-between-logs.js'
+import type { DomainLogGenesis, GivenEntry, SelfAdmitted, ShownWithKeys, SubmitRefusal } from './log-session-types.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { NumberAttempts } from './short-number.js'
 
@@ -36,6 +37,8 @@ export type LogJoin = (
     }
   /** An open page (one that grants `@anyone`): the device makes its key known and holds what anyone holds. */
   | { readonly open: true }
+  /** A right this device's person has in another log: that log's session (`LogSession.seatFor`), what this one calls it, and the audiences it may go by. */
+  | { readonly seatOf: { seatFor(source: string, audiences: readonly string[], whole?: boolean): Promise<SaidWithRows | null> }; readonly source: string; readonly audiences: readonly string[] }
 ) & {
   /**
    * The name the device's person confirmed for others to see (`validDisplayName`). It rides in the
@@ -93,9 +96,19 @@ export class LogEntrance {
    */
   async join(how: LogJoin & { readonly lockboxes?: readonly GroupLockbox[] }, seat: { make(): NewSeatSecret | Promise<NewSeatSecret> }): Promise<LogEntered> {
     if (how.displayName !== undefined && !validDisplayName(how.displayName)) throw refused('DISPLAY_NAME_INVALID')
-    const { host, logId, identity } = this.#o
+    // It mostly knows the other log's last step. Where it doesn't, it is shown the way there from the first
+    let { res, signed } = await this.#joinOnce(how, seat, false)
+    if ('seatOf' in how && !res.ok && res.code === 'AUTHORITY_SOURCE') ({ res, signed } = await this.#joinOnce(how, seat, true))
+    if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
+    if (res.genesis !== null) this.#checked(res.genesis)
+    return { genesis: res.genesis, standing: res.standing, entry: signed.given, id: signed.id, lockboxes: res.lockboxes }
+  }
+
+  async #joinOnce(how: Parameters<LogEntrance['join']>[0], seat: Parameters<LogEntrance['join']>[1], whole: boolean) {
+    const { host, logId, identity } = this.#o, said = 'seatOf' in how ? await how.seatOf.seatFor(how.source, how.audiences, whole) : undefined
+    if (said === null) throw refused('SEAT_NOT_SIGNED', 'no state its signers signed has this device in one of these audiences')
     const assertions = [
-      ...await this.#admission(how),
+      ...said?.says ?? await this.#admission(how),
       // The join carries this device's wrap key: an admitter's next sync (or an approval) seals it
       // the group keys without waiting for this device to come back and publish it
       { relation: 'wrap_key' as const, wrapKeyHex: bytesToHex(identity.wrapPublicKey) },
@@ -106,13 +119,12 @@ export class LogEntrance {
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
     let signed!: { readonly given: GivenEntry; readonly id: string }
-    const res = await this.#inTime(() => host.selfAdmit(logId, { ...(signed = this.#entry(identity, assertions, issuedAt(how))).given, ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
-    if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
-    if (res.genesis !== null) this.#checked(res.genesis)
-    return { genesis: res.genesis, standing: res.standing, entry: signed.given, id: signed.id, lockboxes: res.lockboxes }
+    const res = await this.#inTime(() => host.selfAdmit(logId, { ...(signed = this.#entry(identity, assertions, issuedAt(how), said?.shown)).given, ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
+    return { res, signed }
   }
 
   async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
+    if ('seatOf' in how) return []
     if ('open' in how) return [{ relation: 'open_join' }]
     const { logId, identity } = this.#o
     const join: AuthorityAssertion[] = how.accountId === undefined || how.attestation === undefined ? [] : [{ relation: 'join', accountId: how.accountId, ...how.attestation }]
@@ -258,10 +270,10 @@ export class LogEntrance {
     return this.#inTime(() => this.#o.host.selfAdmit(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore).given))
   }
 
-  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0): { readonly given: GivenEntry; readonly id: string } {
+  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0, shown?: ShownWithKeys): { readonly given: GivenEntry; readonly id: string } {
     // One key's entries never share an author time
     const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1)
-    const { entry, keys, said } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions })
+    const { entry, keys, said } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions, ...(shown === undefined ? {} : { shown }) })
     return { given: { entry, keys }, id: said.id }
   }
 
@@ -294,4 +306,4 @@ export class LogEntrance {
 }
 
 /** An attestation is the service's word at its own time: what rests on it is not dated before. */
-const issuedAt = (how: LogJoin): number | undefined => ('open' in how ? undefined : how.attestation?.issuedAtMs)
+const issuedAt = (how: LogJoin): number | undefined => ('open' in how || 'seatOf' in how ? undefined : how.attestation?.issuedAtMs)

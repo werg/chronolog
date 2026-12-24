@@ -38,7 +38,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     const owner = createLogIdentity(), reader = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+      finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sum'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })

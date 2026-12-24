@@ -1,4 +1,4 @@
-import { AUDIENCE, type AudienceRow, encodeUnnamed, NO_END, parseAudience, SEATS } from '@chronolog/authority/seats'
+import { encodeLeft, AUDIENCE, type AudienceRow, encodeUnnamed, NO_END, parseAudience, SEATS } from '@chronolog/authority/seats'
 import { describe, expect, it } from 'vitest'
 import vectors from '../vectors/seats-v1.json' with { type: 'json' }
 import { type Seated, seatRecords, showRight, showSeat, Tree } from './index.js'
@@ -15,7 +15,7 @@ const people: readonly Seated[] = [
 ]
 const unnamed = encodeUnnamed({ who: id(99), cohorts: 1n, ending: 0n, end: 0, secretSince: 0, memberSince: 1 })
 function log(): Tree {
-  const audience = (cohorts: Record<string, number>, lost: number): AudienceRow => parseAudience({ caps: ['write'], target: 'page', cohorts, bits: {}, lost })
+  const audience = (cohorts: Record<string, number>, lost: number): AudienceRow => parseAudience({ caps: ['write'], target: 'page', cohorts, bits: {}, lost, left: encodeLeft({ since: lost, seats: [] }) })
   const tree = Tree.of({ [AUDIENCE]: { writers: audience({ 7: NO_END, 9: NOW + 30 }, 5_000), empty: audience({}, 0) }, [SEATS]: people.map(() => 0) })
   const filled = tree.with(seatRecords(people.map(p => ({ ...p, unnamed }))).map((record, i) => ({ path: [SEATS, i], record })))
   tree.release()
@@ -38,9 +38,9 @@ describe('a right shown by name', () => {
     const tree = log(), root = tree.root
     const ask = (device: Uint8Array, at = NOW * MIN) => ({ audience: 'writers', device, at })
     const right = (seat: number, device: Uint8Array, cohort: number) => showRight(tree, 'writers', people[seat]!, device, cohort)!
-    for (const device of people[0]!.devices) expect(checkRight(root, ask(device), right(0, device, 7))).toEqual({ until: Number.MAX_SAFE_INTEGER, lost: 5_000 })
-    expect(checkRight(root, ask(id(3)), right(1, id(3), 7))).toEqual({ until: (NOW + 60) * MIN, lost: 5_000 })
-    expect(checkRight(root, ask(id(3)), right(1, id(3), 9))).toEqual({ until: (NOW + 30) * MIN, lost: 5_000 })
+    for (const device of people[0]!.devices) expect(checkRight(root, ask(device), right(0, device, 7))).toEqual({ until: Number.MAX_SAFE_INTEGER, lost: 5_000, confirmed: true })
+    expect(checkRight(root, ask(id(3)), right(1, id(3), 7))).toEqual({ until: (NOW + 60) * MIN, lost: 5_000, confirmed: true })
+    expect(checkRight(root, ask(id(3)), right(1, id(3), 9))).toEqual({ until: (NOW + 30) * MIN, lost: 5_000, confirmed: true })
     // Over, and a cohort that leads to nothing
     expect(checkRight(root, ask(id(3), (NOW + 31) * MIN), right(1, id(3), 9))).toBeNull()
     expect(checkRight(root, ask(id(3)), right(1, id(3), 0))).toBeNull()

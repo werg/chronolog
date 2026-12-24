@@ -22,7 +22,7 @@ const own = config({ split: BigInt(TOPICS.length) })
 async function world() {
   const clock = { t: START + 10 * 60_000 }, owner = createLogIdentity(), k = Array.from({ length: 4 }, () => createLogIdentity()), guest = createLogIdentity(), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: committeePolicy(ids, 'majority', { slackMs: 1_000, intervalMs: 0 }),
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
     domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
     initialAuthority: [...k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)), ...admitAs(guest.publicKeyHex, 'reader')],
   })

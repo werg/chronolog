@@ -60,7 +60,7 @@ Today's authority registers fit the tree, with two changes.
 | `proposals`, `joinRequests`, `recoveryRequests`: maps in order of arrival, where the oldest gives way | **Change:** each entry gets a number, because a map has no order |
 
 **But a permission is not one register.** The kernel works it out from many: the device's account, keyring and
-groups, each one's grants, delegations from other logs and their age, role definitions, removals, bans and expiry. And
+groups, each one's grants, what it is in another log and as of when, role definitions, removals, bans and expiry. And
 it *climbs*: a right on the page counts for its domains and topics, except below a cut (`inherit: false`).
 Showing the raw rows would take a dozen paths and reveal much of the group. So the kernel writes two maps next to them:
 
@@ -83,7 +83,7 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
   A true stranger has no row, and that has to be shown, because a ban would stand there. So Namlu then sees the place of some other key in `held`, and knows that it
   belongs to the page if it has met that key before.
 - The rows are made by the same rules that admit facts, so an answer can never say more than the kernel allows.
-- `held` has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
+- `held` has an entry for every known key, also those that are in by another log, so up to 100,000. Only keys whose rights changed are
   written again, and a cut changes one row. What that costs has to be measured.
 - **Until when.** Each way has its own end: the earliest of the expiries along it (a group membership, then the
   group's grant). The right holds at the time of *use* if any way does, so an entry runs out without anyone writing.
@@ -91,10 +91,9 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
   of its own today. A changed role definition counts from the root whose T includes it, and the kernel then rewrites every
   entry of that role. If grants ever get a start, each way gets a `from` beside its end, and a reader that does not know it
   must refuse the entry. So the answer is "at the time of this root", never "last week": ask for an older root.
-- **Rights that come from another log** end when that log's last word grows too old (`maxStalenessMs`). Written into every
-  entry, that end would have to be rewritten up to 100,000 times whenever the source speaks. So such a way names its
-  delegation, and the end stands once, in `word/<alias>`. It takes two paths, and it also runs out by itself. A delegation
-  without `maxStalenessMs` never does. A reader can ask for a limit of its own on `word/<alias>`.
+- **Rights that come from another log** end when that log's last word grows too old, where the page set such a limit (`age`,
+  [SHOWN](SHOWN.md) §8). Written into every entry, that end would have to be rewritten up to 100,000 times whenever the source
+  speaks. So it stands once, at the source.
 - **The authority domain is not secret from the log's own service**, which needs it to check writes. So its blinds protect
   against Namlu and other readers, and the service gets the state key. In a private log the app's domains
   stay closed to the service, as now.
@@ -168,7 +167,7 @@ by a minute at most.
 | May something start from it? | Yes: links to new signers, claims | No. It may never become final |
 | Ends | When a newer final one comes | When a final one comes whose time is not before its own: by then the log has decided every fact up to there. At `p_max_age` in any case |
 
-**An early header may take a right away and never give one.** Final state is about ten minutes behind, which is too slow for a removal.
+**An early header may take a right away and never give one.** Final state is about a second behind while the log's voters are there, and stands still while too few of them are. A removal can't wait for that.
 1. The device of whoever removes a member hands Namlu the early header *and the path that shows the right gone* for that key. About
    7 KB. A header alone does nothing.
 2. Namlu notes it for that key only. From then on a final root that still shows the right does not help. Nobody else has to
