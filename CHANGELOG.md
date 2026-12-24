@@ -61,7 +61,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `onLateRefusal: 'rebase'` with an `operationId` | Without one, too: the domain counts the request once, for 32 days or as `once` says |
 | `putCertificates` and `certificatesAfter` of an own `LogServiceApi` | Both also answer `wants`: the ids of entries that a batch names and the service lacks |
 | `app.peers.attach(connection)` gives the function that takes it off again | It gives a promise of that function: the code for links between devices is a file of its own now |
-| `LogPeerMesh`, `PeerFactLink`, `encodePeerFactMessage`, `decodePeerFactMessage`, `overlayDistances`, `wantedNeighbours` and the mesh's default numbers from `@chronolog/peer-session` | Nothing: `app.peers` has what an app needs, and `reconcilePeerSessions` stays |
+| `LogPeerMesh`, `PeerFactLink`, `encodePeerFactMessage`, `decodePeerFactMessage`, `overlayDistances`, `wantedNeighbours` and the mesh's default numbers from `@chronolog/peer-session` | Nothing: `app.peers` has what an app needs, and `reconcilePeerSessions` stays. Whoever links sessions by hand in a test takes `PeerFactLink` and `memoryFrameLanePair` from `@chronolog/peer-session/testing` |
 | `request` of a fact that a batch program gets; `LogSession.requestOf` | Its `id`: that is what the ids of its effects are made from |
 | `slackMs` of the authority set low for the sake of an ordered domain | Nothing to set: such a domain doesn't wait for the authority |
 | `QuickJsSandbox` from `@chronolog/peer-session/log-service` | The same from `@chronolog/peer-session/kernel`. A session loads the interpreter as it opens |
