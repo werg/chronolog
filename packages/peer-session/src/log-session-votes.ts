@@ -84,7 +84,7 @@ export class SessionVotes {
   /** Whether this session may vote now. */
   get votes(): boolean { return this.#error === null && this.#host.clock.now() >= this.#leftUntil }
 
-  /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, another session votes for this key, or the clock is behind this key's last vote. */
+  /** One vote on `domain` with what `say` gives, durable and on its way; null when it had nothing to say, another session votes for this key, this key votes no more (`error`), or the clock is behind its last vote. */
   async vote(domain: string, say: SayVote): Promise<OwnVote | null> {
     if (!this.votes || !await this.#pastLast(domain)) return null
     try {
@@ -98,8 +98,9 @@ export class SessionVotes {
         this.#own.clear()
         return null
       }
-      if (/^CONSENSUS_/u.test(why)) this.#error = why
-      throw err
+      if (!/^CONSENSUS_/u.test(why)) throw err
+      this.#error = why
+      return null
     }
   }
 

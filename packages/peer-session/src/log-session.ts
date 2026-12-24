@@ -11,7 +11,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
-import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions } from './entry-log.js'
+import { checksOf, EntryLogs, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
@@ -5049,6 +5049,9 @@ export class LogSession {
     this.#store?.putGroupKey(group, epoch, key, this.#pseudonymSeeds.get(`${group}@${epoch}`))
     for (const domain of this.#appStates.keys()) void this.#askAppState(domain)
     void this.#lookAgain().catch(() => undefined)
+    // A fold that stopped at a state sealed under it goes on
+    const stopped = [...this.#interrupted].flatMap(([domain, { reason }]) => (reason === 'key-missing' && domainLabel(this.#domainSpecs.get(domain)) === group ? [domain] : []))
+    if (stopped.length > 0) void this.#whileOpen(() => this.#whileRunning(() => this.#refold(stopped))).catch(() => undefined)
     this.#sealWaiting(group)
   }
 
@@ -9240,7 +9243,13 @@ export class LogSession {
       this.#decideAuthority()
       if (this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs !== before) this.#notifyChange([AUTHORITY_DOMAIN])
     }
-    for (const d of domains) if (this.#domainSpecs.has(d)) await this.#rebuildDomainEngine(d)
+    for (const d of domains) {
+      if (!this.#domainSpecs.has(d)) continue
+      const rights = set.has(AUTHORITY_DOMAIN)
+      if (rights) this.#heedRotation(d)
+      await this.#entries.takeWaiting(d, rights)
+      await this.#rebuildDomainEngine(d)
+    }
   }
 
   readonly #evidenceListeners = new Set<(domains: readonly string[], from?: object) => void>()
@@ -11439,6 +11448,7 @@ export class LogSession {
         await this.#prewarm(checks, 'ingest')
       },
       judge: (domain, entry, epoch, source) => this.#judge(domain, entry, epoch, source),
+      settled: (domain, copy, atMs) => this.#votes.held(domain)?.lists(copy) === true || this.#pastCut(domain, atMs),
       held: (domain, row, entry, isNew) => {
         this.#holdTag(domain, row.copy)
         if (!isNew || entry === null || !this.#domainSpecs.has(domain)) return
@@ -11475,7 +11485,7 @@ export class LogSession {
   }
 
   /** What becomes of an entry that is signed and readable, by what this device knows of the log. */
-  async #judge(domain: string, entry: LogEntry, epoch: number | null, source: EntrySource): Promise<'take' | 'leave' | 'refuse' | 'later'> {
+  async #judge(domain: string, entry: LogEntry, epoch: number | null, source: EntrySource): Promise<Verdict> {
     if (votedOn(domain) !== null) return 'take'
     if (familyAdmission(entry, await this.#logGenesis()) !== null) return 'refuse'
     if (domain === AUTHORITY_DOMAIN || source === 'author') return 'take'
@@ -11493,13 +11503,38 @@ export class LogSession {
     if (this.#refusedWrites.has(entry.id)) return 'leave'
     const view = this.#authorityView, at = entry.head.at!
     if (epoch === null || view === null) return 'take'
-    // Sealed under an epoch below the group's lowest write epoch at its time (a rotation that removed a reader came
-    // first), or one a reader's `until` passed before it: refused as the service refuses it, so a stale writer's copy
-    // reaches no one through peers either. Its writer seals it again (`sealForNow`), which makes another copy. Judged at the
-    // entry's time, the same on every device: one written before the rotation still passes on, as the history it is
     if (at < view.startsAtMs) try { await this.#coverAuthority([], at) } catch { return 'later' }
-    const registers = view.registersAt(at), label = domainLabel(this.#specOf(domain))!
-    return epoch < this.#lowestEpochAt(label, at) || epochReaderExpired(() => view.atTime(at).state, registers, label, epoch, at) ? 'refuse' : 'take'
+    if (!this.#sealedTooOld(domain, entry.copy, epoch, at)) return 'take'
+    // Whoever gave it may not have heard of the rotation, and a vote on it may still come; past the votes on its time nobody counts it
+    return this.#pastCut(domain, at) ? 'leave' : 'too old'
+  }
+
+  /**
+   * Whether this copy is sealed under an epoch below the group's lowest at its time (a rotation that removed a reader came first), or
+   * one a reader's `until` passed before it. The service refuses it, and no link's word is enough for it either: its writer seals it
+   * again (`sealForNow`), which makes another copy. Judged at the entry's time, the same on every device: one written before the
+   * rotation still passes on, as the history it is. One that a vote lists counts all the same: its signer had it before the rotation came.
+   */
+  #sealedTooOld(domain: string, copy: string, epoch: number, atMs: number): boolean {
+    const view = this.#authorityView
+    if (view === null || atMs < view.startsAtMs) return false
+    const label = domainLabel(this.#specOf(domain))!
+    return (epoch < this.#lowestEpochAt(label, atMs) || epochReaderExpired(() => view.atTime(atMs).state, view.registersAt(atMs), label, epoch, atMs)) && this.#votes.held(domain)?.lists(copy) !== true
+  }
+
+  /** Whether `domain` is final through `atMs` here. */
+  #pastCut(domain: string, atMs: number): boolean { return atMs <= (this.#decisions.get(domain)?.finalThroughMs ?? Number.NEGATIVE_INFINITY) }
+
+  /** By private domain, the lowest epoch that what is held there was looked at for. */
+  readonly #sealedFrom = new Map<string, number>()
+
+  /** The authority went on: after a rotation, what was sealed too late for the readers before it is sealed again where it is this device's, and waits where links brought it. */
+  #heedRotation(domain: string): void {
+    const label = domainLabel(this.#specOf(domain))!, lowest = label === 'public' ? 1 : this.#authorityView?.latest().registers.groups.get(label)?.minWriteEpoch ?? 1
+    if (lowest === (this.#sealedFrom.get(domain) ?? 1)) return
+    this.#sealedFrom.set(domain, lowest)
+    this.#entries.setAside(domain, (copy, epoch, atMs) => this.#sealedTooOld(domain, copy, epoch, atMs))
+    this.#sealWaiting(label)
   }
 
   /** The lowest epoch of a group that the log takes a write of `atMs` under. */
@@ -11583,6 +11618,9 @@ export class LogSession {
       return result
     }))
   }
+
+  /** Copies of `domain` this device had no more room for until they count, and that a vote lists since: to be asked for again. */
+  peerListedAgain(domain: string): string[] { return this.#entries.listedAgain(domain) }
 
   /** What this device's store holds of `domain` after `fromMs` and before what the session holds, for a peer that lacks it. */
   async peerEarlier(domain: string, fromMs: number): Promise<PeerEarlier | null> {

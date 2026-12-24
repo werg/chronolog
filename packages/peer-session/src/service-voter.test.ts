@@ -98,7 +98,8 @@ it('a vote that was written down and did not get into the store goes out first, 
   const flaky = new Proxy(store, { get(target, name) {
     const value = Reflect.get(target, name) as unknown
     if (typeof value !== 'function') return value
-    return async (...args: unknown[]) => { if (fails && name === 'conditionalBatch') { fails = false; throw new Error('STORE_DOWN') } return (value as (...a: unknown[]) => unknown).apply(target, args) }
+    const call = (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(target, args)
+    return name !== 'conditionalBatch' ? call : async (...args: unknown[]) => { if (fails) { fails = false; throw new Error('STORE_DOWN') } return call(...args) }
   } })
   const p = await page({ store: flaky, voteStore }), written = await p.write()
   fails = true

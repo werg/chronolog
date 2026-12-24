@@ -732,7 +732,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       expect(coldCalls, at).toBeLessThanOrEqual(40)
       expect(warmChecked, at).toBe(0)
       expect(warmCalls, at).toBeLessThanOrEqual(40)
-      expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(240)
+      expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(170)
       expect(Math.max(coldDecodes!, warmDecodes!), at).toBeLessThanOrEqual(48)
     }
     // The authority domain, where nothing was written, was closed at most once per interval

@@ -12,17 +12,15 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 | Before | Now |
 | --- | --- |
-| A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. Whole keys stay in a genesis, in policies and in an `invite` |
+| A key's hex as the name of a person or device; `signalKeyId`, `keyFingerprint`, `signalRecipientDigest` | The key's id: `identity.id`, or `principalOf(key)` from `@chronolog/canonical`. A whole key stays in an `invite`, and with the first entry of its owner |
 | `LogApplicationSession.removeMember` | `removeDevice`, or `removePerson` for all that a person has. Both take `views` as before, and `proofs` |
 | `LogApplicationSession.approveRecovery` | `LogEntrance.approveRecovery`: a helper need not be on the log |
 | `getGroupEpochInfo`, and opening a session to join a private page | `LogEntrance`: a new device joins first and then reads. `standing` says what the log holds of a key |
 | `status.authorityCheckpointWarnings`, `onAuthorityCheckpointChecked` | `LogSession.wrongRoots` and `onWrongRoot`: each state that signers of roots said wrongly, of any domain |
 | `createLiveView({ persistKey, profileId, storage })`, `createIndexedDbSnapshotStorage` | `createLiveView({ pictures: openPictures({ profileId, logId, account }) })` |
-| `LogService({ autoAnchor })`, `anchor`, `nextAnchorAt`, `info().anchorKeyHex` | `autoVote`, `vote`, `nextVoteAt`, `info().voterKeyHex` |
+| `LogService({ autoAnchor })`, `anchor`, `nextAnchorAt`, `info().anchorKeyHex` | `autoVote`, `vote`, `nextVoteAt`, `info().voterId` |
 | `LogService({ casStore, sweepContent })`, `createObjectLogStore`, `sweepUnretainedRoots`, `retainRoot` | One `store`. Content goes with the last entry that names it |
-| `LogService.submitAuthorityFact`, `getEntriesByFactIds`, `anchorsAfter`, `putAnchors` | `submitAuthorityEntry`, `entriesNamed`; votes are entries, given by `submitEntries` and `pullAfter` |
 | `signAnchorStatement`, `signCheckpointClaim`, `publishCheckpointClaim` | `LogSession.giveVote`, `signCheckpoint`, `publishCheckpoint`: a checkpoint is a vote for a root |
-| `ingestPeerFacts`, `ingestPeerEnvelopes`, `ingestPeerAnchors`, `peerFacts` | `ingestPeerEntries`, `ingestPeerVotes`, `peerEntries` |
 | `reconcileWithHost` | Nothing to call: a sync does it. `status.hostRestored` and `status.onlyHere` tell |
 | Exports with `evidence: 'proof'`, `attestPageSequence`, `decodePageObservationPacket`, `verifyPageObservation` and the page proofs | `share` with `evidence: 'replay'`, or the path of a value to the signed root (`checkPath`) |
 | `registerSubscription`, `subscribeNotices`, `subscribeToForeignExport` and the bad-notice calls | `watchSignals` tells of news, `importExportedView` and `followDelegation` move an import on |
@@ -30,7 +28,29 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `sequence-verifier.wasm`, `SEQUENCE_VERIFIER_SHA256` | `receipt-verifier.wasm`, for process proofs alone |
 | `WasiProcessDescriptor`, `putWasiProcessDescriptor` and the one-shot process of version 1 | `wasi-proc-v3` |
 | `judges` in a batch program's `needs` and `more` | `asks`, and `modules` for programs it brings along |
-| `create`, `owner` and `store` of a committee's member, `ProtocolStepJournal.open({ fromLog })` | One journal for the key, opened by the session. `create: true` only for a key that never signed in the log |
+| `create`, `owner` and `store` of a committee's member, `ProtocolStepJournal.open({ fromLog })` | One journal for the key, opened by the session. A key that signed in a log and has no journal there signs nothing more: it is replaced by a step of the signers |
+| Two sessions of one key, each with an empty store, that both sign | A key for each device. `LogService({ voteStore })` keeps a service's journal where it isn't lost with the logs |
+| `anchorsAfter`, `putAnchors`, `ingestPeerEnvelopes`, `ingestPeerAnchors` | Votes are entries: `submitEntries`, `pullAfter`, `ingestPeerVotes` |
+| `assumes: [{ topic, factId }]` in a submission and in `snapshot.picture`; the type `LogTopicAssumption` | `expects: [{ topic, entry }]`; `EntryExpectation` from `@chronolog/kernel`. The codes `ASSUMPTION_FAILED:<topic>` and `ASSUMPTION_CROSS_DOMAIN` stay |
+| `gasLimit` of a command | `fuel` |
+| `commandId` of a write, `target` of a draft | `request: { id }`, `family` (the root log, or null). `LogSubmission.target` stays |
+| `submitAuthorityFact`, `createAuthorityFact`, `buildLogGenesis().facts` | `submitAuthorityEntry`, `createAuthorityEntry` (gives `{ entry, keys, said }`), `buildLogGenesis().entries` |
+| `selfAdmit({ fact })` | `selfAdmit({ join: { entry, keys }, lockboxes })` |
+| `heldFacts`, `ownFact`, `familyFacts` and `importFamilyFacts` with facts, `peerFactTopics` | `heldEntries`, `ownEntry`, the same names with `{ entry, keys }`, `peerEntryTopics` |
+| `ingestPeerFacts(domain, facts)`, `peerFacts(domain, ids)` | `ingestPeerEntries(domain, bytes, { from, keys })`, `peerEntries(domain, copies)`. An entry in another sealing is another copy with the same id |
+| `getEntriesByFactIds` | `entriesNamed(logId, domain, names, { reader })`, which gives `{ entries, keys }` |
+| JSON or CBOR bodies and `Accept` on the service's HTTP routes | One form, `application/x-chronolog` (`LOG_WIRE_TYPE`, `encodeLogValue`, `decodeLogValue`) |
+| Whole keys in `derive.policy.trustedSigners`, in `claimers` and `signerHex` of claims | Ids. A whole key is refused with `DERIVE_SIGNER_INVALID` |
+| Results with `factId` and a log entry from `submitEntries`, `submitTogether`, `selfAdmit` | An `EntryReceipt { id, copy, at }` |
+| The codes `FACT_TOO_LARGE`, `FAMILY_NOT_HOME`, `AUTHORITY_INVALID_SIGNATURE` | `ENTRY_TOO_LARGE`, `FAMILY_OTHER`, `INVALID_SIGNATURE`; an entry nobody can read is `ENTRY_INVALID` |
+| `HIDDEN_WRITE_NEEDS_PSEUDONYM`, thrown | The write waits in the outbox with `MISSING_GROUP_KEY` until the pseudonym is here |
+| `releaseOpId` of an effect's release as a 64-digit hash | The request's own name, up to 256 characters |
+| A WASM reducer handed the states of all topics | Those of the topics its entry names; others in `expects` |
+| `info().voterKeyHex`, `genesis.creatorPublicKeyHex`, whole keys in `signers.keys` of a policy | `info().voterId`, `genesis.creator`, ids. `notaryPolicy`, `sharedPolicy` and `committeePolicy` take either |
+| `relaySignalFrame(logId, frame, to)` | `relaySignalFrame(logId, frame, to, keys)`: a relay hands all four on |
+| `LogSignalsHost.publicKeyHex`, `isListed`, `heardKey`, `resolveKey` | `keyOf`; `relay(topic, frame, to, withKey)` |
+| `key` in a `ShownEntry`; `checkRoot`, `walkSteps`, `certifyDomain`, `createFinalityCertificate` without keys | One list `keys` beside what is shown, and `keyOf` as an argument |
+| An answer without the code `KEY_NEEDED` | A client of its own sends that entry again with its signers' keys |
 
 ### Outer shell
 
@@ -63,6 +83,7 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 
 - **What the authority says has one written form.** Breaking. Each statement is `[relation, { field: value }]` with ids and hashes as bytes, and a missing field is left out. `docs/ENTRY_FORMAT.md` §12 lists all of them, and `packages/peer-session/vectors/statements-v1.json` has an example of each for other implementations. A statement with an unknown, missing or malformed field is refused.
 - **A service takes nothing that a suspended account signs.** `suspendedAccount` held back requests and ordinary writes, but not changes of the authority: alone, in a joint write or with a join. Every entry goes through one check now, votes, whoever signs along and a new device of such an account included. A hidden author is told apart by nobody, so a suspended account that still holds a group's key can write there under its pseudonym until the group has a new key.
+- **An entry sealed under a key that is over cuts no link.** A device that hadn't heard yet that a group has a new key could pass on such an entry. Whoever knew of the new key took that for a violation, cut the link and missed all that came after it. Now the entry waits until its writer seals it again or a vote lists it (docs/FINALITY.md, "Key rotation"). `reconcilePeerSessions` throws where a link is cut for a violation, instead of ending as if all had come.
 - **An entry whose content is missing holds up nobody.** A device votes for no entry, and puts none into a batch, while content that it declares is missing: a `bind` with its program too. It asks for it and goes on with the others. Where the policy reckons with nobody lying, it is enough that the content lies in one of the log's places, such as its service, so no device loads a program's image to vote (docs/FINALITY.md, "Votes").
 - **What a page shows somebody else is checked in one of two ways.** Breaking. Either by the path from a value to the root that the log's signers voted for (`checkPath`, docs/STATE_TREE.md §9), which shows that value and nothing else, also from a private domain. Or as a page observation, by running the page's own program over its signed entries (docs/PAGE_OBSERVATIONS.md). The third way, small counting programs of their own over a domain's entries, is gone, with its proofs, its replay and what members attested about the results.
   - Gone: exports with `kind: 'page-sequence'` or `evidence: 'proof'`; `observations.attest`, `proofWitnesses`, `attachProof` and `useVerifier`; `share` with `final` or any `evidence` but `'replay'`; the options of `outbox.send`; the `quorum` of a consent and the outbox command `attest`; `verifyPageSequenceProof`, `attestPageSequence` and what belongs to them.

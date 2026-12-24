@@ -145,7 +145,8 @@ describe('votes as entries in a page log', () => {
     const results = await l.host.submitEntries(l.genesis.logId, { domain: votesDomain('app'), items: [
       given(forged, l.a), given(good.bytes, l.b), given((await l.vote(l.b, 'app', 'no signer')).bytes, l.b), given(good.bytes, l.a), given(good.bytes, l.a),
     ] })
-    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'INVALID_SIGNATURE', 'UNAUTHORIZED', 'ok', 'ok'])
+    // A key beside it that isn't its author's is no help and no harm: the service has the right one
+    expect(results.map(r => r.ok ? 'ok' : r.code)).toEqual(['INVALID_SIGNATURE', 'ok', 'UNAUTHORIZED', 'ok', 'ok'])
     expect(await l.atService()).toHaveLength(1)
   })
 
