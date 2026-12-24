@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
-import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
+import { CHECKPOINT_RENEW_MS, DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 
 /** A page has something small to start from as soon as it is quiet, however little is on it. */
@@ -17,7 +17,7 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 async function page(programs: Readonly<Record<string, string>> = { notes: LIST }) {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -29,7 +29,9 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
   const settle = async (...apps: LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
-    clock.t += SLACK + 1
+    // The service notes what came, and closes past it later
+    await host.vote()
+    clock.t += SLACK + 10
     await host.vote()
     for (const app of apps) await app.sync()
   }
@@ -91,7 +93,11 @@ it('administrators take turns: one publishes, and another when that one does not
   await a.write('notes', 'add', 1)
   await settle(a, b)
   await a.close()
+  // A page that was published lately waits
   clock.t += 2 * DEFAULT_CHECKPOINT_QUIET_MS
+  await b.sync()
+  expect(publish).toHaveBeenCalledTimes(2)
+  clock.t += CHECKPOINT_RENEW_MS
   await b.sync()
   expect(publish.mock.calls.length).toBeGreaterThan(2)
   await b.close()

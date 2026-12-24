@@ -64,9 +64,6 @@
       "@chronolog/materializer/quickjs-sandbox": [
         "./packages/materializer/src/quickjs-sandbox.ts"
       ],
-      "@chronolog/materializer/observation-projection": [
-        "./packages/materializer/src/observation-projection.ts"
-      ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],
@@ -195,6 +192,9 @@
       ],
       "@chronolog/peer-session/passkey": [
         "./packages/peer-session/src/passkey.ts"
+      ],
+      "@chronolog/peer-session/short-number": [
+        "./packages/peer-session/src/short-number.ts"
       ],
       "@chronolog/peer-session/webrtc-native": [
         "./packages/peer-session/src/webrtc-native.ts"

@@ -91,7 +91,7 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
   signatures. The authority view folds the entries it took as verified without re-checking them on
   every refold. Threat model: whoever can write the store can already replace its keys, cursors and
   entries, so a signature check there protects nothing this check does not.
-- **The service checks an authority entry once.** `submitAuthorityEntry` (and `restoreRecords`)
+- **The service checks an authority entry once.** `submitEntries` (and `restoreRecords`)
   verify an entry when it arrives; the folds over the stored authority entries don't check it again,
   so it costs one check however long the authority history is.
 - **Entries that decide the fold are checked before folding.** A device that does not read a domain

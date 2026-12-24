@@ -1,4 +1,4 @@
-//! Whose word a root is (docs/SHOWN.md §2): from a step that the reader knows, or the log's genesis, over the steps since, to the votes for it.
+//! Whose word a root is (docs/SHOWN.md §6): from a step that the reader knows, or the log's genesis, over the steps since, to the votes for it.
 
 use crate::entry::{in_genesis, Entry, Part};
 use crate::value::Item;
@@ -139,9 +139,10 @@ fn start_of(of: &Of, start: &Item, walks: bool) -> Result<State, Refused> {
         devices: BTreeMap::new(),
         proofs: BTreeMap::new(),
         helpers: None,
-        by: None,
+        by: BTreeSet::new(),
         wait_ms: 0,
         need: None,
+        handed: BTreeMap::new(),
     };
     let mut state = State::first(now.err().unwrap_or(nobody), shown);
     state.signers.step = step;

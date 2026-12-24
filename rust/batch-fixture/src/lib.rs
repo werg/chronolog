@@ -3,7 +3,7 @@
 //! The state of a topic is rows of bytes in a tree of its own. Which topic a row stands in follows from the config: with `split` n there are the
 //! topics `t0` to `t<n-1>`, and the hash of a row's key says which; without it there is one. So the same facts can be run over one topic or many.
 //!
-//! A payload is CBOR: `["pay", from, to, amount]` works like a payment (it reads and writes two balances, and adds a receipt and a request where the
+//! A payload is CBOR: `["pay", from, to, amount]` works like a payment (it reads and writes two balances, and adds a receipt and a mark where the
 //! payer is; one that is refused for want of money still costs a unit), `["give", from, to, amount]` is the same without reading what the other has,
 //! so that it only adds to that topic. The other words are in `judge`.
 //! `["set", key, value]` writes a row; a value of `0xc0` and 32 bytes names a content by its hash.
@@ -86,7 +86,6 @@ const MESSAGE: Stop = Stop::Fault("message");
 struct Fact {
     at_ms: u64,
     id: Vec<u8>,
-    request: Vec<u8>,
     payload: Vec<u8>,
     seal: Vec<u8>,
 }
@@ -129,7 +128,11 @@ struct Open {
 #[derive(Clone, Copy, PartialEq)]
 enum How {
     Read,
+    /// Read, and never anything else once it is there.
+    Fixed,
     Write,
+    /// Written, and nothing that is added before it can make it fail.
+    Spend,
     Add,
 }
 
@@ -137,7 +140,6 @@ fn fact(v: &V) -> Option<Fact> {
     Some(Fact {
         at_ms: v.get("atMs")?.u()?,
         id: v.get("id")?.digest()?.into(),
-        request: v.get("request")?.digest()?.into(),
         payload: v.get("payload")?.b()?.into(),
         seal: v.get("seal")?.b()?.into(),
     })
@@ -193,11 +195,12 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         "pay" | "give" => {
             let from = bytes(&args, 0);
             let to = if word == "pay" { How::Write } else { How::Add };
-            let beside = |key: Vec<u8>| (topic(&from, split), key, How::Write);
-            vec![beside(from.clone()), beside(prefixed(b'r', &fact.id)), beside(prefixed(b'q', &fact.request)), row(bytes(&args, 1), to)]
+            let beside = |key: Vec<u8>| (topic(&from, split), key, How::Spend);
+            vec![beside(from.clone()), beside(prefixed(b'r', &fact.id)), beside(prefixed(b'q', &fact.id)), row(bytes(&args, 1), to)]
         }
         "set" | "del" => one(How::Write),
-        "get" | "chase" => one(How::Read),
+        "get" => one(How::Read),
+        "chase" => one(How::Fixed),
         "put" | "empty" => vec![row(ROUND.to_vec(), How::Write)],
         // Its fourth word is a row, so that it is handed nodes
         "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
@@ -224,6 +227,13 @@ fn uses(fact: &Fact, split: u64) -> BTreeMap<String, How> {
         all.entry(name).and_modify(|was| *was = if *was == how { how } else { How::Write }).or_insert(how);
     }
     all
+}
+/// Whoever is paid comes after whoever pays: what can't be paid keeps nobody else waiting.
+fn turn(fact: &Fact, split: u64, name: &str) -> u64 {
+    match op(&fact.payload) {
+        Some((word, args)) if word == "pay" && name != topic(&bytes(&args, 0), split) => 1,
+        _ => 0,
+    }
 }
 /// The rows of `["many", name, how many]`.
 fn many(args: &[V]) -> impl Iterator<Item = Vec<u8>> {
@@ -434,10 +444,14 @@ impl Program {
                 let mut facts = Vec::new();
                 for f in m.get("facts").and_then(|f| f.l()).ok_or(MESSAGE)? {
                     let part = |name| f.get(name).and_then(|b| b.b()).map(|b| b.to_vec()).ok_or(MESSAGE);
-                    let fact = Fact { at_ms: 0, id: Vec::new(), request: Vec::new(), payload: part("payload")?, seal: part("seal")? };
+                    let fact = Fact { at_ms: 0, id: Vec::new(), payload: part("payload")?, seal: part("seal")? };
                     self.misbehave(&fact, "bound")?;
-                    let how = |h: How| match h { How::Read => "read", How::Write => "write", How::Add => "add" };
-                    let uses = uses(&fact, split).into_iter().map(|(name, h)| V::L(vec![V::T(name), V::T(how(h).into())])).collect();
+                    let how = |h: How| match h { How::Read => "read", How::Fixed => "fixed", How::Write => "write", How::Spend => "spend", How::Add => "add" };
+                    let uses = uses(&fact, split).into_iter().map(|(name, h)| {
+                            let turn = Some(turn(&fact, split, &name)).filter(|turn| *turn > 0).map(V::U);
+                            V::L([V::T(name), V::T(how(h).into())].into_iter().chain(turn).collect())
+                        })
+                        .collect();
                     let rows = names(&fact, split).len() + 1;
                     facts.push(map([("fuel", V::U(count(&fact.payload))), ("room", V::U(room(&fact.payload, rows))), ("uses", V::L(uses)), ("signers", V::L(signers(&fact.payload).into_iter().map(V::B).collect()))].into_iter().chain(entry(&fact).map(|e| ("entry", e)))));
                 }
@@ -676,10 +690,10 @@ impl Program {
             None => code = "malformed",
             Some((word, args)) => match &*word {
                 "pay" | "give" => {
-                    let (amount, [from, receipt, request, to]) = (number(&args, 2), [0, 1, 2, 3].map(|n| (named[n].0, named[n].1.clone())));
+                    let (amount, [from, receipt, mark, to]) = (number(&args, 2), [0, 1, 2, 3].map(|n| (named[n].0, named[n].1.clone())));
                     // Where both have one topic, or are one, it is written anyway
                     let adds = word == "give" && from.0 != to.0;
-                    if self.row(request.0, &request.1)?.is_some() {
+                    if self.row(mark.0, &mark.1)?.is_some() {
                         code = "again";
                     } else {
                         let has = balance(&self.row(from.0, &from.1)?);
@@ -699,8 +713,8 @@ impl Program {
                                 };
                                 changes.insert(to, Some((had + amount).to_le_bytes().into()));
                             }
-                            changes.insert(receipt, Some([&f.request[..], &amount.to_le_bytes()].concat()));
-                            changes.insert(request, Some(f.id.clone()));
+                            changes.insert(receipt, Some([&f.id[..], &amount.to_le_bytes()].concat()));
+                            changes.insert(mark, Some(f.id.clone()));
                         }
                     }
                 }
@@ -987,7 +1001,7 @@ impl Program {
         // It behaves for a while, so that the topic is half done
         if so.is_some() && !what.is_empty() && what != "stay" {
             let payload = V::L(vec![V::T("bad".into()), V::T("adopt".into()), V::T(what.into()), V::U(if what == "memory" { 100 } else { 0 })]).bytes();
-            self.misbehave(&Fact { at_ms: 0, id: Vec::new(), request: Vec::new(), payload, seal: Vec::new() }, "adopt")?;
+            self.misbehave(&Fact { at_ms: 0, id: Vec::new(), payload, seal: Vec::new() }, "adopt")?;
         }
         let Some(root) = root else { return self.made(Rows::new()) };
         // Row by row in the order of their places: those up to `at` are done

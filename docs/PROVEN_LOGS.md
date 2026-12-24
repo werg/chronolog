@@ -1,10 +1,9 @@
 # What one log can believe about another
 
-Status: design, 2026-12-22. Nothing here is built, except where the text says so.
-
-Chronolog, its ledger, Namlu and Tendriller have about fifteen ways for one log to use what another
-log says. This design replaces most of them with one. It does not depend on fast proofs; they fit in later as
-one more kind of evidence. What can be proven, and how fast, is a separate study in chronolog-ledger. What reviews found is
+Status: 2026-12-24. **Two parts of this design are built, and have pages of their own that say how they work:** the state of every domain is one tree
+([STATE_TREE](STATE_TREE.md)), and an entry shows rows of another log under a root that its signers signed ([Going by another log](SHOWN.md)). Build from those.
+This page has the reasons, and what is not built: evidence that a root also follows by the log's rules (§4.3), one chain of headers for all domains of a log (§4.2), and
+proofs. They fit in later as one more kind of word. What can be proven, and how fast, is a separate study in chronolog-ledger. What reviews found is
 in [their own list](PROVEN_LOGS_REVIEW.md).
 
 **Nothing old is supported.** Each part replaces the one before it in the same commit. A page, Home or log made
@@ -23,27 +22,10 @@ before that is not opened by the new version, and nothing converts it.
 
 The answer travels inside an ordinary fact. The reader's kernel checks it before any program runs. The program gets a plain value and never sees a certificate.
 
-## 2. What exists today
+## 2. What there was
 
-Line counts are source lines without tests. "Trust" is what the reader believes beyond hashes and signatures. What
-only looks alike (merging forks, key delivery, derivations) is in §6.
-
-| Mechanism | Question it answers | Used by | Trust | Cost, and what it shows | What is clumsy |
-|---|---|---|---|---|---|
-| Page observations: replay, consent, outbox, following | What does this program give over these signed facts? | One Tendriller template (`verified-poll`), its panels and agent tools | Nobody, but only for the facts shown | 7.5 KB and 10 to 16 ms a fact in QuickJS. Shows every fact | Commits to a set of facts, not to a state. The verdict stays on one device; no reducer can use it |
-| Exported views, `import`, `delegate` (558, and about 500 in `datalog-authority.ts`) | Which rows does this log publish? | Every Tendriller Home and its pages | The source's signers, over a view root nothing ties to its state | Small deltas, up to 100,000 grants. Shows the view | Its own root, its own rotation of signers, its own chunking |
-| Release channels and governed tracks (1,747) | What is the current release? | Tendriller polls. Its `openLogPage` can pin a `track`, but nothing there calls `connectTrack` to apply one | A quorum of release keys | Paths, small | A second follower, a second evidence format |
-| Finality certificate (790) | Is this domain final through this time? | Namlu's answers; ledger tests | The log's signers | Every vote ever signed (measured with anchor statements, before votes: 124 came to 1.0 MB). Shows all fact ids and the member list | Starts at genesis. Says what is final, not what the program accepted |
-| Checkpoints (about 1,180) | What is the state now? | Every page that opens | Any one owner or admin | State and tail | The root is one flat hash of the header, so there is no path to one value |
-| Sequence batches (branch `sequence-format`) | What did the committee order? | Ordered ledgers | One orderer, a majority, or over 2/3 | Header of 93 or 125 bytes, 3.3 KB a signature | Good. It can already carry a 32-byte state |
-| Ledger imports and signed vaults (87 and 398) | Is this row in that ledger? | Bridge demo, tests | Over 2/3 of a committee | Path and signatures | A certificate format of its own |
-| Checked vaults and findings (branch `disputes`) | Does this state follow from that one? | Being built | One honest watcher, and home's signers | 133 to 187 KB for a disputed step | Best model so far. Only the ledger has it |
-| `CertifiedExport`, `AcceptancePolicy`, `ClaimBundle`, proof backends (about 1,520) | Everything, in general | **Nobody**: tests, vectors and Lean only | By policy | | Eight dimensions, no reader |
-| Namlu `log_ask`, `log_answer`, `log_use` (645, and SQL) | Was this entry made? What is this total? | Built on branch `answers` | The log's signers and k members | Up to 1 MiB of evidence, checked after the transaction | Every need it lists is a missing state root |
-| Namlu's follower (readable logs) | The log's rows as tables | Spaces that connect a log | Namlu | Namlu reads the log | Fine as an option. Not evidence |
-| Continuation chains (496, and about 95 in the derivation code) | Resume a checked computation | No user found outside Chronolog | Local | | Not cross-log. Resumable OS processes are something else and stay |
-
-The missing piece is the same everywhere: **no root has a path to one value of a page**, so each made its own.
+A dozen ways for one log to use what another says, each with its own evidence, followers and limits. Pages, exported lists of roles, release tracks, finality certificates and
+copies of facts that were run again each had one. Rows shown under a signed root took the place of all of these. The ledger's imports and vaults, and Namlu's answers, still have forms of their own.
 
 ## 3. What people need
 
@@ -56,7 +38,7 @@ The missing piece is the same everywhere: **no root has a path to one value of a
 | My page shows a number from a friend's page | A minute | The number only | Early is fine if marked | Under a second | Many |
 | A shop checks a receipt | Any age, used once | The shop sees one receipt | Final | Seconds | One |
 | One group's log reacts to another's | Minutes | Between the groups | Final | Minutes | Many |
-| Home gives and takes page roles | **Seconds**, above all when taking away | Shows the grants | Early is needed: final takes ten minutes | Seconds | Many |
+| Home gives and takes page roles | **Seconds**, above all when taking away | Shows the grants | Final where the voters are there, early where they aren't | Seconds | Many |
 | A fork merges back | The fork's last state | As the parent | Parent decides anew | Seconds | One |
 | A newcomer opens a large log on a phone | Latest | Member | Final part, then the tail | Seconds, little data | One, then live |
 | An agent acts on a result | By the harm it can do | Varies | Final, and valid for large acts | Seconds | One |
@@ -85,8 +67,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | `history` | What came of every entry: `list`, a list of its own by its root, and `edge`, what its next item needs ([State tree §1](STATE_TREE.md#1-two-shapes)) |
 | `last` | By author: the last accepted write |
 | `guests` | What guests used up in the current window: `all`, `key:<id>`, `account:<name>` ([guest limits](FINALITY.md#guest-limits)) |
-| `once` | Marks of requests that count once, by the day after which nothing with that date can come in any more; then the whole day goes with one edit. Beside them those kept for good |
-| `used` | By source: entries of another log that were taken. They never go |
+| `once` | What counts once: requests with an end, and rows of other logs that were taken. By the day the end falls on, or `ever` for those without one, then by log and domain, then the mark ([Entry format §3](ENTRY_FORMAT.md)) with the id of the entry that counts. A day goes whole, once nothing dated on it or before can come in any more |
 | `out` | By receiver and id: messages to another log or to the world, until the receiver has them |
 | `export` | Rows the log publishes on purpose, grouped or in order: a Home's grants, a release channel |
 | `imported` | Entries of the logs this one is a copy of that were folded here |
@@ -175,112 +156,30 @@ vault. The rules hash says which.
 
 ### 4.4 Source: what the reader accepts
 
-```ts
-{ log, domain, rules: [hash], programs?: { results: [hash] },
-  agreed: 'final' | { early: { k: 1, role: 'owner' } }, // a role in the source's own last final authority state
-  valid: 'none' | { any: [...] } | { all: [...] },      // proof(system) | rerun(maxSteps) | signed(k, role) | stood(ms)
-  maxAgeMs, maxGapMs, onRecovery: 'follow' | 'stop', start: point }
-```
+Built, with signatures as the evidence: [Going by another log](SHOWN.md) §4. A page keeps its sources in its authority or in the domain that reads them. **On a public ledger the
+authority is not enough,** since anyone may open a vault to their own L2, and the ledger's admins cannot approve each one. There a source belongs in the contract's own data (a vault's
+terms), which change by its own rules and with notice. That part isn't built.
 
-A source is a value with a hash. Where it is pinned depends on who decides:
-
-| Reader | Where the source lives | Who may change it |
-|---|---|---|
-| A page or group log | A row in its authority domain | Its admins |
-| A contract on a public ledger | **The contract's own data** (a vault's terms) | Its own rules, with notice |
-| A Namlu Space | A row of the app | Whoever may ask today |
-| A person's device | A link plus defaults | That person |
-
-The authority domain alone is not enough: on a public ledger anyone may open a vault to their own L2, and
-the ledger's admins cannot approve each one. And the reader **keeps the last point it believed**. That ends
-whole-history evidence, stops old answers from coming back, and gives every claim a `from` that is trusted.
-
-- **It keeps two: the last final point and the last early one.** An early state may never become final. So an early point
-  never makes a final one look old, and no link and no claim starts from it.
-- **`maxGapMs` limits how old the final one may be** when a link starts from it. Beyond that, a second source must confirm the new
-  point: an admin, or another log the source names. Signers who were removed long ago can still sign ([attacks](PROVEN_LOGS_REVIEW.md)).
+With §4.3 a source's rule would also say which evidence of validity it asks for.
 
 ### 4.5 Answer
 
-`{ source, point or evidence for a newer one, path, value, proof }`. Four kinds of question:
-
-1. `get`: the value at a path, or that there is none. A right is asked with `can`, which climbs from topic to domain
-   to page as the kernel does ([§2](LOGS_AND_POSTGRES.md#2-permissions-as-paths)).
-2. `all`: a whole map or list, or a stretch of a list, with none missing. A follower gets only the changes since the
-   root it has; they must give the new root of that part. (Delegation views do this today, with `since`.)
-3. `outcome`: whether a given fact is in the history, and what the program made of it.
-4. `compute`: a small pinned function over such rows. Evidence is `rerun` on the rows, `signed`, or later a
-   proof that hides them ("over 18", "balance at least 20").
-
-The kernel does the following, in this order, the same on every replica: find the source; check the
-header, links and signatures; check valid evidence; refuse a point older than the one held of its kind; check age
-against the fact's own time; check the path; check `used`. Work is metered, and there are limits on bytes
-and steps. A failure refuses the fact with a clear code (`answer_old`, `answer_signers`, `answer_used`).
-Big evidence is not carried twice: a fact can move the source's point, and later answers are only paths.
+Built for the value at a path, or that nothing stands there: [Going by another log](SHOWN.md) §5. Not built: a small pinned function over such rows, whose evidence is a
+run on the rows, signatures, or later a proof that hides them ("over 18", "balance at least 20").
 
 ## 5. For developers
 
-Each step of a path must be a string or a whole number. A list or an object there is refused, so a payload cannot add steps.
+Pages, programs and releases: [Going by another log](SHOWN.md) §1 to §3, with an example of each. Permissions, hiding who, and what a log can take from Postgres: [Between a log and Namlu's
+Postgres](LOGS_AND_POSTGRES.md).
 
-**A page** shows a number from a friend's page. `follow` keeps the source on this device only.
-
-```js
-const poll = await session.follow(friendLink, { agreed: 'final', valid: { any: [{ signed: 1, role: 'admin' }, 'rerun'] } });
-poll.watch(['topic', 'results', 'total'], a => { total.textContent = a.value; note.textContent = `${a.atMs} · ${a.trust}`; });
-```
-
-**A reducer** in a shop's log accepts a receipt once. The declaration does the checking.
-
-```js
-export default {
-  answers: { paid: { source: 'bank', path: p => ['topic', 'payments', p.payment], once: true } },
-  reduce(state, tx, ctx) {
-    const paid = tx.answers.paid.value;
-    if (paid?.to !== 'shop' || paid.amount < state.orders[tx.payload.order].price) return { ok: false, code: 'not_paid' };
-    return { ok: true, state: markPaid(state, tx.payload.order) };
-  }
-};
-```
-
-**A ledger predicate** pays an exit. The vault's terms hold the source's hash, so it says what counts.
-
-```ts
-const exit = tx.answers.any(a => and(a.get('source').eq(v.get('terms').get('away')),
-  a.get('row').cases({ Object: o => isExit(o, v, amount) }, no)))
-```
-
-**Namlu SQL.** The three functions of branch `answers` stay. A path is one more kind of evidence. It is checked
-outside the transaction; the transaction uses the answer or fails.
-
-```sql
-select namlu.log_ask('paid', 'value', 'app', $log, p_path => array['topic', 'payments'], p_all => true, p_members => '[["ab12…"], ["cd34…"]]', p_k => 2, p_once => true);
-select namlu.log_answer($question, $log, $evidence);
-begin;
-insert into bookings (id, paid) values ('b1', namlu.log_use($answer, $question, $log, p_match => '{"booking": "b1"}', p_for => 'b1'));
-commit;
-```
-
-**Permissions, hiding who, and Postgres to a log**: see [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md). A
-permission is a few paths. Hiding *who* needs a hiding proof. From Postgres a log can only take Namlu's signed word.
-
-Developers no longer meet certificates, coverage, consent packets, view cuts or chunks. To publish something, a page writes it to a topic, or names an export.
-
-## 6. What goes, what becomes small, what stays
+## 6. What still goes, what becomes small, what stays
 
 | Today | Then | Lines that go |
 |---|---|---|
-| Page observations, RISC Zero page guest, its tools | `answer` with `rerun` or `signed`; an outbox message is a value in a topic | 2,675, 2,185 Rust, 683 tools |
-| Exported view cuts, imports, chunking, quorum rotation, `readExportedView`, `proveExportedViewLookup` | An `export/…` map at an early or final point: `all`, its changes, `get` | about 1,050 |
-| Release observations, channel follower, tracks and their relation | A source and `watch` on an export | about 1,620 of 1,820 |
-| Finality certificate | Header, links and a path | about 540 of 790 |
 | Continuation chains | Nothing | about 590 |
-| Checkpoint claim by one admin, formats v3 and v4 | A header and a signed root. The checkpoint carries the tree | about 200 |
 | Ledger `CertifiedExport` stack and proof backends | Nothing. Specs 01, 02, 03 and 06 lose the chapters | about 1,520, and some 300 Lean |
 | Ledger import certificates, `ExecutionSignable`, their committee code | The same header as everywhere | about 140 |
 | Namlu evidence codec and checks | Calls the shared check | about 340 of 442 |
-| Tendriller observation code, and the template `verified-poll` | One port, done at once: template, panel, `verifier/`, two agent tools, capability catalogue, tests | about 470 of 668 |
-
-About 12,300 lines go, and their tests. The new code is perhaps 3,500 with the tree (an estimate).
 
 **Becomes a thin case**
 - *Newcomer's start*: believe a point, load tree nodes as needed. **The default stays a start from a
@@ -333,18 +232,15 @@ They are a table of their own, with what remains after each answer: [Attacks, an
 
 ## 9. Stages (only 5 and 6 need proofs)
 
-| Stage | What | Gain | Meets |
-|---|---|---|---|
-| 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | About 2,100 lines | `disputes` and `consensus` edit the same files and specs |
-| 1 | The state tree, one Rust crate for pages, ledger and proofs. Built as a library and [measured](STATE_TREE.md#7-measured); next in checkpoints, where `stateBefore` is its root. Checkpoint formats v3 and v4 go | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format` (0.4.0) comes first. The feasibility study: the node layout |
-| 2 | One chain of headers a log, links, recovery, `early`. The finality certificate goes. Paths as evidence in Namlu | Evidence in KB, not MB; permissions for Namlu | `sequence-format`, `answers`: the four needs in its document end here |
-| 3 | `source` and `answer` in the kernel, on pages and in Namlu, with `signed`, `rerun`, `own` | Roles, releases, friends' numbers and receipts work one way. The old parts go in the same step: observations with `verified-poll` and the RISC Zero guest, tracks with releases, Home roles | `answers`: ship as it is, but do not extend its evidence format |
-| 4 | The ledger's imports become answers, vault terms name a source, posts become `stood` | One certificate format | `disputes`: finish spec 07 first. Its `Claim`, steps and findings are kept |
-| 5 | `proof` for the ledger, then for admission | Payouts without a wait | The feasibility study. `disputes` already has a place for a proven finding |
-| 6 | Answers that hide the value or the person | "At least N", "some member", once | A hiding proof system |
-
-**Keyring logs are made differently from stage 3 on.** Home lists and team rosters are created with finality `'none'` today, so no
-final point exists for them. They will name their keyring as the one signer, which is online anyway since the host keeps it.
+| Stage | What | |
+|---|---|---|
+| 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | Open |
+| 1 | The state tree, one Rust crate for pages, ledger and proofs | Built |
+| 2 | Steps from one list of signers to the next, and roots that are votes. One chain of headers for all domains | The first two are built |
+| 3 | A log keeps what it goes by, and is shown rows of others: roles, releases, numbers and receipts work one way | Built on pages |
+| 4 | The ledger's imports become shown rows, vault terms name a source, a post counts once no question went unanswered | Open |
+| 5 | Proofs for the ledger, then for admission: payouts without a wait | Open |
+| 6 | Answers that hide the value or the person: "at least N", "some member", once | Open |
 
 **Do not do yet:** proofs of JavaScript; hidden signatures; a general language for policies (nobody used the ledger's).
 

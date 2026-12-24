@@ -46,7 +46,8 @@ export interface EntrySeal {
 /** What a private entry's contents were sealed into. */
 export interface EntrySealing {
   readonly group: Uint8Array
-  readonly epoch: number
+  /** The public commitment to its key (32 bytes): by it the log names an epoch. */
+  readonly epoch: Uint8Array
   readonly nonce: Uint8Array
   readonly ciphertext: Uint8Array
 }
@@ -96,7 +97,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 /** A part's leaf: what the way starts at, and what `approved` names a command by. */
 export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen', 'came'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'shown', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -150,9 +151,9 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   return { levels, places }
 }
 
-/** What `approved` holds for these parts: the leaf of each `do/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
+/** What `approved` holds for these parts: the leaf of each `do/n` and `say/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
 export const approvalOf = (seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array[] =>
-  parts.flatMap((part, i) => part[0].startsWith('do/') ? [partDigest(part, entrySalt(seed, i))] : [])
+  parts.flatMap((part, i) => /^(?:do|say)\//u.test(part[0]) ? [partDigest(part, entrySalt(seed, i))] : [])
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {
@@ -375,6 +376,9 @@ function headOf(value: unknown): EntryHead {
   return head
 }
 
+/** The head of an entry of which only that and single parts are shown. Throws where it is none. */
+export const readHead = headOf
+
 /** Head and seal of an entry that is shown in parts. Throws where they are none. */
 export const readHeadAndSeal = (head: unknown, seal: unknown): { readonly head: EntryHead; readonly seal: EntrySeal } => ({ head: headOf(head), seal: sealOf(seal) })
 
@@ -467,9 +471,18 @@ export function readContents(sent: Pick<SentEntry, 'root' | 'content'>, contents
   } catch { return null }
 }
 
+/** A sealing as it is written down. */
+export const sealingValues = ({ group, epoch, nonce, ciphertext }: EntrySealing): readonly unknown[] => [group, epoch, nonce, ciphertext]
+export function readSealing(value: unknown): EntrySealing | null {
+  if (!Array.isArray(value) || value.length !== 4) return null
+  const [group, epoch, nonce, ciphertext] = value as unknown[]
+  if (!isDigest(group) || !isDigest(epoch) || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) return null
+  return { group, epoch, nonce, ciphertext }
+}
+
 function sentValue(sent: Omit<SentEntry, 'seal'>, seal: EntrySeal | null): unknown[] {
-  const { group, epoch, nonce, ciphertext } = sent.sealing, open = sent.content
-  return [headValues(sent.head), sent.root, open === null ? null : [open.part, open.salt, open.place, open.way], [group, epoch, nonce, ciphertext], seal === null ? null : sealValues(seal)]
+  const open = sent.content
+  return [headValues(sent.head), sent.root, open === null ? null : [open.part, open.salt, open.place, open.way], sealingValues(sent.sealing), seal === null ? null : sealValues(seal)]
 }
 
 export function encodeSentEntry(sent: SentEntry): Uint8Array { return encodeKernelCbor(sentValue(sent, sent.seal)) }
@@ -492,10 +505,9 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
     const leadsTo = shownPartRoot(content, 'content')
     if (leadsTo === null || compareBytes(leadsTo, root) !== 0) throw bad('the open part is not in this entry')
   }
-  if (!Array.isArray(sealing) || sealing.length !== 4) throw bad('a sealing has group, epoch, nonce and ciphertext')
-  const [group, epoch, nonce, ciphertext] = sealing as unknown[]
-  if (!isDigest(group) || !Number.isSafeInteger(epoch) || (epoch as number) < 0 || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) throw bad('a sealing has group, epoch, nonce and ciphertext')
-  return { head, root, content, sealing: { group, epoch: epoch as number, nonce, ciphertext } }
+  const sealed = readSealing(sealing)
+  if (sealed === null) throw bad('a sealing has group, epoch, nonce and ciphertext')
+  return { head, root, content, sealing: sealed }
 }
 
 /** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`). */

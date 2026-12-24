@@ -123,14 +123,21 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
 - **An entry waits for no vote on the authority.** The orderer names what it holds, whatever the authority has
   closed meanwhile. Only a batch that names entries may be no more than `windowMs` past its `authorityMs`; every device checks
   that by the header. So nobody orders by rights from long ago, and a log whose authority nobody closes any more
-  comes to a stop after that time. Its authority's own window (`slackMs`) should be shorter than the domain's `windowMs`.
+  comes to a stop after that time. The authority's voters close it past the entries of such a domain as past any others, at the latest
+  `intervalMs` after them, so that should be shorter than the domain's `windowMs` (by default ten seconds and ten minutes).
 - **A removal counts from its place in the order.** So does every other change of the authority. A device that was removed still gets in
   whatever reaches the orderer before the removal does, however it dates that. Once a batch has the removal under its
   `authorityMs`, nothing of that device gets in any more, whenever it says it wrote it.
+- **How long a removed device can still get something in.** Until those who order have the removal as final, which takes them about a second
+  while they are connected, as in a domain that voters close. They then make a batch that goes by it, also when no entry is
+  waiting, and from there on every device refuses what the removed one brings, however few have heard of the removal. What got in before stays.
+  Where so many of a committee are cut off from the authority that the others can't make a batch without them, or a sole orderer is, it ends
+  with the batches dated `windowMs` after the removal (by default ten minutes), since none with entries goes by an older authority. A
+  domain that voters close has no such limit: what a removed device dates before its removal counts there until its voters hear of that.
 - **The orderer waits for a change that is on its way**, if an entry in the next batch would come out otherwise by it: its
   author loses or changes a right, or the domain gets another program, key or orderer. A name, or somebody who joins, holds
-  nobody up. It waits until the change is final or refused, at most as long as the authority's voters take (window, interval and
-  two rounds), and never longer than half the domain's window. Then the batch goes without it. No height waits longer than that in all, and
+  nobody up. It asks the authority's voters for that change at once and waits until it is final or refused, at most as long as they
+  take without being asked (`intervalMs` and twice `quietMs`), and never longer than half the domain's window. Then the batch goes without it. No height waits longer than that in all, and
   the changes of one author hold a domain up for no longer than that in each window. So nobody who may propose changes can stop a log.
 - **In a committee nobody votes for a batch that leaves out a final change it knows of**, if an entry in it would come out
   otherwise. One orderer who keeps quiet about a removal finds no votes, and the next one names it. A member stops asking for
@@ -316,8 +323,11 @@ on that evidence.
 ### Standard verifiers
 
 The standard verifier programs are compiled from one
-Rust crate (`rust/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
-source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
+Rust crate (`rust/core/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
+source and artifact hashes (`node tools/build-finality-verifiers.mjs --check`/`--update`), like `nanoda-lean4.wasm`.
+They are built on **Linux on x64** (GitHub's `ubuntu-latest`, say): there everybody gets the same bytes, in any folder. On an ARM machine the
+same functions come out in another order, because Cargo puts the kind of machine into the names of some crates. `--check` says so there, and
+then only compares the committed files with each other. The state tree's modules (`tools/build-tree-wasm.mjs`) are built there too.
 
 | Program | For | Evidence |
 | --- | --- | --- |
@@ -386,8 +396,7 @@ without touching anybody's device.
 - `ORDERING_KEY_IN_USE` refuses a genesis or an authority fact that would mix the two: a policy that names
   a device of the log (also a removed one), a key with a role or in a group, a trusted issuer, or a key
   that makes a domain in authored order final. It also refuses to admit a key that orders or has ordered,
-  to give it a role, or to remove it as a device: replace it in the policy instead. A delegation from another
-  log that lists such a key gives it nothing.
+  to give it a role, or to remove it as a device: replace it in the policy instead.
 - It protects against a stolen key, not against a stolen machine: there both keys are gone, and the
   device has to be removed too.
 
@@ -482,8 +491,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   `vm:module_rejected`, on every replica of this build.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
   (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
-  Observations, finality verifiers (zk validity, fraud proofs) and the
-  evidence framework call a verifier only through the registry.
+  Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
 `finality`, `rules`, `hook`) for the log's whole life. The genesis seeds every log's registry with
@@ -566,11 +574,8 @@ interface DomainPrivacy {
   readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, entries seal the time
   readonly author: 'shown' | 'pseudonym'                    // pseudonym: the epoch's hidden-sender pseudonyms
   readonly hostView: 'store-and-relay' | 'opaque'           // what the hosting service may do with the data
-  readonly disclosure: { readonly exports: 'none' | 'consented' | 'public' }  // page observations
 }
 ```
-
-Exports and consent live in the page outbox program.
 
 ### What each party sees
 
@@ -608,8 +613,7 @@ A privacy change applies to facts authored after the governance cut. It never ap
 - **public → group:** future facts are sealed. Past facts stay public; they were already
   disclosed.
 - **group → public:** future facts are public. Past facts stay sealed unless someone discloses them
-  explicitly with an export or observation under the domain's disclosure rule. No automatic
-  re-publication happens.
+  explicitly (`show`, an export). Nothing is published again by itself.
 - **group A → group B, or member removal:** a new epoch (rotation and rewrap). Old epochs
   stay readable to their holders, and the next epoch excludes removed members.
 - **time shown → sealed:** future facts only. The time of already-shown facts is public history.
@@ -642,7 +646,7 @@ come from the authority domain's final cut:
 - Evidence about times in a segment is judged by that segment's verifier. A vote listing facts
   on both sides of `from` is split by fact time; each side is judged by its own verifier and state.
 - The per-domain decision record lists, for each segment, the verifier ref and its state root. That
-  record is what checkpoints, finality certificates and offline verifiers carry.
+  record is what checkpoints and offline verifiers carry.
 - The authority domain's own finality is self-determined (`selfDetermined`): a rotation of
   its verifier applies only after every earlier authority fact is final. So the signers it replaces
   accept or refuse the rotation itself, and the new ones decide nothing until that is done. A
@@ -655,63 +659,6 @@ come from the authority domain's final cut:
 
 ## 8. Offline and checkpoint verifiers
 
-- **Finality certificate (CBOR, offline).** It carries:
-  - the genesis;
-  - the authority facts that fix each segment's binding;
-  - the verifier programs' CAS bytes, or refs into a bundled CAS;
-  - the evidence items, and the decided cut.
-  An offline verifier (Carol) replays the same pinned wasm, with no TypeScript and no trust in the
-  producer. It checks that the segments come from authority facts it verifies itself and that the
-  recomputed decision matches. This is the "Carol" path from the ledger specs, and it uses exactly
-  the runtime's programs.
-
-  The format is `chronolog-finality-certificate/v3`, in kernel canonical CBOR with every program,
-  fact and evidence item a CAS ref in the packet closure:
-  - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
-    `{ lane: 'settled-sequence', height, head, atMs, authorityMs }`, whose evidence is the batch
-    certificates from height 1 to that height; the digest and times are the last batch's, and are
-    checked against it);
-  - `keys`: the whole keys of all who signed an entry or vote in it, each once. Everything else names them
-    by id;
-  - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
-    `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
-    binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,
-    `equivocators` (0 when none is declared) and timing, so two policies that differ only in the
-    equivocating weight they tolerate (and so in their refusal quorum) bind differently. There is
-    one segment for each `domain_finality` rotation the cut covers. The first names every authority
-    fact, and the others name none. A verifier works the rotations out from those facts and refuses
-    segments that say otherwise. On `settled-sequence` each height must be certified by the members in
-    force after the batches below it, so a new committee stands on what the one before it certified.
-    A domain that ever changed lanes refuses with `FINALITY_CERTIFICATE_UNSUPPORTED:lane`.
-    For the authority domain itself, a reader who holds only the genesis learns each new signer set
-    from facts the signers before it accepted. Once a certificate holds a rotation, the replaced
-    signers decide nothing past it. But a quorum of them can hide the rotation: each signs a second
-    chain of votes that leaves it out, and the certificate over those still verifies, at any
-    later time. The reader can only see that by comparing with another certificate, or with a replica
-    of the log. So a replaced quorum has to be trusted not to do that, or its keys destroyed;
-  - `authority`: `null` for the authority domain itself, otherwise a nested certificate for the
-    authority domain. Every segment's authority facts must be in its accepted set, none in its
-    refused set, and this certificate's cut is at most the nested cut (the runtime's ceiling);
-  - `held`: a prolly map of the facts the decision ranges over (`{ shownTime | null, aliases? }`, or
-    `{ batchHeight, aliases? }`). The decided sets name canonical ids. A covered alias counts as
-    held for its fact, as in the runtime, and an id that is both a key and an alias fails;
-  - `evidence: [ref]`, in the order fed to `verifyFinality`. Before each item the verifier gets the
-    proposal (every held fact not yet decided) and, separately, all held facts. Decisions cover only
-    the proposal, and a decision once made is kept. Cut blocking uses all held facts, decided ones
-    included. The runtime uses the same rule;
-  - `start` (`null`, or a checkpoint/v4 decision record) and `end: { verifierStateRoot }`, so
-    certificates chain;
-  - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
-    inclusion or absence is provable on its own.
-
-  Facts authored before the genesis (`t < createdAtMs`) are refused as `before_genesis`, as on
-  every replica.
-
-  Carol replays the authority facts, checks each binding, runs the pinned verifiers from `start`, and
-  requires a cut at least `cut` with the same accepted and refused sets. One codec and
-  `verifyFinalityCertificate(cert, cas)` live in `packages/peer-session/src/finality-certificate.ts`.
-  Page observations (docs/PAGE_OBSERVATIONS.md) carry this certificate to say "complete
-  through cut".
 - **Checkpoints (`chronolog-checkpoint/v4`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state
     roots;

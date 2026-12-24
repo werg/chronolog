@@ -65,6 +65,11 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
    * joined without one and for anyone's write.
    */
   readonly account?: string
+  /**
+   * Present where the log lets something of this topic change only with an approval (docs/APPROVALS.md): whether this entry has one that
+   * counts. The program says what of its topic that is, and refuses it where this is false.
+   */
+  readonly approved?: boolean
 }
 
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {
@@ -86,8 +91,8 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   authorLastOpId(author: string): string | null
   /** Look up the signed timestamp (ms) of `author`'s last accepted operation. */
   authorLastOpTime(author: string): number | null
-  /** Derive a deterministic, idempotent effect identifier for `(slot, generation)`. */
-  effectId(slot: string, generation?: number): string
+  /** The id of what this command sets off: made of its entry's id, its place there and `slot`. */
+  effectId(slot: string): string
   /**
    * What this topic's newest commands returned as their `result`, oldest first. For a query an
    * application asks; null in a command and in a query a program asks: no write depends on results.

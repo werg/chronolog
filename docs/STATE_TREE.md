@@ -63,9 +63,9 @@ under both. What a program failed to put into a topic stands under `waiting`, by
 - What waits is part of the state: two domains that differ in nothing else have two roots.
 - When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 
-**The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
-kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
-[Between a log and Namlu's Postgres, §2](LOGS_AND_POSTGRES.md#2-permissions-as-paths).
+**The authority state** is a tree of the same kind. Its registers stand in maps and lists. Beside them the
+kernel keeps a seat for each person and a row for each audience, so that a permission is three short paths. See
+[Rights that others can check](AUTHORITY_MODEL.md#210-rights-that-others-can-check).
 
 **Private domains.** Without more, anyone shown a path could guess the neighbours: a "yes" or an amount is easy to try out. So in a private state every *place* (the
 root itself, each member of a map, each item of a list) holds a **blind** node over what stands there, be it a value, a record, a map, a list or a long text:
@@ -242,9 +242,19 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
   device holds that key or has loaded all of the state, it goes on under the key before and signs no root.
   With 200 small topics that is 50 KB in 20 parts, with 100,000 it is 25 MB in 8,578 parts and 5.5 to 6.7 s of work (Node on dgx, two cores). That's nothing for a page. In a public
   domain, a ledger's for instance, it never happens: its parts are under no key.
-- **Copies of content, and the topics of batch programs,** are sealed so that they can be opened by themselves, under whichever epoch's key: the epoch (4 bytes, the lower one first), a tag
+- **Copies of content, and the topics of batch programs,** are sealed so that they can be opened by themselves, under whichever epoch's key: the name of the epoch (32 bytes, its number may still change), a tag
   (32) and the body under AES-256-GCM (`sealBody`). The tag is made from the group's key and the hash of the body, and the body's key from the tag. So the same body is the same on every
   device, and nothing ever seals two. Those topics aren't written anew after a new key (docs/BATCH_PROGRAMS.md).
+  - **A new key changes no copy.** What stood in the state when it came keeps the copies made with the key before, or gets them now if this device never made them. Only what comes after is
+    sealed with the new one. Whoever is admitted later is sent the keys of all epochs, and opens them all.
+  - **The service never hears what a content is called.** It is asked for copies by their own hash. Nobody asks it whether it has something either, since that would tell it which known files
+    are in there. What the state or a sealed copy says lies in the clear is asked for as it is.
+- **A state leads to all content it needs.** A device that starts from a checkpoint, a host that copies the log and a service that drops what nobody needs all go by what a state's values name,
+  and nobody looks into the pages of a database for that. So a program that keeps references in tables also keeps them in a *content map*: by `<hash>/<table>`, how many times it is
+  named there. The state names the map as `{ profile: 'chronolog-content-map/v1', hash }`. A device finds one content in it with a few nodes, however many there are. Up to 32 contents that
+  writes named lately stand in the state beside the map, so a small write doesn't touch it. The standard programs do that by themselves; for tables of your own see docs/CRDT_CONTRACT.md, section 6.
+- **A device whose state's content is gone** begins again. When the log has a newer checkpoint, the service keeps what the newer one leads to. A device that began at the older one and
+  still needs something of it takes the newer one instead, as it does when it was away longer than the history is kept.
 - **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
   states still named take up, what nobody names goes.
 

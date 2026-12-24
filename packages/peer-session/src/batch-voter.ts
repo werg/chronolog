@@ -29,7 +29,8 @@ import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, hexT
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { AgreementStep, ClosingSpan, VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, systemClock, type AgreementKind, type AgreementMessage, type CommitteeClock } from './agreement.js'
+import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, type AgreementKind, type AgreementMessage } from './agreement.js'
+import { systemClock, type CommitteeClock } from './clock.js'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import type { SignerSegment } from './log-anchors.js'
 import {
@@ -227,7 +228,7 @@ export class BatchVoter {
         votes: q => this.#votesOn(q),
         propose: q => this.#propose(q),
         judge: (q, proposal) => this.#judge(q, bytesToHex(proposal.answer)),
-        vote: ({ agreements }) => Promise.resolve(agreements.map(step => this.#say(step))),
+        vote: agreements => Promise.resolve(agreements.map(step => this.#say(step))),
         askOwn: heard => { this.#askOwn(heard) },
         // Whoever is still deciding asks for what it lacks
         handOn: () => undefined,
@@ -508,7 +509,7 @@ export class BatchVoter {
   #voteOf(at: Joined, m: BatchMessage): AgreeingVote {
     const word = { ...at.question, try: m.round, answer: m.answer }
     return {
-      id: hexToBytes(idOf(this.#committee, m)), by: hexToBytes(this.#ids[m.member]!), places: [],
+      id: hexToBytes(idOf(this.#committee, m)), by: hexToBytes(this.#ids[m.member]!),
       agreements: [m.kind === 'proposal' ? { ...word, step: 'propose', answer: hexToBytes(m.answer!), backed: m.backed, votes: [], span: atOnce(m.batch!.atMs) } : { ...word, step: STEP[m.kind], answer: m.answer === null ? null : hexToBytes(m.answer) }],
     }
   }

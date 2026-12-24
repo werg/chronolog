@@ -157,6 +157,12 @@ each returned operation for materialization and finality. A selection limits
 the commands submitted. Publication can copy other public overlay nodes
 into the parent device's CAS too.
 
+### People and rows from another log
+
+A page can take in whoever may write in a team's log, its programs can go by rows of another log, and its bindings can follow a release line. All three
+begin with `app.setSource(name, …)`. [Going by another log](../../docs/SHOWN.md) has an example of each;
+`examples/people-from-home.mjs` and `examples/row-from-another-log.mjs` are in this package.
+
 ### Refused writes
 
 A write accepted in this device's fold can be refused later. For example, another
@@ -165,13 +171,14 @@ device's write that was authored earlier arrives and moves a topic the write ass
 session follows each write it made until the write is final, and keeps that record
 in the device store so it survives a reopen. A refused write is never lost unseen:
 
-- `submit({ ..., onLateRefusal: 'rebase', operationId })`: when the late refusal's
+- `submit({ ..., onLateRefusal: 'rebase', once: { name, ends } })`: when the late refusal's
   code is one of `rebaseOn` (default `['ASSUMPTION_FAILED']`), the session signs the
-  same updates again on the current state, under the same operation id. Each topic
+  same updates again on the current state, as the same request. Each topic
   the write assumed is assumed again at its current last write. A rebase happens at
-  once, with no wait for finality. It applies once: the session rebases only while
-  none of the write's attempts is accepted. If the earlier write is refused after
-  all, the new assumptions refuse the rebased attempt, so only one attempt applies.
+  once, with no wait for finality, and only while none of the write's attempts is
+  accepted. What the first attempt was refused for can still fall away, by a late
+  refusal or a withdrawal. Then both attempts would be right, and the request
+  counts once: that is why a rebase needs `once`.
   Each tab claims an attempt in the store before signing it. Use `rebase` only for a
   write that is right on any state its assumptions allow, such as append-only input.
   After `MAX_REBASES` attempts, the write is reported instead.
@@ -229,6 +236,7 @@ button.onclick = async () => {
 | `/log-service` | Host a log service, connect over HTTP or serve an application over a message port |
 | `/signing` | ML-DSA-65 and the signed-record codec (`signRecord`, `verifyRecord`, `createSigningIdentity`, `importSigningIdentity`, `exportSigningIdentity`) for a host, CLI or tab that signs or verifies without a session |
 | `/rules` | What a log's records and registers say (domain privacy, programs, sequence policy, subjects), for a program that reads them itself and opens no session |
+| `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
 | `/engine.wasm` | The Raft and Malachite engine's bytes, for `createCommitteeEngine` where there is no file system |
 | `/kernel` | Sandboxes, derivations, CAS codecs, branch access and control reference collection |

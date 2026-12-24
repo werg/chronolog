@@ -7,6 +7,7 @@ import { LogEntrance } from './log-entrance.js'
 import { LogApplicationSession, isQuorumRequired } from './log-application.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { createLog, createLogIdentity, deriveLogPrincipal, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { handIn } from './entries.fixture.js'
 
 const [ADA, BEN, CEM] = ['acct:ada', 'acct:ben', 'acct:cem']
 const GROUP = 'grp:approvers'
@@ -21,7 +22,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const [ada, ben, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
+    finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
     trustedIssuers: options.keysOnly === true ? [] : [host.identity.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const rules = authorityGenesisOf(genesis)
@@ -172,7 +173,7 @@ describe('a recovery code belongs to one person', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [ada, phone, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, {
-      finality: notaryPolicy(host.info().voterId, { slackMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, trustedIssuers: [host.identity.publicKeyHex],
+      finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, trustedIssuers: [host.identity.publicKeyHex],
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
     })
     const open = async (identity: LogPrincipalIdentity) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -226,7 +227,7 @@ describe('taking a recovery code back', () => {
     const held = createAuthorityEntry({ logId: p.genesis.logId, author: p.adaCode, authorTimeMs: Date.now(), assertions: [{ relation: 'propose', nonce: 'b1'.repeat(16), expiresAtMs: Date.now() + 1e7, assertions: [approve] }] })
     await new Promise(r => setTimeout(r, 5))
     await p.c.sync(); await p.a.sync()
-    expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number }])
+    expect(p.a.keyrings({ accountId: ADA }).map(k => k.keyringOwner)).toEqual([{ accountId: ADA, principalHex: p.ada.id, atMs: expect.any(Number) as number, agreed: true }])
     expect(await codeOf(p.c.revokeKeyring(p.adaCode.id))).not.toBe('done')
     await p.a.revokeKeyring(p.adaCode.publicKeyHex)
     expect(p.a.keyrings({ accountId: ADA })).toEqual([])
@@ -234,7 +235,7 @@ describe('taking a recovery code back', () => {
     await p.a.propose([{ relation: 'revoke_keyring', principalHex: p.cemCode.id, keeps: [] }])
     expect(p.a.keyrings()).toEqual([])
     // The log takes it, at its time before the keyring went: the keyring's end undoes it
-    expect(await p.host.submitAuthorityEntry(p.genesis.logId, held)).toMatchObject({ ok: true })
+    expect(await handIn(p.host, p.genesis.logId, { domain: 'authority', ...held })).toMatchObject({ ok: true })
     for (const app of [p.a, p.c, thief]) {
       await app.sync()
       const view = app.session.authority!
@@ -563,8 +564,8 @@ describe('helpers', () => {
     expect(set?.applied).toBe(true)
     const laptop = createLogIdentity()
     const n = await p.open(laptop)
-    await n.requestRecovery({ attestation: p.attest(laptop, ADA) })
-    for (const h of helpers) await p.enter(h).approveRecovery(laptop.publicKeyHex)
+    const { code } = await n.requestRecovery({ attestation: p.attest(laptop, ADA) })
+    for (const h of helpers) await p.enter(h).approveRecovery(laptop.publicKeyHex, { code })
     await n.completeRecovery()
     expect([n.isMember(), p.approves(n)]).toEqual([true, true])
     expect((await n.propose([change])).applied).toBe(true)

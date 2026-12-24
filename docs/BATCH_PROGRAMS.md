@@ -63,7 +63,6 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 | `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
 | `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
 | `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
-| `requestOf` | The hash that the ids of a write's effects are made from |
 
 - **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
@@ -109,9 +108,17 @@ most 512, with what is done to each.
 | How | It means | Two facts that use it |
 |---|---|---|
 | `read` | The outcome may depend on what is there | do not get in each other's way if both only read |
+| `fixed` | It reads something that never changes once it is there, such as a program under its hash | as with `read` |
 | `write` | What is there afterwards is new | have to run in the order of the log |
+| `spend` | As `write`, and nothing that is added there before it can make it fail, as with a payment out of a balance | as with `write` |
 | `add` | Something there grows, and no outcome depends on it | do not get in each other's way if both only add |
 
+- **Say `fixed` and `spend` only where they are true.** Where members agree topic by topic, an entry counts within one exchange. With `read` and `write` its effect
+  is sure only once that time is closed there, since something dated earlier may still come. With `fixed` and `spend` it is sure at once, and an app says so.
+  A fact that writes no topic has no place there, and doesn't count.
+- **Turns.** A use can name a turn after its how (`['row/7', 'write', 1]`; without one it is the first, 0). They matter only where members agree topic by topic
+  (docs/FINALITY.md, "Histories by topic"): a fact comes next in a topic only once it stands in those it writes in earlier turns. Put what belongs to its signers
+  first and what others use too after that. Then a fact that can't go through keeps nobody else waiting.
 - **Facts that share no topic can run together or apart**, on one device or several. The states come out the same.
 - **What is only added** need not have its state at hand: the caller gives the topic as `unseen`, gets the amounts in `adds`, and `merge` puts them in later,
   in any order. The state is the one that `run` gives.

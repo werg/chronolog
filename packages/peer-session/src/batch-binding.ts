@@ -14,7 +14,6 @@ import { CasContentInvalidError, CasMissingNodeError, readBlobDag, type CasNode,
 import type { BindRegister } from './datalog-authority.js'
 import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
 import { declaredContent } from './log-programs.js'
-import { requestHash } from './log-session-derivations.js'
 import type { TopicKeys } from './log-session-states.js'
 import type { TopicNodes } from './topic-nodes.js'
 
@@ -172,6 +171,7 @@ export class BatchBinding implements BatchDomainProgram {
     })().finally(() => { this.#readying = null }))
   }
 
+  get loaded(): boolean { return this.#ready !== undefined }
   /** Null: it can't run, on any device. */
   #now(): Ready | null {
     if (this.#ready === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_NOT_READY:${this.hash}` })
@@ -292,7 +292,7 @@ export class BatchBinding implements BatchDomainProgram {
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
     const { program, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
     const bounds = this.#boundsOf(commands.map(c => c.input)), now = new Map<string, TreeState | null>(topics)
-    const facts = await Promise.all(commands.map(async ({ entry, input, atMs, placeMs }): Promise<BatchFact> => ({ id: hexToBytes(entry.id), request: hexToBytes(requestHash(this.#logId, this.#access.label(this.#domain), entry)), author: hexToBytes(entry.by), atMs, payload: input, seal: NOTHING, content: await this.#declared(entry, placeMs) })))
+    const facts = await Promise.all(commands.map(async ({ entry, input, atMs, placeMs }): Promise<BatchFact> => ({ id: hexToBytes(entry.id), author: hexToBytes(entry.by), atMs, payload: input, seal: NOTHING, content: await this.#declared(entry, placeMs) })))
     const call = this.#newCall(ready)
     for (let at = 0; at < facts.length;) {
       // One call writes with one key

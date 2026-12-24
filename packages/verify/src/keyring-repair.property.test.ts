@@ -27,7 +27,7 @@ import {
   type GroupLockbox,
   type LogServiceApi,
 } from '@chronolog/peer-session'
-import { keptLockbox } from '@chronolog/peer-session/testing'
+import { newestNo, keyNo, keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUP = 'e'.repeat(64)
 
@@ -84,16 +84,16 @@ describe('keyring enrollment repair (Layer 3)', () => {
               return target.storeLockboxes(...args)
             }
           }
-          if (prop === 'submitAuthorityEntry') return async (...args: Parameters<LogService['submitAuthorityEntry']>) => { io.facts += 1; return target.submitAuthorityEntry(...args) }
+          if (prop === 'submitEntries') return async (...args: Parameters<LogService['submitEntries']>) => { if (args[1].domain === 'authority') io.facts += 1; return target.submitEntries(...args) }
           return typeof value === 'function' ? value.bind(target) : value
         },
       }) as LogServiceApi
       const a = await LogApplicationSession.open({ genesis, identity: owner, host: wrapped, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-      a.session.setGroupKey(GROUP, 1, key)
+      a.session.setGroupKey(GROUP, key)
       await a.sync()
       const keyring = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(6) })
       const pk = keyring.id
-      const epochs = () => a.session.authority!.latest().registers.groups.get(GROUP)!.currentEpoch
+      const epochs = () => newestNo(a.session, GROUP)
       const boxes = async () => {
         const out = new Map<number, GroupLockbox>()
         for (let epoch = 1; epoch <= epochs(); epoch++) {
@@ -131,7 +131,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
             const wasMember = isMember()
             const lacking = !hasWrapKey() || (await boxes()).size < epochs()
             const res = await a.enrollKeyring(keyring, { scope: 'recovery' })
-            expect(res).toEqual({ created: !wasMember, repaired: wasMember && lacking, accountId: 'acct:owner' })
+            expect(res).toEqual({ created: !wasMember, repaired: wasMember && lacking, sent: true, accountId: 'acct:owner' })
           }
           await checkKept()
         }
@@ -144,11 +144,11 @@ describe('keyring enrollment repair (Layer 3)', () => {
         expect(held.size).toBe(epochs())
         for (const [epoch, lb] of held) {
           const opened = await openGroupLockbox({ logId: genesis.logId, lockbox: lb, identity: keyring })
-          expect(opened.epochKey).toEqual(a.session.getGroupKey(GROUP, epoch)!.key)
+          expect(opened.epochKey).toEqual(keyNo(a.session, GROUP, epoch)!.key)
         }
         // And then it is a no-op: no fact, no upload, nothing repaired
         const before = { ...io }
-        expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false, accountId: 'acct:owner' })
+        expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false, sent: true, accountId: 'acct:owner' })
         expect(io).toEqual(before)
         await checkKept()
       } finally {

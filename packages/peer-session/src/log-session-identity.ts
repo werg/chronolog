@@ -85,10 +85,10 @@ export function generateEpochKey(): Uint8Array {
 export interface GroupLockbox {
   readonly suite: typeof KEY_BOX_SUITE_MLKEM
   readonly group: string
-  readonly epoch: number
+  /** The epoch, by the commitment to its key, which is in the box. */
+  readonly epoch: string
   /** The id of the recipient's key. */
   readonly recipientHex: PrincipalId
-  readonly keyCommitment: string
   readonly encapsulatedKey: Uint8Array
   readonly ciphertext: Uint8Array
 }
@@ -96,7 +96,6 @@ export interface GroupLockbox {
 export async function sealGroupLockbox(params: {
   readonly logId: string
   readonly group: string
-  readonly epoch: number
   readonly epochKey: Uint8Array
   /** The recipient's key, or its id. */
   readonly recipientHex: string
@@ -104,16 +103,15 @@ export async function sealGroupLockbox(params: {
   /** The recipient's hidden-sender pseudonym seed for this epoch (`createPseudonym().seed`). */
   readonly pseudonymSeed?: Uint8Array
 }): Promise<GroupLockbox> {
-  const commitment = epochKeyCommitment(params.epochKey), recipientHex = principalOf(params.recipientHex)
+  const epoch = epochKeyCommitment(params.epochKey), recipientHex = principalOf(params.recipientHex)
   if (params.pseudonymSeed !== undefined && params.pseudonymSeed.length !== 32) throw new Error('PSEUDONYM_SEED_INVALID')
-  const info = utf8(`chronolog/lockbox/v4:${KEY_BOX_SUITE_MLKEM}:${params.logId}:${params.group}:${params.epoch}`)
+  const info = utf8(`chronolog/lockbox/v5:${KEY_BOX_SUITE_MLKEM}:${params.logId}:${params.group}:${epoch}`)
   const aad = encodeKernelCbor({
     suite: KEY_BOX_SUITE_MLKEM,
     logId: params.logId,
     group: params.group,
-    epoch: params.epoch,
+    epoch,
     recipientHex,
-    keyCommitment: commitment,
   })
   const plaintext =
     params.pseudonymSeed === undefined ? params.epochKey : concatBytes(params.epochKey, params.pseudonymSeed)
@@ -121,9 +119,8 @@ export async function sealGroupLockbox(params: {
   return {
     suite: KEY_BOX_SUITE_MLKEM,
     group: params.group,
-    epoch: params.epoch,
+    epoch,
     recipientHex,
-    keyCommitment: commitment,
     encapsulatedKey: sealed.encapsulatedKey,
     ciphertext: sealed.ciphertext,
   }
@@ -140,14 +137,13 @@ export async function openGroupLockbox(params: {
   }
   // The suite is bound into the sealed box: a box relabelled to another suite opens under none
   if (params.lockbox.suite !== KEY_BOX_SUITE_MLKEM) throw new Error('LOCKBOX_SUITE_UNSUPPORTED')
-  const info = utf8(`chronolog/lockbox/v4:${params.lockbox.suite}:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
+  const info = utf8(`chronolog/lockbox/v5:${params.lockbox.suite}:${params.logId}:${params.lockbox.group}:${params.lockbox.epoch}`)
   const aad = encodeKernelCbor({
     suite: params.lockbox.suite,
     logId: params.logId,
     group: params.lockbox.group,
     epoch: params.lockbox.epoch,
     recipientHex: params.lockbox.recipientHex,
-    keyCommitment: params.lockbox.keyCommitment,
   })
   const opened = await perfTimeAsync('decrypt.lockbox', () => mlkemOpenBase(
     params.identity.wrapSecretKey,
@@ -158,7 +154,7 @@ export async function openGroupLockbox(params: {
   ))
   if (opened.length !== 32 && opened.length !== 64) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
   const epochKey = opened.slice(0, 32)
-  if (epochKeyCommitment(epochKey) !== params.lockbox.keyCommitment) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
+  if (epochKeyCommitment(epochKey) !== params.lockbox.epoch) throw new Error('LOCKBOX_COMMITMENT_MISMATCH')
   return opened.length === 64 ? { epochKey, pseudonymSeed: opened.slice(32) } : { epochKey }
 }
 

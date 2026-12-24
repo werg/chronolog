@@ -30,6 +30,8 @@ export interface BatchAccess {
   /** Who reads the domain: `public`, or its group. */
   label(domain: string): FactLabel
   topics(domain: string): TopicNodes
+  /** Loads what `topics` needs. */
+  topicsReady(): Promise<void>
   /** The epoch whose key a private state is written with at this place of the log; null for a public domain. */
   epoch(domain: string, atMs: number): number | null
   /** The keys for whoever writes with the one of `epoch`: it throws when this device lacks that. Without `epoch` all that are here, to read with. Null for a public domain. */

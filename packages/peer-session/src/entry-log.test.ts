@@ -19,7 +19,7 @@ async function log({ both = false } = {}) {
   const a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t, key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
-    creator: a, createdAtMs: T0, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    creator: a, createdAtMs: T0, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }),
     signers: { roots: { keys: [a.id, ...both ? [b.id] : []], quorum: 'any' } },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }, { domain: 'team', topics: ['p'], privacy: { content: { group: GROUP } } }],
     initialGroups: [groupEpoch(GROUP, key)],
@@ -29,16 +29,16 @@ async function log({ both = false } = {}) {
   const open = async (identity: LogPrincipalIdentity, options: { readonly host?: LogServiceApi | null; readonly key?: boolean; readonly store?: BytesStore } = {}) => {
     const session = new LogSession({ logId: genesis.logId, identity, genesis, domains: genesis.domains, now, ...(options.host === null ? {} : { host: options.host ?? counted }), ...(options.store === undefined ? {} : { store: options.store }) })
     onTestFinished(() => session.close())
-    if (options.key !== false) session.setGroupKey(GROUP, 1, key)
+    if (options.key !== false) session.setGroupKey(GROUP, key)
     if (options.host !== null) { await session.bootFromHost(); await session.syncWithHost() }
     return session
   }
   const admit = async (who: LogPrincipalIdentity, role: string) => { clock.t += 5; await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: who.publicKeyHex, role }) }
-  /** A vote on `domain`, sealed under `epoch` where one is given. */
-  const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: { readonly epoch: number; readonly key: Uint8Array }) => {
+  /** A vote on `domain`, sealed with a key where one is given. */
+  const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: Uint8Array) => {
     const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: principalIdSync(who.publicKey), at: clock.t }
     const seed = crypto.getRandomValues(new Uint8Array(32)), parts = said(text), root = entryRoot(seed, parts), id = entryId(head, root)
-    const sealing = sealed === undefined ? null : await sealFor(GROUP, sealed.epoch, sealed.key, entryContents(seed, parts), id)
+    const sealing = sealed === undefined ? null : await sealFor(GROUP, sealed, entryContents(seed, parts), id)
     const [seal] = sealEntries([entryCopy(id, sealing)], who.signingSeed)
     return { id: bytesToHex(id), bytes: sealing === null ? encodeEntry({ head, seed, parts, seal: seal! }) : encodeSentEntry({ head, root, content: null, sealing, seal: seal! }) }
   }
@@ -112,7 +112,7 @@ describe('votes as entries in a page log', () => {
     await l.admit(c, 'admin')
     const [a, b, last] = [await l.open(l.a, { store: new MemoryBytesStore() }), await l.open(l.b, { key: false }), await l.open(c)]
     for (const s of [a, b, last]) s.setOnline(false)
-    const team = await l.vote(l.a, 'team', 'secret', { epoch: 1, key: l.key })
+    const team = await l.vote(l.a, 'team', 'secret', l.key)
     await a.giveVote('team', team.bytes)
     await a.giveVote('app', (await l.vote(l.a, 'app', 'open')).bytes)
     const { b: stats } = await reconcilePeerSessions(a, b)
@@ -127,7 +127,7 @@ describe('votes as entries in a page log', () => {
     // Its key comes: what waited is read, and given out once
     const heard: unknown[] = []
     b.onVotes((domain, votes) => { heard.push([domain, votes.map(v => v.id)]) })
-    b.setGroupKey(GROUP, 1, l.key)
+    b.setGroupKey(GROUP, l.key)
     await expect.poll(() => heard).toEqual([['team', [team.id]]])
     expect(l.texts(b, 'team')).toEqual(['secret'])
   })
@@ -136,7 +136,7 @@ describe('votes as entries in a page log', () => {
     const l = await log(), a = await l.open(l.a)
     const good = await l.vote(l.a, 'app', 'good'), forged = good.bytes.slice()
     forged[forged.length - 10]! ^= 1
-    const wrong = [forged, new Uint8Array([1, 2, 3]), (await l.vote(l.a, 'team', 'elsewhere', { epoch: 1, key: l.key })).bytes]
+    const wrong = [forged, new Uint8Array([1, 2, 3]), (await l.vote(l.a, 'team', 'elsewhere', l.key)).bytes]
     expect(await a.ingestPeerVotes('app', [...wrong, good.bytes])).toMatchObject({ rejected: 3, added: [expect.any(String)] })
     const own = (await l.vote(l.a, 'app', 'never signed')).bytes
     own[own.length - 10]! ^= 1
@@ -207,14 +207,14 @@ describe('votes as entries in a page log', () => {
     }
     expect(await sent(async () => {
       for (const domain of ['app', AUTHORITY_DOMAIN]) await a.giveVote(domain, (await l.vote(l.a, domain, `on ${domain}`)).bytes)
-      await a.giveVote('team', (await l.vote(l.a, 'team', 'one', { epoch: 1, key: l.key })).bytes)
+      await a.giveVote('team', (await l.vote(l.a, 'team', 'one', l.key)).bytes)
     })).toEqual(['submitTogether'])
     expect([await l.atService(), await l.atService(AUTHORITY_DOMAIN)].map(v => v.length)).toEqual([1, 1])
     l.clock.t += 5
-    expect((await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, next, 2) }])).ok).toBe(true)
-    a.setGroupKey(GROUP, 2, next)
+    expect((await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, next) }])).ok).toBe(true)
+    a.setGroupKey(GROUP, next)
     expect(await sent(async () => {
-      await a.giveVote('team', (await l.vote(l.a, 'team', 'late', { epoch: 1, key: l.key })).bytes)
+      await a.giveVote('team', (await l.vote(l.a, 'team', 'late', l.key)).bytes)
       await a.giveVote('app', (await l.vote(l.a, 'app', 'two')).bytes)
     })).toEqual(['submitTogether', 'submitEntries', 'submitEntries'])
     expect(await l.atService()).toHaveLength(2)
@@ -223,13 +223,13 @@ describe('votes as entries in a page log', () => {
   it('seals a vote again when its epoch is over: another copy of the same vote', async () => {
     const l = await log(), a = await l.open(l.a, { store: new MemoryBytesStore() }), next = generateEpochKey()
     a.setOnline(false)
-    const vote = await l.vote(l.a, 'team', 'kept', { epoch: 1, key: l.key })
+    const vote = await l.vote(l.a, 'team', 'kept', l.key)
     await a.giveVote('team', vote.bytes)
     const [before] = a.votesOn('team')
     a.setOnline(true)
     l.clock.t += 5
-    expect((await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, next, 2) }])).ok).toBe(true)
-    a.setGroupKey(GROUP, 2, next)
+    expect((await a.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(GROUP, next) }])).ok).toBe(true)
+    a.setGroupKey(GROUP, next)
     // The first try is refused, the second goes sealed for the new epoch
     await a.syncWithHost()
     await a.syncWithHost()
@@ -237,7 +237,7 @@ describe('votes as entries in a page log', () => {
     expect(held.map(v => v.id)).toEqual([vote.id])
     expect(held[0]!.copy).not.toBe(before!.copy)
     const other = await l.open(l.a, { key: false })
-    other.setGroupKey(GROUP, 2, next)
+    other.setGroupKey(GROUP, next)
     await expect.poll(() => l.texts(other, 'team')).toEqual(['kept'])
   })
 })

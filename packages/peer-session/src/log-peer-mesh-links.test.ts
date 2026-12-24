@@ -1,16 +1,12 @@
 import type { PrincipalId } from '@chronolog/canonical'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { decodePeerFactMessage, encodePeerFactMessage } from './log-peer-facts.js'
-import { LogPeerMesh, type LogImportCut, type LogImportCutSource, type LogPeerLinkConnection, type LogPeerMeshHost } from './log-peer-mesh.js'
-import type { ExportedViewCut } from './log-signatures.js'
+import { LogPeerMesh, type LogPeerLinkConnection, type LogPeerMeshHost } from './log-peer-mesh.js'
 
 /**
  * The mesh's handling of one link, over a fake host and connection:
  * - a peer that breaks the fact protocol loses its link for a while (`onViolation`): the mesh holds
  *   it with the violation's penalty rather than redialing it after the first backoff step, which a
  *   successful dial had reset (a reconnect storm with a misbehaving peer);
- * - cross-log cuts (`gossipCuts`): a source's verified cuts go out over each link, and the cuts a
- *   link brings reach the source (which verifies them itself);
  * - a signed-in guest's link ends with its sign-in window (`linkValidUntil`), with no presence or
  *   authority change to prompt a look.
  */
@@ -39,38 +35,14 @@ function lane(first: readonly Uint8Array[]) {
   })
 }
 
-/** A fact lane the test feeds (`push`), recording what the mesh sends on it (`sent`). */
-function factLane() {
-  const queue: Uint8Array[] = []
-  const sent: Uint8Array[] = []
-  let wake: (() => void) | null = null
-  return {
-    sent,
-    push(bytes: Uint8Array) { queue.push(bytes); const w = wake; wake = null; w?.() },
-    send: async (bytes: Uint8Array) => { sent.push(bytes) },
-    frames: (signal?: AbortSignal): AsyncIterable<Uint8Array> => ({
-      async *[Symbol.asyncIterator]() {
-        for (;;) {
-          while (queue.length > 0) yield queue.shift()!
-          if (signal?.aborted === true) return
-          await new Promise<void>(resolve => {
-            wake = resolve
-            signal?.addEventListener('abort', () => resolve(), { once: true })
-          })
-        }
-      },
-    }),
-  }
-}
-
-/** A link whose fact lane carries `frames` first (or is `facts`); `closeAfterMs` closes it from the far end. */
-function connection(frames: readonly Uint8Array[], closeAfterMs: number | null = null, facts?: ReturnType<typeof factLane>): LogPeerLinkConnection {
+/** A link whose fact lane carries `frames` first; `closeAfterMs` closes it from the far end. */
+function connection(frames: readonly Uint8Array[], closeAfterMs: number | null = null): LogPeerLinkConnection {
   const life = new AbortController()
   if (closeAfterMs !== null) setTimeout(() => life.abort(), closeAfterMs)
   return {
     peer: PEER,
     peerSession: PEER_SESSION,
-    facts: (facts ?? { send: async () => undefined, frames: lane(frames) }) as unknown as LogPeerLinkConnection['facts'],
+    facts: { send: async () => undefined, frames: lane(frames) } as unknown as LogPeerLinkConnection['facts'],
     live: { trySend: async () => true, frames: lane([]) } as unknown as LogPeerLinkConnection['live'],
     signal: life.signal,
     close: async () => { life.abort() },
@@ -80,9 +52,10 @@ function connection(frames: readonly Uint8Array[], closeAfterMs: number | null =
 function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overrides: Partial<Pick<LogPeerMeshHost, 'isReader' | 'linkValidUntil'>> = {}): LogPeerMeshHost {
   const off = () => () => undefined
   const session = {
+    lastReadBy: () => [],
     heardFrom: () => undefined,
     identity: { id: SELF, publicKeyHex: '1a'.repeat(1952) },
-    onPeerFacts: off, onVotes: off, onEvidence: off, onAuthorityHistory: off, askForKeys: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off, attachCommitteeLink: off, onSequenceLane: () => false,
+    onPeerFacts: off, onVotes: off, onEvidence: off, onAuthorityHistory: off, askForKeys: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off, onAsk: off, attachCommitteeLink: off, onSequenceLane: () => false,
     interests: { onChange: off, joined: () => [], mode: 'all', wireTopics: () => '*' },
     peerDomains: () => [],
   }
@@ -134,61 +107,6 @@ describe('the peer mesh and a peer that breaks the fact protocol', () => {
   })
 })
 
-const CUT = {
-  alias: 'release',
-  sourceLogId: 'cc'.repeat(32),
-  viewName: 'channel/production',
-  cut: { v: 2, logId: 'cc'.repeat(32), domain: 'release', viewName: 'channel/production', cutTimeMs: 1_000, viewRoot: 'dd'.repeat(32), auth: { kind: 'quorum' } } as unknown as ExportedViewCut,
-} satisfies LogImportCut
-
-const importCuts = (sent: readonly Uint8Array[]) => sent.map(bytes => decodePeerFactMessage(bytes)).filter(m => m.t === 'import-cut')
-
-describe('the peer mesh and cross-log cut gossip', () => {
-  it('sends a source\'s cuts over a link, hands it the cuts the link brings until detached, and closes a link that sends a malformed cut', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-    const life = new AbortController()
-    const facts = factLane()
-    const received: LogImportCut[] = []
-    const calls = { attached: 0, detached: 0 }
-    const source: LogImportCutSource = {
-      attachPeerGossip(link) {
-        calls.attached += 1
-        return {
-          onImportCut: async payload => { received.push(payload); return 1 },
-          broadcastCurrent: () => { link.sendImportCut(CUT) },
-          detach: () => { calls.detached += 1 },
-        }
-      },
-    }
-    const mesh = new LogPeerMesh(host(() => connection([], null, facts), life.signal), { retry: { baseMs: 1_000, maxMs: 60_000 } })
-    // Asked for before the link opens: the link gets it when it opens
-    const detach = mesh.gossipCuts(source)
-    await vi.advanceTimersByTimeAsync(10)
-    expect(mesh.list()).toHaveLength(1)
-    expect(calls.attached).toBe(1)
-    expect(importCuts(facts.sent)).toEqual([{ t: 'import-cut', ...CUT }])
-
-    // A cut the peer sends reaches the source; the link stays
-    facts.push(encodePeerFactMessage({ t: 'import-cut', ...CUT }))
-    await vi.advanceTimersByTimeAsync(10)
-    expect(received).toEqual([CUT])
-    expect(mesh.list()).toHaveLength(1)
-
-    // Detached: the bridge is released and later cuts do not reach the source
-    detach()
-    expect(calls.detached).toBe(1)
-    facts.push(encodePeerFactMessage({ t: 'import-cut', ...CUT }))
-    await vi.advanceTimersByTimeAsync(10)
-    expect(received).toHaveLength(1)
-
-    // A malformed cut is a protocol violation: the link closes
-    facts.push(encodePeerFactMessage({ t: 'import-cut', ...CUT, cut: { ...CUT.cut, v: 1 } as unknown as ExportedViewCut }))
-    await vi.advanceTimersByTimeAsync(10)
-    expect(mesh.list()).toEqual([])
-    life.abort()
-    await mesh.close()
-  })
-})
 
 describe('the peer mesh and a guest\'s sign-in window', () => {
   it('drops the link to a signed-in guest when its sign-in window ends, with no other change', async () => {

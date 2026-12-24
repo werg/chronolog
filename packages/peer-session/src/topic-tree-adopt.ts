@@ -8,8 +8,8 @@ import type { LogProgram } from './log-programs.js'
 export interface Binder {
   /** The program of a binding, ready to run. */
   readonly program: (binding: BindRegister) => Promise<LogProgram>
-  /** Binds a module of JavaScript where nothing else ran, or another one did. */
-  readonly module: (binding: BindRegister) => Promise<void>
+  /** Binds a module of JavaScript where nothing else ran, or another one did, whose state is in this form (`FollowedLine`). Not null: why it can't follow. */
+  readonly module: (binding: BindRegister, form: string | null | undefined) => Promise<string | null>
 }
 
 /**
@@ -19,16 +19,20 @@ export interface Binder {
 export async function followBindings(engine: DomainFoldEngine, binding: BindRegister, binder: Binder): Promise<void> {
   const steps = [...binding.earlier ?? [], binding]
   for (const [i, step] of steps.entries()) {
-    if (step.revision <= (engine.followed.get(binding.topics.find(t => engine.followed.has(t)) ?? '')?.revision ?? -1)) continue
+    const at = engine.followed.get(binding.topics.find(t => engine.followed.has(t)) ?? '')
+    if (step.revision <= (at?.revision ?? -1)) continue
     const running = step.topics.map(t => engine.getBinding(t)).find(hash => hash !== undefined), next = await binder.program(step)
     const before = steps.slice(0, i).filter(s => s.programHash === running), held = before.length === 0 ? undefined : await binder.program(before[0]!)
     let refused: string | null = null
     if (isBatch(next) ? running === undefined || isBatch(held) : !isBatch(held)) {
       if (isBatch(next)) refused = await takeOver(engine, step, next, held as BatchBinding | undefined, before)
-      else await binder.module(step)
+      else {
+        if (!engine.hasProgram(next.hash)) engine.registerProgram(next)
+        refused = await binder.module(step, at?.form)
+      }
     } else refused = 'module' // The one keeps trees and the other values
     if (!engine.hasProgram(next.hash)) engine.registerProgram(next)
-    engine.followed = new Map([...engine.followed, ...step.topics.map(t => [t, { revision: step.revision, refused }] as const)])
+    engine.followed = new Map([...engine.followed, ...step.topics.map(t => [t, { revision: step.revision, refused, form: refused === null ? step.follows?.stateSchemaVersion : at?.form }] as const)])
   }
 }
 

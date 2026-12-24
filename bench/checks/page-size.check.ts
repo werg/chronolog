@@ -17,14 +17,14 @@ const PAGE: Readonly<Record<'tab' | 'worker', Readonly<Record<string, readonly s
   },
   worker: {
     'log-service': ['ContentAddressedStore', 'DEFAULT_RECOVERY_DELAY_MS', 'DEFAULT_SETTLEMENT', 'LogApplicationSession', 'MemoryBytesStore', 'connectLogService', 'createLog', 'createLogIdentity', 'decodeLogWire',
-      'delegationViewRoot', 'deviceSubjectOf', 'encodeLogWire', 'generateEpochKey', 'groupEpoch', 'notaryPolicy', 'parseDelegationViewEntries', 'perfCounters', 'sealGroupLockbox', 'seedStandardModules'],
+      'deviceSubjectOf', 'encodeLogWire', 'generateEpochKey', 'groupEpoch', 'notaryPolicy', 'perfCounters', 'sealGroupLockbox', 'seedStandardModules'],
     index: ['bytesToHex', 'createWrapKeyPair', 'deriveLogPrincipal', 'hexToBytes', 'pageRoleOf'],
     worker: ['isReducerWorkerScope', 'serveTabWorkerOwner'],
   },
 }
 
 /** Loads with its first use. */
-const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|quickjs-sandbox|quickjs-emscripten-core|log-session-recovery\.ts)/u
+const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|quickjs-sandbox|quickjs-emscripten-core|log-session-recovery\.ts|protocol-step-journal\.ts|sequence-member\.ts|log-session-(?:closings|places|presence)\.ts|place-(?:histories|voter)\.ts|agreement\.ts|session-approvals\.ts|log-approver\.ts|approver-port\.ts)/u
 /** What a session loads as it opens, side by side (`LogApplicationSession.open`): it is on no first list, and still comes before the page's first program call. */
 const ON_OPEN = ['packages/materializer/src/reducer-host-local.ts', 'packages/peer-session/src/content.ts', 'packages/peer-session/src/content-mirror.ts', 'packages/peer-session/src/machine-provider.ts']
 

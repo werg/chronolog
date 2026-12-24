@@ -19,24 +19,6 @@ declare module 'chronolog:crypto' {
   export function verifyP256(pubKeyHex: string, message: string | Uint8Array, sigHex: string, format?: 'der' | 'compact'): boolean
   /** `limits`, when given, names all three bounds (at most 2 MiB, 65,536 nodes and depth 32). */
   export function canonicalJson(value: unknown, limits?: { readonly maxDepth: number; readonly maxBytes: number; readonly maxNodes: number }): string
-  export function applicationEffectId(
-    request: {
-      readonly logId: string
-      readonly owner: string
-      readonly scope: string
-      readonly author: string
-      readonly commandId: string
-    },
-    slot: string,
-    generation?: number,
-  ): string
-  export function commandRequestKey(request: {
-    readonly logId: string
-    readonly owner: string
-    readonly scope: string
-    readonly author: string
-    readonly commandId: string
-  }): string
 }
 
 declare module 'chronolog:cas' {
@@ -257,7 +239,8 @@ declare module 'chronolog/reducer' {
     topicLastOpId(topic: string): string | null
     authorLastOpId(author: string): string | null
     authorLastOpTime(author: string): number | null
-    effectId(slot: string, generation?: number): string
+    /** The id of what this command sets off, by its place in the entry and the slot. Another write has another one. */
+    effectId(slot: string): string
     /**
      * What this topic's newest commands returned as their `result`, oldest first. For a query an
      * application asks; null in a command and in a query a program asks: no write depends on results.
@@ -446,12 +429,6 @@ declare module 'chronolog/release-channel' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const releaseChannel: BuiltReducer
   export default releaseChannel
-}
-
-declare module 'chronolog/private-track' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  const privateTrack: BuiltReducer
-  export default privateTrack
 }
 
 declare module 'chronolog/upgrade-planner' {

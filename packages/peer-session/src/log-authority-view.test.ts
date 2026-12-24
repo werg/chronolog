@@ -41,7 +41,7 @@ describe('the authority view', () => {
       expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(full.latest().registers.toRecord()))
       expect(view.latestTimeMs).toBe(full.latestTimeMs)
       for (const at of [t - 30, t - 7, t]) expect(encodeLogWire(view.atTime(at).registers.toRecord())).toBe(encodeLogWire(full.atTime(at).registers.toRecord()))
-      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1 }
+      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>(), roleWeight: 1, oneLiarIn: null }
       expect(view.signerSegments(roles, Number.NEGATIVE_INFINITY)).toEqual(full.signerSegments(roles, Number.NEGATIVE_INFINITY))
     }
     same()
@@ -73,6 +73,38 @@ describe('the authority view', () => {
         // As the check of a single right says
         expect([view.can(ada.publicKeyHex, 'bind', 'page', at[i]!), view.can(ben.publicKeyHex, 'write', 'page', at[i]!)]).toEqual(held[i])
       }
+    }
+  })
+
+  it('two acts by one key at the same moment both count, and come to the same in either order of arrival', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), added = createLogIdentity(), member = added.publicKeyHex, other = createLogIdentity().publicKeyHex
+    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
+    const at = Math.max(...base.map(f => f.head.at ?? 0)) + 1
+    const act = (assertions: Parameters<typeof createAuthorityEntry>[0]['assertions']) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: at, assertions }).said
+    // Two that concern one member differently, and two that have nothing to do with each other
+    for (const [one, two] of [
+      [act(admitAs(member, 'writer')), act(admitAs(member, 'reader'))],
+      [act(admitAs(member, 'writer')), act(admitAs(other, 'admin'))],
+    ] as const) {
+      const come = (...arrivals: LogEntry[][]) => {
+        const view = new LogAuthorityView(genesis)
+        view.ingest(base)
+        for (const facts of arrivals) expect(view.ingest(facts)).toBe(facts.length)
+        return encodeLogWire(view.latest().registers.toRecord())
+      }
+      const together = come([one, two])
+      expect(come([one], [two])).toBe(together)
+      expect(come([two], [one])).toBe(together)
+      expect(come([two, one])).toBe(together)
+      // Neither puts the other out, or its author
+      expect(new Set([together, come([one]), come([two]), come()]).size).toBe(4)
+      const view = new LogAuthorityView(genesis)
+      view.ingest([...base, two, one])
+      expect(view.latest().registers.devices.has(added.id)).toBe(true)
+      expect(view.latest().registers.devices.has(owner.id)).toBe(true)
+      expect([...view.latest().registers.revoked]).toEqual([])
     }
   })
 })

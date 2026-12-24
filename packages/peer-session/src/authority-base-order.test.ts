@@ -1,4 +1,4 @@
-import { give, said, held } from './entries.fixture.js'
+import { handIn, give, said, held } from './entries.fixture.js'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import {
@@ -7,6 +7,7 @@ import {
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { StoredLogEntry } from './log-session-types.js'
+import { keyNo } from './log-testing.js'
 
 /**
  * A device starting from checkpoints against one replaying the log, where the authority's
@@ -35,7 +36,7 @@ async function log(byRoles = false) {
   const now = () => clock.ms
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const group = 'ab'.repeat(32), key = generateEpochKey()
-  const rule = (slackMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, slackMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs: 0 })
+  const rule = (quietMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, quietMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { quietMs, intervalMs: 0 })
   const genesis = await createLog(host, {
     creator: owner,
     signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } },
@@ -46,7 +47,7 @@ async function log(byRoles = false) {
   const apps: LogApplicationSession[] = []
   const own = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
   apps.push(own)
-  own.session.setGroupKey(group, 1, key)
+  own.session.setGroupKey(group, key)
   await own.caughtUp()
   /** Bind `domain`'s topic to a version of the program. */
   const bind = async (domain: Domain, version: number) => {
@@ -76,7 +77,7 @@ async function log(byRoles = false) {
   /** Say what a helper may do, dated `agoMs` back: refused as late where the authority is final past that. */
   const helpers = async (mayWrite: boolean, agoMs = 0) => {
     const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: Math.max(genesis.createdAtMs, clock.ms - agoMs), assertions: [{ relation: 'role', name: 'helper', label: 'Helper', caps: mayWrite ? ['read', 'write'] : ['read'] }] })
-    expect(await host.submitAuthorityEntry(genesis.logId, fact)).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: 'authority', ...fact })).toMatchObject({ ok: true })
     for (const app of apps) await app.caughtUp()
   }
   await helpers(true)
@@ -88,8 +89,8 @@ async function log(byRoles = false) {
     await app.session.publishContent([ref.hash])
     return await app.session.publishCheckpoint(bundle, { roots: [ref.hash], refs: [ref] }) !== null
   }
-  const finality = async (domain: Domain, slackMs: number) =>
-    expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(slackMs) } }])).toMatchObject({ ok: true })
+  const finality = async (domain: Domain, quietMs: number) =>
+    expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(quietMs) } }])).toMatchObject({ ok: true })
   const step = (ms = 500) => { clock.ms += ms }
   const anchor = async () => {
     if (!byRoles) return void await host.vote()
@@ -504,7 +505,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     })
     const app = await l.open(l.admin, { host: forgetful })
     // The removal made a second key
-    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, epoch, l.own.session.getGroupKey(l.group, epoch)!.key)
+    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, keyNo(l.own.session, l.group, epoch)!.key)
     await app.sync()
     await vi.waitFor(() => { expect(app.session.heldForCheckpoint('p')).toBe(false) })
     const stop = new AbortController(), [left, right] = memoryFrameLanePair()
@@ -624,9 +625,9 @@ describe('random writes, authority changes and checkpoints', () => {
         await l.role(who, 'admin', on)
         trace.push(`${name} ${on ? 'made' : 'no longer'} admin`)
       } else if (roll < 0.59) {
-        const slackMs = pick(RULES)
-        await l.finality(d, slackMs)
-        trace.push(`${d} is final after ${slackMs} ms`)
+        const quietMs = pick(RULES)
+        await l.finality(d, quietMs)
+        trace.push(`${d} is final after ${quietMs} ms`)
       } else if (roll < 0.74) {
         const may = !mayWrite(), ago = next() < 0.7 ? Math.floor(next() * 12_000) : 0
         await l.helpers(may, ago)

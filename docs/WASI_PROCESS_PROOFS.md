@@ -177,8 +177,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
 
 ## Certificates
 
-Receipts and journals are public blob DAGs named by reference, as in page-observation
-certificates, so a certificate is small and its blobs travel as CAS nodes:
+Receipts and journals are public blob DAGs named by reference, so a certificate is small and its blobs travel as CAS nodes:
 
 ```ts
 {
@@ -196,7 +195,7 @@ certificates, so a certificate is small and its blobs travel as CAS nodes:
 }
 ```
 
-A packet is `{ certificate, nodes }`; as page-observation evidence it is kind `process-proof`.
+A packet is `{ certificate, nodes }`.
 `putWasiProcessProof()` puts the blobs, and `wasiProcessProofBundle()` gives the self-contained
 form `{ certificate, blobs }` that `zk verify` reads. `chronolog-wasi-prover prove` writes
 `receipt.bin`, `journal.json`, `output.json`, `reads.json` and `proof.json`;

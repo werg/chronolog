@@ -10,6 +10,7 @@ import process from 'node:process'
 import console from 'node:console'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { builtHere, NOT_TO_COMMIT } from './lib/built-on.mjs'
 import { packedMatches, packedSource } from './lib/packed-wasm.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -20,7 +21,7 @@ const FLAGS = '-C target-feature=+simd128,+bulk-memory'
 const READ = ['memory', 'input', 'output', 'output_size', 'open', 'get', 'digest', 'release', 'nodes', 'seated']
 const MODULES = [
   { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds', 'seats', 'show_seat',
-    ...['new', 'free', 'open', 'release', 'begin', 'load', 'place', 'build', 'edit', 'whole', 'keys', 'proof', 'write'].map(name => `nodes_${name}`)] },
+    ...['new', 'free', 'open', 'release', 'keep', 'load', 'place', 'build', 'edit', 'whole', 'keys', 'proof', 'write'].map(name => `nodes_${name}`)] },
   { name: 'tree-check', args: ['--no-default-features'], exports: READ },
 ]
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -80,4 +81,5 @@ if (process.argv.includes('--check')) {
   const source = await sourceDigest()
   const toolchain = /^channel\s*=\s*"([^"]+)"/m.exec(await readFile(join(root, 'rust-toolchain.toml'), 'utf8'))?.[1]
   await writeFile(manifestPath, `${JSON.stringify({ format: 'chronolog-tree-wasm/v1', toolchain, target: 'wasm32-unknown-unknown', flags: FLAGS, sources: source.files, sourceSha256: source.sha256, wasmSha256 }, null, 2)}\n`)
+  if (!builtHere) console.warn(NOT_TO_COMMIT)
 }

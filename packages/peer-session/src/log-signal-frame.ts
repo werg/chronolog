@@ -67,7 +67,7 @@ const GROUP_MAX = 128
 
 export type LogSignalBody =
   | { readonly kind: 'clear'; readonly text: string }
-  | { readonly kind: 'sealed'; readonly group: string; readonly epoch: number; readonly nonce: Uint8Array; readonly ciphertext: Uint8Array }
+  | { readonly kind: 'sealed'; readonly group: string; readonly epoch: string; readonly nonce: Uint8Array; readonly ciphertext: Uint8Array }
 
 export interface LogSignalFrame {
   readonly logId: string
@@ -125,7 +125,7 @@ export class LogSignalAuthorUnknownError extends LogSignalFrameError {
 const KEY_ID_BYTES = 32
 
 function bodyCbor(body: LogSignalBody): CborValue {
-  return body.kind === 'clear' ? [0n, body.text] : [1n, body.group, BigInt(body.epoch), body.nonce, body.ciphertext]
+  return body.kind === 'clear' ? [0n, body.text] : [1n, body.group, hexToBytes(body.epoch), body.nonce, body.ciphertext]
 }
 
 function assertFields(fields: LogSignalFrameFields): void {
@@ -318,8 +318,8 @@ function decodeBody(body: CborValue | undefined): LogSignalBody {
   if (!Array.isArray(body)) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const b = body as readonly CborValue[]
   if (b.length === 2 && b[0] === 0n && typeof b[1] === 'string') return { kind: 'clear', text: b[1] }
-  if (b.length === 5 && b[0] === 1n && typeof b[1] === 'string' && b[1].length > 0 && b[1].length <= GROUP_MAX && b[3] instanceof Uint8Array && b[4] instanceof Uint8Array) {
-    return { kind: 'sealed', group: b[1], epoch: safe(b[2]), nonce: b[3], ciphertext: b[4] }
+  if (b.length === 5 && b[0] === 1n && typeof b[1] === 'string' && b[1].length > 0 && b[1].length <= GROUP_MAX && b[2] instanceof Uint8Array && b[2].length === 32 && b[3] instanceof Uint8Array && b[4] instanceof Uint8Array) {
+    return { kind: 'sealed', group: b[1], epoch: bytesToHex(b[2]), nonce: b[3], ciphertext: b[4] }
   }
   throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
 }

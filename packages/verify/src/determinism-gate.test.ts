@@ -15,6 +15,7 @@ import {
   runTlaCheck,
 } from './tla.js'
 import { verifyReducerPackage } from './reducer.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const BOUNDED_COUNTER_TLA = `---- MODULE BoundedCounter ----
 EXTENDS Naturals
@@ -141,7 +142,7 @@ export default {
       // Salted private spec input: output records only `salted:sha256-...` and `counterexampleRef: null`!
       const epochKey = new Uint8Array(32).fill(7)
       const privTree = await putTreeDag(casA, { 'BoundedCounter.tla': BOUNDED_COUNTER_TLA, 'BoundedCounter.cfg': BOUNDED_COUNTER_CFG }, 'private')
-      const saltedInputs = await derivationInputs([{ name: 'spec', ref: privTree.ref, private: { group: 'default', epoch: 0, epochKey } }])
+      const saltedInputs = await derivationInputs([{ name: 'spec', ref: privTree.ref, private: { group: 'default', epoch: epochKeyCommitment(epochKey), epochKey } }])
       const drvPriv = await putDerivationNode(casA, {
         format: 'chronolog-drv/v2',
         profile: 'wasi-cas-v1',
@@ -157,7 +158,7 @@ export default {
         sandbox,
         partition: 'public',
         runners: { 'wasi-cas-v1': { [desc.ref]: runner } },
-        saltKeys: (g, e) => g === 'default' && e === 0 ? epochKey : null,
+        saltKeys: (g, e) => g === 'default' && e === epochKeyCommitment(epochKey) ? epochKey : null,
       })
       const resPriv = decodeVerifyResultNode((await casA.get(evPriv.outputHash, 'public'))!.bytes)
       expect(resPriv.verdict).toBe('proved')

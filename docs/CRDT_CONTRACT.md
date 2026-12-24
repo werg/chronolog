@@ -18,19 +18,17 @@ Every application and control invocation receives the same immutable signed tran
 
 ### Requests, outcomes and effect intentions
 
-`ctx.effectId(slot, generation = 0)` gives command code the same stable identity used for an emitted
-intention. A retained feed stores that ID and declares the identical `slot` and `generation` on its
-event. An event without an explicit slot receives `update/${tx.updateIndex}/event/${localOrdinal}`,
-where the ordinal indexes that component update's returned event array. Explicit slots are unique
-across the whole atomic request. Empty, oversized or non-string slots, invalid generations and
-duplicate identities reject the operation atomically. Top-level queries have no current command
-identity.
+`ctx.effectId(slot)` gives command code a stable id for what it sets off: a hash of the entry's id, the command's place in the entry and
+the slot. A slot is a text of 1 to 128 characters; any other one rejects the write. A query has no entry, so it can't ask for one.
 
-A logical request is scoped by its signed log, application owner, immutable privacy scope (`public` or `encrypted/<group>`), author and caller-supplied command ID. Receipts, authoring retries and effects use the same canonical key. A receipt retains that original key through fork partition projections. Fact identity still commits the original signed operation bytes. Equivalent attempts differing only in nonce share one execution intent and return the earlier receipt without duplicate effects. A different timestamp, payload or other semantic input under the same request key conflicts deterministically. Replay never silently reauthors an operation.
+A retry is an entry of its own with the same request. What may happen only once needs `once` with an end, which the domain counts
+once ([the signed format](ENTRY_FORMAT.md#3-one-id-one-signature)). Replay never signs a write anew.
 
 A rejected operation produces no application writes or new effects.
 
-Every emitted intention has a stable ID from the logical request, an output slot and an explicit generation (default zero). Programs can name slots; unnamed events use the per-update slot defined above. Invalid or duplicate slot/generation pairs reject the complete operation. The durable event forwarder persists delivery intent before callbacks and reuses the same ID after retries, lost acknowledgments and reinterpretation. An external destination still needs its own idempotency or reconciliation contract for irreversible effects.
+An effect's id stays the same after retries of its delivery and lost acknowledgments, since it comes from the entry. An external destination
+still needs its own idempotency or reconciliation contract for irreversible effects. An app that calls out by itself
+uses the request's id with its `ends` against doubles (`once`): a write signed anew has another entry and other effect ids.
 
 ### Signatures
 
@@ -95,7 +93,7 @@ Execution invariants:
 - `chronolog-pkg/v1` packages enforce scoped dependency resolution (eliminating diamond conflicts), package-local `./`/`../` relative imports, and per-package `builtins` capability attenuation.
 - Pure WASM reducers (`runtime: 'wasm-pure'`, `chronolog-wasm/v1` ABI) and `chronolog:wasm` libraries reject non-`chronolog` host imports and cache compiled `WebAssembly.Module` instances per `cas:sha256-...` hash. A pure WASM reducer is handed `topics` with the states of the topics its entry names (its commands' and those of `expects`); a write that needs another one's state names it there. Its `query` sees its own topic's state alone.
 - Missing CAS chunks, modules, packages, or SQLite pages trigger an **uncatchable host-level `MissingDependencyError`** that user JS `try/catch` cannot swallow; replay halts cleanly before that operation until the missing dependency arrives (via the session's CAS pull or `casMirrors`).
-- External Chronolog logs are never live-queried; a page log brings in another log's state as a view or relation import at a settled position ([page observations](PAGE_OBSERVATIONS.md)).
+- External Chronolog logs are never live-queried; a page log goes by rows of another log's state that its signers signed ([SHOWN](SHOWN.md)).
 
 ## 4. Fold State and Checkpoints
 
@@ -131,7 +129,7 @@ Opening a log must not take longer because the log got longer. So a device keeps
 - **Only what can't change any more goes into it:** every fact up to its time is final here, and so is the authority up to there. It leaves out the last 32 facts, so a list of the latest needs none from before. A new one is made after 64 more settled facts.
 - **It is nobody else's word.** Read evidence goes on saying `local-replay`, and what a published checkpoint is asked (what it covers, whether a newer one is due) is still answered by the published one below it.
 - **It gives way.** The device takes its history instead if the authority says something else about that time than it did, if a fact was withdrawn whose id it can't rule out, if a part of the state is gone from the store, or if an answer that was folded in proves false. It reads the entries from its own store and folds again from the start, or from the published checkpoint below.
-- **Who asks for the past gets it.** `history()`, `snapshotAt()`, observations, exports and forks read the older entries first (`holdEarlier`), which costs what reading them costs. Folding them again isn't needed, because what became of each was kept. The outcome of an own operation is found by its id alone.
+- **Who asks for the past gets it.** `history()`, `snapshotAt()`, exports and forks read the older entries first (`holdEarlier`), which costs what reading them costs. Folding them again isn't needed, because what became of each was kept. The outcome of an own operation is found by its id alone.
 
 ### Page-log folds: a fault of the device never decides a fact
 
@@ -150,8 +148,8 @@ for the difference between local execution, catch-up and finality.
 
 ## 5. Key Groups and Post-Quantum HPKE
 
-- A key group's public face is the authority register `groups` (`currentEpoch`, `minWriteEpoch`, and per epoch a `keyCommitment` and the epoch's pseudonym hashes; `packages/peer-session/src/datalog-authority.ts`). A `group_epoch` authority fact starts an epoch: its signer needs `courier` on `keys:<group>` (or `write` to heal a stale group) and must read the group itself, and epochs advance one at a time (a group's first epoch may be any, so a fork continues its parent's numbering).
-- The key reaches members as HPKE lockboxes (`storeLockboxes`, `fetchLockbox`), one per member and epoch. A lockbox names its suite (`hpke-mlkem768-aes256gcm`, the only one) and binds log, group, epoch, recipient and the epoch's key commitment.
+- A key group's public face is the authority register `groups` (`currentEpoch`, and per epoch its number and pseudonym hashes; `packages/peer-session/src/datalog-authority.ts`). A `group_epoch` authority fact starts an epoch: its signer needs `courier` on `keys:<group>` (or `write` to heal a stale group) and must read the group itself. An epoch is named by the commitment to its key, and the order of the log says which is the newest, so several can start at once. Their numbers follow from that order (a fork goes on with its parent's).
+- The key reaches members as HPKE lockboxes (`storeLockboxes`, `fetchLockbox`), one per member and epoch. A lockbox names its suite (`hpke-mlkem768-aes256gcm`, the only one) and binds log, group, epoch and recipient.
 - Removing a member starts a new epoch sealed only to those who remain; writes under earlier epochs stop.
 - Each device holds a persistent ML-DSA-65 signing identity and one persistent post-quantum ML-KEM-768 `wrapKey`.
 - Encrypted payloads use the single `hkdf-aes-256-gcm` suite (`packages/crypto/src/epoch.ts`): a random 192-bit salt, a per-payload AES-256-GCM subkey and IV derived with HKDF-SHA256 from the epoch key, and optional power-of-2 bucket padding (`paddingBucketBytes`).
@@ -164,6 +162,15 @@ The SQL execution profile provides:
 - `actor()`, `op_id()`, `operation_id()`, `op_time()`, `tx_visibility()`, `chronolog_can()`, `chronolog_topic()`, `chronolog_topic_last_op()`, `chronolog_author_last_op()`, and `chronolog_topic_query()` plus read-only eponymous virtual tables `chronolog_tx` and `chronolog_topics` read the explicit invocation inputs. The last-write scalars answer as `ctx` does. SQL `_last_op_id` columns, conflict tables and application audit tables remain ordinary copied database state.
 - `random()` and `randomblob()` are disabled; `datetime('now')` and `localtime` modifiers resolve deterministically to UTC `op_time()`; `changes()` and `last_insert_rowid()` reset at every `openDb()` boundary.
 - `PRAGMA recursive_triggers = ON` is always active.
+- **Content that rows name.** The log keeps the content that a topic's state names, and it doesn't look into tables. So say which columns hold references, and what stands in them is kept as
+  long as a row names it:
+  - `chronolog/sql`: `migrate` with `content: { photos: ['image'] }`. `null` for a table ends it. `exec` takes the same for a person's own tables.
+  - `defineSqlReducer({ content: { photos: ['image'] }, … })` for a program of your own, or `withContent(db, state, columns, input)` before its `db.commit()`.
+  - A cell holds a `cas:sha256-…` reference, a description of a file as JSON, or any text or JSON with such in it.
+  - Content that is new there has to be declared by the write, so that everybody can get it: in a public domain what the input names is, in a private one name it in
+    `submit({ updates, content: [id] })`. Otherwise the write ends as `content:undeclared`.
+  - Give a renamed table its new name in `content` (`CONTENT_TABLE_RENAMED`). A table that is dropped lets go of its content.
+  - **What stands in any other column is a text like any other, and the log doesn't keep the content for it.**
 - Three execution modes enforced by SQLite's C authorizer:
   - `mode: 'admin'` — DDL, DML, and trigger management (trusted reducer logic).
   - `mode: 'user'` — DML (`INSERT`/`UPDATE`/`DELETE`/`SELECT`) plus optional `ddl` allowlist (`createTable`, `alterTable`, `dropTable`, `indexOn`, `createView`, `dropView`). Never allowed to touch `_*` internal tables or `_rls_*` triggers.

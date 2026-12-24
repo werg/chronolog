@@ -14,6 +14,7 @@ import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, type LogPrincipalIdentity } from './log-session.js'
+import { handIn } from './entries.fixture.js'
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
 const SLACK = 1_000
@@ -22,7 +23,7 @@ type Checkpoints = NonNullable<Parameters<typeof LogApplicationSession.open>[0][
 async function page() {
   const notary = createLogIdentity(), owner = createLogIdentity(), writer = createLogIdentity(), admin = createLogIdentity(), second = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }, { domain: 'quiet', isDefaultDomain: false, topics: ['quiet'] }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.id, role: 'writer' })
@@ -41,7 +42,7 @@ async function page() {
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
     await host.vote()
-    clock.t += SLACK + 1
+    clock.t += SLACK + 10
     await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
@@ -245,7 +246,7 @@ describe('publishing the authority\'s checkpoint', () => {
 describe('a change of rights the log refused as late', () => {
   const role = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'helper', label: 'Helper', caps })
   const changer = (p: Awaited<ReturnType<typeof page>>) => async (a: AuthorityAssertion, at = p.clock.t) => {
-    expect((await p.host.submitAuthorityEntry(p.genesis.logId, createAuthorityEntry({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }))).ok).toBe(true)
+    expect((await handIn(p.host, p.genesis.logId, { domain: 'authority', ...createAuthorityEntry({ logId: p.genesis.logId, author: p.owner, authorTimeMs: at, assertions: [a] }) })).ok).toBe(true)
   }
   /** What a reader shows and calls final. */
   const seen = async (p: Awaited<ReturnType<typeof page>>, app: LogApplicationSession) => {

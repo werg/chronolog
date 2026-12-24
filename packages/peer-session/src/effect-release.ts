@@ -43,7 +43,7 @@ const RELEASE_COMMAND = defineCommand({ topic: 'effects', command: 'release', de
     destination: { type: 'string', minLength: 1, maxLength: 256 },
   }, required: ['effectId', 'payloadDigest', 'destination'] } })
 
-/** A reviewed effect decision: release `effectId` (a program's `ctx.effectId(slot, generation)`) to `destination`. */
+/** A reviewed effect decision: release `effectId` (a program's `ctx.effectId(slot)`) to `destination`. */
 export interface EffectReleaseRequest { readonly effectId: string; readonly payloadDigest: string; readonly destination: string }
 
 /** What a source of verified releases offers a sink or a delivery pass. */
@@ -91,8 +91,8 @@ export interface SessionEffectsOptions {
 const SESSION_EFFECTS_OPTIONS = optionKeys<SessionEffectsOptions>()(['topic'])
 
 /**
- * Opt-in effects of a page log. A program names an effect by `ctx.effectId(slot, generation)` (the
- * request identity, so a retried request names the same effect), the sealed `chronolog/effects`
+ * Opt-in effects of a page log. A program names an effect by `ctx.effectId(slot)`
+ * (made of the entry's id, so each entry names its own), the sealed `chronolog/effects`
  * program records one reviewed release per effect id, and `release` hands out a
  * `VerifiedEffectRelease` only once that record is in the final prefix. Merely storing, replaying,
  * retaining or including a fact never creates a release handle.
@@ -139,6 +139,8 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
       throw error
     }
     if (session.domainOfTopic(config.source.topic) !== domain) return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
+    // Whoever releases an effect waits for the last decision about one: not for what else is written in the domain
+    session.askTopicClosing(domain, topic)
     const read = await session.queryFinal(domain, topic, input)
     if (read.kind !== 'final') return { kind: 'pending', reason: `final-${read.reason}` }
     if (read.binding.programHash !== bound.programHash) return { kind: 'pending', reason: 'effect-program-not-final' }

@@ -80,7 +80,7 @@ and leases only add the ability to say "not any more".
 | Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, or the grace for a late claim passed. Otherwise leave it pending |
 | Re-execute a claimed answer | When the verification policy selects it, or on an explicit `verify`. Runs in the background after the fold and never delays what the user sees |
 | Release a result | Nothing pending, and the release's policy met (below) |
-| Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A whole tree only for readers that read whole trees (a program, a package once a file in it is read), within `CONTENT_TREE_FETCH_LIMITS`. Nodes a reader reads alone (a run's package roots and library indexes) come together in one request, without what they link |
+| Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A query that lacked nodes more than four times goes through a whole table, so each further request brings twice as many (`READ_AHEAD_LOOKUPS`, at most 512). A whole tree only for readers that read whole trees (a program, a package once a file in it is read), within `CONTENT_TREE_FETCH_LIMITS`. Nodes a reader reads alone (a run's package roots and library indexes) come together in one request, without what they link |
 | Prefetch (builtins, machine images, programs) | Only for targets with an `act` lease or a recent local run |
 
 ### Verification policy
@@ -315,8 +315,6 @@ Status:
 | `materializer/src/wasm-continuation-prototype.ts:329-335` | Every quantum copies and hashes the program again (24 MiB per CPython step) | kept for now: the copy and hash stop a caller from changing the bytes during a quantum. Step 3 removes the cost where it matters: a trusting replica takes claimed steps and runs no quantum |
 | `peer-session/src/log-session.ts:3409-3478`, `log-session-sync.ts:191-199` | Every sync and every peer push refolds every readable domain with its reducers | later (materialize on demand): keep fact checks eager, mark unobserved domains stale |
 | `peer-session/src/log-session.ts:2957-2967` `#refold` | Any authority change refolds every domain | later: mark stale, fold on observation |
-| `peer-session/src/log-observations.ts:459-500` `PageFollower` | Boots a full session of the source log and folds all its public domains to read one outbox topic | later: observe only the outbox domain |
-| `peer-session/src/log-observations.ts:121-137` | The first `get(name)` re-verifies every stored packet | later: verify per packet on first use |
 | QuickJS load at open (`materializer/src/quickjs-sandbox.ts:990`) | Loads the QuickJS Wasm when the sandbox is built | kept: a page has one domain and folds it at once; the load is shared |
 
 ### Content

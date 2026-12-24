@@ -12,9 +12,10 @@ export function source(...on: readonly (readonly [Person, number])[]) {
   const at = logSigners([['roots', usual(...on)]]), { step: _step, former: _former, ...now } = at.signers
   const genesis: GenesisParts = { seed: fill(0x31), parts: GENESIS_PARTS.map(name => [name, name === 'start' ? hexToBytes(firstListsHash(listHashes(now, at.lists))) : name === 'domains' ? 0 : null]) }
   const log = genesisId(genesis), first: WordStart = { genesis: showGenesisPart(genesis, 'start')! }
-  return { log, of: [log, 'app'] as SourceOf, from: { ...at, log: bytesToHex(log) } as LogSigners, first }
+  return { log, domain: 'app', of: [log, 'app'] as SourceOf, from: { ...at, log: bytesToHex(log) } as LogSigners, first }
 }
 export type Source = ReturnType<typeof source>
+export const inDomain = (of: Source, domain: string): Source => ({ ...of, domain, of: [of.log, domain] })
 export const src = source([phone, 1], [laptop, 1], [service, 1]), other = source([phone, 1], [laptop, 1], [service, 2])
 
 export const STATE = { notes: { ann: 'hello' }, out: { bank: { id1: { amount: 5 }, id2: { amount: 7, ends: F + 100 }, id3: { ends: 'soon' } } } }
@@ -28,7 +29,7 @@ export const votes = (log: Uint8Array, by: readonly Person[], said: VoteSaid): S
 export function show(of: ShownRows['of'], log: Source, { by = [phone, service], from = log.first, at = log.from, steps = [], under = at, vote: said, rows = [{ path: ['notes', 'ann'], taker: null }], over = stateTree() }: Said = {}): ShownRows {
   const { number, hash } = under.signers.step
   const proof = rows.length === 0 ? new Uint8Array() : over.record(t => { for (const path of pathsOf(rows)) t.get(path) }, { neighbours: true })
-  return { of, root: said?.over ?? over.root, word: wordValues(from, at, 'app', steps, votes(log.log, by, { over: over.root, step: { number, hash }, ...said })), rows, proof }
+  return { of, root: said?.over ?? over.root, word: wordValues(from, at, log.domain, steps, votes(log.log, by, { domain: `votes/${log.domain}`, over: over.root, step: { number, hash }, ...said })), rows, proof }
 }
 export const RULE: SourceRule = { of: [src.from.log, 'app'], at: [['notes'], ['out', 'bank']], need: null, who: null, sample: null, old: 1000, age: null, stronger: 'follow', from: null }
 /** A root of its own for each `n`. */

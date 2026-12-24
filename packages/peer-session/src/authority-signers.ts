@@ -35,6 +35,7 @@ import { workerOf } from './authority-members.js'
 import type { VerifierBinding } from './log-session-types.js'
 import { hasOrder, verifierBindingProblem, whoOrders } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
+import { liarsAmong } from './member-presence.js'
 import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
 
 /** What a log says at its start of whose keys change who signs. Every field is written; `createLog` fills in the usual ones. Keys by their ids. */
@@ -45,8 +46,8 @@ export interface GenesisSigners {
   readonly proofs: Readonly<Record<string, ProofKind>>
   /** People who together stand in for the recovery code. */
   readonly helpers: Helpers | null
-  /** Who counts the days (the host's key, where the log has a host). */
-  readonly by: string | null
+  /** Who counts the days (the host's key, where the log has a host): at least half of those named have to say that they are over. */
+  readonly by: readonly string[]
   readonly waitMs: number
   /** Null: one owner has the log. A number: a group has it, and as many of `devices` make a step at once (`Signers.need`). Then there are no proofs, no helpers and nobody who counts days. */
   readonly need: number | null
@@ -67,7 +68,7 @@ const firstLists = (creatorKeyHex: string, { devices = [principalOf(creatorKeyHe
 }
 
 export const genesisSigners = (creatorKeyHex: string, hostKeyHex?: string, given: Partial<GenesisSigners> = {}): GenesisSigners => ({
-  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? null : principalOf(hostKeyHex), waitMs: USUAL_WAIT_MS, need: null, ...firstLists(creatorKeyHex, given), ...given,
+  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? [] : [principalOf(hostKeyHex)], waitMs: USUAL_WAIT_MS, need: null, ...firstLists(creatorKeyHex, given), ...given,
 })
 
 /** Why a log can't begin with these, or null. */
@@ -103,7 +104,7 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
     ...(policy.roles.includes('owner') ? [[creator, policy.roleWeight] as const] : []),
     ...policy.keys.map(key => [key, policy.weights.get(key)!] as const),
   ].map(([key, weight]) => [key, { weight, until: NO_END, since: 0 }]))
-  const list = signerList(finality.verifier, { ...USUAL_LIST, quorum: policy.quorum, liars: policy.equivocators ?? 0 }, signers)
+  const list = signerList(finality.verifier, { ...USUAL_LIST, quorum: policy.quorum, liars: policy.oneLiarIn !== null ? liarsAmong(policy.oneLiarIn, policy.keys.length) : policy.equivocators ?? 0 }, signers)
   if (typeof list === 'string') throw new Error(`GENESIS_SIGNERS_INVALID: ${list}`)
   return list
 }
@@ -125,7 +126,7 @@ function firstOf(genesis: FirstOfLog): { readonly now: SignersNow; readonly list
     if (closers !== null) lists.push([domain === first!.domain ? 'closings' : `closings:${domain}`, closers])
   }
   if (list.keys.length > 0) lists.push(['list', equals('list', list.keys, list.quorum)])
-  return { now: { devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need }, lists }
+  return { now: { devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need, handed: {} }, lists }
 }
 export interface FirstOfLog { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }
 

@@ -989,7 +989,7 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
       policy: { mode: 'execute' }, partition: 'private', memoScope: 'default', logId: 'a'.repeat(64), ...(privateContent === undefined ? {} : { privateContent }), ...extra })
 
-  it('takes a sealed private claim only from a counted signer, trying the next when one copy is missing or wrong', async () => {
+  it('of a private domain, asks for the sealed copies that counted signers claim, and for no others', async () => {
     clearPureWasiProcV3Memo()
     const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const descriptor = await descriptorFor(source, buildHelloWasm('claimed-private'), false)
@@ -998,26 +998,25 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     const writer = privateTable(source, fn, undefined)
     await writer.resolve(request)
     const ran = writer.known(request)!
-    const bytesOf = async (root: string) => (await source.get(root.slice('cas:sha256-'.length), 'private'))!.bytes
-    const sealed = new Map<string, Uint8Array>([['good-out', await bytesOf(ran.outputRoot)], ['good-reads', await bytesOf(ran.readsRoot)], ['wrong', utf8('{"forged":true}')]])
-    const claim = (signerHex: string, out: string, reads: string) => ({ runtime: WASI_PROC_V3_PROFILE, signerHex, outputRoot: ran.outputRoot, readsRoot: ran.readsRoot,
-      factId: signerHex, outputContentRef: { id: out }, readsContentRef: { id: reads } })
+    const claim = (signerHex: string, output: string, reads: string) => ({ runtime: WASI_PROC_V3_PROFILE, signerHex, outputRoot: ran.outputRoot, readsRoot: ran.readsRoot, factId: signerHex, sealed: [output, reads] as const })
     const [trusted, alsoTrusted, stranger] = ['a1'.repeat(32), 'b2'.repeat(32), 'c3'.repeat(32)]
     const claims = [claim(stranger, 'wrong', 'wrong'), claim(alsoTrusted, 'absent', 'absent'), claim(trusted, 'good-out', 'good-reads')]
-    const asked: string[] = []
+    const hashOf = (ref: string) => ref.slice('cas:sha256-'.length), asked: (readonly [string, string])[] = []
     const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
     await putWasiProcV3Descriptor(cold, descriptor, 'public')
     await cold.put(buildHelloWasm('claimed-private'), [], 'public')
-    const taker = privateTable(cold, fn, { get: async ref => { const id = (ref as { id: string }).id; asked.push(id); return sealed.get(id) ?? null } }, {
+    const taker = privateTable(cold, fn, undefined, {
       policy: { mode: 'trust', trustedSigners: new Set([trusted, alsoTrusted]), threshold: 1 }, claims: () => claims, logId: 'b'.repeat(64),
+      fetchClaimNodes: async (_hashes, sealed = []) => {
+        asked.push(...sealed)
+        for (const [hash, at] of sealed) if (at.startsWith('good')) await cold.put((await source.get(hash, 'private'))!.bytes, [], 'private')
+      },
     })
     await taker.resolve(request)
     const taken = taker.known(request)!
     expect(taken.basis).toBe('claimed')
     expect(taken.outputRoot).toBe(ran.outputRoot)
     expect(taken.output).toEqual(ran.output)
-    // The stranger's copies are never asked for; the trusted signer's missing copy does not stop the next
-    expect(asked).not.toContain('wrong')
-    expect(asked).toEqual(expect.arrayContaining(['absent', 'good-reads', 'good-out']))
+    expect(asked).toEqual([[hashOf(ran.readsRoot), 'absent'], [hashOf(ran.readsRoot), 'good-reads'], [hashOf(ran.outputRoot), 'absent'], [hashOf(ran.outputRoot), 'good-out']])
   })
 })

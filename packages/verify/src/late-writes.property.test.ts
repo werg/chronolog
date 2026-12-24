@@ -4,7 +4,7 @@
  * reader ever sees one append twice, and in the end each write is in the log once or its author is
  * told. Compared with a replica that replays the log from its start and never took part.
  */
-import { given } from '../../peer-session/src/entries.fixture.js'
+import { handIn, given } from '../../peer-session/src/entries.fixture.js'
 import { expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
@@ -44,7 +44,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const people = [createLogIdentity(), createLogIdentity()] as const
   const genesis = await createLog(host, {
-    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { slackMs: SLACK, intervalMs }),
+    creator: people[0], createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...TOPICS] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: people[0], principalHex: people[1].id, role: 'writer' })
@@ -106,7 +106,7 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
         // A write of its own it keeps back is not among them
         const { session } = apps[s.by]!
         const facts = await given(session, 'app', session.peerItems('app').map(i => i.id))
-        for (const entry of facts) await host.submitEntry(genesis.logId, { domain: 'app', ...entry })
+        for (const entry of facts) await handIn(host, genesis.logId, { domain: 'app', ...entry })
       } else {
         await apps[s.by]!.close()
         apps[s.by] = await open(s.by)

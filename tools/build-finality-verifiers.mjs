@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Builds Chronolog's standard finality verifiers (docs/SOVEREIGN_DOMAINS.md §3) from
-// rust/finality-verifiers with the pinned toolchain (rust-toolchain.toml, cargo from ~/.cargo/bin),
-// reproducibly (remapped paths, SOURCE_DATE_EPOCH=0, no incremental state), and checks each program
+// rust/core/finality-verifiers with the pinned toolchain (rust-toolchain.toml, cargo from ~/.cargo/bin),
+// reproducibly in any folder (one workspace with the state tree, since Cargo hashes the full path of a crate outside of it;
+// remapped paths, SOURCE_DATE_EPOCH=0, no incremental state), and checks each program
 // against the pinned-wasm profile: zero imports, the byte ABI exports, no float types or opcodes.
 //
 //   node tools/build-finality-verifiers.mjs --check    rebuild and compare with what is committed
@@ -16,7 +17,8 @@
 // - packages/peer-session/wasm/finality-verifiers.manifest.json: the toolchain, the source files and
 //   their digest, and each artifact's SHA-256 and ref.
 // `--check` fails when the sources changed since the manifest, or a rebuild differs from the
-// committed wasm, its embedded copy, its ref or the manifest.
+// committed wasm, its embedded copy, its ref or the manifest. On another system than the bytes are built on
+// (tools/lib/built-on.mjs) the committed files are compared with each other instead, and it says so.
 import { execFileSync } from 'node:child_process'
 import console from 'node:console'
 import { createHash } from 'node:crypto'
@@ -25,6 +27,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { Buffer } from 'node:buffer'
+import { BUILT_ON, builtHere, HERE, NOT_TO_COMMIT } from './lib/built-on.mjs'
 import { sourceConstants } from './lib/pinned-source.mjs'
 
 const mode = process.argv[2] ?? '--check'
@@ -35,20 +38,20 @@ if (process.argv.length > 3 || !['--check', '--update'].includes(mode)) {
 const root = resolve(import.meta.dirname, '..')
 const toolchain = /^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$/m.exec(await readFile(join(root, 'rust-toolchain.toml'), 'utf8'))?.[1]
 if (!toolchain) throw new Error('Expected an exact Rust release in rust-toolchain.toml')
-const crate = join(root, 'rust/finality-verifiers')
+const workspace = join(root, 'rust/core')
 const wasmDir = join(root, 'packages/peer-session/wasm')
 const manifestPath = join(wasmDir, 'finality-verifiers.manifest.json')
 const refsPath = join(root, 'packages/peer-session/src/finality-programs.generated.ts')
 /** Each program's bytes in a module of its own: a domain bound to one never loads the other's. */
 const embeddedPath = program => join(root, 'packages/peer-session/src', program.embedded)
-const cargoHome = join(homedir(), '.cargo')
+const cargoHome = process.env.CARGO_HOME ?? join(homedir(), '.cargo')
 const cargo = join(cargoHome, 'bin', process.platform === 'win32' ? 'cargo.exe' : 'cargo')
 const target = 'wasm32-unknown-unknown'
-const output = join(crate, 'target')
+const output = join(workspace, 'target')
 const EXPORTS = ['memory', 'alloc', 'verify_finality']
 /** The programs the crate builds: name, artifact file, the constant naming its ref, the crate features that select it. */
 const PROGRAMS = [
-  { name: 'chronolog/finality/anchor-quorum', file: 'finality-anchor-quorum.wasm', constant: 'ANCHOR_QUORUM', embedded: 'finality-verifiers-wasm.generated.ts', features: [], profile: 'release' },
+  { name: 'chronolog/finality/anchor-quorum', file: 'finality-anchor-quorum.wasm', constant: 'ANCHOR_QUORUM', embedded: 'finality-verifiers-wasm.generated.ts', features: [], profile: 'verifier' },
   { name: 'chronolog/finality/sequence', file: 'finality-sequence.wasm', constant: 'SEQUENCE', embedded: 'finality-sequence-wasm.generated.ts', features: ['sequence'], profile: 'sequence' },
 ]
 
@@ -59,7 +62,7 @@ const programRef = bytes => casRef(computeBlobDagHash(bytes))
 /** The crate and the state tree's, whose list of ids the sequence program computes. */
 async function sourceDigest() {
   const of = async (dir, more = []) => ['Cargo.toml', ...more, ...(await readdir(join(root, dir, 'src'))).filter(f => f.endsWith('.rs')).map(f => `src/${f}`)].map(f => `${dir}/${f}`)
-  const files = [...await of('rust/finality-verifiers', ['Cargo.lock']), ...await of('rust/core/tree'), 'rust/core/Cargo.toml'].sort()
+  const files = [...await of('rust/core/finality-verifiers'), ...await of('rust/core/tree'), 'rust/core/Cargo.toml', 'rust/core/Cargo.lock'].sort()
   const h = createHash('sha256')
   for (const f of files) {
     h.update(`${f}\0`)
@@ -79,8 +82,8 @@ const built = []
 for (const program of PROGRAMS) {
   // One target directory per feature set: the builds never share a crate's artifacts
   const dir = join(output, ['programs', ...program.features].join('-'))
-  execFileSync(cargo, ['+' + toolchain, 'build', '--locked', '--profile', program.profile, '--target', target, '--target-dir', dir, ...(program.features.length > 0 ? ['--features', program.features.join(',')] : [])], {
-    cwd: crate,
+  execFileSync(cargo, ['+' + toolchain, 'build', '--locked', '-p', 'chronolog-finality-verifiers', '--profile', program.profile, '--target', target, '--target-dir', dir, ...(program.features.length > 0 ? ['--features', program.features.join(',')] : [])], {
+    cwd: workspace,
     stdio: 'inherit',
     env: {
       ...env,
@@ -99,7 +102,14 @@ for (const program of PROGRAMS) {
   built.push({ ...program, bytes, sha256: sha256(bytes), ref: programRef(bytes) })
 }
 
-const header = '// Generated by tools/build-finality-verifiers.mjs from rust/finality-verifiers: do not edit.\n'
+// Elsewhere the committed bytes take the rebuild's place: whether they come from the sources, only the system they are built on can say
+if (mode === '--check' && !builtHere) for (const p of built) {
+  const committed = await readFile(join(wasmDir, p.file))
+  console.log(`${p.file}: ${committed.equals(p.bytes) ? 'the same bytes here' : `built on ${BUILT_ON}, and ${HERE} gives other bytes. Only its place among the committed files was checked`}`)
+  Object.assign(p, { bytes: committed, sha256: sha256(committed), ref: programRef(committed) })
+}
+
+const header = '// Generated by tools/build-finality-verifiers.mjs from rust/core/finality-verifiers: do not edit.\n'
 const refsText = header +
   '/** The CAS refs (`programRef`) of the standard finality verifier programs. */\n' +
   built.map(p => `/** \`${p.name}\` (${p.bytes.length} bytes, SHA-256 ${p.sha256}). */\nexport const ${p.constant}_PROGRAM_REF = '${p.ref}'\n`).join('')
@@ -127,12 +137,13 @@ if (mode === '--update') {
   }
   await writeFile(refsPath, refsText)
   await writeFile(manifestPath, manifestText)
+  if (!builtHere) console.warn(NOT_TO_COMMIT)
 } else {
   const problems = []
   /** @type {(path: string, encoding?: BufferEncoding) => Promise<any>} */
   const read = async (path, encoding) => readFile(path, encoding).catch(() => null)
   const committed = JSON.parse((await read(manifestPath, 'utf8')) ?? 'null')
-  if (committed?.sourceSha256 !== src.sha256) problems.push('rust/finality-verifiers sources changed since the manifest')
+  if (committed?.sourceSha256 !== src.sha256) problems.push('rust/core/finality-verifiers sources changed since the manifest')
   if ((await read(manifestPath, 'utf8')) !== manifestText) problems.push('the manifest differs from the rebuild')
   for (const p of built) {
     const old = await read(join(wasmDir, p.file))

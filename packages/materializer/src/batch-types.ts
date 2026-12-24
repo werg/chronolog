@@ -95,6 +95,15 @@ export type BatchHow = 'read' | 'write' | 'add'
 export interface BatchUse {
   readonly name: string
   readonly how: BatchHow
+  /** Something it reads that never changes once it is there, such as a program under its hash. Whoever reads it needn't wait for what others may still write there. */
+  readonly fixed?: true
+  /** It writes there, and nothing that others add before it can make it fail, as with a payment out of a balance. Without this it may, and then it isn't sure of its effect before that time is closed. */
+  readonly spends?: true
+  /**
+   * Where members agree topic by topic: the fact comes next in this topic only once it stands in those it writes in an earlier turn. Without a number it is the first, 0.
+   * So put what belongs to its signers first, and what others use too after that: then a fact that can't go through keeps nobody else waiting.
+   */
+  readonly turn?: number
 }
 
 /** What a fact says of itself if it can come into the log without an envelope around it, that is, if it bears its author's signature. */
@@ -150,10 +159,8 @@ export interface BatchBytes {
   readonly seal: Uint8Array
 }
 export interface BatchFact extends BatchBytes {
-  /** 32 bytes. */
+  /** The entry's (32 bytes). The ids of its effects are made from it (`effectId` in @chronolog/kernel). */
   readonly id: Uint8Array
-  /** The hash by which the log names the request (32 bytes, `commit('request', …)`). The ids of its effects are made from it. */
-  readonly request: Uint8Array
   /** The id of the key that signed the entry (32 bytes, `principalIdSync`), if one did. */
   readonly author?: Uint8Array
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */

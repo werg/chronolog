@@ -28,7 +28,7 @@ const MINUTES = Number(process.env.CHRONOLOG_LOAD_MINUTES ?? 10)
 const HELD_AFTER_MS = 1_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 /** Calls that may store facts. */
-const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityEntry', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
+const COMMIT_METHODS = new Set(['submitEntries', 'submitTogether', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
 /** Requests that serve nothing the member did itself: pulls of others' facts and votes, plain relay reads. */
 const BACKGROUND_METHODS = new Set(['pullAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
 

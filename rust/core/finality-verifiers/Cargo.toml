@@ -1,0 +1,19 @@
+[package]
+name = "chronolog-finality-verifiers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Chronolog's standard finality verifiers (docs/SOVEREIGN_DOMAINS.md §3) as float-free, zero-import wasm32 programs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Build the `settled-sequence` verifiers instead of anchor-quorum (one artifact each).
+sequence = ["dep:chronolog-tree", "dep:ml-dsa", "dep:sha2"]
+
+[dependencies]
+chronolog-tree = { path = "../tree", optional = true }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }
+sha2 = { version = "=0.10.9", default-features = false, optional = true }

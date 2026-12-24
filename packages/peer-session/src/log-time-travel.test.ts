@@ -162,7 +162,7 @@ describe('reading the machine at a past moment', () => {
     const open = async (identity: typeof owner) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       context.onTestFinished(() => app.close())
-      app.session.setGroupKey(group, 1, key)
+      app.session.setGroupKey(group, key)
       await app.sync()
       return app
     }
@@ -208,7 +208,7 @@ describe('reading the machine at a past moment', () => {
     const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

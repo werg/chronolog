@@ -1,7 +1,7 @@
 import { bytesToHex } from '@chronolog/canonical'
-import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
+import { shownCheck } from './shown-check.js'
 import { contentOf } from './log-programs.js'
 import { type AuthorityRegisters, domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
@@ -48,7 +48,7 @@ export interface LogSessionRecoveryAccess {
   readRequest(): SignedHostRequest<null>
   readonly identity: LogSession['identity']
   hostNow(): number
-  readonly groupKeys: Map<string, Map<number, Uint8Array>>
+  readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly storeLockboxes: LogSession['storeLockboxes']
   readonly cas: ContentAddressedStore | undefined
@@ -155,7 +155,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
   const authority = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.entry !== undefined ? [readEntry(decodeEntry(e.entry))] : [])
   await prepareAuthorityHooks({ entries: authority })
-  const { registers } = evaluateLogAuthority(history.genesis, authority)
+  const { registers } = evaluateLogAuthority(history.genesis, authority, undefined, shownCheck(session.keyOf))
   await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()]))
   return { restored: true, entries: res.entries, lockboxes: await storeOwnKeys(session, registers) }
 }
@@ -170,14 +170,13 @@ function givenBack(session: LogSessionRecoveryAccess, row: KeptEntry): StoredLog
 async function storeOwnKeys(session: LogSessionRecoveryAccess, registers: AuthorityRegisters): Promise<number> {
   const lockboxes: GroupLockbox[] = []
   for (const [group, byEpoch] of session.groupKeys) {
-    const commitments = registers.groups.get(group)?.commitments
+    const epochs = registers.groups.get(group)?.epochs
     for (const [epoch, key] of byEpoch) {
-      if (commitments?.get(epoch) !== epochKeyCommitment(key)) continue
+      if (epochs?.has(epoch) !== true) continue
       const pseudonymSeed = session.pseudonymSeeds.get(`${group}@${epoch}`)
       lockboxes.push(await sealGroupLockbox({
         logId: session.logId,
         group,
-        epoch,
         epochKey: key,
         recipientHex: session.identity.publicKeyHex,
         recipientWrapPublicKey: session.identity.wrapPublicKey,
@@ -226,7 +225,7 @@ export async function addToRestored(session: LogSessionRecoveryAccess): Promise<
     for (let i = 0; i < mine.length; i += SUBMIT_BATCH_ENTRIES) {
       const some = mine.slice(i, i + SUBMIT_BATCH_ENTRIES)
       const items = some.map(({ entry }): GivenEntry => ({ entry: entry!, keys: signerKeys([entry!], session.keyOf) }))
-      const taken = domain === AUTHORITY_DOMAIN ? await submitOwnAuthority(session, items) : await session.withHostClock(() => host.submitEntries(logId, { domain, items }))
+      const taken = await session.withHostClock(() => host.submitEntries(logId, { domain, items }))
       for (const [j, { ok }] of taken.entries()) (ok ? added : left).push(some[j]!)
     }
     lacks.set(domain, left)
@@ -251,11 +250,4 @@ export async function addToRestored(session: LogSessionRecoveryAccess): Promise<
   await storeOwnKeys(session, session.registers())
   note()
   return true
-}
-
-/** Each on its own: one that is refused holds up none of the others. */
-async function submitOwnAuthority(session: LogSessionRecoveryAccess, entries: readonly GivenEntry[]): Promise<readonly { readonly ok: boolean }[]> {
-  const out: { readonly ok: boolean }[] = []
-  for (const entry of entries) out.push(await session.withHostClock(() => session.host!.submitTogether(session.logId, { entries: [{ domain: AUTHORITY_DOMAIN, ...entry }] })))
-  return out
 }

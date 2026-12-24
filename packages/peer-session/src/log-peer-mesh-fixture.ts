@@ -10,6 +10,7 @@ import { assertKnownOptions, optionKeys, utf8, type PrincipalId } from '@chronol
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, expect } from 'vitest'
+import { loadCommitteeEngine } from './native.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { wantedNeighbours } from './log-peer-mesh.js'
 import type { SettlementPolicy } from './log-anchors.js'
@@ -25,10 +26,12 @@ const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequence
 export interface Gate {
   paused: boolean
   refused: number
-  /** The service answers this device nothing but signals and the keys that they are checked with, by which devices find each other. */
-  off?: boolean
   /** Rewrite what the relay hands this device (a forging relay). */
   relay?: (signals: readonly RelayedSignal[]) => readonly RelayedSignal[]
+  /** The service is out of reach for this device: every call fails, and its signal stream ends. `but signals`: it answers those and the keys that they are checked with, by which devices find each other. */
+  off?: boolean | 'but signals'
+  /** So long a call takes to fail while the service is out of reach: one that hangs rather than refuses. */
+  failsAfterMs?: number
   /** Fail this device's relay sends (it dropped off the network). */
   muted?: boolean
   /**
@@ -39,6 +42,8 @@ export interface Gate {
   streams?: number
   /** Hold each relay send this long before the service takes it (a slow connection). */
   relayDelayMs?: number
+  /** What this device sends the service takes so long to get there (a slow line). */
+  delayMs?: number
   /** This device's relay sends: frames, their bytes, and the most in flight at once. */
   relayed: { frames: number; bytes: number; inFlight: number; maxInFlight: number }
   /** Every service call this device made, by method, in order (signal streams and relay sends included). */
@@ -60,20 +65,27 @@ function pushHub(service: LogService) {
   return watchers
 }
 
+const failed = ({ failsAfterMs = 0 }: Gate): Promise<never> => new Promise((_, no) => {
+  const fail = () => { no(new Error('OFFLINE')) }
+  if (failsAfterMs === 0) fail()
+  else setTimeout(fail, failsAfterMs)
+})
+
 function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, gate: Gate): LogServiceApi {
   const methods: Record<string, unknown> = Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => {
     gate.requests.push(m)
-    if (gate.off === true && !/signal|presence|^keys$/iu.test(m)) return Promise.reject(new Error('SERVICE_OFF'))
+    if (gate.off === true || (gate.off === 'but signals' && !/signal|presence|^keys$/iu.test(m))) return failed(gate)
     if (gate.paused && PULLS.has(m)) {
       gate.refused += 1
       return Promise.reject(new Error('PULL_PAUSED'))
     }
-    return (service[m] as (...a: unknown[]) => unknown)(...args)
+    const call = (): unknown => (service[m] as (...a: unknown[]) => unknown)(...args)
+    return (gate.delayMs ?? 0) > 0 ? new Promise(done => setTimeout(done, gate.delayMs)).then(call) : call()
   }]))
   // Frames go on the device's signal stream
   methods.relaySignalFrame = (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
     gate.requests.push('relaySignalFrame')
-    if (gate.muted === true) return Promise.reject(new Error('OFFLINE'))
+    if (gate.muted === true || gate.off === true) return failed(gate)
     if (gate.socketDown === true) return Promise.reject(new Error('SIGNAL_STREAM_UNAVAILABLE'))
     const r = gate.relayed
     r.frames += 1
@@ -89,7 +101,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
   methods.watchSignals = async (request: Parameters<LogService['authorizeSignalWatch']>[0], onSignals: (b: { ring: string; cursor: number; signals: readonly RelayedSignal[] }) => void, signal: AbortSignal) => {
     gate.streams = (gate.streams ?? 0) + 1
     gate.requests.push('watchSignals')
-    if (gate.socketDown === true) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
+    if (gate.socketDown === true || gate.off === true) throw new Error('SIGNAL_WATCH_UNAVAILABLE')
     const first = await service.authorizeSignalWatch(request)
     onSignals({ ...first, signals: relayed(first.signals) })
     let cursor = first.cursor
@@ -105,7 +117,7 @@ function gatedHost(service: LogService, watchers: ReturnType<typeof pushHub>, ga
     // Open until the session stops it or the device's stream goes down
     await new Promise<void>(resolve => {
       const done = () => { clearInterval(down); resolve() }
-      const down = setInterval(() => { if (gate.socketDown === true) done() }, 20)
+      const down = setInterval(() => { if (gate.socketDown === true || gate.off === true) done() }, 20)
       signal.addEventListener('abort', done, { once: true })
     })
     watchers.delete(w)
@@ -167,15 +179,20 @@ export interface MeshPageOptions {
   readonly unlinkable?: readonly number[]
   /** Per member, how far its clock is from the others' (ms; a device whose clock is wrong). */
   readonly clockOffsetsMs?: readonly number[]
-  /** `syncIntervalMs` of every member (0, none, unless given). */
+  /** Nothing of the page is public: only its writers read `feed`, too. */
+  readonly closed?: boolean
+  /** How far everybody's clock, the service's too, is past the real one: a test moves it on instead of waiting. */
+  readonly passed?: { ms: number }
+  /** How often sessions look at the service by themselves (default 0: only when told to), as pages do: they then vote and send again on their own. */
   readonly syncIntervalMs?: number
 }
 
-const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'roots', 'firstQueries', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs', 'syncIntervalMs'])
+const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'roots', 'firstQueries', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs', 'passed', 'closed', 'syncIntervalMs'])
 
 export async function meshPage(n: number, options: MeshPageOptions = {}): Promise<Page> {
   assertKnownOptions(options, MESH_PAGE_OPTIONS, 'meshPage')
-  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const clock = (offset = 0) => options.passed === undefined && offset === 0 ? {} : { now: () => Date.now() + offset + (options.passed?.ms ?? 0) }
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...clock() })
   const identities = Array.from({ length: n }, () => createLogIdentity())
   const owner = identities[0]!
   const secretKey = generateEpochKey()
@@ -184,7 +201,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     ...(options.finality !== undefined ? { finality: options.finality(service, identities) } : {}),
     ...(options.roots !== undefined ? { signers: { roots: { keys: options.roots.by.map(i => identities[i]!.id), quorum: options.roots.quorum } } } : {}),
     domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
+      { domain: 'feed', ...(options.closed === true ? { privacy: { content: { group: SECRET } } } : {}), isDefaultDomain: true, topics: ['feed'] },
       { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
     ],
     // Only the writers hold the secret group's keys: its inheritance cut limits read, and each writer is granted it
@@ -193,7 +210,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-  setup.setGroupKey(SECRET, 1, secretKey)
+  setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
@@ -238,21 +255,19 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   // Dials retry and time out as a deployed page's do (on the order of seconds): every member runs in
   // this one process, so a rendezvous signal can take seconds under load, and retrying within
   // milliseconds restarts the peer's attempt (LOG_RTC_PEER_RESTARTED) before any can finish
-  const clockOf = (i: number) => {
-    const offset = options.clockOffsetsMs?.[i] ?? 0
-    return offset === 0 ? {} : { now: () => Date.now() + offset }
-  }
+  const clockOf = (i: number) => clock(options.clockOffsetsMs?.[i])
   const page: Page = {
     service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
     async open(i, peers = options.mesh !== false, checkpoints) {
       const app = await LogApplicationSession.open({
+        engine: loadCommitteeEngine,
         genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: options.syncIntervalMs ?? 0, ...clockOf(i),
         ...(checkpoints !== undefined ? { checkpoints } : {}),
         ...(options.firstQueries !== undefined ? { firstQueries: options.firstQueries } : {}),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 } } : {}),
       })
-      if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
+      if (i <= writers) app.session.setGroupKey(SECRET, secretKey)
       await app.sync()
       apps[i] = app
       return app
@@ -260,11 +275,12 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     async openSession(i, name) {
       const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 }, requests: [] }
       const app = await LogApplicationSession.open({
-        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: options.syncIntervalMs ?? 0,
+        engine: loadCommitteeEngine,
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: options.syncIntervalMs ?? 0, ...clockOf(i),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         peers: { createPeerConnection: network.createPeerConnection(name), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 },
       })
-      if (i <= writers) app.session.setGroupKey(SECRET, 1, secretKey)
+      if (i <= writers) app.session.setGroupKey(SECRET, secretKey)
       await app.sync()
       sessions.push(app)
       return app

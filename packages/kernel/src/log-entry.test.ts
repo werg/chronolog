@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { approvalOf, entryPart, sealEntries, entryId, entryRoot, type Entry, type EntryPart } from './entry.js'
-import { draftParts, readEntry, signDrafts } from './log-entry.js'
+import { draftOf, draftParts, readEntry, readShownRequest, showRequest, signDrafts } from './log-entry.js'
 
 const id = (n: number) => new Uint8Array(32).fill(n)
 const head = { log: id(1), domain: 'app', by: id(2), at: 1_000 }, seed = id(3)
@@ -42,6 +42,19 @@ describe('what the parts of an entry say', () => {
     expect(readEntry(of(...(part[0] === 'entry' ? [part] : [other, part])))).toMatchObject({ wrong: part[0], commands: [], says: [], notes: [], request: { id: 'r-1' } })
   })
 
+  it('its request alone, to whoever has nothing else of it', () => {
+    const { parts } = of(['do/0', 'notes', 'add', 1], ['note/0', 'guest_name', 'Ada'], ['note/1', 'credential', { who: 'ann' }]), asks = (ends: number | null): EntryPart[] => [['request', 'r-1', ends], ...parts.slice(1)]
+    const entry = { head, seed, parts: asks(5_000) }, own = entryId(head, entryRoot(seed, entry.parts)), shown = showRequest(entry, 'credential')
+    expect(readShownRequest(own, shown)).toMatchObject({ id: bytesToHex(own), by: bytesToHex(id(2)), head, request: { id: 'r-1', ends: 5_000 }, commands: [], notes: [{ relation: 'credential', value: { who: 'ann' } }] })
+    expect(readShownRequest(own, showRequest(entry, 'none'))).toMatchObject({ request: { id: 'r-1', ends: 5_000 }, notes: [] })
+    // Not of this entry, cut short, or nothing that counts once
+    expect(readShownRequest(id(7), shown)).toBeNull()
+    expect(readShownRequest(own, shown.slice(0, -1))).toBeNull()
+    for (const [with_, counts] of [[asks(null), true], [parts, false], [asks(999), false], [asks(40 * 86_400_000), false]] as const) {
+      expect(readShownRequest(entryId(head, entryRoot(seed, with_)), showRequest({ head, seed, parts: with_ }, 'credential')) !== null).toBe(counts)
+    }
+  })
+
   it('that its author agreed to its commands, only if it names all of them, in their order', () => {
     const commands = [{ topic: 'notes', command: 'add', input: 1 }, { topic: 'notes', command: 'add', input: 2 }], draft = { request: { id: 'r-1' }, commands, content: ['ab'.repeat(32)] }
     const parts = draftParts({ ...draft, approved: true }, seed), named = approvalOf(seed, parts), rest = parts.slice(0, -1)
@@ -52,6 +65,21 @@ describe('what the parts of an entry say', () => {
       expect(readEntry({ head, seed, parts: [...rest, ['approved', value]] })).toMatchObject({ approved: false, wrong: 'approved', commands: [] })
     }
     expect(readEntry({ head, seed, parts: [['request', 'r-1'], ['say/0', 'ban', {}], ['approved', []]] }).wrong).toBe('approved')
+  })
+
+  it('that its author agreed to its statements too, and which page asked', () => {
+    const draft = { request: { id: 'r-1' }, says: [{ relation: 'unrelease', value: { branch: 'main' } }], approved: { from: 'https://home.example' } }, parts = draftParts(draft, seed)
+    const entry = readEntry({ head, seed, parts })
+    expect(entry).toMatchObject({ approved: true, askedFrom: 'https://home.example', says: draft.says, wrong: null })
+    expect(draftParts(draftOf(entry), seed)).toEqual(parts)
+    const [, named] = parts.at(-1)!, rest = parts.slice(0, -1)
+    expect(readEntry({ head, seed, parts: [...rest, ['approved', named]] })).toMatchObject({ approved: true, askedFrom: null })
+    for (const from of [null, '', 'home.example', 'https://home.example/', 'https://Home.example', 'https://home.example:', 'https://a@home.example', 'file://x', ['https://home.example']]) {
+      expect([from, readEntry({ head, seed, parts: [...rest, ['approved', named, from]] }).wrong]).toEqual([from, 'approved'])
+    }
+    expect(readEntry({ head, seed, parts: [...rest, ['approved', named, 'https://home.example', 1]] }).wrong).toBe('approved')
+    // Nothing was asked about
+    expect(draftParts({ request: { id: 'r-1' }, approved: true }, seed)).toEqual([['request', 'r-1']])
   })
 
   it('no approval of what was agreed to in another log', () => {

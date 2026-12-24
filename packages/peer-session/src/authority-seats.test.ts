@@ -1,15 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
   ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, UNNAMED,
-  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, can, cohortUntil, cohortsOf, directCohort, jobCohort, } from '@chronolog/authority'
+  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, can, cohortUntil, cohortsOf, directCohort, jobCohort, passStands, secretCounts,
+} from '@chronolog/authority'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberLasting } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
-  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, seatDevices,
+  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, memberIndex, seatDevices,
   signInviteRedeem, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
 } from './datalog-authority.js'
 import { HOUR, MIN, START, LOG, grant, revoke, member, STAYS, secretOf, nextOf, commitmentTo, pid, lend, accept, responsible, only, page, type Page, expectReplay } from './authority-page.fixture.js'
+import { endsIn } from './authority-ends.js'
 import { registerRowChanges } from './authority-index.js'
 import { genesisSigners } from './authority-signers.js'
 import { AuthorityRoots } from './authority-roots.js'
@@ -89,6 +91,15 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
   }
 }
 
+/** The ends for whoever closes a domain are exactly those at which somebody can do something for the last time. */
+function expectEnds(p: Page, everybody: readonly string[]): void {
+  const regs = p.regs(), state = p.state(), caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(c => c !== 'read')
+  for (const [domain, targets] of Object.entries({ public: ['domain:public', 'topic:notes'], team: ['domain:team', 'topic:plans'], authority: [PAGE, 'domain:public', 'domain:team', 'topic:notes', 'topic:plans', G] })) {
+    const ends = [...memberIndex(regs).ends.keys()].filter(end => everybody.some(who => targets.some(t => caps.some(cap => can(state, who, cap, t, end) && !can(state, who, cap, t, end + 1)))))
+    expect([domain, endsIn(p.genesis, regs, domain)]).toEqual([domain, ends.sort((a, b) => a - b)])
+  }
+}
+
 describe('seats and audiences', () => {
   it('say the same as `can`, over random facts', async () => {
     const ids = Array.from({ length: 9 }, createLogIdentity), workers = Array.from({ length: 14 }, createLogIdentity), everybody = [...ids, ...workers]
@@ -150,6 +161,7 @@ describe('seats and audiences', () => {
         tree.release()
         tree = after
         expectRows(p, everybody, before, tree)
+        if (step % 10 === 9) expectEnds(p, [...everybody.map(pid), ...accounts.map(accountSubject), ...jobs.map(accountSubject), SIGNED_IN, ANYONE, 'org:github-org:x'])
         // Once let in to work for somebody, a key never becomes anything else
         for (const [who, w] of before.worksFor) if (who.startsWith('pid:')) expect(p.regs().worksFor.get(who)).toEqual(w)
       }
@@ -234,6 +246,10 @@ describe('seats and audiences', () => {
     p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'reader', 'ann'), grant('acct:ann', 'writer', PAGE, START + HOUR), ...admitAs(ben.publicKeyHex, 'reader', 'ben')])
     const seat = p.seat('acct:ann')!
     const lost = p.regs().audiences.get('writer')!.lost
+    // The first that asks for a seat as it is now says with it that other logs go by this one
+    expect(p.regs().askedMs).toBe(0)
+    p.ok(ben, [{ relation: 'refresh', people: [] }])
+    expect(p.regs().askedMs).toBe(p.now())
     // Too early, and nothing of Ben's ever ends
     expect(p.submit(ann, [{ relation: 'refresh', people: [] }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     p.ok(p.owner, only(grant('acct:ben', 'courier')), START + 2 * HOUR)
@@ -244,6 +260,27 @@ describe('seats and audiences', () => {
     expect([p.seat('acct:ann')!.seat, p.regs().audiences.get('writer')!.lost]).toEqual([seat.seat, lost])
     expect(p.submit(ann, [{ relation: 'refresh', people: ['acct:ann'] }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     expectReplay(p)
+  })
+
+  it('whoever was let in stays in without being looked at again until anybody loses the right, counted from the closed cut they came in under', () => {
+    const p = page(), [ann, ben, cleo] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const stands = (closedMs: number | null) => passStands(p.regs().audiences.get('writer')!, closedMs)
+    p.ok(p.owner, [...admitAs(ann.publicKeyHex, 'writer', 'ann'), ...admitAs(ben.publicKeyHex, 'writer', 'ben')])
+    const closed = p.now()
+    p.ok(p.owner, admitAs(cleo.publicKeyHex, 'writer', 'cleo'))
+    p.ok(p.owner, only({ relation: 'ban', subject: 'acct:nobody', banned: true }))
+    expect(stands(closed)).toBe(true)
+    const out = p.ok(p.owner, only({ relation: 'remove_person', accountId: 'ben' }))
+    // Under a cut from before the removal, or of its very millisecond, all of them are looked at again
+    expect([closed, out, out + 1].map(stands)).toEqual([false, false, true])
+    // A root that names no closed cut lets nobody stay: a removal dated before it may still come
+    expect(stands(null)).toBe(false)
+    expect(byRows(p.regs(), 'writer', 'acct:ann', p.now())).not.toBe(NOT_HELD)
+  })
+
+  it('a secret counts in what was asked in a later minute than it is from', () => {
+    expect([9 * MIN, 10 * MIN, 11 * MIN - 1, 11 * MIN].map(asked => secretCounts({ secretSince: 10 }, asked))).toEqual([false, false, false, true])
+    expect(secretCounts({ secretSince: 0 }, 11 * MIN)).toBe(false)
   })
 
   it('a page asks for more than its roles only by who governs it, and never by a role\'s name', () => {

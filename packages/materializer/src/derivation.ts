@@ -24,11 +24,11 @@ export class DerivationNotVerifiableError extends Error {
 }
 
 /**
- * Thrown when the run itself was refused (it trapped, ran out of fuel, took unusable input): everybody who runs it comes to the
- * same, and there is no output. `verifyDerivationOutput` compares refusals too.
+ * Thrown when the run itself was refused (it threw, trapped, ran out of fuel, took unusable input or gave no output): everybody who runs it comes to the
+ * same, and there is no output. `verifyDerivationOutput` compares refusals that a log can record.
  */
 export class DerivationRefusedError extends Error {
-  constructor(readonly drvHash: string, readonly rejected: string, /** What a log records for it. */ readonly refusalRef: string) { super(`DERIVATION_REFUSED:${rejected}`) }
+  constructor(readonly drvHash: string, readonly rejected: string, /** What a log records for it, if that is recorded. */ readonly refusalRef: string | null = null) { super(`DERIVATION_REFUSED:${rejected}`) }
 }
 
 export type DerivationRunner = (
@@ -147,6 +147,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
         } catch { /* raw module, not a package manifest */ }
       }
     }
+    const refused = (why: string): Error => new DerivationRefusedError(drvHash, why)
     const batch = options.cas.beginBatch()
     try {
       const res = await options.sandbox.invoke({
@@ -171,7 +172,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
         maxFuel: drv.limits.maxFuel,
       })
       if (!res.ok) {
-        throw new Error(`DERIVATION_EXEC_FAILED:${res.code}:${res.detail ?? ''}`)
+        throw refused(`${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}`)
       }
       const val = res.value
       const rawOut = typeof val === 'string'
@@ -179,10 +180,10 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
         : (val !== null && typeof val === 'object' && !Array.isArray(val) && typeof (val as Record<string, unknown>).output === 'string')
           ? String((val as Record<string, unknown>).output)
           : null
-      if (rawOut === null) throw new Error('DERIVATION_OUTPUT_INVALID')
+      if (rawOut === null) throw refused('it gave no output')
       const parsedOut = tryParseCasRef(rawOut) ?? rawOut
-      if (!/^[0-9a-f]{64}$/u.test(parsedOut)) throw new Error(`DERIVATION_OUTPUT_HASH_INVALID:${rawOut}`)
-      if (!options.cas.hasSync(parsedOut, partition)) throw new Error(`DERIVATION_OUTPUT_MISSING_IN_CAS:${parsedOut}`)
+      if (!/^[0-9a-f]{64}$/u.test(parsedOut)) throw refused(`its output is no hash: ${rawOut.slice(0, 100)}`)
+      if (!options.cas.hasSync(parsedOut, partition)) throw refused(`it never put its output: ${parsedOut}`)
       await options.cas.flushBatch(batch)
       outputHash = parsedOut
     } catch (err) {
@@ -238,7 +239,7 @@ export async function verifyDerivationOutput(
   const expected = casRef(tryParseCasRef(expectedOutputRef) ?? expectedOutputRef)
   let actual: string, rejected: string | undefined
   try { actual = (await evaluateDerivation({ ...evaluate, skipMemo: true })).outputRef } catch (error) {
-    if (!(error instanceof DerivationRefusedError)) throw error
+    if (!(error instanceof DerivationRefusedError) || error.refusalRef === null) throw error
     actual = error.refusalRef
     rejected = error.rejected
   }

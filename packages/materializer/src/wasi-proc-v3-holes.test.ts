@@ -227,7 +227,7 @@ describe('a file written before a move and again after it, through the same desc
 
 it('a drive takes the pages a run recorded, and a peer that joins later reads the same file from it', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 2_500, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'disk', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }] })
   const join = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({

@@ -1,3 +1,4 @@
+import { CLOCK_NOISE_MS } from './vote-due.js'
 import { give } from './entries.fixture.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonical'
@@ -8,13 +9,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { lyingAbout, offerSaid, saidBy } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
 import * as checkpointInstaller from './log-session-checkpoints.js'
-import { LogApplicationSession } from './log-application.js'
+import { CHECKPOINT_RENEW_MS, DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import { checkpointWhole, rootNamed } from './signed-root.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
 import {
-  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey, publishExportedView,
+  LogService, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, encodeCheckpointBundle, groupEpoch, generateEpochKey,
   type DomainLogGenesis, type LogPrincipalIdentity,
 } from './log-session.js'
 
@@ -32,7 +33,7 @@ function anchoringService(time = Date.now) {
   const clock = { offsetMs: 0 }
   const now = () => time() + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
-  const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
+  const settlement = notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
     await host.vote()
@@ -333,8 +334,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await writer.caughtUp()
     for (const topic of ['counter', 'a', 'b']) await writer.write(topic, 'inc', {})
     await writer.caughtUp()
-    // The answer lost the entries of 'a', which has an exported view, and of 'b'
-    await publishExportedView(host, genesis.logId, owner, { domain: 'a', viewName: 'items', entries: [] }, { nowMs: now })
+    // The answer lost the entries of 'a' and of 'b'
     const boot = await host.boot({ logId: genesis.logId })
     vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...boot, deltaEntries: { ...boot.deltaEntries, a: [], b: [] }, cursors: { ...boot.cursors, a: '', b: '' } })
     const pull = host.pullAfter.bind(host)
@@ -682,9 +682,9 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
   }, 300_000)
 
   it('opening costs the same however long the page was written to: a checkpoint is renewed for the votes on a quiet domain too, cold and warm', async context => {
-    const notary = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t, intervalMs = 5_000, slackMs = 10_000
+    const notary = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t, intervalMs = 10_000, quietMs = 500
     const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
-    const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { quietMs, intervalMs }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
     await setup.bootFromHost()
@@ -724,14 +724,17 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       }
       return cost
     }
-    for (const intervals of [20, 200]) {
-      await busy(intervals)
+    for (const intervals of [20, 200]) for (const quiet of [false, true]) {
+      if (!quiet) await busy(intervals)
+      // Left alone, the owner's device renews both checkpoints once more
+      else for (let i = 0; i < 2; i++) { clock.t += CHECKPOINT_RENEW_MS + DEFAULT_CHECKPOINT_QUIET_MS; await app.caughtUp() }
       const cost = await visit(), [coldChecked, coldCalls, coldEncodes, coldDecodes, warmChecked, warmCalls, warmEncodes, warmDecodes] = cost
-      const at = `after ${intervals} intervals: ${cost.join()}`
+      const at = `after ${intervals} intervals${quiet ? ', and quiet since' : ''}: ${cost.join()}`
       expect(coldChecked, at).toBeLessThanOrEqual(24)
       expect(coldCalls, at).toBeLessThanOrEqual(40)
       expect(warmChecked, at).toBe(0)
       expect(warmCalls, at).toBeLessThanOrEqual(40)
+      if (!quiet) continue
       expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(170)
       expect(Math.max(coldDecodes!, warmDecodes!), at).toBeLessThanOrEqual(48)
     }
@@ -951,7 +954,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 10 } })
-    app.session.setGroupKey(groupId, 1, key)
+    app.session.setGroupKey(groupId, key)
     await app.caughtUp()
     await app.admitMember({ principalHex: member.id, role: 'reader' })
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
@@ -994,7 +997,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const open = async () => {
       const session = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => session.close())
-      session.session.setGroupKey(groupId, 1, key)
+      session.session.setGroupKey(groupId, key)
       await session.caughtUp()
       return session
     }
@@ -1043,7 +1046,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const open = async (identity: LogPrincipalIdentity) => {
       const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => session.close())
-      session.session.setGroupKey(groupId, 1, key)
+      session.session.setGroupKey(groupId, key)
       await session.caughtUp()
       return session
     }
@@ -1090,7 +1093,8 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
 
   it('a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does', async () => {
     let listingTime: number | undefined
-    const { host, now, settlement, settle, clock } = anchoringService(() => listingTime ?? Date.now())
+    // It lists in the vote that closes, so later than what that closes
+    const { host, now, settle, clock } = anchoringService(() => listingTime ?? Date.now()), settlement = notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: SLACK })
     const { createPseudonym } = await import('./log-session-identity.js')
     const owner = createLogIdentity()
     const member = createLogIdentity()
@@ -1101,16 +1105,16 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       creator: owner,
       finality: settlement,
       domains: [{ domain: 'app', privacy: { content: { group: groupId }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['counter'] }],
-      initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])],
+      initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-    setup.setGroupKey(groupId, 1, key, pseudonym.seed)
+    setup.setGroupKey(groupId, key, pseudonym.seed)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
-    app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
+    app.session.setGroupKey(groupId, key, pseudonym.seed)
     await app.caughtUp()
     await app.admitMember({ principalHex: member.id, role: 'reader' })
     const m = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
@@ -1119,17 +1123,14 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     await m.close()
     for (let i = 0; i < 6; i++) await app.write('counter', 'inc', { i })
     await settle(app)
-    // A write the notary lists after the cut a checkpoint takes: listed (hidden) 800 ms on; the next
-    // statements, listing what comes 900 ms later, close a window past the first write but not past
-    // that listing (the blind notary closes its own windows a slack after its listings)
+    // A write the notary lists after the cut a checkpoint takes: it notes the write, and lists it in the vote that
+    // closes past it a second later
     await app.write('counter', 'inc', { late: true })
     await app.caughtUp()
-    // Keep the listings exactly 900 ms apart. A slow admission must not spend
-    // the remaining 100 ms of the notary window on wall time.
     listingTime = Date.now()
     clock.offsetMs += 800
     await host.vote()
-    clock.offsetMs += 880
+    clock.offsetMs += SLACK + CLOCK_NOISE_MS - 20
     await app.write('counter', 'inc', { next: true })
     // (and an admission, so the authority domain, which bounds the application domain's cut, has a vote then too)
     await app.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
@@ -1142,7 +1143,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const published = app.session.finality('app').finalCount
     expect(published).toBe(7)
     const cutAt = app.session.finality('app').finalThroughMs!
-    expect(app.session.votesOn('app').some(({ head, parts }) => head.at! > cutAt && head.at! < cutAt + SLACK && parts.some(([name]) => name.startsWith('list/')))).toBe(true)
+    expect(app.session.votesOn('app').some(({ head, parts }) => head.at! > cutAt && head.at! <= cutAt + SLACK && parts.some(([name]) => name.startsWith('list/')))).toBe(true)
     expect((await app.publishCheckpoint('app')).length).toBe(1)
 
     const follow = async (reader: LogApplicationSession) => {
@@ -1186,7 +1187,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
 describe('checkpoints with no service: peers only', () => {
   const clock = { t: 10_000 }
   /** The owner device signs finality itself (docs/FINALITY.md): no service anywhere. */
-  const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const
+  const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const
 
   /** An owner device with no host: it binds a topic, folds `n` writes and makes them final, all on this device. */
   async function hostlessOwner(n: number) {

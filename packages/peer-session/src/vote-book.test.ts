@@ -32,6 +32,16 @@ describe('a voter\'s history', () => {
     expect(VoteChains.of(fed).chain(alice)).toEqual(VoteChains.of(book.evidence()).chain(alice))
   })
 
+  it('says nothing of a place before the closing that place comes after: whoever starts there wouldn\'t know of it', () => {
+    const key = 'k'.repeat(96), naming = (v: Vote, n: number): Vote => ({ ...v, places: [{ key, topic: 't', entry: id(n) }] })
+    const early = naming(vote(alice, null, 90), 1), late = naming(vote(alice, early, 110), 2), ahead = vote(alice, late, 120, [], 500)
+    const all = filled([early, late, ahead]), started = new VoteBook({ from: 100 })
+    for (const v of [early, late, ahead]) started.add(v)
+    for (const book of [all, started]) expect([book.word(alice, key, 1_000, 100), book.closedThrough(alice)]).toEqual([{ entry: id(2), atMs: 110 }, 120])
+    // What it says to have closed that hasn't come yet closes nothing
+    expect(all.closing(alice, 121)).toBeUndefined()
+  })
+
   it('a vote dated no later than the one it follows ends the history too, also when an honest one follows the same vote', () => {
     const a = history(alice), [v0, v1, v2] = [a.next(10), a.next(20), a.next(30)], back = vote(alice, v1, 15)
     // From the date it went back to
@@ -382,6 +392,18 @@ describe('the roots signers give', () => {
     // Under two steps, for two states of the authority and once more it is no lie
     const book = filled([a, gives(alice, 100, Q, { under: rival }), gives(alice, 100, Q, { authority: 99 }), gives(alice, 100, R, { after: a })])
     expect([book.twoRoots, latest(book, 1), latest(book, 1, rival)]).toEqual([[], [100, R, 1], [100, Q, 1]])
+  })
+
+  it('what came in counts whatever is missing before the vote, and of a voter who says two things neither does', () => {
+    const says = (by: string, digest: string, over: Partial<Vote> = {}): Vote => ({ ...vote(by, null, 500), id: id(++cames + 0xf000), after: id(0xffff), came: { key: '100/0/400', from: 100, group: 0, span: { afterMs: 99, throughMs: 400 }, digest }, ...over })
+    let cames = 0
+    const a = says(alice, R), other = says(alice, Q), again = says(alice, R)
+    for (const order of orders([a, other, again, says(bob, R)])) {
+      const book = filled(order), words = book.came.get('100/0/400')!
+      expect([words.get(alice), words.get(bob)?.digest]).toEqual([null, R])
+      expect(new Set(book.cameKeys)).toEqual(new Set(['100/0/400']))
+    }
+    expect(filled([a, again]).came.get('100/0/400')!.get(alice)?.digest).toBe(R)
   })
 
   it('a signer counts until its right ends, by the date of its vote and by the cut', () => {

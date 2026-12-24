@@ -18,7 +18,7 @@
 import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits } from '@chronolog/canonical'
 import {
   MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason,
-  type BatchHow, type BatchKey, type BatchOutcome, type BatchPlaceToGoOn, type BatchRun, type BatchSignature, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchUnseenTopic, type BatchUse, type BatchVerdict,
+  type BatchKey, type BatchOutcome, type BatchPlaceToGoOn, type BatchRun, type BatchSignature, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchUnseenTopic, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
 import { MAX_STATE_LEVEL, MAX_STATE_NEAR, MAX_STATE_NODE_BYTES, MAX_STATE_NODE_CONTENT, MAX_STATE_NODE_LINKS, type StateNode } from './state-node.js'
 
@@ -74,7 +74,7 @@ const topicOf = (topic: BatchTopic | BatchUnseenTopic): CborValue => topic.state
   : record({ name: topic.name, root: topic.state?.root, keys: keysOf(topic.keys) })
 const bytesOf = ({ payload, seal }: BatchBytes): Fields => ({ payload, seal })
 const factOf = (fact: BatchFact): CborValue =>
-  record({ id: fact.id, request: fact.request, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact) })
+  record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact) })
 
 const beforeOf = (before: BatchBefore): Fields => ({ from: hexToBytes(before.module), was: before.config })
 const soOf = (root: Uint8Array | undefined, next: BatchPlaceToGoOn): CborValue => record({ root, at: next.at, left: BigInt(next.left) })
@@ -318,10 +318,15 @@ function nameOf(value: CborValue, what: string): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > MAX_BATCH_NAME_BYTES || utf8(value).length > MAX_BATCH_NAME_BYTES) throw new BatchMessageError(what)
   return value
 }
-const HOWS: ReadonlySet<CborValue> = new Set<BatchHow>(['read', 'write', 'add'])
+const HOWS: ReadonlyMap<unknown, Omit<BatchUse, 'name'>> = new Map<string, Omit<BatchUse, 'name'>>([
+  ['read', { how: 'read' }], ['fixed', { how: 'read', fixed: true }], ['write', { how: 'write' }], ['spend', { how: 'write', spends: true }], ['add', { how: 'add' }],
+])
+/** `[name, how]`, and where it isn't in the first turn `[name, how, turn]`. */
 function useOf(value: CborValue, what: string): BatchUse {
-  if (!Array.isArray(value) || value.length !== 2 || !HOWS.has(value[1] as CborValue)) throw new BatchMessageError(what)
-  return { name: nameOf(value[0] as CborValue, what), how: value[1] as BatchHow }
+  const [name, word, turn, ...more] = Array.isArray(value) ? value as readonly CborValue[] : [], how = HOWS.get(word)
+  if (name === undefined || how === undefined || more.length > 0) throw new BatchMessageError(what)
+  if (turn !== undefined && (typeof turn !== 'bigint' || turn < 1n || turn > BigInt(MAX_BATCH_USES))) throw new BatchMessageError(what)
+  return { name: nameOf(name, what), ...how, ...turn === undefined ? {} : { turn: Number(turn) } }
 }
 const signatureOf = (r: Reader): BatchSignature => ({ by: r.hash('by'), message: r.bytes('message'), signature: r.bytes('signature') })
 const entryOf = (r: Reader): BatchEntry => ({
@@ -489,7 +494,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
         if (a.has('so')) a.map('so', s => { nextOf(s); if (s.has('root')) s.hash('root') })
         return null
       }) : r.map('fact', f => {
-        f.hash('id'); f.hash('request'); f.whole('atMs')
+        f.hash('id'); f.whole('atMs')
         if (f.has('author')) f.hash('author')
         return { payload: f.bytes('payload'), seal: f.bytes('seal') }
       }),

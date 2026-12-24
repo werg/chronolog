@@ -167,7 +167,7 @@ describe('Unified CAS Merkle-DAG objects', () => {
     const enc = encodeEncBlobManifest({
       format: 'chronolog-enc-blob/v1',
       applicationId: 'aa'.repeat(32),
-      epoch: 0,
+      epoch: 'e0'.repeat(32),
       bytes: 6,
       mediaType: 'application/octet-stream',
       chunks: [

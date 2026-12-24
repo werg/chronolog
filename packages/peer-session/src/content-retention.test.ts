@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { createSigningIdentity } from '@chronolog/authority'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { epochKeyCommitment } from '@chronolog/crypto'
 import { ApplicationContent, CONTENT_CHUNK_BYTES, type ContentAuthority } from './content.js'
 import { deferred, payload } from './content-test-fixture.js'
 
@@ -8,11 +9,11 @@ const cleanup: Array<() => Promise<void>> = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
 
 async function content(store: MemoryBytesStore, applicationId: string, sourceApplicationId?: string) {
-  const identity = await createSigningIdentity(), key = new Uint8Array(32).fill(19)
+  const identity = await createSigningIdentity(), key = new Uint8Array(32).fill(19), named = epochKeyCommitment(key)
   const authority: ContentAuthority = {
-    applicationId, isReader: () => true, currentEpoch: () => 0,
-    epochKey: epoch => epoch === 0 ? key : null,
-    inheritedScope: id => id === sourceApplicationId ? { epochKey: epoch => epoch === 0 ? key : null } : null,
+    applicationId, isReader: () => true, currentEpoch: () => named,
+    epochKey: epoch => epoch === named ? key : null,
+    inheritedScope: id => id === sourceApplicationId ? { epochKey: epoch => epoch === named ? key : null } : null,
   }
   const instance = new ApplicationContent({ store, authority, identity, storageId: applicationId })
   cleanup.push(() => instance.close())

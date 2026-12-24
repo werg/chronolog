@@ -40,17 +40,16 @@ describe('RFC 9180 base-mode adapter', () => {
 })
 
 describe('epoch payload encryption', () => {
-  it('encrypts payloads with the epoch and caller routing header bound as AAD', async () => {
+  it('encrypts payloads with the routing header of the caller bound as AAD', async () => {
     const key = bytes(9)
-    const encrypted = await encryptEpochPayload(key, 12n, utf8('private transaction'), utf8('visible header'))
+    const encrypted = await encryptEpochPayload(key, utf8('private transaction'), utf8('visible header'))
     expect(await decryptEpochPayload(key, encrypted, utf8('visible header'))).toEqual(utf8('private transaction'))
     await expect(decryptEpochPayload(key, encrypted, utf8('different header'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
-    await expect(decryptEpochPayload(key, { ...encrypted, epoch: 13n }, utf8('visible header'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
   })
 
   it('takes a fault of this device for no answer about a ciphertext', async () => {
     const key = bytes(9), aad = utf8('header'), recipient = generateMlKemKeyPair()
-    const encrypted = await encryptEpochPayload(key, 12n, utf8('text'), aad)
+    const encrypted = await encryptEpochPayload(key, utf8('text'), aad)
     const sealed = await hpkeSealBase(recipient.publicKey, utf8('text'), aad, aad)
     const open = [
       () => decryptEpochPayload(key, encrypted, aad),
@@ -90,8 +89,8 @@ describe('epoch payload encryption', () => {
     const aad = utf8('log/op/anon')
     const shortMsg = utf8('hi')
     const medMsg = utf8('a slightly longer message inside the same bucket')
-    const enc1 = await encryptEpochPayload(key, 3n, shortMsg, aad, undefined, { paddingBucketBytes: 256 })
-    const enc2 = await encryptEpochPayload(key, 3n, medMsg, aad, undefined, { paddingBucketBytes: 256 })
+    const enc1 = await encryptEpochPayload(key, shortMsg, aad, undefined, { paddingBucketBytes: 256 })
+    const enc2 = await encryptEpochPayload(key, medMsg, aad, undefined, { paddingBucketBytes: 256 })
     expect(enc1.nonce).toHaveLength(24)
     expect(enc1.ciphertext.byteLength).toBe(256 + 16)
     expect(enc2.ciphertext.byteLength).toBe(256 + 16)

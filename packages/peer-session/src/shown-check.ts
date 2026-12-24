@@ -1,6 +1,7 @@
 /** How a session's folds judge what an entry shows of another log (`@chronolog/state-tree/shown`, docs/SHOWN.md). */
 import { blake3Sync, bytesToHex } from '@chronolog/canonical'
 import { encodeKernelCbor, FoldInterruptedError, type KeyOf, type ShownCheck, type SourceOf } from '@chronolog/kernel'
+import { seated, WitnessError } from '@chronolog/state-tree/check'
 import { firstRecord, readSourceRule, readWord, ShownError, ShownKeyMissing, takeShown, type SourceRecord, type Word } from '@chronolog/state-tree/shown'
 
 /** So many words are remembered: entries of one time bring the same few. */
@@ -34,6 +35,7 @@ export function shownCheck(keyOf: KeyOf): ShownCheck {
         throw error
       }
     },
-    source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: firstRecord(said.rule) } },
+    seated: (record, device, cohort, until, slots) => { try { return seated(record, device, cohort, until, slots) } catch (error) { if (error instanceof WitnessError) return false; throw error } },
+    source: value => { const said = readSourceRule(value); return said === null ? null : { name: said.name, record: said.rule === null ? null : firstRecord(said.rule) } },
   }
 }

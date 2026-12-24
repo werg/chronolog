@@ -38,7 +38,6 @@ A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoin
 | `settled()` | Resolves once every link's fact exchange is idle |
 | `diagnostics()` | `{ dials, answered, failed }`: dials this device started, dials in answer to a peer's hello, dials that failed |
 | `setIce(ice)` | Replace the ICE input for the dials from now on (renewed TURN credentials) |
-| `gossipCuts(pool, { alias? })` | Exchange a `ChannelFollowerPool`'s verified public release-channel cuts (`import-cut`, [SOVEREIGN_UPDATES.md §5.5](SOVEREIGN_UPDATES.md)) over every link, open and later: each link is sent the newest cut of each followed channel once, and a cut a peer sends goes to the pool, which verifies it before taking it. Returns the detach |
 
 **Who is linked.** Discovery comes from presence. Each device links its ring neighbourhood among the online readers, ordered by key (`wantedNeighbours`). It takes ring neighbours at geometric distances in both directions, at most `maxNeighbours`. While there are at most `maxNeighbours + 1` online readers, every pair is linked. For each topic the device joined it adds the same neighbourhood among that topic's members (at most `maxGroupNeighbours`), then the peers asked for with `connect`. At most `maxLinks` links are held. The relation is symmetric for a shared view of presence, so both ends dial each other.
 
@@ -104,7 +103,7 @@ A session's id is random and fresh at every start. A statement by one session th
 ```
 [1, 'chronolog/log-signal/v1', logId, author (the id of the key, 32 B), session (16 B), seq,
  issuedAtMs, expiresAtMs, topic, to (id of the recipient's key) | null, body, signature]
-body = [0, text] | [1, group, epoch, nonce, ciphertext]
+body = [0, text] | [1, group, epoch (the commitment to its key, 32 B), nonce, ciphertext]
 ```
 
 The signature is ML-DSA-65 over the array without its last element. Everybody names themselves by the id of their key (ENTRY_FORMAT.md §4). A receiver takes the key from those it keeps for the log. A frame whose key it lacks is held unverified while it asks for the key, or dropped when it expires. The service relay refuses an id whose key it doesn't have (`SIGNAL_AUTHOR_UNKNOWN`); the sender then sends the same frame once more with the whole key beside it. A frame is at most 60 KiB and lives at most 120 s. A receiver accepts at most 30 s of clock skew. On a private log the body is sealed under the log key group. The frame id `authorDigest:session:seq` is the replay key. A receiver takes each sequence of a session once: it remembers a session, not each frame, with a window of the last 4,096 sequences behind the newest it took (a bit each) and refuses one further behind. Presence frames go by their own last 8 sequences, since a snapshot hands over an anchor as old as its chain. It also pins the session's clock to its newest frame: a frame behind that one which took more than 30 s longer on the way was held back, and is refused (`dropped.late`) even though the allowance for a clock that is off would read it as fresh. A session is remembered until no copy of its frames could be taken again (5 min past the newest issue time as sent). Forwarding and the relay (`{ f: frame }` as the relayed payload) carry the same signed bytes.
@@ -177,6 +176,8 @@ A peer that stays silent for `PEER_BODY_TIMEOUT_MS` (10 s) counts as `body-none`
 - Voting, only when the log's settlement policy names its key.
 - Anything a member could not get from its links. Its periodic or pushed sync still pulls from the service.
 
+None of this has to be there for devices that are linked already. While the service gives no answer they write, change rights, let devices in and remove them, start new keys and make all of it final ([a service that is silent](FINALITY.md#a-service-that-is-silent)). A removed device is told by those it is linked to: each sends it the entry by which it no longer reads the log, takes nothing from it any more, and closes the connection a second later.
+
 ## Pausing the network
 
 `app.network.pause()` takes the session off the network until `app.network.resume()`. While paused it holds no peer links (the open ones close before `pause` resolves, and dials in flight are abandoned), dials no one and answers no hello (`peers.connect` fails with `LOG_NETWORK_PAUSED`), keeps no signal stream, and syncs nothing with the service. Its writes stay queued (`status.pendingOperations`) and its state stays readable. Its signals and presence reach its sibling tabs on the machine alone. `setOnline(true)` while paused takes effect on `resume`. `resume` dials the neighbourhood again with no backoff left from before the pause, opens the signal stream, announces the session's presence through the relay (the others may have let it lapse) and syncs, which sends the queued writes. A frame sent to the session during the pause that is still unexpired may arrive after `resume`, as after any reconnect.
@@ -202,11 +203,11 @@ A change notice syncs a session with no link at once. A notice names the entries
 | Page | Requests/member/min (background) | Sockets/member | Mesh formed / returning member's first link | $/page-month |
 | --- | --- | --- | --- | --- |
 | Idle, one member | 0 (0) | 1, hibernated | – | 0.0003 |
-| 6 members | 1.67 (0.47) | 1 | 2.0 s / 1.3 s | 0.15 |
+| 6 members | 1.37 (0.33) | 1 | 2.0 s / 1.3 s | about 0.12, by its requests |
 | Mailbox polling, round 2 (6 members) | 1.37 (0.87) | 0 | 5 s / 13 s | 0.25 |
 | First socket design (6 members) | 4.47 (2.73) | 1 | 2 s / 1.3 s | 0.37 |
 
-At 6 members the rest is the writer's own pulls and the signer's syncs (`pullAfter(write)`), its closing votes included (0.2 of the 1.67). A member's background is its share of pulls for writers outside the mesh and the 10-minute linked sync.
+At 6 members the rest is the writer's own pulls and the signer's syncs (`pullAfter(write)`), its closing votes included. A member's background is its share of pulls for writers outside the mesh and the 10-minute linked sync.
 
 ## What a page calls
 

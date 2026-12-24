@@ -3,7 +3,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
-import { bindingProgramHash } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { sequencerPolicy } from './settled-sequence.js'
@@ -99,7 +99,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     const clock = { t: 1_700_000_000_000 }, now = () => clock.t
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false }), owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
+      creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
       domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],
     })
     const a = await device(host, genesis, owner, now), state = (s: LogSession) => s.getEngine('board').getTopicState('board')
@@ -281,7 +281,7 @@ describe('bind on a bound topic', () => {
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
     await post(a.session, 'kept')
     const calls = new Map<string, number>()
-    for (const name of ['submitAuthorityEntry', 'putContent', 'holdsContent'] as const) {
+    for (const name of ['submitEntries', 'putContent', 'holdsContent'] as const) {
       const original = host[name].bind(host) as (...args: unknown[]) => unknown
       ;(host as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => { calls.set(name, (calls.get(name) ?? 0) + 1); return original(...args) }
     }
@@ -291,7 +291,7 @@ describe('bind on a bound topic', () => {
       { domain: 'board', topic: 'tags', module: v2, initialState: [{ v: 0, text: 'seed' }] },
     ])
     expect(results.map(r => r.ok)).toEqual([true, true, true])
-    expect(calls.get('submitAuthorityEntry')).toBe(1)
+    expect(calls.get('submitEntries')).toBe(1)
     const ids = results.map(result => 'factId' in result ? result.factId : undefined)
     expect(ids[0]).toBeDefined()
     expect(ids).toEqual([ids[0], ids[0], ids[0]])
@@ -309,7 +309,7 @@ describe('bind on a bound topic', () => {
     calls.clear()
     const again = await a.session.bindTopics([{ domain: 'board', topic: 'notes', module: v1, initialState: [] }, { domain: 'board', topic: 'board', module: v2 }])
     expect(again.every(r => r.ok)).toBe(true)
-    expect(calls.get('submitAuthorityEntry') ?? 0).toBe(0)
+    expect(calls.get('submitEntries') ?? 0).toBe(0)
 
     // A writer may not bind: the one fact carrying both is refused, and neither is bound
     const w = await device(host, genesis, writer)

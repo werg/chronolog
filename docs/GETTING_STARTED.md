@@ -44,6 +44,12 @@ seat and Bob's fact marked `refused`. The [trace](../examples/admission-trace.mj
 creates fresh identities on each run. Compare the outcomes and the
 matching Bob IDs within one run.
 
+## Let one log go by another
+
+Run `pnpm tsx examples/people-from-home.mjs`: somebody comes into a page because of what they are in their team's log, and is out when that
+log lets them go. `examples/row-from-another-log.mjs` takes a payment of one log in another, once, and `examples/release-line.mjs` has a
+page follow the releases of its program. [Going by another log](SHOWN.md) explains the three.
+
 ## Build a package from source
 
 Run `pnpm package:session` from a clean checkout (or `pnpm package:standalone` for the modular building-block packages). The command prints the archive path to pass to `npm install` in a separate project. See [Building on Chronolog (External DX)](EXTERNAL_DX.md) and the [Session API](../packages/peer-session/README.md).

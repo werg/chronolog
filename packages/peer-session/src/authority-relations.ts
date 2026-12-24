@@ -5,37 +5,49 @@
  *
  * One table does both ways, so that whatever is written can be read.
  */
-import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId, type StepName, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { encodeKernelCbor, type GuestLimits } from '@chronolog/kernel'
+import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind } from '@chronolog/authority'
+import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { encodeKernelCbor, isOrigin, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
+import type { SeatShown } from './authority-sources.js'
 import {
-  canonicalChanges, canonicalDelegation, canonicalOrgGroups, delegationGrantKey, grantOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseDelegation, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, MAX_DELEGATION_GRANTS, validDisplayName, validOrgGroups, validSeal,
+  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { AuthorityAssertion, AuthorityHookBody, BranchPolicy, DelegationRegister, DelegationViewChanges, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit } from './datalog-authority.js'
-import { genesisBytes, readGenesis } from './genesis-parts.js'
+import type { ApprovalRule, AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
-import type { ExportedViewCut, ExportedViewCutObservationAuth, ExportedViewCutQuorumAuth, KeyedSignature, QuorumRotationCert } from './log-signatures.js'
-import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import type { MigrationProgramSpec } from './binding-sync.js'
+import type { FollowedLine, SaidRelease } from './release-lines.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
-import { canonicalTrackRule, decodeImportProofBundleCbor, encodeImportProofBundleCbor, parseTrackRule, validTrackId, type ReleaseEvidence, type TrackRule } from './release-track.js'
 
 const MAX_PROPOSAL_ASSERTIONS = 32
 const MAX_GUARDIANS = 16
 /** The longest delay a guardian set may impose before shares are accepted. */
 const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_RELEASE_FILES = 10_000
+/** Steps to a release in another log's state, the name of a form of the state, and why a release was taken back. */
+const MAX_LINE_PATH = 16, MAX_FORM = 128, MAX_REASON = 512
 /** Grants a key brings along that comes in to work for somebody. */
 export const MAX_LIMIT_GRANTS = 16
 const MAX_PROFILE = 256
-const MAX_VIEW_SIGNERS = 128
 /** Most entries one `withdraw` or `hide` names. */
 export const MAX_WITHDRAW_FACTS = 256
+/** Sealings of one withdrawn entry. */
+export const MAX_WITHDRAWN_SEALINGS = 16
 /** Seats one `refresh` writes anew, and capabilities one audience asks for together. */
 export const MAX_REFRESH = 256
+/** How many can come, and how many go, in one `present`. */
+const MAX_PRESENT = 4_096
 const MAX_AUDIENCE_CAPS = 8
+/** Topics and branches one `approval` names at most. */
+const MAX_GUARDED = 64
+const MAX_APPROVERS = 64
+/** People one entry shows the seats of: as many as rows go into it. */
+export const MAX_SEATED = 1024
+/** Two slots of a seat, opened: a salt, a place and at most 11 digests each. */
+const MAX_SLOT_BYTES = 1024
 /** Principals one `revoke_keyring` keeps at most. */
 export const MAX_KEYRING_KEEPS = 4096
 export const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
@@ -58,8 +70,6 @@ export const text = (most = Infinity, least = 1): Kind<string> => matching(v => 
 const count = (least = 0, most = Number.MAX_SAFE_INTEGER): Kind<number> => of((v): v is number => Number.isSafeInteger(v) && (v as number) >= least && (v as number) <= most)
 const yes: Kind<boolean> = of((v): v is boolean => typeof v === 'boolean')
 const one = <T extends string>(...words: readonly T[]): Kind<T> => of((v): v is T => (words as readonly unknown[]).includes(v))
-/** Bytes that are bytes in the assertion too. */
-const raw = (length: number): Kind<Uint8Array> => of((v): v is Uint8Array => v instanceof Uint8Array && v.length === length)
 /** Bytes, hex in the assertion. */
 const bytes = (length?: number): Kind<string> => ({
   write: hexToBytes,
@@ -72,6 +82,7 @@ const wholeKey: Kind<string> = {
   read: v => (Array.isArray(v) && v.length === 2 && v[0] === KEY_SCHEME && v[1] instanceof Uint8Array && v[1].length === 1952 ? bytesToHex(v[1]) : undefined),
 }
 const key: Kind<string> = { write: v => hexToBytes(principalOf(v)), read: hash.read }
+const keyId: Kind<PrincipalId> = { write: hexToBytes, read: v => hash.read(v) as PrincipalId | undefined }
 /** Somebody a grant can name: a key as its id in bytes, all others as they are called. */
 const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null): Kind<string> => ({
   write: v => (subjectKind(v) === 'device' ? hexToBytes(v.slice(4)) : v),
@@ -143,6 +154,24 @@ const list = <T>(kind: Kind<T>, least: number, most: number): Kind<readonly T[]>
     return out.every(x => x !== undefined) ? out : undefined
   },
 })
+const sealingDigests = set(hash, MAX_WITHDRAWN_SEALINGS, 1)
+/** By entry, in the order of their ids. */
+const withdrawnSealings: Kind<readonly WithdrawnSealings[]> = list({
+  write: ({ factId, digests }) => [hexToBytes(factId), sealingDigests.write(digests)],
+  read: v => {
+    if (!Array.isArray(v) || v.length !== 2) return undefined
+    const factId = hash.read(v[0]), digests = sealingDigests.read(v[1])
+    return factId === undefined || digests === undefined ? undefined : { factId, digests }
+  },
+}, 1, MAX_WITHDRAW_FACTS)
+const withdrawnRequests: Kind<readonly WithdrawnRequest[]> = list({
+  write: ({ factId, shown }) => [hexToBytes(factId), shown instanceof Uint8Array ? shown : sealingValues(shown)],
+  read: v => {
+    if (!Array.isArray(v) || v.length !== 2) return undefined
+    const factId = hash.read(v[0]), shown: unknown = v[1], request = shown instanceof Uint8Array ? shown : readSealing(shown)
+    return factId === undefined || request === null ? undefined : { factId, shown: request }
+  },
+}, 1, MAX_WITHDRAW_FACTS)
 /** Any plain value, null too. */
 const any: Kind<NonNullable<unknown>> = { write: v => v, read: v => v as NonNullable<unknown> | undefined }
 
@@ -155,18 +184,21 @@ const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+(?:;[ -~]{0,200})?$/i
 const isReleasePath = (path: string): boolean => path.length >= 1 && path.length <= 512 && !path.startsWith('/') && !path.includes('\\')
   && [...path].every(c => c.charCodeAt(0) >= 0x20) && path.split('/').every(part => part !== '.' && part !== '..' && part !== '')
 const validRecoveryLabel = (v: string): boolean => v.length >= 1 && v.length <= 64 && [...v].every(c => c.charCodeAt(0) >= 0x20 && c.charCodeAt(0) !== 0x7f)
-const isObject = <T extends object>(v: unknown): v is T => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array)
 const IN_GROUPS: ReadonlySet<string> = new Set(['device', 'account', 'group', 'org', 'keyring'])
 
 const module = matching(v => MODULE_REF.test(v))
 const account = text(256)
 const role = matching(v => ROLE_NAME.test(v))
 const name = text(256)
+/** A number of 32 bits: of a seat or a cohort, or minutes. */
+const minutes = count(0, 0xffff_ffff)
+const SOURCE_NAME = /^[A-Za-z0-9._-]{1,64}$/u, sourceName = matching(v => SOURCE_NAME.test(v))
 const time = count()
 const wrapKey = bytes(1184)
 /** What one binding names. */
 const topics = must('topics', set(matching(isBindName), MAX_BIND_TOPICS, 1))
-const inCircle = set<PrincipalId>({ write: key.write, read: key.read as Kind<PrincipalId>['read'] }, CIRCLE_MAX_MEMBERS)
+const member: Kind<PrincipalId> = { write: key.write, read: key.read as Kind<PrincipalId>['read'] }
+const inCircle = set(member, CIRCLE_MAX_MEMBERS)
 const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
 /** The page a key is for, by its address: at most 255 bytes, and compared byte by byte. */
 const page = matching(v => { const length = utf8(v).length; return length > 0 && length <= 255 })
@@ -215,51 +247,32 @@ const program = {
   module: must('module', module), exportName: must('export', name), imports: must('imports', names), builtins: must('builtins', names),
   config: may('config', of((v): v is NonNullable<unknown> => v !== null && v !== undefined && isBindConfig(v))), interpreter: { ...must('interpreter', matching(v => REGISTRY_NAME.test(v))), usual: DEFAULT_INTERPRETER },
 }
+/** Where something stands in another log's state. */
+const path = of((v): v is readonly (string | number)[] => Array.isArray(v) && v.length > 0 && v.length <= MAX_LINE_PATH && v.every(p => (typeof p === 'string' ? p.length > 0 && p.length <= 256 : Number.isSafeInteger(p) && p >= 0)))
+const follows = may('follows', record<Omit<FollowedLine, 'withdrawn'>>({ source: must('source', sourceName), path: must('path', path), seq: must('seq', count()), stateSchemaVersion: orNull('form', text(MAX_FORM)) }))
+const forms = list(text(MAX_FORM), 0, 64)
+const release = record<SaidRelease>({
+  seq: must('seq', count(1)), withdrawn: orNull('withdrawn', text(MAX_REASON, 0)), builtins: must('builtins', names), requiredInterpreter: orNull('interpreter', text(MAX_FORM)), stateSchemaVersion: orNull('form', text(MAX_FORM)),
+  compatibleSchemaVersions: must('takes', forms),
+  migrationProgram: orNull('converter', record<MigrationProgramSpec>({
+    pkgRef: must('module', module), exportName: may('export', text(64)), profile: must('profile', one('quickjs-inline', 'wasi-proc-v3')), maxFuel: may('fuel', count(1)), maxMemoryBytes: may('memory', count(1)),
+    testPkgRef: may('test', module), fromSchemaVersions: must('from', forms), toSchemaVersion: must('to', text(MAX_FORM)),
+  })),
+}, r => r.migrationProgram === null || r.migrationProgram.toSchemaVersion === r.stateSchemaVersion)
 const caps = (most: number, least = 0) => set(matching(v => capabilityProblem(v) === null), most, least)
 const domainOf = name
 
-/** Who is in a list, by the words that grants use. */
-const listed = subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))
-const listEntry = record<{ readonly who: string; readonly role: string; readonly until?: number }>({ who: must('who', listed), role: must('role', role), until: may('until', time) })
-/** An exported view's cut: whoever signs the next ones by their ids, and each signature with its key. */
-const signatures = list(record<KeyedSignature>({ key: must('key', raw(1952)), signature: must('signature', raw(3309)) }), 1, MAX_VIEW_SIGNERS)
-const quorumCut = record<ExportedViewCutQuorumAuth>({
-  kind: must('kind', one('quorum')), authoritySeq: must('number', count()), signers: must('signatures', signatures),
-  rotationChain: must('steps', list(record<QuorumRotationCert>({
-    logId: must('log', hash), authoritySeq: must('number', count(1)), nextSigners: must('signers', set(key, MAX_VIEW_SIGNERS, 1) as unknown as Kind<readonly PrincipalId[]>), nextThreshold: must('threshold', count(1)),
-    effectiveAtMs: must('from', time), signatures: must('signatures', signatures),
-  }), 0, Infinity)),
-})
-const observedCut = record<ExportedViewCutObservationAuth>({
-  kind: must('kind', one('observation')), certificateRef: must('certificate', module), profile: must('profile', one('release-replay/v1')), finalityCertRef: must('finality', module),
-  projectionProgramRef: must('program', module), authorityCutThroughMs: must('authorityThrough', time), domainCutThroughMs: must('through', time), coverageCount: must('count', count()),
-})
-const viewCut = record<ExportedViewCut>({
-  v: must('v', of((v): v is 2 => v === 2)), logId: must('log', hash), domain: must('domain', name), viewName: must('view', name), cutTimeMs: must('at', time), viewRoot: must('root', hash),
-  auth: must('auth', { write: v => (v.kind === 'quorum' ? quorumCut.write(v) : observedCut.write(v)), read: v => quorumCut.read(v) ?? observedCut.read(v) }),
-})
-/** What changed in a list: written in the order of its keys, and nothing else is read. */
-const listChanges: Kind<DelegationViewChanges> = {
-  write: v => {
-    const { set: put, removed, partial } = canonicalChanges(v)
-    return {
-      set: put.map(g => listEntry.write({ who: delegationGrantKey(g), role: g.role, ...(g.expiresAtMs !== undefined ? { until: g.expiresAtMs } : {}) })),
-      removed: removed.map(listed.write), ...(partial === true ? { partial } : {}),
-    }
-  },
-  read: raw => {
-    const v = changes.read(raw)
-    if (v === undefined || v.partial === false) return undefined
-    const given = { set: v.set.map(g => grantOf(g.who, g.role, g.until)), removed: v.removed, ...(v.partial === true ? { partial: true as const } : {}) }
-    try {
-      const c = canonicalChanges(given)
-      return c.set.every((g, i) => delegationGrantKey(g) === v.set[i]!.who) && c.removed.every((key, i) => key === v.removed[i]) ? c : undefined
-    } catch { return undefined }
+/** Keys, in ascending order. */
+const keys: Kind<readonly string[]> = {
+  write: v => v.map(key.write),
+  read(v) {
+    const ids = Array.isArray(v) && v.length > 0 && v.length <= MAX_APPROVERS ? v.map(key.read) : [undefined]
+    return ids.every((id, i): id is string => id !== undefined && (i === 0 || ids[i - 1]! < id)) ? ids : undefined
   },
 }
-const changes = record<{ readonly set: readonly { readonly who: string; readonly role: string; readonly until?: number }[]; readonly removed: readonly string[]; readonly partial?: boolean }>({
-  set: must('set', list(listEntry, 0, MAX_DELEGATION_GRANTS)), removed: must('removed', list(listed, 0, MAX_DELEGATION_GRANTS)), partial: may('partial', yes),
-})
+/** Topics and branches that an approval guards, in ascending order. */
+const guarded: Kind<readonly string[]> = of((v): v is readonly string[] => Array.isArray(v) && v.length > 0 && v.length <= MAX_GUARDED &&
+  v.every((t, i) => ['topic', 'branch'].includes(targetKind(t) ?? '') && (i === 0 || v[i - 1] < t)))
 
 const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   admit: record({
@@ -277,46 +290,49 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     name: must('name', matching(v => !isRuntimeCapability(v) && capabilityProblem(v) === null)), label: must('label', text(64)), description: may('about', text(512)), defaultRoles: may('roles', set(role, Infinity, 1)),
   }),
   group_member: record({
-    group: must('group', matching(v => subjectKind(v) === 'group')), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
+    group: must('group', matching(v => subjectKind(v) === 'group' && fromOf(v) === null)), member: must('who', subject(s => IN_GROUPS.has(subjectKind(s) ?? ''))), untilMs: may('until', time), remove: may('remove', yes),
   }, m => m.member !== m.group && m.remove !== false && (m.remove === undefined || m.untilMs === undefined)),
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
+  approval: record({ approval: orNull('approval', record<ApprovalRule>({ origin: must('origin', matching(isOrigin)), on: must('on', guarded), by: may('by', keys), need: may('need', count(2, 2)) })) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),
-  remove_person: record({ accountId: must('account', account) }),
+  remove_person: record({ accountId: may('account', account), seat: may('seat', of((v): v is readonly [string, number] => Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && SOURCE_NAME.test(v[0]) && Number.isSafeInteger(v[1]) && v[1] >= 0)) }, a => (a.accountId === undefined) !== (a.seat === undefined)),
   audience: record({ name: must('name', role), question: orNull('question', record<AudienceQuestion>({ caps: must('caps', caps(MAX_AUDIENCE_CAPS, 1)), target: must('target', target) })) }),
+  source: record({ name: must('name', sourceName), rule: orNull('rule', of((v): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v) && !(v instanceof Uint8Array) && !Object.hasOwn(v, 'name'))) }),
+  seated: record({
+    source: must('source', sourceName), audience: must('audience', role),
+    people: must('people', list(record<SeatShown>({ deviceHex: must('device', keyId), seat: must('seat', minutes), cohort: must('cohort', minutes), until: must('until', minutes), slots: must('slots', of((v): v is Uint8Array => v instanceof Uint8Array && v.length > 0 && v.length <= MAX_SLOT_BYTES)) }), 1, MAX_SEATED)),
+  }),
   signers_ask: record({ changes: must('changes', of(areSignerChanges)), step: must('step', step) }),
   signers_say: record({ ask: must('ask', hash), word: must('word', of(isSignersWord)), step: must('step', step) }),
   refresh: record({ people: must('people', set(subject(isSomebody), MAX_REFRESH)) }),
+  present: record({ from: must('from', time), came: must('came', set(member, MAX_PRESENT)), gone: must('gone', set(member, MAX_PRESENT)) }),
+  opens: record({ from: must('from', time), number: must('number', hash) }),
   seat_secret: record({ changingHex: must('changing', hash), lastingHex: orNull('lasting', hash) }),
   new_seat: record({ person: must('who', subject(isSomebody)) }),
-  withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
+  withdraw: record({ domain: must('domain', domainOf), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)), sealings: may('sealings', withdrawnSealings), requests: may('requests', withdrawnRequests) },
+    ({ factIds, sealings = [], requests = [] }) => sealings.every(({ factId }, i) => factIds.includes(factId) && (i === 0 || sealings[i - 1]!.factId < factId)) && requests.every(({ factId, shown }, i) => factIds.includes(factId) && (i === 0 || requests[i - 1]!.factId < factId) && (!(shown instanceof Uint8Array) || readShownRequest(hexToBytes(factId), shown) !== null))),
   hide: record({ domain: must('domain', domainOf), height: must('height', count()), factIds: must('entries', set(hash, MAX_WITHDRAW_FACTS, 1)) }),
   invite: record({ publicKeyHex: must('key', bytes(1952)), role: must('role', role), maxUses: must('uses', count(1)), expiresAtMs: must('until', time), accountDigest: may('account', hash) }),
   revoke_invite: record({ inviteId: must('invite', hash) }),
   redeem: record({ inviteId: must('invite', hash), signatureHex: must('signature', bytes()) }),
-  group_epoch: record({ group: must('group', name), epoch: must('epoch', count(1)), keyCommitment: must('commitment', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
-  group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', count(1)), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
+  group_epoch: record({ group: must('group', name), epoch: must('epoch', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)), left: may('left', hash), pending: may('pending', set(key, Infinity, 1)), number: may('number', count(2)) }),
+  group_pseudonyms: record({ group: must('group', name), epoch: must('epoch', hash), pseudonyms: must('pseudonyms', set(hash, Infinity)) }),
   circle: record<Omit<CircleAssertion, 'relation'>>({
     circle: must('circle', matching(isCircle)), keepers: must('keepers', inCircle), members: must('members', inCircle), gone: must('gone', inCircle),
   }, ({ keepers, members, gone }) => { const all = [...keepers, ...members, ...gone]; return all.length > 0 && new Set(all).size === all.length }),
-  import: record({
-    alias: must('alias', name), sourceLogId: must('log', hash), viewName: must('view', name), sourceGenesis: may('genesis', own<DomainLogGenesis>(genesis => genesisBytes(genesis), v => (v instanceof Uint8Array ? readGenesis(v) : null))), cut: must('cut', viewCut),
-    grants: may('grants', listChanges), proofs: may('proofs', own(encodeImportProofBundleCbor, decodeImportProofBundleCbor)),
-  }),
-  track: record({ id: must('id', of(validTrackId)), rule: orNull('rule', own<TrackRule>(canonicalTrackRule, parseTrackRule)) }),
-  track_activate: record({ trackId: must('id', of(validTrackId)), key: must('key', name), seq: must('seq', count(1)), finality: may('finality', of(isObject<ReleaseEvidence>)) }),
-  delegate: record({ alias: must('alias', name), delegation: orNull('delegation', own<DelegationRegister>(canonicalDelegation, parseDelegation)) }),
-  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any) }),
+  bind: record({ topics, domain: must('domain', domainOf), ...program, initialState: orNull('state', any), follows }),
   rebind: record({
     topics, ...program, initialState: may('state', any),
     from: must('from', record<{ readonly programHash: string; readonly revision: number }>({ programHash: must('program', hash), revision: must('revision', count()) })),
-  }),
+    follows, release: may('release', release),
+  }, a => a.release === undefined || (a.follows === undefined && a.initialState === undefined)),
   seal: record({ action: must('action', text() as Kind<SealableAction>), resource: must('resource', name) }, s => validSeal(s.action, s.resource)),
   wrap_key: record({ wrapKeyHex: must('wrapKey', wrapKey) }),
   member_wrap_key: record({ principalHex: must('key', key), wrapKeyHex: must('wrapKey', wrapKey) }),
-  release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files) }, r => Object.hasOwn(r.files, r.entry)),
+  release: record({ branch: must('branch', branch), treeRoot: must('tree', module), entry: must('entry', matching(isReleasePath)), files: must('files', files), replaces: may('replaces', hash) }, r => Object.hasOwn(r.files, r.entry)),
   unrelease: record({ branch: must('branch', branch) }),
   route: record({ key: must('who', matching(v => ROUTE_KEY.test(v))), branch: orNull('branch', branch) }),
   admission_mode: record({ mode: must('mode', one('attested', 'approval')) }),
@@ -333,7 +349,8 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   endorse: record({ proposalId: must('proposal', hash) }),
   withdraw_proposal: record({ proposalId: must('proposal', hash) }),
   guardians: record({ guardians: orNull('guardians', guardians) }),
-  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.limit === undefined)) }),
+  recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), commitments: must('commitments', list(hash, MAX_GUARDIANS, MAX_GUARDIANS)), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.limit === undefined)) }),
+  recovery_number: record({ deviceHex: must('device', key), guardianHex: must('guardian', key), valueHex: must('value', hash) }),
   recovery_share: record({ principalHex: must('key', key), sealedShare: must('share', sealedShare) }),
   cancel_recovery: record({ principalHex: must('key', key) }),
   recover: record({ principalHex: must('key', key) }),

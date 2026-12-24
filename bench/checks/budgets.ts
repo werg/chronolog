@@ -21,8 +21,8 @@ export const BUDGET = {
     authorPublic: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2700, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
     uploadPublic: { signs: 1.31, verifiesDeployed: 3.81, verifyRequests: 5.06, requests: 2.25, serviceStoreReads: 4.12, signedBytes: 700, wireSent: 8800, wireReceived: 13400, linkBytes: 0, noticeTags: 1 },
     receivePublicViaService: { signs: 1.62, verifiesDeployed: 2.88, verifyRequests: 2.88, requests: 2.25, serviceStoreReads: 2.56, signedBytes: 2500, wireSent: 6900, wireReceived: 6800, linkBytes: 0, noticeTags: 1 },
-    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 0 },
-    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 2 },
+    authorPrivate: { signs: 2.25, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 2800, wireSent: 0, wireReceived: 0, linkBytes: 0, noticeTags: 1 },
+    uploadPrivate: { signs: 2.56, verifiesDeployed: 5.06, verifyRequests: 10.06, requests: 2.25, serviceStoreReads: 3.81, signedBytes: 3400, wireSent: 17900, wireReceived: 31600, linkBytes: 0, noticeTags: 1 },
     receivePrivateViaService: { signs: 1.62, verifiesDeployed: 6, verifyRequests: 7.25, requests: 2.25, serviceStoreReads: 4.44, signedBytes: 2000, wireSent: 5000, wireReceived: 25100, linkBytes: 0, noticeTags: 2 },
     // Relayed frames name a listed author by key id (2026-12-14): 2,172 and 2,099 signed bytes before
     presenceUpdate: { signs: 2.25, verifiesDeployed: 3.5, verifyRequests: 4.75, requests: 2.25, serviceStoreReads: 0, signedBytes: 310, wireSent: 8900, wireReceived: 100, linkBytes: 0, noticeTags: 0 },
@@ -52,7 +52,8 @@ export const BUDGET = {
     // small frame, 4,856 and 4,861 bytes in every run. Before, `linkBytes` of an unsettled window
     // measured 9.7k to 25k (echoed facts and votes, the last window's votes, presence),
     // gated at 16,500 and 11,700.
-    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 8.5, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
+    // Store reads (2026-12-24): 4 each, the entry's three rows and the pull of it. What a voting service owes it looks up once for all writes of `quietMs`.
+    receivePublicViaPeer: { signs: 5.06, verifiesDeployed: 6.94, verifyRequests: 13.5, requests: 10.06, serviceStoreReads: 6, signedBytes: 9100, wireSent: 29900, wireReceived: 32900, dataLaneBytes: 4856, noticeTags: 3 },
     // Over a link (2026-12-14, link keys): unsigned link frames sealed under the link's ML-KEM key.
     // Before, each was one signed frame: 1 sign, 1 verification, 5,502 and 5,411 link bytes.
     presenceUpdateViaLink: { signs: 0, verifiesDeployed: 0, verifyRequests: 0, requests: 0, serviceStoreReads: 0, signedBytes: 0, wireSent: 0, wireReceived: 0, linkBytes: 240, noticeTags: 0 },
@@ -68,32 +69,36 @@ export const BUDGET = {
   coldJoin: {
     peersOnly: { reducesPerTailFact: 2.5, factVerifiesPerTailFact: 1.25, claimVerifies: 1 } as Record<string, number>,
   },
-  /** Per page size: per member-minute ceilings, idle and active (`server-load.check.ts`, mesh on). */
+  /**
+   * Per page size: per member-minute ceilings, idle and active (`server-load.check.ts`, mesh on). Active is a quarter of an hour (2026-12-24): a write is final
+   * a second after it now, so its votes and the checkpoints fall into the minutes measured. Before, five minutes were measured and the votes came ten minutes
+   * later. With 6 members, over an hour each way: 3.08 -> 1.25 requests, 13.4 -> 7.9 store reads, 7.4 -> 4.8 writes, 31.6 -> 25.4 kB.
+   */
   serverLoad: {
     '2': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 8 },
-      active: { requestsPerMemberMinute: 7, storeReadsPerMemberMinute: 6.5, wireBytesPerMemberMinute: 51_000, linkFramesPerMemberMinute: 15 },
+      active: { requestsPerMemberMinute: 4.75, storeReadsPerMemberMinute: 17.3, wireBytesPerMemberMinute: 41_000, linkFramesPerMemberMinute: 15 },
     },
     // Idle link frames were 150 a member-minute before frames stopped being forwarded inside a full mesh
     '6': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 40 },
-      active: { requestsPerMemberMinute: 5.5, storeReadsPerMemberMinute: 4.5, wireBytesPerMemberMinute: 40_000, linkFramesPerMemberMinute: 75 },
+      active: { requestsPerMemberMinute: 1.75, storeReadsPerMemberMinute: 8.1, wireBytesPerMemberMinute: 30_500, linkFramesPerMemberMinute: 75 },
     },
     '12': {
       idle: { requestsPerMemberMinute: 0, storeReadsPerMemberMinute: 0, linkFramesPerMemberMinute: 260 },
-      active: { requestsPerMemberMinute: 5, storeReadsPerMemberMinute: 3.5, wireBytesPerMemberMinute: 35_000, linkFramesPerMemberMinute: 340 },
+      active: { requestsPerMemberMinute: 1.1, storeReadsPerMemberMinute: 5.6, wireBytesPerMemberMinute: 27_000, linkFramesPerMemberMinute: 340 },
     },
   } as Record<string, { readonly idle: Record<string, number>; readonly active: Record<string, number> }>,
   /**
    * A reader's device opening a page (`page-log.check.ts`, default sizes: 24 and 48 facts before the
-   * checkpoint, 6 after). Set on 2026-12-14 from the measured values (cold join: 6 reducer calls, 10
-   * fact and 19 signature verifications, 6 requests, the same at both sizes; warm open: none of
+   * checkpoint, 6 after). Set on 2026-12-14 from the measured values (cold join: 6 reducer calls,
+   * 19 signature verifications, votes among them, 6 requests, the same at both sizes; warm open: none of
    * them) at 1.25x + 1. Each tail fact is folded exactly once, and a warm open of an unchanged log
    * folds and verifies nothing and asks the service nothing. The two wall times are coarse ceilings
    * (measured 70-80 ms cold, 15 ms warm), against order-of-magnitude regressions only.
    */
   pageLog: {
-    coldJoin: { reducesPerTailFact: 1, factVerifies: 13.5, verifies: 24.75, requests: 8.5 },
+    coldJoin: { reducesPerTailFact: 1, verifies: 24.75, requests: 8.5 },
     coldRead: { readMs: 3_000, requests: 8.5 },
     warmOpen: { reduces: 0, verifies: 0, requests: 0, reopenMs: 2_000 },
   } as Record<string, Record<string, number>>,
@@ -102,5 +107,5 @@ export const BUDGET = {
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
    * loading it when it is used, not from a higher limit.
    */
-  pageSize: { tab: 39_700, worker: 679_500, open: 740_600 },
+  pageSize: { tab: 37_500, worker: 668_500, open: 728_500 },
 } as const

@@ -8,7 +8,7 @@ import type { PrincipalId } from '@chronolog/canonical'
 import { workerOf } from './authority-members.js'
 import {
   approvalByProposal, authorityStateOf, capable, deviceSubjectOf, groupAdmits, isBannedSigner, recoveryShareCount,
-  type AuthorityGenesis, type AuthorityRegisters, type GrantRegister, type SealedRecoveryShare, type WorksFor,
+  type AuthorityGenesis, type AuthorityRegisters, type GrantRegister, type RecoveryExchange, type SealedRecoveryShare, type WorksFor,
 } from './datalog-authority.js'
 
 export interface LogStanding {
@@ -24,8 +24,8 @@ export interface LogStanding {
   readonly worksFor: Pick<WorksFor, 'person' | 'page'> | null
   /** What was granted to it, its account or a group it is in. */
   readonly grants: readonly Pick<GrantRegister, 'role' | 'target' | 'untilMs'>[]
-  /** The epochs of the key groups it holds. */
-  readonly epochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
+  /** The current epoch of each key group it holds. */
+  readonly epochs: Readonly<Record<string, string>>
   /** While it waits and only the page's quorum lets it in: the proposal for it, and how many have to confirm still. */
   readonly approval: { readonly proposalId: string | null; readonly endorsements: number; readonly threshold: number; readonly missing: number } | null
   /** Its own request for recovery, and the shares its guardians sealed to it. */
@@ -43,6 +43,8 @@ export interface StandingRecovery {
   readonly threshold: number
   readonly readyAtMs: number
   readonly shares: readonly { readonly shareIndex: number; readonly shareCommitment: string; readonly sealed: SealedRecoveryShare }[]
+  /** The guardians that answered with a value for the number both compare, and whether this device has opened its own to them. */
+  readonly numbers: readonly { readonly principalHex: PrincipalId; readonly shareIndex: number; readonly label?: string; readonly valueHex: string; readonly opened: boolean; readonly shared: boolean }[]
 }
 
 export interface StandingGuard {
@@ -57,6 +59,9 @@ export interface StandingGuard {
     readonly readyAtMs: number
     /** Whether this guardian answered it, and how many did, of how many. */
     readonly answered: boolean
+    /** The device's commitment for this guardian, what this guardian answered to it, and what the device then opened. */
+    readonly commitmentHex: string
+    readonly number: RecoveryExchange | null
     readonly shares: number
     readonly threshold: number
   }[]
@@ -70,6 +75,12 @@ export function recoveryOf(regs: AuthorityRegisters, who: PrincipalId): Standing
     shares: g.guardians.flatMap(({ principalHex, shareIndex, shareCommitment }) => {
       const sealed = Object.hasOwn(asked.shares, principalHex) ? asked.shares[principalHex] : undefined
       return sealed === undefined ? [] : [{ shareIndex, shareCommitment, sealed }]
+    }),
+    numbers: g.guardians.flatMap(({ principalHex, shareIndex, label }) => {
+      const number = Object.hasOwn(asked.numbers, principalHex) ? asked.numbers[principalHex] : undefined
+      return number === undefined ? [] : [{
+        principalHex: principalHex as PrincipalId, shareIndex, ...(label !== undefined ? { label } : {}), valueHex: number.answerHex, opened: number.openingHex !== undefined, shared: Object.hasOwn(asked.shares, principalHex),
+      }]
     }),
   }
 }
@@ -90,14 +101,14 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
     worksFor: worker === undefined ? null : { ...(worker.person !== undefined ? { person: worker.person } : {}), ...(worker.page !== undefined ? { page: worker.page } : {}) },
     grants: [...regs.grants.values()].filter(x => mine.has(x.subject)).map(({ role, target, untilMs }) => ({ role, target, ...(untilMs !== undefined ? { untilMs } : {}) })),
     epochs: Object.fromEntries([...regs.groups].filter(([group]) => groupAdmits(genesis, regs, group, who, nowMs))
-      .map(([group, { currentEpoch, minWriteEpoch }]) => [group, { currentEpoch, minWriteEpoch }])),
+      .map(([group, { currentEpoch }]) => [group, currentEpoch])),
     approval: approval && { proposalId: approval.proposalId, endorsements: approval.endorsements, threshold: approval.threshold, missing: approval.missing },
     recovery: recoveryOf(regs, who),
     guards: g === null || guard === undefined ? null : {
       keyringHex: g.keyringHex, shareIndex: guard.shareIndex, sealedShare: guard.sealedShare,
       requests: [...regs.recoveryRequests].map(([principalHex, r]) => ({
         principalHex, wrapKeyHex: r.wrapKeyHex, ...(r.label !== undefined ? { label: r.label } : {}), requestedAtMs: r.requestedAtMs, readyAtMs: r.requestedAtMs + g.delayMs,
-        answered: Object.hasOwn(r.shares, who), shares: recoveryShareCount(g, r), threshold: g.threshold,
+        answered: Object.hasOwn(r.shares, who), commitmentHex: r.commitments[guard.shareIndex - 1]!, number: (Object.hasOwn(r.numbers, who) ? r.numbers[who] : undefined) ?? null, shares: recoveryShareCount(g, r), threshold: g.threshold,
       })).sort((a, b) => a.requestedAtMs - b.requestedAtMs || (a.principalHex < b.principalHex ? -1 : 1)),
     },
     signing: Object.hasOwn(regs.signers.devices, who) || Object.hasOwn(regs.signers.proofs, who) || Object.hasOwn(regs.signers.helpers?.weights ?? {}, who)

@@ -1,4 +1,4 @@
-//! What a domain keeps of a source it goes by (docs/SHOWN.md §3), in the bytes that stand in its state.
+//! What a domain keeps of a source it goes by (docs/SHOWN.md §4), in the bytes that stand in its state.
 
 use crate::value::Item;
 use crate::word::{Made, Seen, Word};

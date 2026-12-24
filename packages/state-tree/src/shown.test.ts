@@ -45,6 +45,18 @@ describe('a log that introduces itself', () => {
     expect(code(() => take({ ...good, word: [start, steps, said] }))).toBe('taken')
   })
 
+  it('nor with a list that names a signer twice, or out of order: each has one place', () => {
+    const good = show(src.of, src), [[kind, now, lists, part], steps, said] = good.word as [unknown[], unknown[], unknown[]], list = (lists as [string, unknown[]][])[0]![1], members = list[7] as unknown[][]
+    const why = (twisted: unknown[][]): string => {
+      try { take({ ...good, word: [[kind, now, [['roots', list.with(7, twisted)]], part], steps, said] }); return 'taken' } catch (error) { return (error as { reason?: string }).reason ?? String(error) }
+    }
+    expect(members.length).toBeGreaterThan(1)
+    // Refused for its form, so also from a log whose genesis has such a list
+    expect(why([members[0]!, members[0]!.with(0, members[1]![0])])).toBe('a signer is wrong')
+    expect(why([members[1]!.with(0, members[0]![0]), members[0]!.with(0, members[1]![0])])).toBe('a signer is wrong')
+    expect(why(members)).toBe('taken')
+  })
+
   it('says which kinds this version does not know', () => {
     const good = show(src.of, src), [start, steps, said] = good.word as unknown[][]
     expect(code(() => take({ ...good, word: [start, steps, ['sample', ...said!.slice(1)]] }))).toBe('shown:kind')
@@ -239,6 +251,8 @@ describe('the part of an entry', () => {
 it('a rule is said in one form', () => {
   const rule: SourceRule = { ...RULE, who: [phone.id, service.id], need: [1, 2], from: { number: 3, hash: 'ab'.repeat(32) }, age: 9 }, said = sourceValue('home', rule)
   expect(readSourceRule(said)).toEqual({ name: 'home', rule })
+  expect(readSourceRule({ name: 'home' })).toEqual({ name: 'home', rule: null })
+  expect(readSourceRule({ name: 'a/b' })).toBeNull()
   const wrong: Record<string, unknown>[] = [{ name: '' }, { name: 'a/b' }, { name: 'x'.repeat(65) }, { of: [src.log] }, { of: [src.from.log, 'app'] }, { at: [] }, { at: [[]] }, { need: [1, 1] }, { need: [2, 1] }, { need: [-1, 2] }, { who: [] },
     { who: [phone.by, phone.by] }, { who: [phone.id] }, { sample: 5 }, { old: -1 }, { age: 1.5 }, { stronger: 'maybe' }, { from: 3 }, { from: { number: 1 } }, { more: 1 }]
   for (const w of wrong) expect(readSourceRule({ ...said, ...w }), JSON.stringify(Object.keys(w))).toBeNull()

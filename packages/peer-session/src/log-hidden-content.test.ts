@@ -1,4 +1,4 @@
-import { give, given } from './entries.fixture.js'
+import { handIn, give, given } from './entries.fixture.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -21,7 +21,7 @@ const LENGTHS = `export default {
 }`
 const GROUP = '7'.repeat(64), KEY = generateEpochKey()
 const SLACK = 1_000, WINDOW = 1_000
-const FINALITY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const
+const FINALITY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const
 
 async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   const sealed = domain !== 'authored' && domain.privacy !== undefined
@@ -42,7 +42,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
       genesis, identity, orderingKey: orderingKeyOf(identity), host: extra.host ?? service, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
       ...(extra.trust !== undefined ? { checkpoints: { trust: extra.trust } } : {}),
     })
-    if (sealed) a.session.setGroupKey(GROUP, 1, KEY)
+    if (sealed) a.session.setGroupKey(GROUP, KEY)
     return a
   }
   const app = await open(owner)
@@ -183,20 +183,24 @@ describe('hidden content', () => {
   }, 60_000)
 
   it('keeps nobody\'s write out: a fact is hidden only once a batch settled it, and only where a batch did', async () => {
-    const { clock, service, genesis, owner, app, settle, write, stored } = await page()
-    const x = await write(app, 'x')
+    const { clock, service, genesis, owner, writer, app, open, settle, write, stored } = await page()
+    // The device that orders the domain hears of it over a link, and gives no batch before it syncs
+    const w = await open(writer)
+    await w.sync()
+    const x = await write(w, 'x')
+    await give(app.session, 'notes', await given(w.session, 'notes', [x]))
     await expect(app.hide([x])).rejects.toThrow(/HIDE_NOT_SETTLED/u)
     await expect(app.withdraw([x])).rejects.toThrow(/AUTHORITY_WITHDRAW_ORDERED/u)
     // A moderator that names a height that did not settle it takes nothing from the service
     const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
-    expect(await service.submitAuthorityEntry(genesis.logId, forced)).toMatchObject({ ok: true })
+    expect(await handIn(service, genesis.logId, { domain: 'authority', ...forced })).toMatchObject({ ok: true })
     expect((await stored(x))!.entry).toBeDefined()
     // Once the batch at that height settles it, the content goes
     await settle()
     const height = app.session.settledHeight('notes', [x])
     expect(height).toBe(1)
     expect((await stored(x))!.entry).toBeUndefined()
-    await app.close()
+    await Promise.all([app.close(), w.close()])
 
     const authored = await page('authored')
     const y = await authored.write(authored.app, 'y')

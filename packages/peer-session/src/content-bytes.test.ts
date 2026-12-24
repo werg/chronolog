@@ -3,7 +3,7 @@ import { CONTENT_CHUNK_BYTES, putContentBytes, readContentBytes } from './conten
 import type { ContentReference, ContentUpload } from './content.js'
 import { deferred, payload } from './content-test-fixture.js'
 
-const reference: ContentReference = { profile: 'authored-content-v1', applicationId: 'ab'.repeat(32), id: 'cd'.repeat(32), epoch: 0, bytes: 1, mediaType: 'application/octet-stream' }
+const reference: ContentReference = { profile: 'authored-content-v1', applicationId: 'ab'.repeat(32), id: 'cd'.repeat(32), epoch: 'ef'.repeat(32), bytes: 1, mediaType: 'application/octet-stream' }
 afterEach(() => vi.restoreAllMocks())
 describe('bounded byte conveniences', () => {
   it('checks an explicit read ceiling before invoking a source or allocating its body', async () => {

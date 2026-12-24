@@ -1,57 +1,254 @@
 # Going by another log
 
-A log can go by what stands in another one: a page by the roles in an organisation's log, a shop by a payment in a ledger, a page by a price that another
-page keeps. There is one way for all of them. **An entry shows rows of the other log, whose word their root is, and one proof for all of them.** It is
-checked before any program runs, and everybody who has the entry comes to the same answer. Nobody asks the other log's service.
+A log can go by what stands in another one. There are three uses, and one way for all of them:
 
-Code: `packages/kernel/src/shown.ts` (the part's form), `packages/state-tree/src/shown.ts` (the check), `packages/peer-session/src/show-rows.ts` (making one).
+| | For example | The log says once | |
+|---|---|---|---|
+| **People** | Whoever may write in a team's log may write on its pages | whose people count, and what they may do here | §1 |
+| **A row** | A shop takes an order as paid when the payment stands in a ledger | whose rows its programs may be shown | §2 |
+| **A release** | A page's program is brought up to date when a new version is out | which line a program follows | §3 |
 
-## 1. The part of an entry
+An entry of the one log **shows** rows of the other: the rows, one short proof that they stand in that log's state, and the signatures of that log's own signers under the state.
+It is checked before any program runs. Everybody who has the entry comes to the same answer, with nothing but the entry, so nobody has to reach or trust the other log's service.
 
-`["shown/<n>", of, root, word, rows, proof]`
+In all three the reading log first gives the other one a name, with `setSource(name, …)`. That is a **source** (§4). An owner or
+admin does it, or, for one domain's programs, whoever may `bind` there. `setSource(name, null)` undoes it.
+
+The examples below are whole programs but for their first lines, and are run by the tests: [`people-from-home`](../examples/people-from-home.mjs),
+[`row-from-another-log`](../examples/row-from-another-log.mjs), [`release-line`](../examples/release-line.mjs). What they share is in [`logs.mjs`](../examples/logs.mjs): one service, a new
+log, a device that opens it, and `soon`, which asks until there is an answer. §4 to §7 have the exact form, for whoever builds a reader of their own.
+
+Code: `packages/kernel/src/shown.ts` (the form), `packages/state-tree/src/shown.ts` (the check), `packages/peer-session/src/show-rows.ts` (making one), `rust/core/shown` (the check in Rust).
+
+## 1. People from another log
+
+People can be in a page because of what they are somewhere else: in their Home, or in their team's log.
+
+```js
+// A team's log, its Home, where Ann may write
+const home = await openLog(await newLog(olga, ['chat']), olga)
+await home.admitMember({ principalHex: ann.id, role: 'writer' })
+
+// A page. Whoever may write in the Home may write here
+const pageGenesis = await newLog(olga, ['notes']), page = await openLog(pageGenesis, olga)
+await page.setSource('home', { logId: home.logId })
+await page.grant({ subject: 'from:home/writer', role: 'writer' })
+
+// Ann comes in by herself: her Home is open on her device, and the page is told nothing about her
+const annsHome = await openLog(home.genesis, ann), entrance = new LogEntrance({ host: service, logId: page.logId, identity: ann })
+await soon(() => annsHome.session.seatFor('home', ['writer']), 'the Home signs who is in it')
+await entrance.join({ seatOf: annsHome.session, source: 'home', audiences: ['writer'] }, annsHome.session.seatSecrets)
+const annsPage = await openLog(pageGenesis, ann)
+assert.equal(annsPage.can('write'), true)
+console.log('Ann came in by her Home')
+
+// The Home lets her go. Nobody does anything in the page
+await home.removeDevice(ann.id)
+await soon(() => !page.isMember(ann.id), 'Ann is out of the page')
+console.log('and is out with it')
+```
+
+While somebody has both logs open, let the page hear from the other one: `const stop = page.hearFrom(home)`. In the example one service holds both logs and does it by itself.
+
+### How it works
+
+`from:<source>/<audience>` is a group like any other, but nobody is put into it by name. **Whoever has a seat in that audience shows it and is in,** with nobody
+else there: their join holds `seated` and the rows of their seat and of the cohort that leads to the audience ([AUTHORITY_MODEL](AUTHORITY_MODEL.md) §2.10). The page keeps
+the seat's record and until when it leads there. It learns the seat's number, that one cohort and the device, and never the list of people.
+
+**What the other log takes away ends here** as soon as anybody shows the page a newer root. The audience's row says when somebody last lost the right (`lost`) and whose seats
+those were (`left`). An entry that shows `lost` has to show those seats too, or it is refused, so whoever brings the news leaves nobody out. Three bring it:
+
+- the service, where it holds both logs, unasked and with nobody online (`LogService.tell`);
+- a device that has both open (`app.hearFrom(home)`), which waits up to 2 s and says only what nobody has said;
+- whoever comes in next: with a root from after the loss.
+
+For that the other log's state has to be signed. Its signers do so from the first time that somebody asks for a seat to show it elsewhere (`refresh`, which a session writes
+by itself): after each change of people's rights, with one vote for all that happens within a second or so, and once a day without one. A log that nobody goes by signs
+nothing for this.
+
+**How long can somebody go on here whom the other log removed?** Where the service has both logs, or one device has both open: some seconds. Otherwise until the next time
+that one of these three brings a newer root, and **nothing says when that is.** Mostly it is soon, since everybody else who is in by that log has both. A page that can't
+rely on it sets `age` in the source's rule: whoever is in by the other log is then out so long after the last root that showed them in it. It is off by default; a page
+that approves every device (`approvalScope: 'every'`) gets it with 14 days (`setSource`, `setApprovalScope`). While both logs are in use nobody notices, for once half the
+time is gone whoever brings the news shows everybody again. Whoever was away for longer comes back with nobody else there: their own device has both logs, shows the page the
+newer root and then sends what they wrote meanwhile.
+
+- **Give the other log at least three signers who don't go away together.** If all of them are away for longer than `age`, everybody who is in by that log is out until one is back.
+- **The page's owner is in by their own right** and never only by a seat, so that somebody can always change the rule.
+- Take days, not hours: the other log signs at least once a day while one of its signers is there.
+
+**Whether news still comes** shows in `app.sources()`: `heardMs` is the time of the newest root the page has seen of each log, to stand in its list of people. A root is shown at
+least once a week, also if nothing changed. (`stronger: 'stop'` is about something else: a log
+whose signers were replaced against their will.)
 
 | | |
 |---|---|
-| `of` | The name of a source of this domain; or `[log, domain]` for a log that introduces itself; or `null`: nobody's word |
-| `root` | 32 bytes, the root of the other domain's state ([STATE_TREE.md](STATE_TREE.md)) |
-| `word` | Whose word that is (§2), or `null` if the source's record holds this root |
-| `rows` | `[[path, taker or null], …]`. A path begins at the top of the other domain. `taker`: see §4. Without rows the entry only brings a newer root |
-| `proof` | One witness for all the paths, also that nothing stands there |
+| The other log moves on while somebody joins | Nobody is refused for it. Only a root from before somebody's loss of *that* audience counts no more |
+| Somebody loses a device there | That device is out here, and their others stay |
+| `removePerson` here, by their seat | They stay out, whatever the other log says, until somebody who may let people in shows their seat |
+| `removeDevice` here | That device alone |
+| Somebody waits for approval, and loses the right there meanwhile | Their request goes, with the same news. Whoever it isn't about waits on and need not ask again |
+| The page approves who comes in | Adding a source is the owner's act and names everybody in the audiences that are given something: **they get in without asking,** with each of their devices. With `approvalScope: 'every'` each device waits. Whoever waits is in by their seat once approved |
+| A device that is in the other log on a sign-in's word alone | It is so here too, by what its seat says, and counts like one that a sign-in let in here: where the page approves, its person waits once. As soon as somebody confirms it there, whoever has both logs says so here |
+| The source goes, or is another log from now on | Everybody who came by it is out |
+| It splits, or ends by a stronger step (`stop`) | The same, by the entry that shows it |
 
-- **At most** 16 parts, 64 rows in each, and 384 KiB together. An entry with more is refused before anybody checks a signature.
-- **If one part is wrong the whole entry is refused** with a code (§5), and changes nothing.
-- **Only a root with a cut counts.** An early root ([FINALITY.md](FINALITY.md)) may be shown to people as not closed yet. No log acts on one.
-- **The signers' whole keys travel beside the entry,** each once, as for whoever signed the entry itself. In a private domain they are sealed in it
-  ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §5). So a device never has to judge an entry without them.
+## 2. A row of another log
 
-**With `of: null`** the root is nobody's word. A program that holds a root of its own compares it, for example a closed vault with the last root of the log it
-belonged to.
+```js
+// A log that keeps payments, each under a key of its own
+const payments = await openLog(await newLog(bank, ['payments']), bank)
+await bind(payments, 'payments', `export default {
+  reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.id]: tx.payload } } },
+}`)
+await payments.write('payments', 'pay', { id: 'p-7f3a', order: 41, amount: 20 })
 
-## 2. The word
+// A shop. Its owner says once whose word counts, and calls that log "bank"
+const orders = await openLog(await newLog(shop, ['orders']), shop)
+await bind(orders, 'orders', `export default {
+  reduce(state, tx) {
+    const same = (a, b) => JSON.stringify(a) === JSON.stringify(b), { rows } = (tx.shown || []).find(s => s.of === 'bank') || { rows: [] }
+    // Whoever wrote this chose the rows. So look which ones they are, and that the payment is taken here: then it counts once
+    const paid = rows.find(({ path, taken }) => path.length === 3 && path[1] === 'payments' && same(taken, ['topic', 'orders']))
+    if (!paid) return { ok: false, code: 'no_payment' }
+    const says = name => rows.find(({ path }) => same(path, [...paid.path, name]))?.value
+    return { ok: true, state: { ...state, [says('order')]: { paid: says('amount') } } }
+  },
+  query(state) { return state },
+}`)
+await orders.setSource('bank', { logId: payments.logId, domain: 'app', topics: ['payments'] }, { for: 'app' })
 
-`[start, steps, votes]`
+// Anybody who may read the payment shows it: these rows, one short proof, and the signatures under it
+const payment = ['topic', 'payments', 'p-7f3a']
+const rows = [{ path: payment, taker: ['topic', 'orders'] }, { path: [...payment, 'order'], taker: null }, { path: [...payment, 'amount'], taker: null }]
+const shown = await soon(() => payments.show('app', rows, { as: 'bank' }), 'the payment is final and signed')
+const paid = async () => (await (await orders.submit({ updates: [{ topic: 'orders', command: 'paid', input: null }], shown })).materialized())
+assert.equal((await paid()).outcome, 'accepted')
+assert.deepEqual(await orders.query('orders', null), { 41: { paid: 20 } })
+console.log('Order 41 is paid')
 
-| | |
-|---|---|
-| `start` | `["genesis", now, lists, part]`, with the genesis part `start` shown against the log's id; or `["step", now, lists, number, before, changes]`, a step the reader has seen, by what its hash is made of |
-| `now` | Who changes who signs, whole or as its hash |
-| `lists` | `[[purpose, list or its hash], …]`, all of them |
-| `steps` | The steps since, each with the entries that made it |
-| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root |
+// The same payment again
+assert.equal((await paid()).rejectionCode, 'shown:taken')
+console.log('and no other with the same payment')
+```
 
-- **The reader takes no list from what it is shown.** All the hashes in `start` have to make the hash of a step it has seen, or the genesis' own.
-- **A list's hash** is SHA-256 over CBOR `["chronolog/signer-list/v1", { rules, settings, need, least, liars, total, count, root }]`. `root` is that of a tree
-  over the signers in the order of their ids. So a word shows only those who signed. Where steps are walked it shows the lists whole, since the rule by
-  which one follows from another looks at everybody ([SIGNER_REMOVAL.md](SIGNER_REMOVAL.md)).
-- **Steps follow one another.** Each is checked by the log's own rule.
-- **The list that counts** is `roots:<domain>` where the log has one, else `roots`.
-- **A kind that a version doesn't know** (the first word of `start` or `votes`) is refused with `shown:kind`.
+- `for: 'app'` names the domain of the shop whose programs are shown the rows. That domain keeps the source itself. Without `for` a source is for people and releases, and the
+  authority keeps it.
+- A payment is a map, and a map is shown as how many members it has. So the two members that the shop needs are rows of their own. All three share one proof.
+- `taker` says that the row is taken here: by the state of the topic `orders`, once and for all. A row that is only read, like a price, has `taker: null`.
+- **The program looks at `of` and `path`,** since whoever wrote the entry chose them.
+- Without `as` the log introduces itself: `of` is then `[log, domain]`, and no `setSource` is needed. The program decides whether it goes by a log that it knows the id of.
+- The write is refused, with a code in `rejectionCode`, before the program runs if anything about the row is wrong (§7).
 
-A device checks the signatures of a word once and remembers it, whoever brings it.
+### What the program gets
 
-## 3. A source and its record
+A command finds what its entry shows in `ctx.shown`, one for each part, and a program that takes JSON finds it in `tx.shown`, with bytes as lowercase hex:
 
-A domain says once by whom it goes, and from then on entries name that source. Whoever may `bind` there says `["say/0", "source", rule]`:
+```
+{ of, root, by: { throughMs, authorityMs, step, weight } or null, rows: [{ path, found, value, taken }] }
+```
+
+`throughMs` says up to when the other state has everything. `found` is `false` where nothing stands. A map, a list or a long text gives its count: show the
+rows in it. Batch programs don't take such parts yet (`SHOWN_NOT_READ:<topic>`).
+
+### Making and checking one
+
+`show` takes the newest state that enough of the log's signers signed. A device that signs states signs the one it has, once, however often it is shown.
+Any other member that may read the domain shows the last one published. Null: nothing signed can be shown yet, or a
+row that is to be taken isn't in a signed state yet, since a write counts for others once it is final. Ask again after the next sync.
+`session.showRows(checkpoint, hints, rows)` does the same for a checkpoint of one's own choice.
+
+Bytes that came another way are checked with `checkShown(bytes, record, at)`, where the bytes are CBOR `[part, keys]` and `at` is the date they are judged for. Rust has
+the same in `rust/core/shown`.
+
+### A row that is taken once
+
+A deposit or a message may count once. The bringer names a `taker`: the path in the reading domain where the state of whoever takes it lies, for example
+`["topic", "payments"]`. The domain then keeps a mark ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §3) and refuses every later entry that takes the same row for the
+same taker, with `shown:taken`.
+
+- The program sees `taken` beside the row. **One that must not count a row twice asks for it,** and that `taken` is where its own state lies.
+- The mark goes by the row's place and not by what stands there. So whoever offers rows to be taken keeps each in a map, under a key that nobody can guess,
+  and writes it once.
+- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes with the day the end falls on. The proof covers that member too, or that
+  there is none (`pathsOf`). In a private domain the second shows the places of the row's other members, so write `ends: null` there.
+
+## 3. A program from a release line
+
+```js
+// Where the program is released
+const releases = await openLog(await createReleaseChannelLog(service, { creator: maker }), maker)
+const channel = await ReleaseChannelClient.bind(releases)
+const release = async (version, code) => {
+  await channel.stage(stream, [{ key: 'pkg/notes', version, commitSha: '1'.repeat(40), pkgRef: await publish(releases, code), stateSchemaVersion: '1' }])
+  await soon(() => channel.sign(), 'the release is final and signed')
+}
+await release('1.0.0', notes(''))
+
+// A page that follows it, from the release that is out now
+const page = await openLog(await newLog(owner, ['notes']), owner), [[, first]] = await channel.streamEntries(stream)
+await page.setSource('desk', { logId: releases.logId, domain: 'release', topics: ['releases'] })
+await bind(page, 'notes', notes(''), {
+  follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion },
+})
+await page.admitMember({ principalHex: ann.id, role: 'writer' })
+
+// Ann writes here and administers nothing. Her app opens the release log beside the page
+const annsPage = await openLog(page.genesis, ann)
+annsPage.hearFrom(await openLog(releases.genesis, ann))
+await release('1.1.0', notes('!'))
+await soon(() => annsPage.followedReleases()[0].line.seq > first.seq, 'the new release runs')
+await annsPage.write('notes', 'add', { id: 'a', text: 'hello' })
+assert.deepEqual(await annsPage.query('notes', null), { a: 'hello!' })
+console.log('1.1.0 runs, and nobody had to do anything')
+// What people should hear of, each once: a release that could not take over the state, was taken back, or waits for an administrator
+assert.deepEqual(await annsPage.releaseNotices(), [])
+```
+
+The line is the topic `releases` of a log made with `createReleaseChannelLog` ([SOVEREIGN_UPDATES](SOVEREIGN_UPDATES.md)).
+
+### How it works
+
+A topic's program can follow a release line: a row in the state of another log that says which release is out (`chronolog/release-channel`,
+[SOVEREIGN_UPDATES](SOVEREIGN_UPDATES.md)). An administrator says so when binding it, and says at which release it stands. From then on **anybody who may write to the topic
+puts in what is out,** with no administrator there. `followedReleases()` says how it stands with each binding:
+`{ topics: ['notes'], line: { seq: 13, … }, withdrawn: null, refused: null, waits: null }`.
+
+The entry is a `rebind` with `release`, and it shows four fields of the row: `seq`, `code`, `revoked` and `reason`. `code` is the hash of all that a binding takes from a
+release, which the entry itself brings. Every device compares the two (`AUTHORITY_RELEASE` if they differ), so whoever brings a release can choose nothing about it.
+
+**Nothing but the program changes:** its module, export and imports. The topics, the config, the grants, the interpreter and the builtins stay. A release says which builtins and
+which interpreter it needs. If the binding lacks one, the release waits for an administrator, and `followedReleases()` says for what.
+
+- **Never back.** The binding remembers `seq`, and a release with the same or a lower number is refused.
+- **A release that was taken back** is not put in. Where it runs already it runs on, and `followedReleases()` gives the line's reason (`withdrawn`) until the next one is there.
+- **An administrator's own version ends it.** A rebind to another module follows no line unless it names one. A rebind with the same module keeps the line.
+- A sealed binding takes no release either, and the source's rule says whose word counts, as for any source.
+- What isn't bound with `follows` stays as it is until an administrator changes it.
+
+A release can be shown once its entry is final and a device that signs states for its log has signed what the log says then. A device that stays open does so by itself when the log
+has been quiet for a while. A tool that releases and ends calls `ReleaseChannelClient.sign()` until it is true.
+
+### Converting the state
+
+A release says in which form its program has the state (`stateSchemaVersion`), which others it takes as they are (`compatibleSchemaVersions`), and which program converts
+others (`migrationProgram`). Every device runs that program at the place of the change in the order of the log, over the state before it, and gets the same. It reads the topic's
+state and config and nothing else, and what it gives is the new state of that topic.
+
+**All or nothing.** If it fails, runs out of fuel or gives something that can't be a state, for one topic of the binding, then the former program runs on for all of them with
+the state as it was, and `followedReleases()` says why (`refused`). It is tried once, at its place, and not again at each opening. The next release is tried on the state that
+is really there. `releaseNotices()` gives what people should hear of, each once for a device: a release that couldn't take over the state, one that was taken back, and one that
+waits for an administrator.
+
+- An entry dated before the change comes before it, also if it arrives later: the former program takes it, and the state is converted with it.
+- An entry dated after it goes to the new program, whatever its author had in mind. A program that can tell what was written for the former one refuses it, and the write's
+  author sees that like any other refusal.
+- Opening a page takes no longer for it: a checkpoint has the converted state.
+
+## 4. A source and its record
+
+A domain says once by whom it goes, and from then on entries name that source. `setSource` writes `["say/0", "source", rule]`:
 
 | | |
 |---|---|
@@ -66,7 +263,7 @@ A domain says once by whom it goes, and from then on entries name that source. W
 | `stronger` | `"follow"` or `"stop"`: what happens when the other log goes over to a stronger step |
 | `from` | `null`: the genesis. Or the step to go on from; nothing takes the place of that one here |
 
-It never asks for less than the other log's own list does. The record is the topic `source/<name>` of the domain. No program changes it, and it stands in
+It never asks for less than the other log's own list does. `{ name }` alone takes the source back: the record is then `null`. The record is the topic `source/<name>` of the domain. No program changes it, and it stands in
 the state with a proof like any other topic:
 
 | | |
@@ -92,19 +289,50 @@ the state with a proof like any other topic:
 - **An entry that brings only a root** needs the right to write `source/<name>`.
 - Entries that only read a record don't wait for each other. Those that bring a root to it stand in one order.
 
-## 4. A row that is taken once
+## 5. The part of an entry
 
-A deposit or a message may count once. The bringer names a `taker`: the path in the reading domain where the state of whoever takes it lies, for example
-`["topic", "payments"]`. The domain then keeps a mark ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §3) and refuses every later entry that takes the same row for the
-same taker, with `shown:taken`.
+`["shown/<n>", of, root, word, rows, proof]`
 
-- The program sees `taken` beside the row. **One that must not count a row twice asks for it,** and that `taken` is where its own state lies.
-- The mark goes by the row's place and not by what stands there. So whoever offers rows to be taken keeps each in a map, under a key that nobody can guess,
-  and writes it once.
-- If the row has a member `ends`, in ms, an entry with a later date can't take it, and the mark goes some time after. The proof covers that member too, or that
-  there is none (`pathsOf`). In a private domain the second shows the places of the row's other members, so write `ends: null` there.
+| | |
+|---|---|
+| `of` | The name of a source of this domain; or `[log, domain]` for a log that introduces itself; or `null`: nobody's word |
+| `root` | 32 bytes, the root of the other domain's state ([STATE_TREE.md](STATE_TREE.md)) |
+| `word` | Whose word that is (§6), or `null` if the source's record holds this root |
+| `rows` | `[[path, taker or null], …]`. A path begins at the top of the other domain. `taker`: see §2. Without rows the entry only brings a newer root |
+| `proof` | One witness for all the paths, also that nothing stands there |
 
-## 5. Refusals
+- **At most** 16 parts, 64 rows in each, and 384 KiB together. An entry with more is refused before anybody checks a signature.
+- **If one part is wrong the whole entry is refused** with a code (§7), and changes nothing.
+- **Only a root with a cut counts.** An early root ([FINALITY.md](FINALITY.md)) may be shown to people as not closed yet. No log acts on one.
+- **The signers' whole keys travel beside the entry,** each once, as for whoever signed the entry itself. In a private domain they are sealed in it
+  ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §5). So a device never has to judge an entry without them.
+
+**With `of: null`** the root is nobody's word. A program that holds a root of its own compares it, for example a closed vault with the last root of the log it
+belonged to.
+
+## 6. The word
+
+`[start, steps, votes]`
+
+| | |
+|---|---|
+| `start` | `["genesis", now, lists, part]`, with the genesis part `start` shown against the log's id; or `["step", now, lists, number, before, changes]`, a step the reader has seen, by what its hash is made of |
+| `now` | Who changes who signs, whole or as its hash |
+| `lists` | `[[purpose, list or its hash], …]`, all of them |
+| `steps` | The steps since, each with the entries that made it |
+| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root |
+
+- **The reader takes no list from what it is shown.** All the hashes in `start` have to make the hash of a step it has seen, or the genesis' own.
+- **A list's hash** is SHA-256 over CBOR `["chronolog/signer-list/v1", { rules, settings, need, least, liars, total, count, root }]`. `root` is that of a tree
+  over the signers in the order of their ids. So a word shows only those who signed. Where steps are walked it shows the lists whole, since the rule by
+  which one follows from another looks at everybody ([SIGNER_REMOVAL.md](SIGNER_REMOVAL.md)).
+- **Steps follow one another.** Each is checked by the log's own rule.
+- **The list that counts** is `roots:<domain>` where the log has one, else `roots`.
+- **A kind that a version doesn't know** (the first word of `start` or `votes`) is refused with `shown:kind`.
+
+A device checks the signatures of a word once and remembers it, whoever brings it.
+
+## 7. Refusals
 
 | Code | |
 |---|---|
@@ -120,27 +348,3 @@ same taker, with `shown:taken`.
 | `shown:path` | The source doesn't count for that path, or nothing stands where something is to be taken |
 | `shown:proof` | The proof doesn't lead from the root to these rows |
 | `shown:taken` | The row was taken before |
-
-## 6. In a program
-
-A command finds what its entry shows in `ctx.shown`, one for each part, and a program that takes JSON finds it in `tx.shown`, with bytes as lowercase hex:
-
-```
-{ of, root, by: { throughMs, authorityMs, step, weight } or null, rows: [{ path, found, value, taken }] }
-```
-
-`throughMs` says up to when the other state has everything. `found` is `false` where nothing stands. A map, a list or a long text gives its count: show the
-rows in it. **A program has to look at `of` and `path`,** since whoever writes the entry chose them. Batch programs don't take such parts yet
-(`SHOWN_NOT_READ:<topic>`).
-
-## 7. In a session
-
-```ts
-// In the log that is shown: rows under a checkpoint that enough of its signers signed
-const shown = await session.showRows(checkpoint, hints, [{ path: ['topic', 'prices', 'tea'], taker: null }], { as: 'shop' })
-// In the log that goes by it
-await session.authorSource('app', { rule: sourceValue('shop', rule) })
-await app.submit({ updates: [{ topic: 'payments', command: 'pay', input }], shown })
-```
-
-Bytes that came another way are checked with `checkShown(bytes, record)`, where the bytes are CBOR `[part, keys]`.

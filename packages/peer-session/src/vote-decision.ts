@@ -119,7 +119,7 @@ export function noteListed(listed: Map<string, Listed[]>, lists: readonly Listin
 
 /**
  * The deciding program's state: each voter's chain as fed, and the last cut. The pinned program
- * (`rust/finality-verifiers`) keeps the same in bytes; `encodeVoteState` writes both.
+ * (`rust/core/finality-verifiers`) keeps the same in bytes; `encodeVoteState` writes both.
  */
 export class VoteChains implements Votes {
   readonly #chains = new Map<string, Chain>()
@@ -338,7 +338,7 @@ export function decideVotes(q: VoteQuestion): VoteDecisions {
   return { decisions, finalThroughMs, waitingOn: (next?.signers ?? []).filter((by, i) => voteWeight(next!, i) > 0 && votes.closedThrough(by) < target) }
 }
 
-// --- The deciding program's bytes, as `rust/finality-verifiers` reads and writes them ---
+// --- The deciding program's bytes, as `rust/core/finality-verifiers` reads and writes them ---
 
 function writeLists(w: ByteWriter, lists: readonly Listing[]): void {
   w.u32(lists.length)

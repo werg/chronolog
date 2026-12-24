@@ -7,7 +7,7 @@
 // program (here an `io` build) goes through the same rules with `buildContinuation`. A build that a
 // package of the process's descriptor pins (`tool.builds`), as an image pins those of its extension
 // modules, is taken by an executing device too; one that verifies builds it and reports a wrong pin.
-import { written } from './entries.fixture.js'
+import { handIn, written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
@@ -100,7 +100,7 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
     const ref = await putWasmContinuationProgram(a.cas, program, 'public')
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
     const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })] })
-    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
+    expect(await handIn(host, logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim, pinned }

@@ -31,7 +31,7 @@ application recipient suite. External standards adapters are explicitly separate
 | Surface | Current application construction | Main implementation |
 | --- | --- | --- |
 | Device and agent identity; operation, fork origin, record, checkpoint and attestation signatures | ML-DSA-65, checked by one protocol verification rule | `packages/protocol/src/primitives.ts`, `packages/kernel/src/entry.ts`, `packages/authority/src/` |
-| Reducer verification and authority policies | `chronolog:crypto` `crypto@5`, `verifyMLDSA65`; signed messages retain their protocol domain and canonical encoding | `packages/materializer/src/quickjs-sandbox.ts`, `packages/materializer/src/std/` |
+| Reducer verification and authority policies | `chronolog:crypto` `crypto@6`, `verifyMLDSA65`; signed messages retain their protocol domain and canonical encoding | `packages/materializer/src/quickjs-sandbox.ts`, `packages/materializer/src/std/` |
 | Ephemeral signals, presence and hidden-author entries | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/kernel/src/entry.ts` |
 | Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/log-recovery.ts` |
 | Sealed entries and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |

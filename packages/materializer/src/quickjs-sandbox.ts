@@ -1,4 +1,3 @@
-import { invocationEffectId, type InvocationEffectIdentity } from './effect-identity.js'
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import type { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
@@ -14,22 +13,21 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { effectId } from '@chronolog/kernel'
 import { isCircle, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
-  applicationEffectId,
-  commandRequestKey,
   checkRuntimeManifestCompatibility,
   canonicalEventPayload,
   canonicalJson,
   DEFAULT_RUNTIME_MANIFEST,
   normalizeJsonValue,
   type JsonValue,
-  type CommandRequestIdentity,
 } from '@chronolog/protocol'
 import {
   createEmptyProllyTreeSync,
   getProllyEntrySync,
   getProllyRootInfoSync,
+  missingBesideSync,
   missingRangeValuesSync,
   mutateProllyTreeSync,
   rangeProllyEntriesSync,
@@ -83,7 +81,7 @@ import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
 
 export const QUICKJS_RUNTIME_ID = DEFAULT_RUNTIME_MANIFEST.js
-export const CRYPTO_BUILTIN_ID = 'crypto@5'
+export const CRYPTO_BUILTIN_ID = 'crypto@6'
 
 /** Verified P-256 results the `chronolog:crypto` builtin remembers (ML-DSA-65 results live in `verifyMLDSA65Sync`). */
 const VERIFY_MEMO_ENTRIES = 8192
@@ -341,8 +339,6 @@ function unknownFoldHead(kind: 'topic' | 'author', key: string): string {
 }
 
 export interface ReducerInvocationInput {
-  /** Logical request identity for pure stable effect IDs; never a release authorization. */
-  readonly effectIdentity?: InvocationEffectIdentity | undefined
   /**
    * The log's authority as data: each principal's capabilities at the command's authority height.
    * `ctx.can(capability, actor)` and SQL `chronolog_can()` answer from it; without it no principal
@@ -491,15 +487,13 @@ export type ReducerInvocationResult =
 
 const CRYPTO_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
-const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _applicationEffectId = _h.applicationEffectId, _commandRequestKey = _h.commandRequestKey, _Str = String;
-delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson; delete _h.applicationEffectId; delete _h.commandRequestKey;
+const _sha256 = _h.sha256, _hmacSha256 = _h.hmacSha256, _verifyMLDSA65 = _h.verifyMLDSA65, _verifyP256 = _h.verifyP256, _canonicalJson = _h.canonicalJson, _Str = String;
+delete _h.sha256; delete _h.hmacSha256; delete _h.verifyMLDSA65; delete _h.verifyP256; delete _h.canonicalJson;
 export function sha256(input) { return input instanceof Uint8Array ? _sha256(Array.from(input), true) : _sha256(input); }
 export function hmacSha256(keyHex, message) { return message instanceof Uint8Array ? _hmacSha256(keyHex, Array.from(message), true) : _hmacSha256(keyHex, message); }
 export function verifyMLDSA65(pubKeyHex, message, sigHex) { return message instanceof Uint8Array ? _verifyMLDSA65(pubKeyHex, Array.from(message), sigHex, true) : _verifyMLDSA65(pubKeyHex, message, sigHex); }
 export function verifyP256(pubKeyHex, message, sigHex, format) { return message instanceof Uint8Array ? _verifyP256(pubKeyHex, Array.from(message), sigHex, _Str(format), true) : _verifyP256(pubKeyHex, message, sigHex, _Str(format)); }
 export function canonicalJson(value, limits) { return limits === undefined ? _canonicalJson(value) : _canonicalJson(value, limits); }
-export function applicationEffectId(request, slot, generation = 0) { return _applicationEffectId(request, slot, generation); }
-export function commandRequestKey(request) { return _commandRequestKey(request); }
 `
 
 const CAS_MODULE_SHIM = `
@@ -613,8 +607,8 @@ const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
   (topic, query, can, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, results, resultOf, config, logId) => _freeze({ logId, topic, query, can, reject: __reject, topicLastOpId, authorLastOpId, authorLastOpTime, results, resultOf, config,
-    effectId(slot, generation = 0) {
-      const result = effectId(slot, generation);
+    effectId(slot) {
+      const result = effectId(slot);
       if (result.code) __reject(result.code);
       return result.id;
     }
@@ -780,7 +774,7 @@ function startSqlite(driver: SqliteBuiltinDriver, cas: ContentAddressedStore): v
 
 /** `globalThis.__chronologHost` methods installed when the corresponding builtin shim is loaded. */
 const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> = {
-  'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson', 'applicationEffectId', 'commandRequestKey'],
+  'chronolog:crypto': ['sha256', 'hmacSha256', 'verifyMLDSA65', 'verifyP256', 'canonicalJson'],
   'chronolog:cas': ['casPut', 'casGet'],
   'chronolog:blob': ['blobSize', 'blobRead'],
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
@@ -793,8 +787,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
 
 /** The `tx` argument as the reducer sees it (`payload` included), or null. */
 function txJson(input: ReducerInvocationInput): JsonValue {
-  if (input.tx === undefined) return null
-  return { ...input.tx, payload: input.payload }
+  return input.tx === undefined ? null : { ...input.tx, payload: input.payload }
 }
 
 /**
@@ -1359,7 +1352,6 @@ export class QuickJsSandbox {
       exportName: binding.export ?? 'default',
       method: 'query',
       logId: input.logId,
-      effectIdentity: input.effectIdentity,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
       ...(input.declaredCapabilities === undefined ? {} : { declaredCapabilities: input.declaredCapabilities }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
@@ -1572,6 +1564,12 @@ export class QuickJsSandbox {
           throw absent
         },
       }))
+    /** A read or write of single keys lacks a node of the tree: with it come those beside it, and nothing that its values name. */
+    const tripBeside = (hash: string, parent?: string): never => {
+      const absent = new MissingContentNodesError(hash, missingBesideSync(cas, hash, parent, readPartition))
+      interruption ??= absent
+      throw absent
+    }
     /** Roots this invocation produced or read out of a tree: reachable from its output or state, never an input. */
     const producedRoots = new Set<string>()
     let stateRoots: ReadonlySet<string> | null = null
@@ -1589,7 +1587,11 @@ export class QuickJsSandbox {
     let configContent: ReadonlySet<string> | null = null
     /** Links of nodes this invocation read: reachable from content it was allowed to open. */
     const linkedContent = new Set<string>()
-    const contentAdmitted = (hash: string): boolean => {
+    /** What cells and answers of queries name. It may be read, but nobody made sure that it is there: a row can hold any text. */
+    const toldContent = new Set<string>()
+    const contentAdmitted = (hash: string): boolean => toldContent.has(hash) || contentThere(hash)
+    /** Content that everybody can get: the service has what a write declares, and what a state leads to. */
+    const contentThere = (hash: string): boolean => {
       if (contentScope === undefined || producedRoots.has(hash) || linkedContent.has(hash)) return true
       if ((declaredContent ??= new Set(contentScope.declared)).has(hash)) return true
       if ((stateContent ??= new Set(contentResourceHashes([input.state]))).has(hash)) return true
@@ -1600,8 +1602,8 @@ export class QuickJsSandbox {
       return readContent.has(hash) || (topicContent ??= new Set(contentResourceHashes([input.topics]))).has(hash)
     }
     /** Before any read: content outside the scope ends the call, whatever this device holds. */
-    const admitContent = (hash: string): void => {
-      if (contentAdmitted(hash)) return
+    const admitContent = (hash: string, admitted = contentAdmitted): void => {
+      if (admitted(hash)) return
       stack.undeclaredContent ??= hash
       throw new Error(`CONTENT_UNDECLARED:${hash}`)
     }
@@ -1970,7 +1972,7 @@ export class QuickJsSandbox {
             const value = this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson)
             // Content references returned by a visible topic's query (e.g. chronolog/source treeRefs
             // stored inside SQLite) are reachable from that topic and readable through chronolog:cas.
-            if (contentScope !== undefined) for (const hash of contentResourceHashes([value])) linkedContent.add(hash)
+            if (contentScope !== undefined) for (const hash of contentResourceHashes([value])) toldContent.add(hash)
             return value
           } catch (err) {
             latchInterruption(err)
@@ -1989,26 +1991,6 @@ export class QuickJsSandbox {
               const bytes = binary ? Uint8Array.from(raw as number[]) : typeof raw === 'string' ? utf8(raw) : utf8(JSON.stringify(raw))
               chargeBytes(bytes.byteLength)
               return ctx.newString(bytesToHex(sha256Sync(bytes)))
-            })
-
-            const requestIdentity = (handle: QuickJSHandle): CommandRequestIdentity => {
-              const request = exactDump(handle)
-              if (request === null || typeof request !== 'object' || Array.isArray(request) ||
-                  Object.keys(request).length !== 5 || ['logId', 'topic', 'partition', 'author', 'commandId'].some(key =>
-                    typeof (request as Record<string, unknown>)[key] !== 'string')) throw new Error('EFFECT_REQUEST_INVALID')
-              return request as CommandRequestIdentity
-            }
-            bindFn('commandRequestKey', requestH => {
-              const request = requestIdentity(requestH)
-              chargeBytes(utf8(JSON.stringify(request)).length)
-              return ctx.newString(commandRequestKey(request))
-            })
-            bindFn('applicationEffectId', (requestH, slotH, generationH) => {
-              const request = requestIdentity(requestH)
-              const slot = ctx.typeof(slotH) === 'string' ? exactString(slotH) : ''
-              const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
-              chargeBytes(utf8(JSON.stringify(request)).length + utf8(slot).length)
-              return ctx.newString(applicationEffectId(request, slot, generation))
             })
 
             // A message (HMAC, ML-DSA, P-256) is a string (as UTF-8) or a Uint8Array, which the shim
@@ -2270,10 +2252,10 @@ export class QuickJsSandbox {
                 for (const row of res.rows) {
                   for (const cell of row) {
                     if (typeof cell !== 'string') continue
-                    for (const hash of contentResourceHashes([cell])) linkedContent.add(hash)
+                    for (const hash of contentResourceHashes([cell])) toldContent.add(hash)
                     if (cell.startsWith('{') || cell.startsWith('[')) {
                       try {
-                        for (const hash of contentResourceHashes([JSON.parse(cell) as JsonValue])) linkedContent.add(hash)
+                        for (const hash of contentResourceHashes([JSON.parse(cell) as JsonValue])) toldContent.add(hash)
                       } catch { /* plain text, not JSON */ }
                     }
                   }
@@ -2453,7 +2435,7 @@ export class QuickJsSandbox {
               chargeBytes(keyBytes.byteLength)
               const val = metered.run(meterNodes, () => getProllyEntrySync(metered.cas, root, keyBytes, {
                 partition: readPartition,
-                onMissingCas: h => tripMissing(h, 'cas'),
+                onMissingCas: tripBeside,
               }))
               if (val === null) return ctx.newString('')
               chargeBytes(val.byteLength)
@@ -2474,7 +2456,10 @@ export class QuickJsSandbox {
                 if (op.type === 'delete') {
                   muts.push({ type: 'delete', key })
                 } else if (op.type === 'set' && typeof op.value === 'string') {
-                  muts.push({ type: 'set', key, value: utf8(op.value) })
+                  const value = utf8(op.value)
+                  // A map leads to what its values name, and no checkpoint comes about without all that a state leads to
+                  for (const hash of prollyValueLinks(value)) admitContent(hash, contentThere)
+                  muts.push({ type: 'set', key, value })
                 } else {
                   throw new Error('PROLLY_OP_INVALID')
                 }
@@ -2482,7 +2467,7 @@ export class QuickJsSandbox {
               const nextRoot = metered.run(meterNodes, () => mutateProllyTreeSync(metered.cas, root, muts, {
                 partition: writePartition,
                 readPartition,
-                onMissingCas: h => tripMissing(h, 'cas'),
+                onMissingCas: tripBeside,
               }))
               producedRoots.add(nextRoot)
               return ctx.newString(casRef(nextRoot))
@@ -3198,14 +3183,11 @@ export class QuickJsSandbox {
         const dispatchMember = (name: string, args: QuickJSHandle[]): QuickJSHandle | { error: QuickJSHandle } | { value: QuickJSHandle } => {
           switch (name as CtxMemberName) {
             case 'effectId': {
-              if (input.effectIdentity === undefined) return vmView({ code: 'effect:command_required' })
-              const slotH = args[0]
-              const generationH = args[1]
-              const slot = slotH !== undefined && ctx.typeof(slotH) === 'string' ? exactString(slotH) : null
-              const generation = generationH !== undefined && ctx.typeof(generationH) === 'number' ? ctx.getNumber(generationH) : NaN
-              fuel.charge(hostBytesFuel(utf8(slot ?? '').length))
-              try { return vmView({ id: invocationEffectId(input.effectIdentity, slot, generation) }) }
-              catch { return vmView({ code: 'effect:identity_invalid' }) }
+              const { factId, updateIndex } = input.tx ?? {}
+              if (factId === undefined) return vmView({ code: 'effect:command_required' })
+              const slot = args[0] !== undefined && ctx.typeof(args[0]) === 'string' ? exactString(args[0]) : ''
+              fuel.charge(hostBytesFuel(utf8(slot).length))
+              return vmView(slot.length === 0 || slot.length > 128 ? { code: 'effect:slot_invalid' } : { id: bytesToHex(effectId(hexToBytes(factId), updateIndex ?? 0, slot)) })
             }
             case 'results':
               return input.results === undefined ? ctx.null : vmView(input.results)

@@ -132,7 +132,7 @@ export class SessionFinality {
           quorum: p.quorum, equivocators: p.equivocators, segments,
           // An application domain's signer sets, and its bindings, are known only through the authority's cut
           signersKnownThrough: input.isAuthority ? Number.POSITIVE_INFINITY : input.authorityFinal,
-          selfDetermined: input.isAuthority && p.roles.length > 0,
+          selfDetermined: input.isAuthority && (p.roles.length > 0 || p.oneLiarIn !== null),
           // Listings before this binding segment belong to the one before it
           ...(floor !== undefined ? { floor } : {}),
           ...(input.genesisMs !== undefined ? { genesisMs: input.genesisMs } : {}),

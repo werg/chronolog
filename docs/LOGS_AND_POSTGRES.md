@@ -1,6 +1,6 @@
 # Between a log and Namlu's Postgres
 
-Status: design, 2026-12-22. Part of [What one log can believe about another](PROVEN_LOGS.md). The receiving side
+Status: design, 2026-12-22; on Chronolog's side §2 is built. Part of [What one log can believe about another](PROVEN_LOGS.md). The receiving side
 exists on Namlu's branch `answers`: `namlu.log_ask` says what an app accepts, `namlu.log_answer` saves evidence as
 pending, a worker checks it outside the transaction, and `namlu.log_use` uses it inside one. Nothing here
 replaces that. It adds questions and a second, smaller form of evidence.
@@ -14,7 +14,7 @@ system. "Hidden" needs a proof that hides. Path sizes are estimates for one to t
 |---|---|---|---|
 | This entry was made by someone allowed to, and the program took it | Certificate and one member's word. Up to 1 MiB | Header, path into `history`, chosen fields of the outcome. 7 to 18 KB | Not needed |
 | The value at this path is V | Only as a result signed by k members | Header and path. 7 to 18 KB | Not needed |
-| This key holds role R, or may do X | Not offered | Header, three to five paths (§2), and the key's own signature over the question. 14 to 26 KB | §3: without the key |
+| This key holds role R, or may do X | Not offered | Signed root, three paths (§2), and the key's own signature over the question. Under 1.5 KB of paths | §3: without the key |
 | V is at least N | A result signed by k members | Only if the page publishes that yes or no as a value of its own | V stays hidden |
 | A total by the asker's own program | k members run it and sign | **The same: k members sign** | No plan for JavaScript |
 
@@ -49,101 +49,44 @@ commit;
 
 ## 2. Permissions as paths
 
-Today's authority registers fit the tree, with two changes.
+Built. The authority's state holds an answer for each question that others may ask: a numbered seat for each person, and a row for each audience, "who holds all of these
+capabilities on this target?" ([Rights that others can check](AUTHORITY_MODEL.md#210-rights-that-others-can-check)). A page declares what it wants to be asked with `declareAudience`,
+a device shows its right with `session.showRight`, and Namlu's worker checks it with `checkNamedRight`.
 
-| Registers | In the tree |
-|---|---|
-| `devices`, `accounts`, `roleDefs`, `capabilities`, `bindings`, `wrapKeys`, `invites`, `groups`, `imports` and most others: maps by a text key | Maps, as they are. An import's grants are a map inside |
-| `revoked`, `banned`, `withdrawn`, `seals`, `cuts`: sets | Maps to `true` |
-| `domainFinality`, `domainPrivacy`, `registry`, `authorityRules`: segments, oldest first | Lists |
-| `grants` (`subject, role, target` in one key), `groupMembers` | **Change:** maps in maps, so "all grants of this subject" is one whole map |
-| `proposals`, `joinRequests`, `recoveryRequests`: maps in order of arrival, where the oldest gives way | **Change:** each entry gets a number, because a map has no order |
-
-**But a permission is not one register.** The kernel works it out from many: the device's account, keyring and
-groups, each one's grants, delegations from other logs and their age, role definitions, removals, bans and expiry. And
-it *climbs*: a right on the page counts for its domains and topics, except below a cut (`inherit: false`).
-Showing the raw rows would take a dozen paths and reveal much of the group. So the kernel writes two maps next to them:
-
-| Map | Holds |
-|---|---|
-| `held/<subject>` | What this key, account or group has through itself, its account, `@signed-in`, groups and keyring, *where it was granted*: target → capability → the ways, each with its end. And `gone`: `true`, with nothing else, for a removed or banned key or a banned account, `false` for all others |
-| `target/<target>` | Each topic and domain: the `domain` it is in (null if in none), whether it is `cut`, whether it is `private` |
-
-`role/<key id>` holds the page role for display. It is a map of its own, so no target can be mistaken for it.
-
-- **The checker climbs, never the reader.** It is the kernel's own `can` (packages/authority). It gets its rows from paths
-  in place of registers. If it needs a row that nobody showed, the answer is an error that names the row, neither yes nor no. A
-  topic without grants of its own is no special case, and a cut cannot be overlooked: `target/<topic>` always has to be shown.
-- Three to five paths, some 3 to 5 KB in all. They share a header. A right that sits on the page is found last, so the empty
-  places below it are shown too.
-- `held/@anyone` has what everybody may do. The checker asks there first. If that is enough, it needs only `gone` from the key's own row, because a ban would take the right away.
-- **"Missing" is a usual answer here, and shows a neighbour's place** ([State tree §1](STATE_TREE.md#1-two-shapes)). For a key with a row, the neighbours are other
-  targets that it or `@anyone` has rights on. `gone`, `cut`, `private` and `domain` are always written, as `false` or null where they don't apply, so asking for them shows no neighbour,
-  and every key and account the page knows has a row. So whoever gets in by a right that `@anyone` has right there shows none at all.
-  A true stranger has no row, and that has to be shown, because a ban would stand there. So Namlu then sees the place of some other key in `held`, and knows that it
-  belongs to the page if it has met that key before.
-- The rows are made by the same rules that admit facts, so an answer can never say more than the kernel allows.
-- `held` has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
-  written again, and a cut changes one row. What that costs has to be measured.
-- **Until when.** Each way has its own end: the earliest of the expiries along it (a group membership, then the
-  group's grant). The right holds at the time of *use* if any way does, so an entry runs out without anyone writing.
-- **From when.** A root for time T holds only facts dated up to T. A grant dated later is not in it, and a grant has no start
-  of its own today. A changed role definition counts from the root whose T includes it, and the kernel then rewrites every
-  entry of that role. If grants ever get a start, each way gets a `from` beside its end, and a reader that does not know it
-  must refuse the entry. So the answer is "at the time of this root", never "last week": ask for an older root.
-- **Rights that come from another log** end when that log's last word grows too old (`maxStalenessMs`). Written into every
-  entry, that end would have to be rewritten up to 100,000 times whenever the source speaks. So such a way names its
-  delegation, and the end stands once, in `word/<alias>`. It takes two paths, and it also runs out by itself. A delegation
-  without `maxStalenessMs` never does. A reader can ask for a limit of its own on `word/<alias>`.
-- **The authority domain is not secret from the log's own service**, which needs it to check writes. So its blinds protect
-  against Namlu and other readers, and the service gets the state key. In a private log the app's domains
-  stay closed to the service, as now.
+- **What it takes:** a signed root, three paths (two slots of the seat and the audience's row), and the key's own signature over the question. The paths are under 1.5 KB.
+- **What Namlu learns:** the device, the number of its seat, and the one cohort that gives the right. No other member, group or grant.
+- **An answer can't say more than the kernel allows:** the fold works out the rows with its own `can`. Cuts, bans, definitions of roles and rights from other logs are in it already.
+- **Until when.** The seat and the row carry their ends as whole minutes. Namlu compares them at the time of *use*, so a right runs out without anybody writing.
+- **From when.** The answer is "at the time of this root", never "last week": for that, ask for an older root.
+- **Without looking again.** The row's `lost` says when anybody last lost this right. Whoever Namlu let in under an earlier root stays in as long as `lost` lies before the closed cut that this
+  root names (`passStands`). So after somebody is removed the others show nothing new, except those who hold the same right.
+- **The authority domain is not secret from the log's own service**, which needs it to check writes. So its blinds protect against Namlu and other readers, and the service gets the
+  state key. In a private log the app's domains stay closed to the service, as now.
 
 ## 3. Hiding who
 
 These are two levels, and an app should say which one it needs.
 
-**(a) One value and nothing else.** Paths in a private state. Works as soon as the tree exists.
+**(a) One value and nothing else.** Paths in a private state.
 
-**(b) Some member with role R, unnamed.** The obvious way is a signature inside a hiding proof: 76 to 93 s and about 1.4 MB
-for one ML-DSA signature, measured. There is a much cheaper way:
+**(b) Some member with right R, unnamed.** The obvious way is a signature inside a hiding proof: 76 to 93 s and about 1.4 MB for one ML-DSA signature, measured. The cheaper way is a secret
+that the person's devices share, and whose digest stands in their seat ([The two secrets of a seat](AUTHORITY_MODEL.md#the-two-secrets-of-a-seat)). They prove: "I know the secret of a seat in this
+list, and one of its cohorts is in this row". Inside are the path in the list and a few hashes, and no signature. The log's signers sign the root in the open, as always.
 
-1. Each person's device makes a secret, once: 32 random bytes. A fact signed by the device puts a hash of it into the authority
-   state, into the list `unnamed/<role>`. The kernel keeps one per account and sets the item to `null` when the role ends.
-2. To answer, they prove: "I know a secret whose hash is an item of this list". Inside are the path in that list and three more
-   hashes, no signature. The path from the state's root down to the list is shown in the open, like any other.
-3. The log's signers sign the header in the open, as always.
+**The seats, their secrets and their lockboxes are built. The proof isn't.** A study measured a circuit of this kind (2026-12-22; **neither the circuit nor its hiding has been reviewed**): 32 levels take
+347 ms in one WebAssembly thread in Node, the proof is 426 KB, checking takes 5 ms. A browser has not been measured. So it is an option for **joining, or for proving a right once**. The app then
+gives a short-lived pass. It is too large to send with every request.
 
-**Measured** (proof study, 2026-12-22, `ZK-FACTS.md`; **neither the circuit nor its hiding has been reviewed**): 32 levels take 347 ms in one WebAssembly
-thread in Node, the proof is 426 KB, checking takes 5 ms. A browser has not been measured. So it is an option for **joining, or for proving a right once**. The app then gives a
-short-lived pass. It is too large to send with every request.
-
-*Why a numbered list and not a map:* every member's path has the same length, so a proof's shape gives nothing away and the circuit has one form. No hash of a key has to be
-shortened. Up to 29 levels (537 million places) the proof takes half the time of the measured one. A place can be used again, because the tag comes from the secret.
-
-**Once, without a name.** The same proof shows a tag, `hash(secret, log, purpose)`. `namlu.log_uses` already refuses the same subject
-twice; the tag takes that place. Tags for two purposes cannot be linked. The tag must come from a secret like this one.
-It cannot come from a signature, because one key can make many valid signatures of the same words.
-
-**The secret must be random and long.** Its hash is open to all members and the service. A secret that somebody chose, or that
-follows from a name, a password or a public key, can be guessed and compared with the hash. Whoever has it can also work out
-*every tag that person ever used*. So no person types or sees it, and the interface takes none from outside.
-
-**A second or restored device.** The secret travels in the person's keyring, like their other keys. All their devices then have
-the same one and make the same tag, so nobody votes twice. A person restored from the keyring gets the old secret back.
-If it is lost for good, they register a new one, which replaces the old hash. Then:
-- In questions already open they have no vote any more, even if they had not voted. Their new hash is not under the root the
-  question fixed, and it must not be, because nobody can tell whether they had voted.
-- They take part in every question that fixes a later root.
-- After a theft the same step shuts the thief out of later questions, not of open ones.
+**Once, without a name.** The same proof shows a tag, a hash of the secret, the log and the purpose. `namlu.log_uses` already refuses the same subject twice; the tag takes that place. Tags for two
+purposes cannot be linked. The tag cannot come from a signature, because one key can make many valid signatures of the same words.
 
 | What remains | Why, and what to do |
 |---|---|
 | **Namlu knows who handed it in** | A signed-in person's answer carries their name in Postgres. The app's worker or a guest has to hand it in. Address and time can still give someone away |
 | A small group | One of three is a guess of one in three. Show the number of members to the person first |
-| A second secret would be a second vote | The question fixes one point for everybody, before it opens. Secrets added later are not under that root |
+| A new seat is a second vote | A question takes only secrets from before it was asked (`secretCounts`). A person who gets a new seat counts as one more in questions asked later |
 | Nobody can be held to account | That is the purpose. Do not use it where someone must be |
-| The other members and the service see who registered a secret | But not which tag is whose |
+| Whoever has the secret can work out every tag that person ever used | So no person types or sees it, and it travels only between keys of that person |
 
 ## 4. Freshness
 
@@ -168,7 +111,7 @@ by a minute at most.
 | May something start from it? | Yes: links to new signers, claims | No. It may never become final |
 | Ends | When a newer final one comes | When a final one comes whose time is not before its own: by then the log has decided every fact up to there. At `p_max_age` in any case |
 
-**An early header may take a right away and never give one.** Final state is about ten minutes behind, which is too slow for a removal.
+**An early header may take a right away and never give one.** Final state is about a second behind while the log's voters are there, and stands still while too few of them are. A removal can't wait for that.
 1. The device of whoever removes a member hands Namlu the early header *and the path that shows the right gone* for that key. About
    7 KB. A header alone does nothing.
 2. Namlu notes it for that key only. From then on a final root that still shows the right does not help. Nobody else has to
@@ -209,9 +152,8 @@ others. So: put the few rows that others must believe into such a log, and leave
 
 ## 6. What to build, in order
 
-1. With the tree: `held` and `target`, and outcomes in `history` as small maps, so that one field can be shown alone.
+1. Outcomes in `history` as small maps, so that one field can be shown alone. (Seats and audiences are built, §2.)
 2. In Namlu: evidence of a header and paths beside today's form; the questions `value` and `permission`; the newest final
    header per log, and early removals.
 3. Signed statements by Namlu, when the first log needs one.
-4. `unnamed` and tags, when the hiding proof has been reviewed. The entry in the authority state is cheap, but nobody should be asked for
-   a secret that has no use yet.
+4. The proof without a name and its tags, once the circuit has been reviewed (§3).

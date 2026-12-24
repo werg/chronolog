@@ -2,6 +2,7 @@ import { askNow, letsIn, type OwnerKeys, type SignerChange, type SignerList, typ
 import { NO_STEP, principalOf, type PrincipalId, type StepName } from '@chronolog/canonical'
 import type { AuthorityAssertion, AuthorityRegisters } from './datalog-authority.js'
 import type { AuthorityFactResult } from './log-session-types.js'
+import type { Approver } from './log-approver.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
 
 /** Something asked for, or being asked for, of who signs for the log (docs/AUTHORITY_MODEL.md §2.11). */
@@ -34,13 +35,16 @@ export function signersWaiting(regs: AuthorityRegisters): SignersWaiting[] {
   })
 }
 
-/** What asks and answers go through: the state this device has, and facts signed by it or by another key it holds, such as a passkey. */
+/** A key of the owner: one this device holds, or a passkey in the approval window. */
+export type OwnersKey = LogPrincipalIdentity | Approver
+
+/** What asks and answers go through: the state this device has, and facts signed by a key of the owner. */
 export interface SignersDesk {
   regs(): AuthorityRegisters
-  submitAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult>
+  submitAs(author: OwnersKey, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult>
 }
 
-async function said(desk: SignersDesk, by: LogPrincipalIdentity, assertion: AuthorityAssertion): Promise<string> {
+async function said(desk: SignersDesk, by: OwnersKey, assertion: AuthorityAssertion): Promise<string> {
   const res = await desk.submitAs(by, [assertion])
   if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
   return res.entry.id
@@ -52,7 +56,7 @@ function came(desk: SignersDesk, ask: string): SignersAnswer {
 }
 
 /** Ask for `changes` with the first of `by`, and say yes with the others. `insteadOf`: the step it is to take the place of; it needs more keys than that one had. */
-export async function changeSigners(desk: SignersDesk, changes: readonly SignerChange[], by: readonly LogPrincipalIdentity[], insteadOf?: StepName): Promise<SignersAnswer> {
+export async function changeSigners(desk: SignersDesk, changes: readonly SignerChange[], by: readonly OwnersKey[], insteadOf?: StepName): Promise<SignersAnswer> {
   const [first, ...others] = by, { signers, signersBefore } = desk.regs()
   if (first === undefined) throw Object.assign(new Error('SIGNERS_UNAUTHORIZED: a key of the owner asks for it'), { code: 'SIGNERS_UNAUTHORIZED' })
   const { number, hash } = insteadOf === undefined ? signers.step : (signersBefore.get(String(insteadOf.number))?.signers.step ?? NO_STEP)
@@ -60,18 +64,18 @@ export async function changeSigners(desk: SignersDesk, changes: readonly SignerC
 }
 
 /** Say yes, or no, to something asked for, with each of `by` until it is settled. */
-export async function answerWith(desk: SignersDesk, ask: string, by: readonly LogPrincipalIdentity[], no = false): Promise<SignersAnswer> {
+export async function answerWith(desk: SignersDesk, ask: string, by: readonly OwnersKey[], no = false): Promise<SignersAnswer> {
   for (const key of by) {
     const regs = desk.regs(), waits = regs.signersAsks.get(ask)
     if (waits === undefined) break
-    if (!no && key.id in waits.yes) continue
+    if (!no && 'id' in key && key.id in waits.yes) continue
     await said(desk, key, { relation: 'signers_say', ask, word: no ? { no: true } : { yes: {} }, step: askNow(stateOf(regs), waits).step })
   }
   return came(desk, ask)
 }
 
-/** Whether a key is on any list, or one of the devices. */
-export const signsHere = (regs: AuthorityRegisters, id: string): boolean => id in regs.signers.devices || [...regs.signerLists.values()].some(l => id in l.signers)
+/** Whether a key is on any list, or one of the devices, or the one that it handed on its place to is. */
+export const signsHere = (regs: AuthorityRegisters, id: string): boolean => id in regs.signers.handed || id in regs.signers.devices || [...regs.signerLists.values()].some(l => id in l.signers)
 
 /** What lets `id` in where this log's devices sign. */
 export const letIn = (regs: AuthorityRegisters, id: string): SignerChange => letsIn(stateOf(regs), id, regs.keyringScopes.has(principalOf(id)))

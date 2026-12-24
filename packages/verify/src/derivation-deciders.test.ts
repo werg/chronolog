@@ -9,7 +9,7 @@
  * - A public demo (`writer` on the page to `@anyone`) lets anonymous guests self-attest and lets
  *   claims-only readers converge without executing code.
  */
-import { written } from '../../peer-session/src/entries.fixture.js'
+import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it, type TestContext } from 'vitest'
 import { claimNote } from '@chronolog/derivations'
 import {
@@ -50,7 +50,7 @@ async function setup(context: TestContext) {
   const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time. Invitation
   // only: every grant (and so every decider) below is explicit
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: owner, creatorAccountId: 'owner',
     grants: [],
     trustedIssuers: [issuer.publicKeyHex],
@@ -164,7 +164,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
         context: { reads: casRef(fixture.programHash) },
       })],
     })
-    expect(await host.submitEntry(genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect(await handIn(host, genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     const reader = await openClaimsReader(context, fixture)
     expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')

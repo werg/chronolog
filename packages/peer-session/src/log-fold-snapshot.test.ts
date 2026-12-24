@@ -4,7 +4,8 @@ import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { stateRootOf } from './domain-tree.js'
+import { DomainTree, stateRootOf } from './domain-tree.js'
+import { KeptParts } from './kept-parts.js'
 import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import { createAuthorityEntry } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
@@ -16,13 +17,14 @@ import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } 
 // folds only the facts after it, and a kept fold that no longer matches what is held is discarded.
 
 const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state, input, ctx) { return input?.topic ? ctx.topic(input.topic) : state } }'
+const NOTES = 'export default { reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.row]: tx.payload.text } } }, query: state => state }'
 const SLACK = 1_000
 const FACTS = 40
 
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 const counter = (name: string) => perfCounters()[`session.fold-snapshot.${name}`] ?? 0
 
-async function page(sibling = false) {
+async function page(sibling = false, program = COUNTER) {
   const identity = createLogIdentity()
   const clock: { offsetMs: number; stoppedAt?: number } = { offsetMs: 0 }
   const now = () => (clock.stoppedAt ?? Date.now()) + clock.offsetMs
@@ -31,14 +33,14 @@ async function page(sibling = false) {
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+    finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: sibling ? ['counter', 'other'] : ['counter'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
-  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
+  const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
   if (sibling) expect((await setup.bindTopic({ domain: 'app', topic: 'other', module, initialState: { n: 9 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
@@ -115,6 +117,10 @@ describe('a device keeps its own fold across reopen', () => {
     clock.stoppedAt = Date.now()
     // Dated before the write, and heard of by this device only until it is too late
     const revoked = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
+    // The service hears of something later in time, so it closes the rights past both
+    clock.offsetMs += 1
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: createLogIdentity().id, role: 'reader' })
+    await host.vote()
     clock.offsetMs += SLACK + 500
     for (let i = 0; i < FACTS; i++) await other.write('counter', 'inc', { i })
     await other.sync()
@@ -317,6 +323,89 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     expect(foldOf(app)).toEqual(foldOf(admin))
     await app.close()
     await admin.close()
+  }, 300_000)
+
+  it('goes on saving its fold however often it threw away what no fold needs, and has all of it when it opens again', async () => {
+    const { open, settle } = await page(false, NOTES), store = new MemoryBytesStore(), sweeps = vi.spyOn(KeptParts.prototype, 'keep')
+    const row = (n: number, edit: number) => ({ row: `note-${n}`, text: `${edit}:${n} `.repeat(120) })
+    try {
+      let app = await open(store)
+      for (let n = 0; n < 150; n++) await app.write('counter', 'put', row(n, 0))
+      await settle(app)
+      // One note after the other is changed, and the fold saved after each, as a device does a second after a change
+      for (let edit = 1; sweeps.mock.calls.length < 4; edit++) {
+        expect(edit).toBeLessThan(1_000)
+        await app.write('counter', 'put', row(edit * 37 % 150, edit))
+        if (edit % 20 === 0) await settle(app)
+        await app.session.flush()
+      }
+      const last = foldOf(app), shown = await app.query('counter', null)
+      await app.close()
+      const reduced = reduces()
+      app = await open(store)
+      expect(await app.query('counter', null)).toEqual(shown)
+      expect(reduces() - reduced).toBe(0)
+      // With what lies before the state it began from, which only the store has until somebody asks
+      await app.session.holdEarlier('app')
+      expect(foldOf(app)).toEqual(last)
+      await app.close()
+    } finally { sweeps.mockRestore() }
+  }, 300_000)
+
+  it('says where it could not save its fold, goes on, and saves all of it anew with the next change', async () => {
+    const { open, settle } = await page(false, NOTES), store = new MemoryBytesStore(), reported = vi.fn()
+    const row = (n: number, text: string) => ({ row: `note-${n}`, text })
+    let app = await open(store)
+    for (let n = 0; n < 150; n++) await app.write('counter', 'put', row(n, 'x'.repeat(500)))
+    await settle(app)
+    await app.session.flush()
+    expect(app.status.unsavedFolds).toEqual([])
+    vi.stubGlobal('reportError', reported)
+    // From here on that tree is of no use any more
+    let broken: unknown
+    const save = Reflect.get(DomainTree.prototype, 'save')
+    const faulty = vi.spyOn(DomainTree.prototype, 'save').mockImplementation(function (this: DomainTree, ...args) {
+      broken ??= this
+      if (this === broken) throw new Error('a fault')
+      return save.apply(this, args)
+    })
+    try {
+      const says: number[] = []
+      app.onStatus(status => { says.push(status.unsavedFolds.length) })
+      // Nobody waits for this one, which the session makes by itself
+      await app.write('counter', 'put', row(1, 'one'))
+      await vi.waitFor(() => { expect(app.status.unsavedFolds).toEqual([{ domain: 'app', reason: 'a fault' }]) }, 10_000)
+      expect(says).toContain(1)
+      expect(reported.mock.calls).toEqual([[new Error('a fault')]])
+      // Nothing is tried again until something changes
+      await app.session.flush()
+      expect(reported).toHaveBeenCalledTimes(1)
+
+      await app.write('counter', 'put', row(2, 'two'))
+      await app.session.flush()
+      expect(app.status.unsavedFolds).toEqual([])
+      expect(reported).toHaveBeenCalledTimes(1)
+      expect(says.at(-1)).toBe(0)
+      const last = foldOf(app), shown = await app.query('counter', null)
+      await app.close()
+      const reduced = reduces()
+      app = await open(store)
+      expect(await app.query('counter', null)).toEqual(shown)
+      expect(reduces() - reduced).toBe(0)
+      // With what lies before the state it began from, which only the store has until somebody asks
+      await app.session.holdEarlier('app')
+      expect(foldOf(app)).toEqual(last)
+
+      // One that fails while the log closes keeps nothing from closing, and the next one opens with all that was written
+      broken = undefined
+      await app.write('counter', 'put', row(3, 'three'))
+      const written = await app.query('counter', null)
+      await app.close()
+      expect(reported).toHaveBeenCalledTimes(2)
+      app = await open(store)
+      expect(await app.query('counter', null)).toEqual(written)
+      await app.close()
+    } finally { faulty.mockRestore(); vi.unstubAllGlobals() }
   }, 300_000)
 
   it('drops one whose state is gone from the store, and folds from the start', async () => {

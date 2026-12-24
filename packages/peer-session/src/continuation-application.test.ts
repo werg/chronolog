@@ -13,7 +13,7 @@ import { said } from './entries.fixture.js'
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterId: string } }) => notaryPolicy(service.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 })
 
 const reducer = readFileSync(new URL('../../materializer/src/fixtures/pinned-continuation-reducer.mjs', import.meta.url), 'utf8')
 
@@ -145,7 +145,7 @@ describe('a signed reducer command with a locally installed continuation adapter
       derive: { policy: { mode: 'execute' }, continuationRunners: { [e.fn]: runner } } })
     try {
       await writer.sync()
-      writer.session.setGroupKey(group, 1, key)
+      writer.session.setGroupKey(group, key)
       for (const [domain, topic, descriptor, code] of [
         ['private', 'secret', e.fn, 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED'],
         ['public', 'counter', e.definitionRef, 'DERIVE_FN_NOT_GRANTED'],

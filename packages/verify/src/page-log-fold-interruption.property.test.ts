@@ -104,7 +104,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const genesis = await createLog(host, {
           creator: owner,
           // The service signs the anchors: writes are final SLACK_MS after their author time
-          finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+          finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
           domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }],
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

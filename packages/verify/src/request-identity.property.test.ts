@@ -10,16 +10,16 @@
  * 2. Idempotent retries. For random pushes to `chronolog/source` under a small pool of command
  *    ids, each signed anew (new time and nonce, so a new write): once a command id's push was
  *    accepted, every later write with that id is accepted and leaves the repository unchanged, its
- *    request record keeps the first outcome, and `ctx.effectId` and `tx.operationId` are the same
- *    for every write of one command id and differ between command ids. `tx.opId` is the same only for
- *    the same push under the same id.
+ *    request record keeps the first outcome. `tx.operationId` is the same for every write of one command id, `tx.opId` only for
+ *    the same push under the same id, and `ctx.effectId` is the one its entry gives, computed here from the entry's id.
  */
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { effectId } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
-import { signQuorumRotationCert, verifyQuorumRotationCert, signMLDSA65Sync, LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from '@chronolog/peer-session'
 import type { LogPrincipalIdentity } from '@chronolog/peer-session'
 import { createSqliteCasDriver } from 'chronolog-db'
 
@@ -44,7 +44,7 @@ const unknown = e => /capability:unknown/.test(String(e && e.message || e)) ? 'u
 export default {
   reduce(state, tx, ctx) {
     const s = Array.isArray(state) ? state : [];
-    return { ok: true, state: [...s, { operationId: tx.operationId, opId: tx.opId, effect: ctx.effectId('slot') }] };
+    return { ok: true, state: [...s, { operationId: tx.operationId, opId: tx.opId, factId: tx.factId, effect: ctx.effectId('slot') }] };
   },
   query(state, input, ctx) {
     if (input.kind === 'log') return state;
@@ -113,7 +113,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
     ), { numRuns: 60 })
   }, 300_000)
 
-  it('a retried request changes nothing once accepted, and keeps its operation id and effect ids', async () => {
+  it('a retried request changes nothing once accepted, and keeps its operation id; every entry names its own effect', async () => {
     const step = fc.record({
       cmd: fc.constantFrom('r0', 'r1', 'r2'),
       target: fc.integer({ min: 0, max: CHAIN.length - 1 }),
@@ -147,13 +147,10 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
           expect(recorded.get(s.cmd)).toMatchObject({ sha: CHAIN[s.target]!.sha })
         }
       }
-      const notes = await session.query('app', 'probe', { kind: 'log' }) as { operationId: string; opId: string; effect: string }[]
-      const effectOf = new Map<string, string>()
-      for (const n of notes) {
-        expect(effectOf.get(n.operationId) ?? n.effect).toBe(n.effect)
-        effectOf.set(n.operationId, n.effect)
-      }
-      expect(new Set(effectOf.values()).size).toBe(effectOf.size)
+      const notes = await session.query('app', 'probe', { kind: 'log' }) as { operationId: string; opId: string; factId: string; effect: string }[]
+      // The note is the second command of its entry
+      for (const n of notes) expect(n.effect).toBe(bytesToHex(effectId(hexToBytes(n.factId), 1, 'slot')))
+      expect(new Set(notes.map(n => n.effect)).size).toBe(notes.length)
       // What a program makes ids of goes by what was asked for too
       expect(notes).toHaveLength(written.length)
       for (const [i, n] of notes.entries()) for (const [j, m] of notes.entries()) expect(n.opId === m.opId).toBe(written[i] === written[j])
@@ -161,53 +158,3 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
   }, 600_000)
 })
 
-it('a protected main stays at its reviewed target across direct and stale writes', async () => {
-  const { session, members } = await pageLog([])
-  const author = members[0]![1].id
-  const server = createLogIdentity()
-  let at = Date.now()
-  const write = async (input: Record<string, unknown> & { action: string }) =>
-    (await session.authorCommand({ domain: 'app', topic: 'source', command: input.action, input, authorTimeMs: at += 10 })).provisionalOutcome!.status
-  const from = 'refs/heads/proposal'
-  const ref = 'refs/heads/main'
-  const read = () => session.query('app', 'source', { kind: 'mergeReview', topic: 'source', author, from }) as Promise<{ message: string; head: string }>
-  const offline = createLogIdentity()
-  expect(await write({ action: 'protectMain', mode: 'server', server: server.publicKeyHex, recovery: offline.publicKeyHex })).toBe('accepted')
-  const rotate = { action: 'recoverMain', server: server.publicKeyHex, recovery: createLogIdentity().publicKeyHex }
-  const request = await session.query('app', 'source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: author }) as { message: string }
-  const signRotation = (seed: Uint8Array) => Buffer.from(signMLDSA65Sync(seed, utf8(request.message))).toString('hex')
-  expect(await write({ ...rotate, signature: signRotation(server.signingSeed) })).toBe('rejected')
-  expect(await write({ ...rotate, signature: signRotation(offline.signingSeed) })).toBe('accepted')
-  expect(await session.query('app', 'source', { kind: 'mainApproval' })).toMatchObject({ mode: 'server', owner: author, recovery: rotate.recovery })
-  expect(await write({ action: 'push', ref: from, newSha: CHAIN[0]!.sha, commits: CHAIN.map(c => c.item) })).toBe('accepted')
-  const old = await read()
-  expect(await write({ action: 'push', ref: from, newSha: CHAIN[1]!.sha })).toBe('accepted')
-  const current = await read()
-  expect(current.message).not.toBe(old.message)
-  const issued = at
-  for (const { message, head } of [old, current]) {
-    const signature = Buffer.from(signMLDSA65Sync(server.signingSeed, utf8(message + ':' + issued))).toString('hex')
-    expect(await write({ action: 'push', ref, force: true, newSha: head })).toBe('rejected')
-    expect(await write({ action: 'mergeMain', ref, from, issued, message, signature })).toBe(head === CHAIN[1]!.sha ? 'accepted' : 'rejected')
-  }
-  expect(await session.query('app', 'source', { kind: 'resolve', ref })).toMatchObject({ sha: CHAIN[1]!.sha })
-})
-
-it('checks release rotation against the exported view verifier', async () => {
-  const { session, members, imports, genesis } = await pageLog(['admin', 'admin', 'admin'])
-  const ids = members.map(m => m[1])
-  const keys = ids.map(who => who.id)
-  expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/release-channel']!, exportName: 'releaseChannel', imports })).ok).toBe(true)
-  let at = Date.now()
-  const write = async (command: string, input: Record<string, unknown>) =>
-    (await session.authorCommand({ domain: 'app', topic: 'releases', command, input, authorTimeMs: at += 10 })).provisionalOutcome!.status
-  const held = { authoritySeq: 0, signers: keys.slice(0, 3).sort(), threshold: 2 }
-  expect(await write('configure', { maintainers: held.signers, quorumThreshold: 2 })).toBe('accepted')
-  for (const voters of [[ids[0]!, ids[3]!], ids.slice(0, 2)]) {
-    const cert = signQuorumRotationCert(voters, { logId: genesis.logId, authoritySeq: 1, nextSigners: keys.slice(1).sort(), nextThreshold: 2, effectiveAtMs: at })
-    const check = verifyQuorumRotationCert(genesis.logId, held, cert)
-    const input = { ...cert, signatures: cert.signatures.map(s => ({ key: Buffer.from(s.key).toString('hex'), signature: Buffer.from(s.signature).toString('hex') })) }
-    expect(await write('rotate', input)).toBe(check.ok ? 'accepted' : 'rejected')
-    if (check.ok) expect(await session.query('app', 'releases', { kind: 'config' })).toMatchObject({ config: { maintainers: check.next.signers } })
-  }
-})

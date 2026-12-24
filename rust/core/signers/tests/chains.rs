@@ -3,7 +3,7 @@
 
 use chronolog_signers::*;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn read(path: &str) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
@@ -26,6 +26,9 @@ fn of(v: &Value) -> Id {
 }
 fn n(v: &Value) -> u64 {
     v.as_u64().unwrap()
+}
+fn ids(v: &Value) -> BTreeSet<Id> {
+    v.as_array().unwrap().iter().map(of).collect()
 }
 fn some<T>(v: &Value, read: impl Fn(&Value) -> T) -> Option<T> {
     (!v.is_null()).then(|| read(v))
@@ -95,9 +98,10 @@ fn now(v: &Value) -> Now {
         devices: by_id(&v["devices"], n),
         proofs: proofs(&v["proofs"]),
         helpers: helpers(&v["helpers"]),
-        by: some(&v["by"], of),
+        by: ids(&v["by"]),
         wait_ms: n(&v["waitMs"]),
         need: some(&v["need"], n),
+        handed: by_id(&v["handed"], of),
     }
 }
 fn change(v: &Value) -> Change {
@@ -122,7 +126,7 @@ fn change(v: &Value) -> Change {
         }
     } else if has("waitMs") {
         Change::Days {
-            by: some(&v["by"], of),
+            by: ids(&v["by"]),
             wait_ms: n(&v["waitMs"]),
         }
     } else if has("need") {

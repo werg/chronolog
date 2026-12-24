@@ -11,8 +11,9 @@ import { bytesToHex, compareBytes, hexToBytes, NO_STEP } from '@chronolog/canoni
 import { HISTORY_START, type AgreementStep, type ClosingSpan, type VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { CommitteeClock } from './agreement.js'
-import { closesAt, segmentWeight, type Stretch } from './log-anchors.js'
+import type { CommitteeClock } from './clock.js'
+import { segmentWeight, type Stretch } from './log-anchors.js'
+import { VOTE_AGAIN_MS } from './own-votes.js'
 import { agreedBy, VoteAgreements, type AgreeingVote } from './vote-agreements.js'
 import type { VoteBook } from './vote-book.js'
 import { closingBy, digestOf, judgeClosing, proposeClosing, type Closing, type ClosingQuestion } from './vote-closing.js'
@@ -187,6 +188,10 @@ export class ClosingVoter {
   /** How many votes of others the driver was given on its question. */
   #given = 0
   #lookedMs = Number.NEGATIVE_INFINITY
+  /** When to try again after a word that this key couldn't give: its clock was behind its last vote, say. */
+  #againMs = Number.NEGATIVE_INFINITY
+  /** What the votes left open though enough voters closed past it, and since when this device sees that. */
+  #left: { readonly next: number; readonly sinceMs: number } | null = null
   #looking: Promise<void> = Promise.resolve()
   #closed = false
 
@@ -198,14 +203,16 @@ export class ClosingVoter {
     if (at === null || !at.voters.signers.includes(this.#host.self) || at.voters.stopped?.includes(this.#host.self) === true) return null
     const all = segmentWeight(at.voters), next = finalMs(held) + 1
     const throughMs = Math.min(at.untilMs, held.signersKnownThrough, reachedBy(at.voters, by => held.votes.closedThrough(by), all - mayLie(at.policy, at.voters)))
-    // Whoever votes at its own pace has closed it by then
-    return { at, throughMs, dueMs: throughMs < next ? Number.POSITIVE_INFINITY : closesAt(at.policy, next) + at.policy.intervalMs + at.policy.roundMs }
+    if (throughMs < next) this.#left = null
+    else if (this.#left?.next !== next) this.#left = { next, sinceMs: this.#host.clock.now() }
+    // The votes of those who are there and heard of it a little later have come by then
+    return { at, throughMs, dueMs: this.#left === null ? Number.POSITIVE_INFINITY : this.#left.sinceMs + at.policy.quietMs }
   }
 
   /** When this device would ask for a closing if nothing else comes, or null. */
   dueAt(): number | null {
-    const held = this.#host.held(), turn = held === null ? null : this.#turn(held)
-    return turn === null || !Number.isFinite(turn.dueMs) || this.#driver?.question != null || turn.dueMs <= this.#lookedMs ? null : turn.dueMs
+    const held = this.#host.held(), turn = held === null ? null : this.#turn(held), due = Math.max(turn?.dueMs ?? 0, this.#againMs)
+    return turn === null || !Number.isFinite(turn.dueMs) || this.#driver?.question != null || due <= this.#lookedMs ? null : due
   }
 
   /**
@@ -268,11 +275,11 @@ export class ClosingVoter {
           return turn === null || question === null || turn.at.from !== at.from ? null : proposeClosing(question, turn.throughMs)
         },
         judge: (_, proposal) => { const question = now(); return question === null ? 'wait' : judgeClosing(question, proposal).verdict },
-        vote: async ({ agreements }) => {
+        vote: async agreements => {
           const id = await this.#host.vote(agreements)
-          if (id === null) { this.#leave(); throw new Error('CLOSING_LEFT: this key votes no more, or not now') }
+          if (id === null) { this.#leave(); this.#againMs = this.#host.clock.now() + VOTE_AGAIN_MS; throw new Error('CLOSING_LEFT: this key votes no more, or not now') }
           this.#host.given()
-          return [{ id: hexToBytes(id), by: hexToBytes(self), places: [], agreements }]
+          return [{ id: hexToBytes(id), by: hexToBytes(self), agreements }]
         },
         // The session votes only once it has read what this key gave (`LogSession.publishVotes`)
         askOwn: heard => { for (const by of at.voters.signers) if (by !== self) heard(hexToBytes(by)) },
@@ -283,6 +290,11 @@ export class ClosingVoter {
     })
   }
 
+
+  /** Resolves when everything known so far is dealt with. */
+  async settled(): Promise<void> {
+    for (let last = null as Promise<void> | null; last !== this.#looking;) { last = this.#looking; await last; await this.#driver?.votes.settled() }
+  }
 
   /** What keeps this device from taking part, or null. */
   get error(): string | null { const d = this.#driver; return d === null ? null : d.votes.error ?? (d.question === null ? null : d.votes.status(d.question)?.error ?? null) }

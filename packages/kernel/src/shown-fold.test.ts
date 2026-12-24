@@ -1,6 +1,6 @@
 import { bytesToHex } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, FoldInterruptedError, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
+import { type AuthorityOracle, type DomainProgram, DomainFoldEngine, type FoldRow, ProgramRejectedError, type ShownCheck } from './domain-fold.js'
 import { entryBy } from './entry.fixture.js'
 import type { EntryDraft, LogEntry } from './log-entry.js'
 import type { ShownRows } from './shown.js'
@@ -10,6 +10,7 @@ const LOG = 'b'.repeat(64), PROG = '2'.repeat(64), ann = new Uint8Array(32).fill
 const root = (n: number) => new Uint8Array(32).fill(n), hex = (n: number) => bytesToHex(root(n))
 interface Held { readonly rule: number; readonly roots: readonly string[]; readonly ended: boolean }
 const check: ShownCheck = {
+  seated: () => false,
   source: value => (typeof value === 'object' && value !== null && 'name' in value ? { name: value.name as string, record: { rule: (value as unknown as { rule: number }).rule, roots: [], ended: false } } : null),
   take: ({ of, root, word, rows }, record) => {
     const held = record as Held | undefined, name = bytesToHex(root), given = { of, root, by: null, rows: rows.map(r => ({ path: r.path, found: false as const, value: null, taken: r.taker })) }
@@ -88,12 +89,12 @@ describe('what an entry shows of another log', () => {
     expect(e.getTopicState('source/shop')).toEqual({ rule: 1, roots: [], ended: false })
   })
 
-  it('a row that is taken stops the fold where nothing keeps marks: nobody decides anything about it', async () => {
-    const e = engine(), taking = (...paths: string[]) => does('a', 'take', [show(1, true, { rows: paths.map(p => ({ path: [p], taker: ['topic', 'a'] })) })])
+  it('a row is taken once, by the entry that is accepted', async () => {
+    const e = engine(), taking = (command: string, ...paths: string[]) => does('a', command, [show(1, true, { rows: paths.map(p => ({ path: [p], taker: ['topic', 'a'] })) })])
     await e.fold(rows([fact({ commands: [], says: [rule()] })]))
-    expect(said(await e.fold(rows([taking('one', 'two'), does('a', 'x')])))).toEqual(['shown:taken', 'accepted'])
-    await expect(e.fold(rows([does('a', 'y'), taking('one'), does('a', 'z')]))).rejects.toThrow(FoldInterruptedError)
-    expect(e.getTopicState('a')).toEqual([['x'], ['y']])
+    // Two of one mark in one entry, refused by its program, taken, and taken before
+    expect(said(await e.fold(rows([taking('x', 'one', 'two'), taking('bad', 'one'), taking('y', 'one'), taking('z', 'two'), does('a', 'x')])))).toEqual(['shown:taken', 'no', 'accepted', 'shown:taken', 'accepted'])
+    expect((e.getTopicState('a') as unknown[][]).map(([command]) => command)).toEqual(['y', 'x'])
   })
 
   it('comes to the same however many facts run at once', async () => {

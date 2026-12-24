@@ -1,0 +1,60 @@
+/**
+ * How a device or a service that has two logs tells the one what it goes by in the other (docs/SHOWN.md §1): the newest state of the other's
+ * authority that enough of its signers signed, and from it somebody's seat, or whoever lost a right since. It loads with first use.
+ */
+import { fromOf, NEVER } from '@chronolog/authority'
+import { NO_STEP, type PrincipalId, type StepName } from '@chronolog/canonical'
+import type { ShownRow } from '@chronolog/kernel'
+import type { SourceRecord } from '@chronolog/state-tree/shown'
+import { personOf } from './authority-members.js'
+import { heardLongAgo, logOf } from './authority-sources.js'
+import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters } from './datalog-authority.js'
+import type { ShownWithKeys } from './log-session-types.js'
+import { audiencesOf, ownSeat, seatNews } from './seat-news.js'
+import { showRows, type ShowRowsAccess } from './show-rows.js'
+import type { ShownEntry } from './signed-root.js'
+
+/** A state of the authority with the word of enough of the log's signers. */
+export interface SignedAuthority { readonly throughMs: number; readonly votes: readonly ShownEntry[]; readonly registers: AuthorityRegisters }
+/** What one entry of the reading log says, and shows for it. */
+export interface SaidWithRows { readonly says: readonly AuthorityAssertion[]; readonly shown: ShownWithKeys }
+
+/** So many steps may lie between the last one a log has seen of its source and the present one: then it is told of them, long before it would know none of the last ones. */
+const STEPS_BEHIND = 8
+
+const show = async (there: ShowRowsAccess, { votes, registers }: SignedAuthority, as: string, from: StepName | undefined, rows: readonly ShownRow[]): Promise<ShownWithKeys> =>
+  showRows(there, { domain: AUTHORITY_DOMAIN, votes }, { registers }, rows, { as, ...(from === undefined ? {} : { from }) })
+
+/** The seat of `device` for a log that calls this one `source`. `from`: the last step of this one it knows. Null: this device is in none of the audiences. */
+export async function showSeat(there: ShowRowsAccess, signed: SignedAuthority, source: string, audiences: readonly string[], device: PrincipalId, from?: StepName): Promise<SaidWithRows | null> {
+  const seat = ownSeat(source, audiences, there.treeOf(signed.registers), device, signed.throughMs)
+  return seat === null ? null : { says: seat.says, shown: await show(there, signed, source, from, seat.rows) }
+}
+
+/** The names under which a log goes by the authority of `log`. */
+export const namesOf = (here: AuthorityRegisters, log: string): readonly string[] =>
+  [...here.sources].filter(([, { record }]) => logOf(record) === `${log}/${AUTHORITY_DOMAIN}`).map(([name]) => name).sort()
+
+/** What `here` hasn't heard yet of `there`, each part an entry of its own; `device`: and that this one is in an audience it isn't in there yet. */
+export async function newsBetween(here: AuthorityRegisters, there: ShowRowsAccess, signed: SignedAuthority, device?: PrincipalId): Promise<readonly SaidWithRows[]> {
+  const out: SaidWithRows[] = []
+  for (const name of namesOf(here, there.logId)) {
+    const { record, out: barred } = here.sources.get(name)!, { steps, ended } = record as SourceRecord, tree = there.treeOf(signed.registers)
+    if (ended !== null) continue
+    // The last one both know: the other log may have gone back over some
+    const seen = steps.findLast(s => there.registers().signerSteps.get(String(s.number))?.hash === s.hash) ?? NO_STEP
+    const news: { says: readonly AuthorityAssertion[]; rows: readonly ShownRow[] }[] = [...seatNews(here, name, tree, signed.throughMs)]
+    if (device !== undefined && here.devices.has(device)) {
+      const person = personOf(here, deviceSubjectOf(device)), own = [...here.groupMembers.values()].flatMap(m => { const from = m.member === person ? fromOf(m.group) : null; return from?.source === name ? [{ audience: from.audience, over: (m.untilMs ?? NEVER) <= signed.throughMs }] : [] })
+      const seat = ownSeat(name, audiencesOf(here, name).filter(a => !own.some(o => o.audience === a && !o.over)), tree, device, signed.throughMs)
+      if (seat !== null && !seat.says.some(s => s.people.some(p => barred.includes(p.seat)))) {
+        // Whose time here is over says that first: until then they may say nothing about others
+        if (own.some(o => o.over)) return [{ says: seat.says, shown: await show(there, signed, name, seen, seat.rows) }]
+        news.push(seat)
+      }
+    }
+    if (news.length === 0 && (signed.registers.signers.step.number - seen.number >= STEPS_BEHIND || heardLongAgo(record, signed.throughMs))) news.push({ says: [], rows: [] })
+    for (const { says, rows } of news) out.push({ says, shown: await show(there, signed, name, seen, rows) })
+  }
+  return out
+}

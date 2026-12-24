@@ -17,7 +17,7 @@ async function page(options: { readonly store?: BytesStore; readonly voteStore?:
   let current = service(options)
   const host = { ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (current[m] as (...a: unknown[]) => unknown).apply(current, args)])), address: current.address } as unknown as LogServiceApi
   const genesis = await createLog(current, {
-    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.id, { slackMs: SLACK, intervalMs: 0 }), signers: { proofs: { [passkey.id]: 'passkey' } },
+    creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.id, { quietMs: SLACK, intervalMs: 0 }), signers: { proofs: { [passkey.id]: 'passkey' } },
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: current, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -125,4 +125,20 @@ it('a store set back behind what it signed is noticed by the notes, and by an ol
     await p.app.sync()
     expect([p.app.signersWaiting().length + p.app.whoSigns().step.number, p.app.session.finality('app').forks, p.app.session.finality(AUTHORITY_DOMAIN).forks]).toEqual([1, [], []])
   }
+})
+
+it('whoever dates ahead waits for that date alone: what came with it is final as soon as ever', async () => {
+  const p = await page(), plain = await p.write()
+  const ahead = [3_000, 30_000].map(async ms => { const { id } = await p.app.write('t', 'add', null, { authorTimeMs: p.clock.t + ms }); return id })
+  const [soon, late] = await Promise.all(ahead)
+  await p.app.sync()
+  await p.pass()
+  expect([plain, soon!, late!].map(p.status)).toEqual(['final', 'provisional', 'provisional'])
+  p.clock.t += 3_000
+  await p.pass()
+  expect([soon!, late!].map(p.status)).toEqual(['final', 'provisional'])
+  p.clock.t += 30_000
+  for (let i = 0; i < 2; i++) await p.pass()
+  expect(p.status(late!)).toBe('final')
+  expect(p.votes().length).toBeLessThanOrEqual(8)
 })

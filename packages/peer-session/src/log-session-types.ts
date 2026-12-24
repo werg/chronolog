@@ -1,11 +1,9 @@
-import type { defaultTrackRule } from './release-track.js'
 import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
 import type { EarlierVotes } from './log-session-checkpoint-format.js'
 import type { ShownEntry, ShownStep } from '@chronolog/state-tree/signers'
-import type { ExportedViewCut, QuorumState } from './log-signatures.js'
-import type { DomainDecisions, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { ResolvedSettlement, SettlementPolicy, DomainDecisions } from './log-anchors.js'
 import type { VoteFork } from './vote-book.js'
 import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
@@ -18,7 +16,6 @@ import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
-import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { GenesisSigners } from './authority-signers.js'
@@ -34,9 +31,10 @@ import type {
   GroupLockbox,
 } from './log-session-identity.js'
 import type { FamilyRefusal, GroupEpochSpec } from './log-session-genesis.js'
-import type { LogServiceApi } from './log-service-runtime.js'
+import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
 import type { TopicAffinityOptions } from './log-topic-affinity.js'
+import type { CommitteeClock } from './clock.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -215,8 +213,6 @@ export interface CreateDomainLogOptions {
    * Authority assertions the creator states in its first fact, before its group epochs: who reads
    * each key group (`grant` on `keys:<group>`), say, so no group is ever without its holders.
    */
-  /** Standard updatable pages supply their pinned release channel at creation. */
-  readonly track?: 'none' | Parameters<typeof defaultTrackRule>[0]
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }
 
@@ -329,7 +325,8 @@ export interface BootResponse {
   readonly genesis: DomainLogGenesis
   /** The service's clock when it answered, so a device with a wrong clock signs requests it accepts. */
   readonly nowMs: number
-  readonly groupEpochs: Readonly<Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }>>
+  /** The current epoch of each key group. */
+  readonly groupEpochs: Readonly<Record<string, string>>
   readonly lockboxes: readonly GroupLockbox[]
   /**
    * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`,
@@ -340,26 +337,6 @@ export interface BootResponse {
   /** As in `PullAfterResponse`. */
   readonly restored?: string
 }
-
-export interface PublishedExportView {
-  readonly logId: string
-  readonly domain: string
-  readonly viewName: string
-  readonly cutTimeMs: number
-  readonly viewRoot: string
-  readonly keyMode: ProllyKeyMode
-  readonly cut: ExportedViewCut
-  /** Verified active quorum state after applying `cut` (for quorum-authenticated views). */
-  readonly quorumState?: QuorumState
-}
-export interface ExportedViewPage extends PublishedExportView {
-  /** The genesis of the log, which the cut is checked against. Whoever publishes a view of a private log shows it with the view. */
-  readonly genesis: DomainLogGenesis
-  readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
-  readonly next: Uint8Array | null
-}
-export interface ExportedViewLookupBundle extends PublishedExportView { readonly proof: ProllyProof }
-export interface ExportedViewRangeBundle extends PublishedExportView { readonly proof: ProllyRangeProof }
 
 /** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
 export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
@@ -372,15 +349,53 @@ export interface ContentUnavailable {
   readonly reason: string
 }
 
+/** An entry handed to a service. `lockboxes`: of the epochs that an entry of the authority starts or lists. They are kept with it, and it is taken only with all of them. */
+export interface SubmittedEntry extends GivenEntry {
+  readonly lockboxes?: readonly GroupLockbox[]
+}
+
+export interface SubmitEntriesParams {
+  readonly domain: string
+  readonly items: readonly SubmittedEntry[]
+  /** Small public content that they name, stored with them. */
+  readonly content?: PutContentRequest
+  /** Of the authority: what the log has past these cursors is answered along with the last one taken (`page`). */
+  readonly after?: { readonly entries: string; readonly votes: string } & LogReader
+}
+
+/** Why a service did not take an entry. */
+export type SubmitRefusal = Extract<SubmitEntryResult, { readonly ok: false }>
+/** Why the authority has none of a change. */
+export type AuthorityRefusal =
+  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'PRINCIPAL_SUSPENDED' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
+  | ContentUnavailable
+  | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
+  /** By a key that is not on the page, whose clock is behind (`LogService.selfAdmit`): it dates the entry by `nowMs` and sends it again. */
+  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
+
+/** What a device from outside gets for its change (`LogService.selfAdmit`). */
+export interface SelfAdmitted {
+  readonly ok: true
+  readonly entry: EntryReceipt
+  readonly lockboxes: readonly GroupLockbox[]
+  readonly genesis: DomainLogGenesis | null
+  readonly standing: LogStanding | null
+}
+
+/** `deduplicated`: the log says it already, in another entry, and this one was not stored. */
 export type SubmitEntryResult =
-  | { readonly ok: true; readonly entry: EntryReceipt }
+  /** `clock`: what the service's clock said when the entry came, where its date is another; `by`: it votes on the domain, by this name (`LogSession.noteVoterClock`). */
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly page?: PullAfterResponse; readonly deduplicated?: true; readonly clock?: { readonly by?: PrincipalId; readonly at: number } }
+  | AuthorityRefusal
   | {
       readonly ok: false
       readonly code: 'EPOCH_ROTATION_REQUIRED'
       readonly group: string
-      readonly minWriteEpoch: number
-      readonly receivedEpoch: number
+      readonly currentEpoch: string
+      readonly epoch: string
     }
+  /** Sealed under an epoch that the service has not heard of (yet). */
+  | { readonly ok: false; readonly code: 'EPOCH_UNKNOWN'; readonly reason: string }
   | {
       readonly ok: false
       readonly code: 'INGRESS_RATE_LIMITED'
@@ -410,7 +425,7 @@ export type SubmitEntryResult =
    * (`epochReaderExpired`): the author's session keeps it queued, starts the next epoch and sends it
    * again under the new key.
    */
-  | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: number; readonly reason: string }
+  | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: string; readonly reason: string }
 
 /** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
 export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
@@ -445,6 +460,8 @@ export interface TransferredCasNode {
 export interface PutContentBody {
   readonly nodes: readonly TransferredCasNode[]
   readonly roots: readonly string[]
+  /** Roots that the claims of a stored entry name (`claimedContent`), by its domain and copy: they are kept as long as its contents are. */
+  readonly results?: readonly (readonly [domain: string, copy: string, roots: readonly string[]])[]
   readonly credential?: { readonly accountId: string } & JoinAttestation
 }
 
@@ -501,33 +518,54 @@ export interface OpenLogParams {
 }
 
 /** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
-export interface JointEntry extends GivenEntry {
+export interface JointEntry extends SubmittedEntry {
   readonly domain: string
-  /** Lockboxes of the epochs an entry of the authority starts or lists. */
-  readonly lockboxes?: readonly GroupLockbox[]
 }
 
 /** The receipts of all entries of a joint write, in order; or which one was refused and why, and nothing is stored. */
 export type SubmitTogetherResult =
   | { readonly ok: true; readonly entries: readonly EntryReceipt[] }
-  | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
+  | { readonly ok: false; readonly index: number; readonly refusal: SubmitRefusal }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
 export interface StartingEpochKey {
   readonly group: string
-  readonly epoch: number
   readonly key: Uint8Array
   readonly pseudonymSeed?: Uint8Array
 }
 
+/**
+ * What became of a change of the authority (`LogSession.submitAuthority`). `sent`: a service has it. Without that only this device does, and those linked
+ * to it: it goes on by itself (`LogSession.ownChanges`).
+ */
 export type AuthorityFactResult =
-  /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
-  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'PRINCIPAL_SUSPENDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'BEFORE_GENESIS'; readonly reason: string }
-  | ContentUnavailable
-  | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
-  /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
-  | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly sent: boolean; readonly deduplicated?: true }
+  | AuthorityRefusal
+
+/** A change of the authority made on this device that is not in force for everybody yet, or never will be (`LogSession.ownChanges`). */
+export interface OwnChange {
+  readonly id: string
+  readonly atMs: number
+  readonly says: readonly AuthorityAssertion[]
+  /**
+   * - `here`: this device has it, and who is linked to it. No service does;
+   * - `sent`: a service has it, and those who sign for the log haven't closed its time yet;
+   * - `late`: they closed it without this one. It is about to be written again;
+   * - `refused`: it has no effect, and isn't written again (`refusal`), until its person has seen that (`LogSession.dismissChange`).
+   */
+  readonly state: 'here' | 'sent' | 'late' | 'refused'
+  readonly refusal?: { readonly code: string; readonly reason?: string }
+}
+
+/** A change made here that came too late. `says`: what is to be said again; the keys of `groups` came with it. `moot`: nothing is, and why its person should hear. */
+export interface LateChange {
+  readonly id: string
+  readonly says: readonly AuthorityAssertion[]
+  readonly groups: readonly string[]
+  /** What it showed of other logs (docs/SHOWN.md): it goes along. */
+  readonly shown?: ShownWithKeys
+  readonly moot?: { readonly code: string; readonly reason?: string }
+}
 
 /**
  * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
@@ -569,7 +607,7 @@ export interface LogSessionSnapshot {
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
-  readonly importedViewRoots: Readonly<Record<string, string>>
+  readonly viewRoots: Readonly<Record<string, string>>
   /** The domain a topic is in. */
   domainOf(topic: string): string | undefined
   readonly domains: ReadonlyMap<string, {
@@ -792,6 +830,11 @@ export interface LogSessionOptions {
    */
   readonly gatherMs?: number
   /**
+   * Whether this device votes where members vote while they are there (docs/FINALITY.md#members-who-validate-while-present), as far as it may. Default true. Say false on a
+   * battery or mobile data, say; `LogSession.validates` changes it at any time.
+   */
+  readonly validates?: boolean
+  /**
    * How to load what voters agree by, for closings (docs/FINALITY.md): `loadCommitteeEngine` of `./native`, or
    * `createCommitteeEngine` over bytes the caller fetches. Asked for only when a domain of this device needs a closing.
    * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
@@ -808,6 +851,8 @@ export interface LogSessionOptions {
   readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** This device's wall clock (author times, request and boot-proof issue times); defaults to `Date.now`. */
   readonly now?: () => number
+  /** How voters wait for each other in an agreement; whoever gives a `now` that stands still gives this too. Defaults to the system's timers. */
+  readonly after?: CommitteeClock['after']
   /**
    * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
    * signatures of a batch of peer or service facts are checked there first
@@ -880,6 +925,11 @@ export interface LogSessionOptions {
        * a `claims-only` replica (which waits instead).
        */
       readonly deferUnclaimedMs?: number
+      /**
+       * Claim every run this device executes. Otherwise it leaves out one whose content is new to the others and larger than the run was long: fetching it would take
+       * them longer than running it. For a log where some never run anything (`claims-only`): until somebody claims such a run, or a checkpoint has it, they wait.
+       */
+      readonly claimAnySize?: boolean
       /**
        * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
        * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes
@@ -1000,7 +1050,7 @@ export interface SessionForkResult {
   readonly engine: DomainFoldEngine
   readonly childLogId?: string
   readonly childGenesis?: DomainLogGenesis
-  readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<number, Uint8Array>>
+  readonly inheritedGroupKeys?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>
   /** This member's pseudonym seeds for the inherited epochs, by `${group}@${epoch}` (pass to `setGroupKey`). */
   readonly inheritedPseudonymSeeds?: ReadonlyMap<string, Uint8Array>
   readonly cleanForkResult?: CleanForkReconstructionResult

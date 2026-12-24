@@ -4,7 +4,7 @@ import { PAGE } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, authorityPrincipals, createAuthorityEntry, delegatedGrants, isJoined, evaluateAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, createAuthorityEntry, evaluateAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -21,7 +21,7 @@ const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
-const TIMES = { slackMs: 200, intervalMs: 0 } as const
+const TIMES = { quietMs: 200, intervalMs: 0 } as const
 const T0 = 1_000_000
 const owner = createLogIdentity(), member = createLogIdentity(), service = createLogIdentity(), orders = createLogIdentity()
 const pid = (k: { readonly publicKeyHex: string; readonly publicKey: Uint8Array }) => `pid:${principalIdHexSync(k.publicKey)}`
@@ -106,31 +106,6 @@ describe('a key that orders a domain', () => {
     expect(names(createLogIdentity().publicKeyHex)).toBeNull()
   })
 
-  it('gets nothing from another log that lists it: a delegation passes over it, and a rule that names a listed device is refused', () => {
-    const { genesis } = logOf(orders.publicKeyHex), g = authorityGenesisOf(genesis), made = AuthorityRegisters.initial(g)
-    const listed = new Map([orders, member].map(k => [pid(k), { deviceHex: k.id, role: 'writer' }]))
-    made.delegations.set('org', { importAlias: 'org', viewName: 'members', map: { writer: 'writer' }, max: 'writer' } as never)
-    made.imports.set('org', { cutTimeMs: T0, grants: listed } as never)
-    const regs = made.clone()
-    expect([isJoined(regs, member.id), isJoined(regs, orders.id), authorityPrincipals(regs).has(orders.id)]).toEqual([true, false, false])
-    expect(delegatedGrants(regs).map(([subject]) => subject)).toEqual([pid(member)])
-    // Also where the list came before the rule, and gave the key nothing yet
-    const later = made.clone(), rule = later.delegations.get('org')!
-    later.domainFinality.delete('notes')
-    later.delegations.delete('org')
-    expect(isJoined(later, orders.id)).toBe(false)
-    const ordered = later.clone()
-    ordered.domainFinality.set('notes', made.domainFinality.get('notes')!)
-    expect(isJoined(ordered, orders.id)).toBe(false)
-    const taken = ordered.clone()
-    taken.delegations.set('org', rule)
-    expect(delegatedGrants(taken).map(([subject]) => subject)).toEqual([pid(member)])
-    const [ask, say] = stepFacts(g.logId, owner, regs.signers.step, { notes: finalityBinding(sequencerPolicy(member.publicKeyHex)) }, T0 + 10)
-    const asked = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), ask.said, T0 + 10)
-    if (!asked.ok) throw new Error(asked.reason)
-    expect(applyAuthorityEntry(g, asked.registers, evaluateAuthority(g, asked.registers), say.said, T0 + 11)).toMatchObject({ ok: false, code: 'ORDERING_KEY_IN_USE' })
-  })
-
   it('is refused by the service that is to hold such a log', async () => {
     const host = new LogService({ identity: service, store: new MemoryBytesStore(), now: () => T0 })
     const { genesis } = logOf(orders.publicKeyHex)
@@ -152,7 +127,7 @@ describe('a session that orders', () => {
     })
     const settle = async (...on: readonly [LogSession, LogSession]) => {
       for (let i = 0; i < 3; i++) {
-        clock.t += TIMES.slackMs + 10
+        clock.t += TIMES.quietMs + 10
         for (const s of on) await s.publishVotes()
         await reconcilePeerSessions(...on)
         for (const s of on) await s.publishBatches()

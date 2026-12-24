@@ -11,10 +11,10 @@ const LOG = 'aa'.repeat(32), GROUP = 'bb'.repeat(32), DOMAIN = votesDomain('team
 const record = votesRecord({ domain: 'team', topics: [], isDefaultDomain: false, lane: 'authored-order', privacy: { ...DEFAULT_DOMAIN_PRIVACY, content: { group: GROUP } }, uses: [] } as unknown as DomainRecord)
 const authors = [1, 2, 3].map(n => { const seed = new Uint8Array(32).fill(n); return { seed, key: mldsa65PublicKeyFromSeedSync(seed) } })
 
-/** Entry `n` by one of the authors, sealed for epoch 1: genuine, or with a signature of another author. */
+/** Entry `n` by one of the authors, sealed: genuine, or with a signature of another author. */
 async function made(n: number, author: number, genuine: boolean) {
   const head = { log: hexToBytes(LOG), domain: DOMAIN, by: principalIdSync(authors[author]!.key), at: 1_000 + n }, seed = new Uint8Array(32).fill(n), parts: EntryPart[] = [['request', String(n)]]
-  const root = entryRoot(seed, parts), id = entryId(head, root), sealing = await sealFor(GROUP, 1, KEY, entryContents(seed, parts), id)
+  const root = entryRoot(seed, parts), id = entryId(head, root), sealing = await sealFor(GROUP, KEY, entryContents(seed, parts), id)
   const [seal] = sealEntries([entryCopy(id, sealing)], authors[genuine ? author : (author + 1) % 3]!.seed)
   return { id: bytesToHex(id), genuine, author, bytes: encodeSentEntry({ head, root, content: null, sealing, seal: seal! }) }
 }

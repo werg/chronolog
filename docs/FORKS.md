@@ -28,9 +28,8 @@ A fork has a `forkMode`:
 
 - **`full-history`** (the default) inherits the parent's group keys for every epoch this device
   holds (`inheritedGroupKeys`) and this member's pseudonym seeds for those epochs
-  (`inheritedPseudonymSeeds`, passed to `setGroupKey`). Each inherited group continues at the
-  parent's latest epoch with the parent's pseudonym list, so members can keep writing under the
-  seeds they hold.
+  (`inheritedPseudonymSeeds`). Each inherited group goes on under the parent's newest key with the
+  parent's pseudonym list, so members can keep writing under the seeds they hold.
 - **`clean-fork`** inherits no keys. With `cleanForkSql` it rebuilds a `chronolog/sql` database
   from the parent's root, keeping only `permittedTables` and `permittedContentRefs`
   (`@chronolog/derivations`' disclosure-scoped reconstruction), and the fork starts from the clean
@@ -50,7 +49,7 @@ log (`createLog`). Its genesis:
   and its grants;
 - carries an `origin` naming the parent log, the parent's final cut, the bootstrap derivation, the
   fork mode and, for a full-history fork, the inherited groups;
-- opens the inherited groups at their parent epochs (`initialGroups`);
+- opens the inherited groups under the parent's newest keys, with the numbers they had there (`initialGroups`);
 - asks the service to retain the shared state root (and a clean fork's permitted content), since
   retention follows references, not logs.
 - is dated after every fact of its base (`origin.base`), even one of the same millisecond or from a
@@ -121,7 +120,7 @@ import them. Importing syncs with the service; nothing waits for finality.
 - A fork confers no authority in its parent, and the parent's later grants, revocations and seals
   do not reach the child.
 - Entries not offered to the family stay in their log. To use another log's result without importing its entries,
-  share it as a verified [observation](PAGE_OBSERVATIONS.md).
+  show the row it stands in ([SHOWN](SHOWN.md)).
 
 For short-lived work over the real fold, `LogApplicationSession.branch()` opens a local or shared
 branch whose entries reach the parent only when `branch.publish()` promotes them.

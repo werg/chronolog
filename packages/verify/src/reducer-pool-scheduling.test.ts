@@ -32,7 +32,7 @@ import { votesOf } from '../../peer-session/src/votes.fixture.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
 import type { DomainLogGenesis, DomainOptions } from '../../peer-session/src/log-session-types.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
-import { bindingProgramHash } from '../../peer-session/src/datalog-authority.js'
+import { bindingProgramHash } from '../../peer-session/src/named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 import type { AuthoredEntry } from '@chronolog/peer-session'
@@ -529,7 +529,7 @@ const LIST: DomainProgram = {
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
 const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
-const POLICY = { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
 const NOTES = 12
 
 function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: { t: number }, computePool?: WorkerReducerHost) {

@@ -231,7 +231,7 @@ describe('voters that lie, vote ahead and keep votes back', () => {
 
 describe('a closing', () => {
   const voters = ['a', 'b', 'c', 'd'].map(n => hash(n)).sort(), [a, b, c, d] = voters as [string, string, string, string], X = hash('x'), T = 100, all: ClosingSpan = { afterMs: -1, throughMs: T }, seg: SignerSegment<string> = { from: Number.NEGATIVE_INFINITY, signers: voters }
-  const says = (by: string, lists: readonly Listing[], closed: number | null = T) => vote(by, null, 200, lists, closed), yes: Listing[] = [[X, 40]]
+  const says = (by: string, lists: readonly Listing[], closed: number | null = T) => vote(by, null, 300, lists, closed), yes: Listing[] = [[X, 40]]
   const ask = (votes: readonly Vote[], more: Partial<ClosingQuestion> = {}): ClosingQuestion => {
     const book = new VoteBook()
     for (const v of votes) book.add(v)
@@ -250,20 +250,20 @@ describe('a closing', () => {
     expect([is([a, b, c].map(by => says(by, yes)), none), is([a, b, c, d].map((by, i) => says(by, i < 2 ? yes : [])), none)]).toEqual([no('few'), into()])
   })
   it('goes by the votes named and nothing else, also of a voter that lied', () => {
-    const [x, y, z] = [says(a, yes), says(b, yes), says(c, [])], lie = says(b, []), next = vote(b, lie, 210, [], T + 5), named = ids(x, y, z)
+    const [x, y, z] = [says(a, yes), says(b, yes), says(c, [])], lie = says(b, []), next = vote(b, lie, 310, [], T + 5), named = ids(x, y, z)
     const orders = [[x, y, z], [lie, next, x, y, z], [y, lie, next, z, x], [says(d, []), z, lie, y, next, x]]
     for (const votes of orders) expect(is(votes, {}, named)).toEqual(into(X))
     for (const votes of orders.slice(1)) for (const other of [lie, next]) expect(is(votes, {}, ids(x, other, z))).toEqual(into())
     // The first vote of each that closes it is named, and none of one shown to have lied before
-    expect(votesToClose(ask([x, y, z, vote(a, x, 220, [], T + 9)]), T)).toEqual(named)
+    expect(votesToClose(ask([x, y, z, vote(a, x, 320, [], T + 9)]), T)).toEqual(named)
     expect(votesToClose(ask([x, y, z, lie]), T)).toBeNull()
   })
   it('waits for a vote, an entry that may be in, and who votes', () => {
     const votes = [says(a, yes), says(b, yes), says(c, yes)], unheld = { timeOf: () => undefined }
     expect(is(votes.slice(1), {}, ids(...votes))).toEqual(no('votes', votes[0]!.id))
-    const next = vote(a, votes[0]!, 210, [], T + 1)
+    const next = vote(a, votes[0]!, 310, [], T + 1)
     expect(is([next, votes[1]!, votes[2]!], {}, ids(next, votes[1]!, votes[2]!))).toEqual(no('votes', votes[0]!.id))
-    expect(is([votes[0]!, votes[1]!, vote(c, null, 210, [], T, [hash('no vote')])])).toEqual(no('votes', hash('no vote')))
+    expect(is([votes[0]!, votes[1]!, vote(c, null, 310, [], T, [hash('no vote')])])).toEqual(no('votes', hash('no vote')))
     expect(is(votes, unheld)).toEqual(no('entries', X))
     expect(is(votes, { signersKnownThrough: T - 1 })).toEqual(no('voters'))
     // One that hides its time may belong here. What only one voter lists is out, held by anybody or not
@@ -276,7 +276,7 @@ describe('a closing', () => {
     expect([is(votes, gone), is([says(a, yes), says(b, []), says(c, [])], gone), is([says(a, hidden), says(b, hidden), says(c, [])], gone)]).toEqual([into(X), into(), no('entries', hash('y'))])
   })
   it('needs the votes of all but the weight that may lie, one each', () => {
-    const votes = [says(a, yes), says(b, yes), says(c, yes)], back = vote(c, votes[2]!, 200, [], T)
+    const votes = [says(a, yes), says(b, yes), says(c, yes)], back = vote(c, votes[2]!, 300, [], T)
     expect(is(votes.slice(1))).toEqual(no('few'))
     expect(is([...votes.slice(1), says(a, yes, T - 1)])).toEqual(no('few'))
     expect(is([...votes.slice(1), says(a, yes, null)])).toEqual(no('few'))
@@ -285,8 +285,8 @@ describe('a closing', () => {
     expect(is([...votes, says(a, [])])).toEqual(no('invalid'))
     // A vote dated no later than the one before it speaks for itself alone, and one that follows another voter's for nobody
     expect(is([...votes, back], {}, ids(votes[0]!, votes[1]!, back))).toEqual(into(X))
-    expect(is([votes[0]!, back, vote(c, votes[2]!, 210, [], null), votes[2]!], {}, ids(votes[0]!, back))).toEqual(no('few'))
-    const strange = vote(c, votes[1]!, 210, [], T)
+    expect(is([votes[0]!, back, vote(c, votes[2]!, 310, [], null), votes[2]!], {}, ids(votes[0]!, back))).toEqual(no('few'))
+    const strange = vote(c, votes[1]!, 310, [], T)
     expect(is([votes[0]!, votes[1]!, strange], {}, ids(votes[0]!, votes[1]!, strange))).toEqual(no('invalid'))
   })
   it('is the same for a device that started at a cut before it, and one that holds everything, also of voters that lied', () => {

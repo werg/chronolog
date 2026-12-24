@@ -118,12 +118,12 @@ export const circlesLeftWithoutKeeper = (circles: readonly LogCircle[], leaving:
   circles.filter(c => c.keepers.length > 0 && c.keepers.every(k => leaving.has(k)) && c.members.some(k => !leaving.has(k)))
 
 /** A cell only a circle's members can open (`LogApplicationSession.sealFor`). Which circle it is for, everybody sees. */
-export type SealedCell = { readonly circle: string; readonly epoch: number; readonly nonce: string; readonly sealed: string }
+export type SealedCell = { readonly circle: string; readonly epoch: string; readonly nonce: string; readonly sealed: string }
 
 /** Whether a value has the form of a sealed cell. Whether it opens, only the circle's members can tell. */
 export function isSealedCell(value: unknown): value is SealedCell {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
   const { circle, epoch, nonce, sealed, ...rest } = value as Record<string, unknown>
-  return typeof circle === 'string' && isCircle(circle) && Number.isSafeInteger(epoch) && (epoch as number) > 0 &&
+  return typeof circle === 'string' && isCircle(circle) && typeof epoch === 'string' && /^[0-9a-f]{64}$/u.test(epoch) &&
     typeof nonce === 'string' && typeof sealed === 'string' && Object.keys(rest).length === 0
 }

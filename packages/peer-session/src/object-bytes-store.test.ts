@@ -468,7 +468,7 @@ describe('object-bytes-store', () => {
     const put = mem.bucket.put.bind(mem.bucket)
     const host = new LogService({ identity, store: storeOf(mem.bucket, 'logs/busy/', { patienceMs: 20 }) })
     const genesis = await createLog(host, {
-      finality: notaryPolicy(identity.publicKeyHex, { slackMs: 20, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
+      finality: notaryPolicy(identity.publicKeyHex, { quietMs: 20, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     const open = () => LogApplicationSession.open({ genesis, identity: alice, host, store: kept, syncIntervalMs: 100 })
@@ -509,7 +509,7 @@ describe('object-bytes-store', () => {
 
     const host1 = openService()
     const genesis = await createLog(host1, {
-      finality: notaryPolicy(hostIdentity.publicKeyHex, { slackMs: 20, intervalMs: 0 }),
+      finality: notaryPolicy(hostIdentity.publicKeyHex, { quietMs: 20, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })

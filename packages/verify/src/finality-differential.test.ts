@@ -13,7 +13,7 @@ import { decodeVoteState, encodeVoteContext, encodeVoteEvidence, encodeVoteState
 
 /**
  * The anchor-quorum verifier two ways (docs/SOVEREIGN_DOMAINS.md §3, Jets): the pinned wasm program
- * (rust/finality-verifiers) against its jet (`decideVotes`), call for call, over random votes,
+ * (rust/core/finality-verifiers) against its jet (`decideVotes`), call for call, over random votes,
  * held facts, voters by time, their weights, how many may lie, stopped voters, genesis times, late
  * listings, hidden times and forks. Both must answer the same
  * bytes: the same decision and the same verifier state.

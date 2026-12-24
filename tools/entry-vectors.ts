@@ -1,8 +1,8 @@
 /** Writes packages/kernel/vectors/entry-v2.json. Signatures are hedged, so every run makes other ones; `entry.test.ts` checks the file against the text of docs/ENTRY_FORMAT.md. */
 import { writeFileSync } from 'node:fs'
-import { principalIdSync, bytesToHex as hex, hexToBytes, KEY_SCHEME, utf8, NO_STEP } from '@chronolog/canonical'
-import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, commandId, commandsBase, copyPath, decodeEntry, decodeKernelCbor, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, keysBeside, MAX_REQUEST_MS, onceMark, requestId, requestMark, sealEntries, showPart, STEPS_TOPIC, voteParts, type EntryHead, type EntryPart, type EntrySealing, type AgreementStep } from '@chronolog/kernel'
+import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, KEY_SCHEME } from '@chronolog/canonical'
+import { encryptEpochPayload, epochKeyCommitment, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
+import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep, decodeKernelCbor, keysBeside, requestMark, commandId, commandsBase, historyClosed, NEXT_CLOSING, settlementDigest, type Settles } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -14,7 +14,7 @@ const json = (value: unknown) => JSON.stringify(value, (_, v: unknown) => v inst
 const headOf = (over: Partial<EntryHead> = {}): EntryHead => ({ log: fill(0x10), domain: 'notes', by: ada.id, at: 1_766_500_000_000, ...over })
 const values = (h: EntryHead) => ({ log: hex(h.log), domain: h.domain, by: hex(h.by), at: h.at })
 
-interface Sealing { readonly group: number; readonly epoch: number; readonly nonce: number; readonly key: number; readonly instead?: { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] }; readonly keys?: (keys: readonly unknown[]) => readonly unknown[] }
+interface Sealing { readonly group: number; readonly nonce: number; readonly key: number; readonly instead?: { readonly seed: Uint8Array; readonly parts: readonly EntryPart[] }; readonly keys?: (keys: readonly unknown[]) => readonly unknown[] }
 const keyOf = keysBeside(signers.map(s => [KEY_SCHEME, s.key]))
 async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: readonly EntryPart[], sealings: readonly (Sealing | null)[], along: readonly typeof ada[] = [], author = ada) {
   const root = entryRoot(seed, parts), id = entryId(head, root)
@@ -25,15 +25,15 @@ async function entry(name: string, head: EntryHead, seed: Uint8Array, parts: rea
     if (s !== null) {
       contents = Uint8Array.from(entryContents(s.instead?.seed ?? seed, s.instead?.parts ?? parts, keyOf))
       if (s.keys !== undefined) { const [sealed, inside, keys] = decodeKernelCbor(contents) as unknown[]; contents = Uint8Array.from(encodeKernelCbor([sealed, inside, s.keys(keys as unknown[])])) }
-      const { nonce, ciphertext } = await encryptEpochPayload(fill(s.key), BigInt(s.epoch), contents, id, fill(s.nonce, 24))
-      sealing = { group: fill(s.group), epoch: s.epoch, nonce, ciphertext }
+      const { nonce, ciphertext } = await encryptEpochPayload(fill(s.key), contents, id, fill(s.nonce, 24))
+      sealing = { group: fill(s.group), epoch: hexToBytes(epochKeyCommitment(fill(s.key))), nonce, ciphertext }
     }
     const copy = entryCopy(id, sealing), signatures = [sealEntries([copy], author.signingSeed)[0]!.signatures[0]!, ...others]
     const bytes = sealing === null ? encodeEntry({ head, seed, parts, seal: { signatures } })
       : encodeSentEntry({ head, root, content: parts[0]![0] === 'content' ? showPart(seed, parts, 0) : null, sealing, seal: { signatures } })
     copies.push({
       good: s?.instead === undefined && s?.keys === undefined, copy: hex(copy),
-      sealing: sealing === null ? null : { group: hex(sealing.group), epoch: sealing.epoch, nonce: hex(sealing.nonce), key: hex(fill(s!.key)), contents: hex(contents), ciphertext: hex(sealing.ciphertext) },
+      sealing: sealing === null ? null : { group: hex(sealing.group), epoch: hex(sealing.epoch), nonce: hex(sealing.nonce), key: hex(fill(s!.key)), contents: hex(contents), ciphertext: hex(sealing.ciphertext) },
       signatures: signatures.map(hex), bytes: hex(bytes),
     })
   }
@@ -49,7 +49,7 @@ const one: EntryPart[] = [['request', 'r-1'], ['do/0', 'notes', 'add', { text: '
 const five: EntryPart[] = [['request', 'r-2'], ['do/0', 'notes', 'add', { text: 'Bread' }], ['do/1', 'notes', 'add', { text: 'Käse', price: 2.5 }, 5000], ['note/0', 'guest_name', 'Ada'], ['expects', [['notes', null], ['shops', fill(0x77)]]]]
 const both: EntryPart[] = [...one, ['with', [ben.id, cleo.id].sort((a, b) => hex(a) < hex(b) ? -1 : 1)]]
 const alongInOrder = [ben, cleo].sort((a, b) => hex(a.id) < hex(b.id) ? -1 : 1)
-const first: Sealing = { group: 0x20, epoch: 3, nonce: 0x31, key: 0x51 }, second: Sealing = { group: 0x20, epoch: 4, nonce: 0x32, key: 0x52 }
+const first: Sealing = { group: 0x20, nonce: 0x31, key: 0x51 }, second: Sealing = { group: 0x20, nonce: 0x32, key: 0x52 }
 const entries = [
   await entry('public, one command', headOf(), fill(0x61), one, [null]),
   await entry('public, five parts, so eight leaves', headOf(), fill(0x62), five, [null]),
@@ -83,9 +83,12 @@ entries.push(await entry('public, a vote on places in two topics', headOf({ doma
 // Votes in one chain: one that closes nothing, one that closes up to its own date and says all there is, one that closes less, and one whose values are wrong
 const at = 1_766_500_000_000, inClosing = [0x84, 0x85, 0x86, 0x87, 0x88].map(n => fill(n)), span = { afterMs: at - 600_000, throughMs: at - 5 }, closing = closingDigest(span, inClosing)
 const place = { ...cash, after: then }, window = { under: NO_STEP, topic: null, after: HISTORY_START, from: cash.from }, firstVotes = [fill(0xa1), fill(0xa2), fill(0xa3)]
+// The second settlement of these voters. Of two topics its votes named different things: an entry comes next in one, and in the other nothing before it closes
+const settles: Settles = { number: 1, places: [{ topic: cash.topic, after: then, answer: e2 }, { topic: shop.topic, after: HISTORY_START, answer: NEXT_CLOSING }] }
+const firstSettled = settlementDigest(firstVotes, { number: 0, places: [] }), settled = settlementDigest(firstVotes, settles), next = { ...window, after: firstSettled }
 const agreed = voteParts({ agreements: [
-  { ...place, try: 1, step: 'precommit', answer: e2 }, { ...place, try: 1, step: 'prevote', answer: e2 },
-  { ...place, try: 1, step: 'propose', answer: e2, backed: 0, votes: firstVotes, span: null }, { ...place, try: 0, step: 'precommit', answer: null },
+  { ...next, try: 1, step: 'precommit', answer: settled }, { ...next, try: 1, step: 'prevote', answer: settled },
+  { ...next, try: 1, step: 'propose', answer: settled, backed: 0, votes: firstVotes, span: null, settles }, { ...next, try: 0, step: 'precommit', answer: null },
   { ...window, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, span },
 ] })
 // Several parties settle the first step of their log and then the second. Nobody names one beforehand, so the proposal rests on no votes
@@ -110,6 +113,7 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: hex(fill(0x9e)) }, entry: e1 }] }) },
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
   { name: 'one with a root and what its signer made of that state', says: true, parts: voteParts({ root: { through: at - 5, authority: at - 7, root: fill(0x99), picture: fill(0x9b) } }) },
+  { name: 'one that says what came in among the topics of its group', says: true, parts: voteParts({ came: { from: at - 1_000, group: 3, span: { afterMs: at - 1_001, throughMs: at - 5 }, digest: closingDigest({ afterMs: at - 1_001, throughMs: at - 5 }, [e1, e2]) } }) },
 ]
 const chain: ({ readonly says: boolean } & Awaited<ReturnType<typeof entry>>)[] = []
 let before: Uint8Array | null = null
@@ -159,6 +163,11 @@ const refused = ([
   ['seen, not ascending', [['seen', [e2, e1]]]],
   ['seen, 17 of them', [['seen', Array.from({ length: 17 }, (_, i) => fill(i + 1))]]],
   ['seen as one digest', [['seen', e1]]],
+  ['what came in, without a group', [['came', at - 9, null, at - 10, at - 5, e1]]],
+  ['what came in, without a digest', [['came', at - 9, 0, at - 10, at - 5]]],
+  ['what came in, in no time at all', [['came', at - 9, 0, at - 5, at - 5, e1]]],
+  ['what came in before the segment began', [['came', at - 9, 0, at - 20, at - 10, e1]]],
+  ['what came in later than the vote', [['came', at - 9, 0, at - 10, at + 1_000_000, e1]]],
   ['a listing without `under`', [['list/0', e1, 5]], 'votes/ledger', null],
   ['a root without `under`', [['root', 5, 4, e1, null]], 'votes/ledger', null],
   ['`under` with nothing', [['under']]],
@@ -176,10 +185,19 @@ const refused = ([
   ['a proposal backed by its own try', [stepOf(0, 2, { 6: 1 })]],
   ['a proposal that rests on no votes', [stepOf(0, 2, { 7: [] })]],
   ['a proposal that names a vote twice', [stepOf(0, 2, { 7: [e1, e1] })]],
-  ['a proposal for a place with a time', [stepOf(0, 2, { 8: 5 })]],
-  ['a proposal for a closing without a time', [stepOf(0, 0, { 9: null })]],
-  ['a proposal for a closing that doesn\'t say where it starts', [stepOf(0, 0, { 8: null })]],
-  ['a proposal for a closing that ends before it starts', [stepOf(0, 0, { 9: span.afterMs - 1 })]],
+  ['an agreement on one topic alone', [stepOf(0, 3, { 0: cash.topic })]],
+  ['a proposal on one topic alone', [stepOf(0, 2, { 0: cash.topic, 5: e2, 8: null })]],
+  ['a proposal about nothing', [stepOf(0, 0, { 8: null })]],
+  ['a proposal for a closing without its end', [stepOf(0, 0, { 8: [span.afterMs, null] })]],
+  ['a proposal for a closing that doesn\'t say where it starts', [stepOf(0, 0, { 8: [null, span.throughMs] })]],
+  ['a proposal for a closing that ends before it starts', [stepOf(0, 0, { 8: [span.afterMs, span.afterMs - 1] })]],
+  ['a settlement under another digest', [stepOf(0, 2, { 5: firstSettled })]],
+  ['a settlement by other votes than its digest covers', [stepOf(0, 2, { 7: firstVotes.slice(1) })]],
+  ...([['with the topics in the wrong order', [1, 0]], ['with one topic twice', [0, 0]]] as const).map(([name, order]): [string, EntryPart[]] => {
+    const says = { number: 1, places: order.map(i => settles.places[i]!) }
+    return [`a settlement ${name}`, [stepOf(0, 2, { 5: settlementDigest(firstVotes, says), 8: [1, says.places.map(p => [p.topic, p.after, p.answer])] })]]
+  }),
+  ['a settlement of a topic without an answer', [stepOf(0, 2, { 8: [1, [[cash.topic, then, null]]] })]],
   ['a proposal of a step that names a vote', [stepOf(0, 2, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
   ['a step with the start of a segment', [stepOf(0, 3, { 0: STEPS_TOPIC, 1: HISTORY_START })], 'votes/authority'],
   ['a first word on a step', [rowOf(0, 0, { 0: STEPS_TOPIC, 1: HISTORY_START, 2: 0 })], 'votes/authority'],
@@ -264,6 +282,7 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
     return { name, log: hex(head.log), domain: head.domain, by: hex(head.by), request, commands: JSON.stringify(commands), place, id: commandId(commandsBase(head, request, commands), place) }
   }),
   effects: ([[e1, 0, 'send'], [e1, 1, 'send'], [e1, 0, 'send/1'], [e2, 0, 'send']] as const).map(([entry, command, slot]) => ({ entry: hex(entry), command, slot, id: hex(effectId(entry, command, slot)) })),
-  votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused, roots,
+  votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], closedThrough: [0, at].map(ms => ({ ms, digest: hex(historyClosed(ms)) })),
+    settlements: [{ votes: firstVotes, says: { number: 0, places: [] } }, { votes: firstVotes, says: settles }].map(({ votes, says }) => ({ votes: votes.map(hex), number: says.number, places: says.places.map(p => [p.topic, hex(p.after), hex(p.answer)]), digest: hex(settlementDigest(votes, says)) })), sayNothing: refused, roots,
     closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ ...span, copies: copies.map(hex), digest: hex(closingDigest(span, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },
 }, null, 1) + '\n')

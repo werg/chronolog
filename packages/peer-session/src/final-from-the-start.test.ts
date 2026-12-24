@@ -18,7 +18,7 @@ import { giveVotes } from './votes.fixture.js'
  */
 
 const SLACK = 200, WINDOW = 1_000
-const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
+const POLICY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const satisfies SettlementPolicy
 const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
 const LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...state, tx.payload] } }, query(state) { return state } }'
 

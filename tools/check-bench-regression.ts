@@ -54,12 +54,11 @@ import {
   AuthorityRegisters,
   createAuthorityEntry,
   createLog,
-  publishExportedView,
-  readDelegationImport,
   replayAuthority,
-  delegationViewEntries,
 } from '@chronolog/peer-session'
-import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant } from '@chronolog/peer-session'
+import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
+import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
+import { LOG_BATCH_BYTES } from '../packages/peer-session/src/log-session-wire-limits.js'
 import {
   buildProllyTree,
   diffProllyTreeHashes,
@@ -329,106 +328,37 @@ function checkAuthorityAdmissionScaling(): Record<string, number> {
   }
 }
 
-/**
- * A page log following a Home's delegation view of `size` accounts: the first import (every grant,
- * read in pages and sent in as many facts as it takes), then one roster change of 3 entries. The
- * change must read, carry and hash O(changed): the service diffs the two cuts, the fact carries
- * the 3 entries, and the authority mutates the view tree it keeps to the signed root.
- */
-async function measureDelegationImport(size: number): Promise<{
-  readonly firstFacts: number
-  readonly firstMs: number
-  readonly changeReadEntries: number
-  readonly changeFactBytes: number
-  readonly changeHashes: number
-  readonly changeMs: number
-}> {
-  // One clock for the Home and the page: a page takes no list dated ahead of its own entry
-  let t = 1_000
-  const nowMs = (): number => t
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: nowMs })
-  const homeOwner = createLogIdentity()
-  const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-  const home = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home', domains })
-  const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
-    publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body }, { nowMs })
-  const roster: DelegationGrant[] = Array.from({ length: size }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
-  await publish({ entries: delegationViewEntries(roster) })
-
-  const owner = createLogIdentity()
-  const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
-  const genesis: AuthorityGenesis = {
-    logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-    authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
-  }
-  let regs = AuthorityRegisters.initial(genesis)
-  const importAll = async (): Promise<{ readonly facts: number; readonly bytes: number; readonly ms: number; readonly entries: number }> => {
-    const held = regs.imports.get('home')
-    const reads = { entries: 0 }
-    const source = {
-      readExportedView: async (...args: Parameters<LogService['readExportedView']>) => {
-        const page = await host.readExportedView(...args)
-        reads.entries += page.entries.length
-        return page
-      },
-    }
-    const { cut, facts } = await readDelegationImport(source, { sourceLogId: home.logId, viewName: 'delegation', ...(held !== undefined ? { held } : {}) })
-    let bytes = 0
-    let ms = 0
-    for (const [i, grants] of facts.entries()) {
-      t += 1
-      const fact = createAuthorityEntry({
-        logId, author: owner, authorTimeMs: t,
-        assertions: [{
-          relation: 'import', alias: 'home', sourceLogId: home.logId, viewName: 'delegation',
-          ...(held === undefined && i === 0 ? { sourceGenesis: home } : {}),
-          cut: cut.cut, grants,
-        }],
-      })
-      bytes += fact.entry.length
-      const start = performance.now()
-      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, t)
-      ms += performance.now() - start
-      assert(res.ok, `delegation import at ${size} rejected: ${JSON.stringify(res)}`)
-      if (res.ok) regs = res.registers
-    }
-    return { facts: facts.length, bytes, ms, entries: reads.entries }
-  }
-  const first = await importAll()
-  assert(regs.imports.get('home')?.grants?.size === size, `the first import must hold all ${size} grants`)
-
-  await publish({ changes: {
-    set: delegationViewEntries([{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }]),
-    removed: ['account:acct:member-2'],
-  } })
-  resetPerfCounters()
-  const change = await importAll()
-  const hashes = perfCounters()['sha256Sync'] ?? 0
-  assert(regs.imports.get('home')?.grants?.size === size, `the change must leave ${size} grants`)
-  return { firstFacts: first.facts, firstMs: first.ms, changeReadEntries: change.entries, changeFactBytes: change.bytes, changeHashes: hashes, changeMs: change.ms }
-}
+/** The requests of one step, and the bytes of those that carry lockboxes. */
+interface KeyDelivery { readonly calls: Record<string, number>; readonly sentBytes: number; readonly largestBytes: number }
 
 /**
  * Key delivery on a log of `members` readers with wrap keys: the requests an administrator's sync
  * makes to deliver every member's lockbox, a fresh administrator device's sync (which checks them
  * all again), and a removal that rotates the group (sealing a lockbox for every remaining member).
  */
-async function measureKeyDelivery(members: number): Promise<{ readonly deliver: Record<string, number>; readonly fresh: Record<string, number>; readonly rotate: Record<string, number>; readonly deliverMs: number }> {
+async function measureKeyDelivery(members: number): Promise<{ readonly deliver: KeyDelivery; readonly fresh: KeyDelivery; readonly rotate: KeyDelivery; readonly deliverMs: number }> {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const calls = new Map<string, number>()
+  const calls = new Map<string, number>(), sent = { all: 0, largest: 0 }
   const host = new Proxy(service, {
     get(target, prop) {
       const value = Reflect.get(target, prop, target) as unknown
       if (typeof value !== 'function') return value
       return (...args: unknown[]) => {
         calls.set(String(prop), (calls.get(String(prop)) ?? 0) + 1)
+        // Lockboxes of a new epoch go along with the entry that starts it
+        if (prop === 'storeLockboxes' || prop === 'submitEntries' && (args[1] as { readonly domain: string }).domain === 'authority') {
+          const bytes = encodeLogWire(args.slice(1)).length
+          sent.all += bytes
+          sent.largest = Math.max(sent.largest, bytes)
+        }
         return (value as (...a: unknown[]) => unknown).apply(target, args)
       }
     },
   })
-  const take = (): Record<string, number> => {
-    const out = Object.fromEntries(calls)
+  const take = (): KeyDelivery => {
+    const out = { calls: Object.fromEntries(calls), sentBytes: sent.all, largestBytes: sent.largest }
     calls.clear()
+    sent.all = sent.largest = 0
     return out
   }
   const owner = createLogIdentity()
@@ -443,7 +373,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   })
   const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const admin = await open()
-  admin.session.setGroupKey(group, 1, key)
+  admin.session.setGroupKey(group, key)
   await admin.sync()
   const wrapKeyHex = bytesToHex(createLogIdentity().wrapPublicKey)
   const device = (i: number): string => {
@@ -464,7 +394,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   const deliver = take()
   await admin.close()
   const again = await open()
-  again.session.setGroupKey(group, 1, key)
+  again.session.setGroupKey(group, key)
   await again.sync()
   const fresh = take()
   // The removal's rotation seals to every remaining member
@@ -477,47 +407,29 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
 async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
   const at100 = await measureKeyDelivery(100)
   const at1000 = await measureKeyDelivery(1_000)
-  const n = (r: Record<string, number>, k: string): number => r[k] ?? 0
+  const n = ({ calls }: KeyDelivery, k: string): number => calls[k] ?? 0
+  const requests = ({ calls }: KeyDelivery): number => Object.values(calls).reduce((a, b) => a + b, 0)
   // Counters: delivering to 1,000 members asks once which hold a lockbox, not once per member, and
   // uploads them in a few requests within LOG_BATCH_BYTES
   for (const [label, r] of [['deliver', at1000.deliver], ['fresh', at1000.fresh]] as const) {
     assert(n(r, 'fetchLockbox') <= 1, `${label} at 1,000 members fetched ${n(r, 'fetchLockbox')} lockboxes one by one`)
     assert(n(r, 'lockboxPresence') <= 1, `${label} at 1,000 members asked ${n(r, 'lockboxPresence')} presence requests`)
   }
-  assert(n(at1000.deliver, 'storeLockboxes') <= 6, `delivering 1,000 lockboxes took ${n(at1000.deliver, 'storeLockboxes')} uploads`)
-  assert(n(at1000.deliver, 'storeLockboxes') >= 2, 'delivering 1,000 lockboxes must split its upload within LOG_BATCH_BYTES')
-  assert(n(at1000.rotate, 'storeLockboxes') >= 1, 'a rotation at 1,000 members must split its lockboxes within LOG_BATCH_BYTES')
+  for (const [label, r] of [['delivering 1,000 lockboxes', at1000.deliver], ['a rotation at 1,000 members', at1000.rotate]] as const) {
+    assert(r.sentBytes > 999 * 1_088, `${label} sent ${r.sentBytes} bytes: not one for every member`)
+    assert(n(r, 'storeLockboxes') <= 6, `${label} took ${n(r, 'storeLockboxes')} uploads`)
+    // (and a few KB for the request around them)
+    assert(r.largestBytes <= LOG_BATCH_BYTES + 16 * 1024, `${label} sent ${r.largestBytes} bytes at once`)
+  }
   // Wall time, generous: sealing 1,000 ML-KEM lockboxes dominates
   return {
-    deliverRequests100: Object.values(at100.deliver).reduce((a, b) => a + b, 0),
-    deliverRequests1000: Object.values(at1000.deliver).reduce((a, b) => a + b, 0),
+    deliverRequests100: requests(at100.deliver),
+    deliverRequests1000: requests(at1000.deliver),
     deliverUploads1000: n(at1000.deliver, 'storeLockboxes'),
-    freshSyncRequests1000: Object.values(at1000.fresh).reduce((a, b) => a + b, 0),
-    rotateUploads1000: n(at1000.rotate, 'storeLockboxes'),
+    deliverLargestBytes1000: at1000.deliver.largestBytes,
+    freshSyncRequests1000: requests(at1000.fresh),
+    rotateLargestBytes1000: at1000.rotate.largestBytes,
     deliverMs1000: Math.round(at1000.deliverMs),
-  }
-}
-
-async function checkDelegationImportScaling(): Promise<Record<string, number>> {
-  const at1k = await measureDelegationImport(1_000)
-  const at10k = await measureDelegationImport(10_000)
-  // Counters: a roster change reads 3 entries, rides in one small fact, and hashes O(changed log n)
-  assert(at10k.changeReadEntries === 3, `a 3-entry roster change read ${at10k.changeReadEntries} entries at 10k`)
-  // (A fact's signatures, key and the signed cut statement are ~17 KiB of it, whatever the roster)
-  assert(at10k.changeFactBytes <= at1k.changeFactBytes + 64 && at10k.changeFactBytes <= 24 * 1024, `a 3-entry roster change took ${at10k.changeFactBytes} bytes at 10k (${at1k.changeFactBytes} at 1k)`)
-  // (the service's diff and the authority's tree both: a whole rebuild would hash every one of the 10k entries)
-  assert(at10k.changeHashes <= at1k.changeHashes * 3, `a roster change hashed ${at10k.changeHashes} times at 10k vs ${at1k.changeHashes} at 1k: not O(changed)`)
-  assert(at10k.changeHashes <= 1_500, `a roster change hashed ${at10k.changeHashes} times at 10k (> 1,500)`)
-  return {
-    firstFacts10k: at10k.firstFacts,
-    firstMs10k: Math.round(at10k.firstMs),
-    changeReadEntries10k: at10k.changeReadEntries,
-    changeFactBytes1k: at1k.changeFactBytes,
-    changeFactBytes10k: at10k.changeFactBytes,
-    changeHashes1k: at1k.changeHashes,
-    changeHashes10k: at10k.changeHashes,
-    changeMs1k: Math.round(at1k.changeMs),
-    changeMs10k: Math.round(at10k.changeMs),
   }
 }
 
@@ -566,7 +478,7 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
   const identity = createLogIdentity()
   const genesis = await createLog(host, {
     creator: identity,
-    finality: notaryPolicy(host.info().voterId, { slackMs: 1_000, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterId, { quietMs: 1_000, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv'] }],
   })
   const options = { host, genesis, now, syncIntervalMs: 0 }
@@ -579,7 +491,8 @@ async function checkLogSessionBatchedCatchup(): Promise<Record<string, number>> 
     }
     await writer.sync()
     await host.vote()
-    clock += 1_001
+    // Past the slack, and past the last write's date: a device's dates always rise, so they may be ahead of a clock that hardly moves
+    clock += 1_100
     await host.vote()
     await writer.sync()
     await writer.sync()
@@ -725,7 +638,6 @@ const report = {
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
   datalogO1DeltaAndSemiNaive: await checkDatalogO1DeltaAndSemiNaive(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
-  delegationImportScaling: await checkDelegationImportScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),

@@ -7,8 +7,6 @@ import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
-import { genesisLogId } from './genesis-parts.js'
-import { buildLogGenesis, createLogIdentity } from './log-session.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -24,15 +22,6 @@ const MODULE = `cas:sha256-${hash('program')}`, T0 = 1_800_000_000_000
 const program = { module: MODULE, exportName: 'default', imports: { 'app/more': MODULE }, builtins: {} }
 const attested = { issuerHex: whole, issuedAtMs: T0, expiresAtMs: T0 + 1, signatureHex: some(3309, 9) }
 const step = { number: 2, hash: hash('step') }
-const signed = { key: new Uint8Array(1952).fill(7), signature: new Uint8Array(3309).fill(9) }
-const home = (() => {
-  const body = {
-    ...buildLogGenesis({ creator: createLogIdentity({ signingSeed: new Uint8Array(32).fill(1), wrapSeed: new Uint8Array(64).fill(1) }), creatorAccountId: 'ann', createdAtMs: T0, domains: [{ domain: 'app', topics: ['list'], isDefaultDomain: true }] }).genesis,
-    seed: hash('seed'),
-  }
-  return { ...body, logId: genesisLogId(body) }
-})()
-const cut = { v: 2 as const, logId: log, domain: 'app', viewName: 'list', cutTimeMs: T0, viewRoot: hash('root') }
 const share = { encapsulatedKeyHex: some(1088, 1), ciphertextHex: some(48, 2) }
 
 type Relation = AuthorityAssertion['relation']
@@ -53,48 +42,27 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }, { accountId: 'ann', ...attested, limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'tendriller.dev/choir' } }],
   open_join: [{}],
   domain_guest_limits: [{ domain: 'app', limits: { perKey: 3 } }, { domain: 'app', limits: null }],
+  approval: [{ approval: { origin: 'https://home.example', on: ['branch:main', 'topic:source'] } }, { approval: { origin: 'http://localhost:8080', on: ['topic:source'], by: [ann] } }, { approval: null }],
   history_retention: [{ retention: { keep: 'auto', minAgeMs: 86_400_000 } }, { retention: null }],
   ban: [{ subject: 'acct:ann', banned: true }, { subject: `pid:${ann}`, banned: false }],
-  remove_person: [{ accountId: 'ann' }],
+  remove_person: [{ accountId: 'ann' }, { seat: ['home', 7] }],
   audience: [{ name: 'editors', question: { caps: ['write'], target: PAGE } }, { name: 'editors', question: null }],
-  signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: null, waitMs: 0 }], step }],
+  signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: [], waitMs: 0 }], step }],
   signers_say: [{ ask: hash('ask'), word: { yes: {} }, step }],
+  present: [{ from: T0, came: [ann], gone: [] }, { from: T0, came: [], gone: [ann, ben].sort() }],
+  opens: [{ from: T0, number: some(32, 4) }],
   refresh: [{ people: ['acct:ann', `pid:${ben}`] }],
   seat_secret: [{ changingHex: hash('a'), lastingHex: hash('b') }, { changingHex: hash('a'), lastingHex: null }],
   new_seat: [{ person: 'acct:ann' }],
-  withdraw: [{ domain: 'app', factIds: [entry] }],
+  withdraw: [{ domain: 'app', factIds: [entry] }, { domain: 'app', factIds: [entry], sealings: [{ factId: entry, digests: [hash('sealing 1'), hash('sealing 2')].sort() }], requests: [{ factId: entry, shown: { group: new Uint8Array(32), epoch: new Uint8Array(32).fill(2), nonce: new Uint8Array(24).fill(3), ciphertext: new Uint8Array(40).fill(4) } }] }],
   hide: [{ domain: 'app', height: 7, factIds: [entry] }],
   invite: [{ publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0 }, { publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0, accountDigest: hash('ann') }],
   revoke_invite: [{ inviteId: hash('invite') }],
   redeem: [{ inviteId: hash('invite'), signatureHex: some(3309, 3) }],
-  group_epoch: [{ group: 'team', epoch: 1, keyCommitment: hash('key'), pseudonyms: [] }],
-  group_pseudonyms: [{ group: 'team', epoch: 1, pseudonyms: [hash('p')] }],
-  import: [
-    {
-      alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: home,
-      cut: {
-        ...cut, auth: {
-          kind: 'quorum', authoritySeq: 1, signers: [signed],
-          rotationChain: [{ logId: log, authoritySeq: 1, nextSigners: [id], nextThreshold: 1, effectiveAtMs: T0, signatures: [signed] }],
-        },
-      },
-      grants: { set: [{ accountId: 'ann', role: 'writer' }, { deviceHex: ann, role: 'reader', expiresAtMs: T0 }], removed: [`pid:${ben}`] },
-    },
-    {
-      alias: 'home', sourceLogId: log, viewName: 'list', cut: {
-        ...cut, auth: {
-          kind: 'observation', certificateRef: MODULE, profile: 'release-replay/v1', finalityCertRef: MODULE, projectionProgramRef: MODULE, authorityCutThroughMs: 1, domainCutThroughMs: 2, coverageCount: 3,
-        },
-      },
-    },
-  ],
-  track: [{
-    id: 'main', rule: {
-      alias: 'home', sourceLogId: log, sourceDomain: 'app', viewName: 'list', authPolicy: 'quorum', policy: 'auto', delayMs: 0, expediteCritical: true, pinMajor: false, detachOnLocalOverride: true, keys: ['stable*'], scopes: ['template'],
-    },
-  }, { id: 'main', rule: null }],
-  track_activate: [{ trackId: 'main', key: 'stable', seq: 1 }],
-  delegate: [{ alias: 'home', delegation: { map: { admin: 'writer' }, max: 'writer' } }, { alias: 'home', delegation: null }],
+  group_epoch: [{ group: 'team', epoch: hash('key'), pseudonyms: [] }, { group: 'team', epoch: hash('key'), pseudonyms: [], left: hash('gone') }, { group: 'team', epoch: hash('key'), pseudonyms: [], number: 3 }],
+  group_pseudonyms: [{ group: 'team', epoch: hash('key'), pseudonyms: [hash('p')] }],
+  source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
+  seated: [{ source: 'home', audience: 'admins', people: [{ deviceHex: ann, seat: 7, cohort: 12, until: 29_000_000, slots: new Uint8Array(80).fill(4) }] }],
   bind: [{ topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
   rebind: [
     { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 } },
@@ -103,7 +71,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   seal: [{ action: 'bind', resource: 'notes' }],
   wrap_key: [{ wrapKeyHex: some(1184, 4) }],
   member_wrap_key: [{ principalHex: ann, wrapKeyHex: some(1184, 4) }],
-  release: [{ branch: 'main', treeRoot: MODULE, entry: 'index.html', files: { 'index.html': { hash: hash('file'), size: 1, type: 'text/html' } } }],
+  release: [{ branch: 'main', treeRoot: MODULE, entry: 'index.html', files: { 'index.html': { hash: hash('file'), size: 1, type: 'text/html' } } }, { branch: 'main', treeRoot: MODULE, entry: 'index.html', files: { 'index.html': { hash: hash('file'), size: 1, type: 'text/html' } }, replaces: hash('release') }],
   unrelease: [{ branch: 'main' }],
   route: [{ key: `pid:${ann}`, branch: 'main' }, { key: 'default', branch: null }],
   admission_mode: [{ mode: 'approval' }],
@@ -119,13 +87,14 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   guardians: [{
     guardians: { threshold: 1, keyringHex: ann, keyringWrapKeyHex: some(1184, 4), delayMs: 0, guardians: [{ principalHex: ben, wrapKeyHex: some(1184, 5), shareIndex: 1, shareCommitment: hash('share'), sealedShare: share, label: 'Ben' }] },
   }, { guardians: null }],
-  recovery_request: [{ wrapKeyHex: some(1184, 4) }, { wrapKeyHex: some(1184, 4), label: 'new laptop', attestation: attested }],
+  recovery_request: [{ wrapKeyHex: some(1184, 4), commitments: Array.from({ length: 16 }, (_, i) => hash(`number ${i}`)) }, { wrapKeyHex: some(1184, 4), commitments: Array.from({ length: 16 }, () => hash('number')), label: 'new laptop', attestation: attested }],
+  recovery_number: [{ deviceHex: ann, guardianHex: ben, valueHex: hash('value') }],
   recovery_share: [{ principalHex: ann, sealedShare: share }],
   cancel_recovery: [{ principalHex: ann }],
   recover: [{ principalHex: ann }],
   display_name: [{ displayName: 'Ann' }, { displayName: null }],
   circle: [{ circle: circleId(ann, '01'.repeat(16)), keepers: [ann], members: [], gone: [] }, { circle: circleId(ann, '01'.repeat(16)), keepers: [], members: [ben], gone: [ann] }],
-  domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', slackMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
+  domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', quietMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
   domain_privacy: [{ domain: 'app', privacy: DEFAULT_DOMAIN_PRIVACY }],
   domain_uses: [{ domain: 'app', uses: ['quickjs'] }],
   registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'hook', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],

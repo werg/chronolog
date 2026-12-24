@@ -23,11 +23,11 @@ export const LogStoreKeys = {
   ingress: (logId: string) => `log/${logId}/ingress`,
   domain: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}`,
   fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
-  lockbox: (logId: string, group: string, epoch: number, recipientHex: string) =>
-    `log/${logId}/lb/${seg(group)}/${pad(epoch)}/${recipientHex}`,
+  lockbox: (logId: string, group: string, epoch: string, recipientHex: string) =>
+    `log/${logId}/lb/${seg(group)}/${epoch}/${recipientHex}`,
   recipientLockboxes: (logId: string, recipientHex: string) => `log/${logId}/lbr/${recipientHex}/`,
-  recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: number) =>
-    `log/${logId}/lbr/${recipientHex}/${seg(group)}/${pad(epoch)}`,
+  recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: string) =>
+    `log/${logId}/lbr/${recipientHex}/${seg(group)}/${epoch}`,
   /** The key behind an id (`LogKeys`), as long as the log is here. */
   key: (logId: string, id: string) => `log/${logId}/id/${id}`,
   view: (logId: string, viewName: string, cutTimeMs: number) => `log/${logId}/xv/${seg(viewName)}/${pad(cutTimeMs)}`,
@@ -56,6 +56,8 @@ export const LogStoreKeys = {
 export const contentNamer = {
   genesis: 'g',
   entry: (factId: string) => `e/${factId}`,
+  /** What an entry's claims name, which may come after it. */
+  results: (copy: string) => `r/${copy}`,
   state: (domain: string) => `s/${seg(domain)}`,
   checkpoints: (domain: string) => `cp/${seg(domain)}/`,
   checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,

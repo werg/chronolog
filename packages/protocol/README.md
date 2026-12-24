@@ -14,7 +14,7 @@ Shared primitives every Chronolog package decodes with the same code: ML-DSA-65 
 
 ## Interpretation and effect identities
 
-`commandRequestKey` names a command's logical request (log, owner topic, public or encrypted-group partition, author and command ID), so equivalent retries keep one identity; `applicationEffectId` derives an effect ID from it, a slot and a generation. `interpretationCommitment` names pinned engine and journal manifests.
+`interpretationCommitment` names pinned engine and journal manifests.
 
 ## Standard constants and helpers
 

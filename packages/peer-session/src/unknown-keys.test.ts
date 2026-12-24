@@ -71,11 +71,8 @@ it('a service with no voter there keeps nothing and says so; once one comes, it 
   expect([submitted.mock.calls.length, payer.session.pendingCount, await stored()]).toEqual([1, 1, []])
 
   const heard = vi.spyOn(payer.session, 'votersCame'), taken = vi.spyOn(host, 'takeOffers')
-  host.signalListener = (_, signal) => { console.log('DBG signal', signal.topic, signal.to, JSON.stringify(signal.payload)?.slice(0, 200)) }
   const judge = await app(owner)
   const offers = vi.spyOn(judge.session, 'ingestOffer')
-  setTimeout(() => { void Promise.allSettled(offers.mock.results.map(r => r.value as Promise<void>)).then(r => { console.log('DBG offers', r, judge.session.knownFact(DOMAIN, paid.factId) !== undefined, judge.session.factStatus(DOMAIN, paid.factId), judge.session.nextVoteDueAt(), now(), judge.status) }) }, 5_000)
-  setTimeout(() => { console.log('DBG', heard.mock.results, taken.mock.calls.map(c => c[1].body), submitted.mock.calls.length, payer.status) }, 5_000)
   await vi.waitFor(async () => { clock.ahead += 100; expect(await stored()).toEqual([paid.factId]) }, { timeout: 30_000, interval: 100 })
   expect((await answers()).flat()).toContainEqual(expect.objectContaining({ code: 'VOTERS_JUDGE', voters: 1 }))
   const other = await session(createLogIdentity())
