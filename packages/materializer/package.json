@@ -28,6 +28,7 @@
     "./protocol-artifacts": "./src/protocol-artifacts.generated.ts",
     "./reducer-types": "./src/reducer-types.ts",
     "./pinned-wasm": "./src/pinned-wasm.ts",
+    "./pinned-wasm-compile": "./src/pinned-wasm-compile.ts",
     "./batch-program": "./src/batch-program.ts",
     "./state-node": "./src/state-node.ts",
     "./named-content": "./src/named-content.ts",

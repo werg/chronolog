@@ -1,5 +1,5 @@
 import { skipValType } from './wasm-compile-budget.js'
-import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 
 const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b
 

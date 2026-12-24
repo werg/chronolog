@@ -77,7 +77,7 @@ it('gives what the lost phone had by name there only by somebody who may give th
 
 it('where administrators are made by several, it takes them all', async () => {
   const { page, ann, phone, anew, a, b, n, way, stands } = await lost('admin')
-  await says(page.owner, { relation: 'quorum', quorum: { gated: ['admit'], threshold: 2, approvers: 'holders:admit' } })
+  await says(page.owner, { relation: 'quorum', quorum: { gated: ['admit'], need: 2, approvers: 'holders:admit' } })
   await way(anew, n)
   await a.sync()
   expect(a.approvalByProposal(anew.id)).toMatchObject({ accountId: null, threshold: 2 })

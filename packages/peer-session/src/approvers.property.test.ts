@@ -29,7 +29,7 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
     for (const { name } of people) if (chance(0.4)) p.ok(p.owner, [grant(`acct:${name}`, 'there', PLANS)])
     // What works for an approver agrees to nothing
     p.ok(p.owner, lend(helper, 'ann', ['reader']))
-    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }, { relation: 'quorum', quorum: { gated, threshold: 3, approvers: 'grp:approvers' } }])
+    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }, { relation: 'quorum', quorum: { gated, need: 3, approvers: 'grp:approvers' } }])
     expect(p.join(comes, 'eve')).toMatchObject({ ok: true })
     const before = p.regs(), asks = { relation: 'approve_join', principalHex: comes.id, role: 'comes' } as const, state = p.state(), at = p.now(), eve = 'acct:eve'
     expect(before.joinRequests.has(comes.id)).toBe(true)
@@ -47,7 +47,7 @@ it('lets somebody in where one of those who agreed may, whoever proposed it, and
       if (chance(0.5)) order.reverse()
       const twin = p.fork(course), nonce = pick(['a', 'b']).repeat(32), id = proposalIdOf(p.genesis.logId, nonce, [asks])
       expect(twin.submit(helper, [{ relation: 'propose', nonce, expiresAtMs: twin.now() + 1e7, assertions: [asks] }]).ok).toBe(false)
-      const results = order.map(({ device }, i) => twin.submit(device, [i === 0 ? { relation: 'propose', nonce, expiresAtMs: twin.now() + 1e7, assertions: [asks] } : { relation: 'endorse', proposalId: id }]))
+      const results = order.map(({ device }, i) => twin.submit(device, [i === 0 ? { relation: 'propose', nonce, expiresAtMs: twin.now() + 1e7, assertions: [asks] } : { relation: 'voice', proposalId: id, says: 'yes' }]))
       expect(results.map(r => r.ok)).toEqual([true, true, able.length > 0])
       const now = twin.regs(), by = able.map(a => a.device.id).sort()[0]
       expect([now.devices.has(comes.id), now.returned.get(comes.id)?.keyringHex]).toEqual([able.length > 0, able.length > 0 && by === back?.device.id ? code : undefined])

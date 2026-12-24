@@ -48,7 +48,8 @@ import {
   type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchHost, type BatchKey, type BatchLimits, type BatchMade, type BatchMerged, type BatchOutcome,
   type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type BatchWaiting,
 } from './batch-types.js'
-import { compilePinnedWasm, compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from './pinned-wasm.js'
+import { compilePinnedWasm } from './pinned-wasm-compile.js'
+import { compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from './pinned-wasm.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
 import { decodeStateNode, type StateNode, type StatePart } from './state-node.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'

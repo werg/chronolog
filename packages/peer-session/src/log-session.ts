@@ -85,7 +85,7 @@ import { bringsSource, entryCopy, commandIdOf, prewarmSignatures, readShownReque
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { ASKED_ANEW_MS, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
+import { ASKED_ANEW_MS, isProposable, decidesMore, setsMore, capable, AuthorityRegisters, domainFactKey, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { openEnds } from './authority-ends.js'
@@ -755,6 +755,8 @@ const namesOf = (params: Pick<BindTopicParams, 'topic'>): readonly string[] => t
 export const withApproval = ({ approved }: Pick<BindTopicParams, 'approved'>): SubmitAuthorityOptions | undefined => (approved === undefined ? undefined : { approved })
 
 type BindAssertion = Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>
+/** `res`, with the change to propose where only the log's quorum makes it. */
+const orProposed = <R extends AuthorityFactResult>(res: R, a: BindAssertion): R => (!res.ok && res.code === 'AUTHORITY_QUORUM_REQUIRED' && isProposable(a) ? { ...res, assertions: [a] } : res)
 function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { readonly relation: 'bind' }> {
   return {
     relation: 'bind',
@@ -4877,7 +4879,7 @@ export class LogSession {
     if (problem !== null) return problem
     // The binding declares what it names: the service settles it only once it holds all of it
     await this.#contentAhead(bindContent(params))
-    return this.#submitAuthority([bindAssertion(params)], withApproval(params))
+    return orProposed(await this.#submitAuthority([bindAssertion(params)], withApproval(params)), bindAssertion(params))
   }
 
   /**
@@ -4962,7 +4964,7 @@ export class LogSession {
     if (problem !== null) return problem
     await this.#contentAhead(plan.hashes)
     const res = await this.#submitAuthority([plan.assertion], withApproval(params))
-    return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
+    return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : orProposed(res, plan.assertion)
   }
 
   #planRebind(params: Omit<BindTopicParams, 'domain'>, bound: BindRegister):
@@ -5386,7 +5388,7 @@ export class LogSession {
     if (t < genesis.createdAtMs) return { ok: false, code: 'BEFORE_GENESIS', reason: `BEFORE_GENESIS: authored at ${t}, before the log was created at ${genesis.createdAtMs}` }
     if (t - 1 < view.startsAtMs) return null
     const before = view.atTime(t - 1)
-    await Promise.all([prepareAuthorityHooks({ entries: [said], registers: before.registers }), this.#readyFor([said])])
+    await this.#readyFor([said], before.registers)
     const applied = applyAuthorityEntry(authorityGenesisOf(genesis), before.registers, before.evaluation, said, t, undefined, this.#shownCheck ?? undefined)
     return applied.ok ? null : { ok: false, code: applied.code, reason: applied.reason }
   }
@@ -6500,6 +6502,7 @@ export class LogSession {
         signedIn: (entry: LogEntry, timeMs: number) => this.#authorityView!.signedIn(entry, timeMs),
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position, placeMs),
         approved: (entry: LogEntry, topic: string, position: number, domain: string) => this.#authorityView!.approved(entry, topic, position, domain, placeMs),
+        ballot: (author: string, topic: string, position: number, domain: string) => this.#authorityView!.ballot(author, topic, position, domain, placeMs),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
@@ -7332,8 +7335,7 @@ export class LogSession {
     const finalThrough = this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
     let added: number
     try {
-      // Their hooks compile here, asynchronously, not in the fold
-      await Promise.all([prepareAuthorityHooks({ entries }), this.#readyFor(entries)])
+      await this.#readyFor(entries)
       added = view.ingest(entries)
     } catch (err) {
       // Not folded, so not held: they are new when they come again
@@ -7662,9 +7664,12 @@ export class LogSession {
     return this.#readyFor([{ shown: shown?.rows ?? [], says }])
   }
 
-  /** Before these are folded: the code that judges them is here. */
-  async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[]): Promise<void> {
-    if (this.#shownCheck === null && entries.some(bringsSource)) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+  /** Before these are folded, onto such registers: the code that judges them is here, and their hooks are compiled, which a fold can't wait for. */
+  async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void> {
+    await prepareAuthorityHooks({ entries, ...(registers === undefined ? {} : { registers }) })
+    const decides = this.#shownCheck?.decides === undefined && (decidesMore(registers?.quorum ?? null) || entries.some(setsMore))
+    if (this.#shownCheck === null && (decides || entries.some(bringsSource))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+    if (decides) this.#shownCheck = { ...this.#shownCheck!, decides: await import('./authority-decides.js') }
   }
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
@@ -13680,6 +13685,7 @@ export class LogSession {
     if (this.#checkpointsAccessView !== undefined) return this.#checkpointsAccessView
     const session = this
     return this.#checkpointsAccessView = {
+      readyFor: (entries, registers) => this.#readyFor(entries, registers),
       get prunedBehind() { return session.#at.prunedBehind }, lacksContent: domain => this.lacksContent(domain), checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, entries: this.#entries, keyOf: this.keyOf, keys: this.keys,
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
@@ -13835,7 +13841,7 @@ export class LogSession {
     if (this.#persistenceAccessView !== undefined) return this.#persistenceAccessView
     const session = this
     return this.#persistenceAccessView = {
-      readyFor: entries => this.#readyFor(entries),
+      readyFor: (entries, registers) => this.#readyFor(entries, registers),
       states: this.#states, checkpointBases: this.#checkpointBases, get serviceCursors() { return session.#at.cursors }, get voteCursors() { return session.#at.voteCursors },
       addedToRestored: added => { this.#added = added },
       get otherHost() { return session.#otherHost.host },

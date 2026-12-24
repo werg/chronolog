@@ -40,7 +40,8 @@ it('gives its votes of one moment on several domains one signature, that everybo
   expect(final(owner)).not.toContain(null)
   // The owner may vote once more meanwhile
   await vi.waitFor(async () => { await writer.sync(); expect(final(writer)).toEqual(final(owner)) }, { timeout: 20_000, interval: 50 })
-  expect(final(await open(2, false))[0]).toBe(final(owner)[0])
+  const later = await open(2, false)
+  await vi.waitFor(async () => { await later.sync(); expect(final(later)[0]).toBe(final(owner)[0]) }, { timeout: 20_000, interval: 50 })
 }, 60_000)
 
 it('signs later what it had said when it stopped before the signature', async () => {

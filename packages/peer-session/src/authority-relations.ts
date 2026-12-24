@@ -5,7 +5,7 @@
  *
  * One table does both ways, so that whatever is written can be read.
  */
-import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind } from '@chronolog/authority'
+import { areSignerChanges, capabilityProblem, fromOf, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind, type Says } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, isBindName, KEY_SCHEME, principalOf, setOwn, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, isOrigin, type GuestLimits, readSealing, readShownRequest, sealingValues } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
@@ -25,6 +25,8 @@ import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
 
 const MAX_PROPOSAL_ASSERTIONS = 32
 const MAX_GUARDIANS = 16
+/** Who confirms accounts at once: each is another one whose stolen key lets people in. */
+const MAX_ISSUERS = 8
 /** The longest delay a guardian set may impose before shares are accepted. */
 const MAX_RECOVERY_DELAY_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_RELEASE_FILES = 10_000
@@ -243,6 +245,15 @@ const files: Kind<Readonly<Record<string, ReleaseFile>>> = {
   },
 }
 const hook = record<AuthorityHookBody>({ ref: must('ref', module), wasm: must('wasm', of((v): v is Uint8Array => v instanceof Uint8Array)) })
+/** A word on a proposal, or whose word counts for one's own: their name as a voter (`voterName`). */
+const says: Kind<Says> = {
+  write: v => (typeof v === 'string' ? v : { for: hexToBytes(v.for) }),
+  read: v => {
+    if (v === 'yes' || v === 'no' || v === 'abstain') return v
+    const name = v !== null && typeof v === 'object' && Object.keys(v).join() === 'for' ? hash.read((v as { readonly for: unknown }).for) : undefined
+    return name === undefined ? undefined : { for: name }
+  },
+}
 const branch = matching(v => BRANCH.test(v))
 const program = {
   module: must('module', module), exportName: must('export', name), imports: must('imports', names), builtins: must('builtins', names),
@@ -296,6 +307,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
+  issuers: record({ issuers: must('issuers', set(wholeKey, MAX_ISSUERS)), outFromMs: may('outFrom', count()) }),
   hosts: record({ hosts: orNull('hosts', { write: writeHosts, read: v => readHosts(v, key.read) ?? undefined }) }),
   approval: record({ approval: orNull('approval', record<ApprovalRule>({ origin: must('origin', matching(isOrigin)), on: must('on', guarded), by: may('by', keys), need: may('need', count(2, 2)) })) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
@@ -347,8 +359,10 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   propose: record({ nonce: must('nonce', bytes(16)), expiresAtMs: must('until', time), assertions: must('statements', list<AuthorityAssertion>({
     write: writeStatement,
     read: v => { const a = Array.isArray(v) && v.length === 2 ? readStatement(v[0], v[1]) : null; return a !== null && isProposable(a) ? a : undefined },
-  }, 1, MAX_PROPOSAL_ASSERTIONS)) }),
-  endorse: record({ proposalId: must('proposal', hash) }),
+  }, 1, MAX_PROPOSAL_ASSERTIONS)), fallback: may('fallback', of((v): v is true => v === true)) }),
+  voice: record({ proposalId: must('proposal', hash), says: must('says', says) }),
+  carry_out: record({ proposalId: must('proposal', hash) }),
+  outcome: record({ proposalId: must('proposal', hash) }),
   withdraw_proposal: record({ proposalId: must('proposal', hash) }),
   guardians: record({ guardians: orNull('guardians', guardians) }),
   recovery_request: record({ wrapKeyHex: must('wrapKey', wrapKey), commitments: must('commitments', list(hash, MAX_GUARDIANS, MAX_GUARDIANS)), label: may('label', label), attestation: may('attestation', record<JoinAttestation>(attestation, a => a.inviteId === undefined && a.limit === undefined)) }),

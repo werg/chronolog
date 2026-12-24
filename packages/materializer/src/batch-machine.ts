@@ -12,7 +12,7 @@ import { BatchMessageError, MAX_BATCH_MESSAGE_BYTES, readAnswer, type BatchAnswe
 import { KnownNodes } from './batch-nodes.js'
 import type { PinnedWasm } from './pinned-wasm.js'
 import { HostFaultError } from './sandbox-errors.js'
-import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-reader.js'
 
 /** `work`: the instructions ran out. `memory`: more than its share. `lost`: it spoke of a node that this instance was never handed. */
 export type StopReason = 'work' | 'trap' | 'memory' | 'message' | 'size' | 'lost'

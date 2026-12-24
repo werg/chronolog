@@ -4,7 +4,7 @@
  */
 import { perfCount, throwHostFault } from '@chronolog/canonical'
 import type { LogEntry, SignatureCheck } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { checksOf, entryRow, signerKeys, votesDomain, votesRecord, votesStanding, type EntryLogs, type IncomingEntry, type TakeOptions } from './entry-log.js'
 import type { DomainDecisions } from './log-anchors.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -67,7 +67,7 @@ export async function loadHistory(own: AuthorityHistoryAccess): Promise<boolean>
   if (base === undefined || view === null) return false
   let lacked: string[] = []
   const complete = async (entries: readonly LogEntry[]): Promise<ReturnType<LogAuthorityView['completeHistory']>> => {
-    await Promise.all([prepareAuthorityHooks({ entries }), own.readyFor(entries)])
+    await own.readyFor(entries)
     const lacking = [...own.domains.keys()].filter(d => { const lacks = own.lacksHistory(d); return lacks === 'finality' || (lacks === 'fold' && own.interrupted(d)) })
     const came = view.completeHistory(entries)
     if (came === 'complete') lacked = lacking

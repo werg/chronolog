@@ -27,16 +27,14 @@
  * - `memory`: the host refused to grow memory below the module's maximum. That is a host fault, not
  *   the program's answer: a caller must not decide anything from it.
  */
-import { assertKnownOptions, optionKeys, perfCount, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, perfCount, compileWasm, instantiateWasm } from '@chronolog/canonical'
+import type * as Compiler from './pinned-wasm-compile.js'
 import { HostFaultError } from './sandbox-errors.js'
-import { assertWasmCompilable } from './wasm-compile-budget.js'
 import {
-  instrumentWasmModule,
   WASM_DEPTH_GLOBAL_EXPORT,
   WASM_FUEL_GLOBAL_EXPORT,
   WASM_GROW_REFUSED_GLOBAL_EXPORT,
-  WasmModuleRejectedError,
-} from './wasm-instrumentation.js'
+} from './wasm-reader.js'
 
 /** What one kind of pinned program is for: counted separately. */
 export type PinnedWasmKind = 'hook' | 'verifier'
@@ -107,32 +105,16 @@ const PINNED_WASM_OPTIONS = optionKeys<PinnedWasmOptions>()(['memoryMaxBytes', '
 const PINNED_WASM_CALL_OPTIONS = optionKeys<PinnedWasmCallOptions>()(['kind', 'maxInstructions', 'result', 'maxOutputBytes'])
 
 /** The cache key of a compile: refuses an options key it does not know, which would key a default (`forbidFloat`). */
-const pinnedKey = (ref: string, options: PinnedWasmOptions, where: string): string => {
+export const pinnedKey = (ref: string, options: PinnedWasmOptions, where: string): string => {
   assertKnownOptions(options, PINNED_WASM_OPTIONS, where)
   return `${ref}|${options.memoryMaxBytes}|${options.forbidFloats === true ? 'nofloat' : 'float'}|${[...options.exports].sort().join(',')}`
 }
 
-/** Everything that makes a module one no replica may use is decided here, from its bytes: the checks every sandboxed program gets. */
-function instrumentPinned(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): Uint8Array<ArrayBuffer> {
-  try {
-    const instrumented = instrumentWasmModule(bytes, {
-      memoryMaxBytes: options.memoryMaxBytes,
-      fixedMemories: true,
-      ...(options.forbidFloats === true ? { forbidFloats: true } : {}),
-    }).bytes
-    assertWasmCompilable(instrumented)
-    return instrumented
-  } catch (err) {
-    if (err instanceof WasmModuleRejectedError) throw new PinnedWasmRejectedError(ref, err.message)
-    throw err
-  }
-}
-
 /** The engine failed at a module that is valid and within every limit: this device's failure, never the module's. */
-const compileFault = (ref: string, cause: unknown): HostFaultError => new HostFaultError(`pinned program ${ref} did not compile`, { cause })
+export const compileFault = (ref: string, cause: unknown): HostFaultError => new HostFaultError(`pinned program ${ref} did not compile`, { cause })
 
 /** Check a compiled module against the profile, count the load and cache it. */
-function admitPinned(key: string, ref: string, module: WebAssembly.Module, options: PinnedWasmOptions): PinnedWasm {
+export function admitPinned(key: string, ref: string, module: WebAssembly.Module, options: PinnedWasmOptions): PinnedWasm {
   if (WebAssembly.Module.imports(module).length > 0) throw new PinnedWasmRejectedError(ref, 'a pinned program imports nothing')
   const exported = new Map(WebAssembly.Module.exports(module).map(e => [e.name, e.kind]))
   if (exported.get('memory') !== 'memory') throw new PinnedWasmRejectedError(ref, 'missing memory export')
@@ -147,19 +129,17 @@ function admitPinned(key: string, ref: string, module: WebAssembly.Module, optio
   return program
 }
 
-/**
- * Instrument and compile `bytes` (named `ref`, which the caller checked with `checkInlineProgram`
- * or got from a verified store), or throw `PinnedWasmRejectedError`. Cached per ref and options.
- * Synchronous: a browser's main thread refuses large modules this way (use `compilePinnedWasmAsync`).
- */
-export function compilePinnedWasm(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): PinnedWasm {
-  const key = pinnedKey(ref, options, 'compilePinnedWasm')
-  const cached = COMPILED.get(key)
+/** What compiles a module, once this device had one to compile. A page without pinned programs of its own loads none of it. */
+let compiler: typeof Compiler | undefined
+/** Load it. `compiledPinnedWasm` needs that before a fold, which can't wait. */
+export const loadPinnedCompiler = async (): Promise<typeof Compiler> => (compiler ??= await import('./pinned-wasm-compile.js'))
+
+/** The compiled program, now: `compilePinnedWasm`, on a device that has loaded the compiler or has compiled this one already. Otherwise it fails as the host, never as the program. */
+export function compiledPinnedWasm(ref: string, bytes: Uint8Array, options: PinnedWasmOptions): PinnedWasm {
+  const cached = cachedPinnedWasm(ref, options)
   if (cached !== undefined) return cached
-  const instrumented = instrumentPinned(ref, bytes, options)
-  let module: WebAssembly.Module
-  try { module = compileWasmSync(instrumented, 'pinned') } catch (err) { throw compileFault(ref, err) }
-  return admitPinned(key, ref, module, options)
+  if (compiler === undefined) throw new HostFaultError(`pinned program ${ref}: the compiler isn't loaded (loadPinnedCompiler)`)
+  return compiler.compilePinnedWasm(ref, bytes, options)
 }
 
 const COMPILING = new Map<string, Promise<PinnedWasm>>()
@@ -175,7 +155,7 @@ export function compilePinnedWasmAsync(ref: string, bytes: Uint8Array, options: 
   let pending = COMPILING.get(key)
   if (pending === undefined) {
     pending = (async () => {
-      const instrumented = instrumentPinned(ref, bytes, options)
+      const instrumented = (await loadPinnedCompiler()).instrumentPinned(ref, bytes, options)
       let module: WebAssembly.Module
       try { module = await compileWasm(instrumented, 'pinned') } catch (err) { throw compileFault(ref, err) }
       return COMPILED.get(key) ?? admitPinned(key, ref, module, options)

@@ -162,7 +162,7 @@ it('a page on a log gets a release, a program, a route and a change of who signs
     expect(ask).toMatch(/^[0-9a-f]{64}$/u)
 
     // Where two have to agree, a window shows what was proposed, by its hash. Without one the last yes carries nothing out
-    await app.setQuorum({ gated: ['govern'], threshold: 2, approvers: 'holders:govern' })
+    await app.setQuorum({ gated: ['govern'], need: 2, approvers: 'holders:govern' })
     const { proposalId } = await app.propose([{ relation: 'approval', approval: null }])
     const second = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await second.sync()

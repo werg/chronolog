@@ -27,7 +27,7 @@ import {
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { contentNamedIn } from '@chronolog/materializer/named-content'
-import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
+import { createAuthorityEntry, decidesMore, setsMore, type QuorumConfig, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -40,6 +40,7 @@ import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journ
 import { hkdfSha256 } from '@chronolog/crypto'
 import { LISTED_AT_ONCE, voteOf, type Vote } from './vote-book.js'
 import { shownCheck } from './shown-check.js'
+import * as Decides from './authority-decides.js'
 import { logOf, type AuthorityCheck } from './authority-sources.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
@@ -1848,12 +1849,12 @@ export class LogService {
   }
 
   /** What checks what these entries of the authority show of other logs: with `keys` and those that came with earlier ones (`#storeEntry`). */
-  async #checkOfShown(logId: string, entries: readonly LogEntry[], keys: readonly WholeKey[] = []): Promise<AuthorityCheck | undefined> {
+  async #checkOfShown(logId: string, entries: readonly LogEntry[], keys: readonly WholeKey[] = [], quorum: QuorumConfig | null = null): Promise<AuthorityCheck | undefined> {
     const showing = entries.filter(bringsSource)
-    if (showing.length === 0) return undefined
+    if (showing.length === 0 && !decidesMore(quorum) && !entries.some(setsMore)) return undefined
     const known = await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
     const beside = keysBeside(keys)
-    return shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null)
+    return { ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null), decides: Decides }
   }
 
   /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given, with `more` that aren't stored yet. */
@@ -2080,7 +2081,7 @@ export class LogService {
       return { ok: false, code: 'FACT_STALE', nowMs: this.#now(), reason: 'FACT_STALE: a key that is not on the page yet dates its entries by the service clock' }
     }
     // Whose word it shows, their keys are here or come with it
-    const check = await this.#checkOfShown(logId, [said], keys), beside = keysBeside(keys)
+    const check = await this.#checkOfShown(logId, [said], keys, prior.quorum), beside = keysBeside(keys)
     if (said.shown.length > 0 && signersIn(said).some(id => beside(id) === null)) return KEY_NEEDED
     await prepareAuthorityHooks({ entries: [said], registers: prior })
     const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, authorTime, undefined, check)

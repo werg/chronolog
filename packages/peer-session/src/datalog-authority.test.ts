@@ -1106,14 +1106,14 @@ describe('open grants, organization groups and join requests', () => {
     expect(s.submit(s.owner, [
       ...admitAs(a.publicKeyHex, 'admin', 'acct:a'),
       ...admitAs(b.publicKeyHex, 'admin', 'acct:b'),
-      { relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:admit' } },
+      { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:admit' } },
     ]).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'default_role', role: 'reader' }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
     const nonce = '1'.repeat(32)
     const assertions: AuthorityAssertion[] = [{ relation: 'default_role', role: 'reader' }]
     expect(s.submit(a, [{ relation: 'propose', nonce, expiresAtMs: 1_000_000, assertions }]).ok).toBe(true)
     expect(s.regs().defaultRole).toBe(null)
-    expect(s.submit(b, [{ relation: 'endorse', proposalId: proposalIdOf(LOG, nonce, assertions) }]).ok).toBe(true)
+    expect(s.submit(b, [{ relation: 'voice', proposalId: proposalIdOf(LOG, nonce, assertions), says: 'yes' }]).ok).toBe(true)
     expect(s.regs().defaultRole).toBe('reader')
   })
 })
@@ -1134,11 +1134,11 @@ describe('quorum governance', () => {
       const res = s.submit(who, [{ relation: 'propose', nonce: nonce(n), expiresAtMs, assertions }], timeMs)
       return { res, id: proposalIdOf(LOG, nonce(n), assertions) }
     }
-    const endorse = (who: LogPrincipalIdentity, proposalId: string, timeMs = 1_000) => s.submit(who, [{ relation: 'endorse', proposalId }], timeMs)
+    const endorse = (who: LogPrincipalIdentity, proposalId: string, timeMs = 1_000) => s.submit(who, [{ relation: 'voice', proposalId, says: 'yes' }], timeMs)
     const approvers = () => [...quorumApproverAccounts(s.genesis, s.regs())].sort()
     return { ...s, a1, a2, b, writer, propose, endorse, approvers }
   }
-  const QUORUM: QuorumConfig = { gated: ['govern'], threshold: 2, approvers: 'holders:admit' }
+  const QUORUM: QuorumConfig = { gated: ['govern'], need: 2, approvers: 'holders:admit' }
   const route = (branch: string): AuthorityAssertion => ({ relation: 'route', key: 'default', branch })
 
   it('turns on with govern, gates its gated capabilities, and leaves day-to-day work direct', () => {
@@ -1253,8 +1253,8 @@ describe('quorum governance', () => {
   it('refuses a quorum or a removal its approvers could not reach, and changes the quorum only by proposal', () => {
     const s = org()
     // Three approver accounts: a threshold of four would lock governance
-    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { ...QUORUM, threshold: 4 } }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
-    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { ...QUORUM, threshold: 3 } }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { ...QUORUM, need: 4 } }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { ...QUORUM, need: 3 } }]).ok).toBe(true)
     // b leaving (itself, or removed by proposal) would leave two
     expect(s.submit(s.b, [{ relation: 'revoke_device', principalHex: s.b.id }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_LOCKOUT' })
     const remove = s.propose(s.a1, [{ relation: 'revoke_device', principalHex: s.b.id }], 9)
@@ -1286,7 +1286,7 @@ describe('quorum governance', () => {
     expect(byKey.filter(k => k === 'acct:acct:a')).toHaveLength(MAX_PROPOSALS_PER_ACCOUNT)
     expect(byKey).toContain('acct:acct:b')
     // A threshold of one with one device as the approvers: it acts alone, by proposal
-    const one = s.propose(s.a1, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 1, approvers: pidOf(s.a1) } }], 300)
+    const one = s.propose(s.a1, [{ relation: 'quorum', quorum: { gated: ['govern'], need: 1, approvers: pidOf(s.a1) } }], 300)
     expect(s.endorse(s.b, one.id).ok).toBe(true)
     expect(s.approvers()).toEqual(['acct:acct:a'])
     const solo = s.propose(s.a1, [grant('org:github-org:acme', 'writer')], 301)
@@ -1297,7 +1297,7 @@ describe('quorum governance', () => {
   })
 
   describe('whom nobody lists', () => {
-    const UNLISTED: QuorumConfig = { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], threshold: 2, approvers: 'holders:admit' }
+    const UNLISTED: QuorumConfig = { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], need: 2, approvers: 'holders:admit' }
     const REFUSED = { ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' }
     const under = (quorum: QuorumConfig = UNLISTED) => {
       const s = org({ grants: [] })
@@ -1372,7 +1372,7 @@ describe('quorum governance', () => {
 
     it('is signed in one form, its words in order', () => {
       const { said } = createAuthorityEntry({ logId: LOG, author: createLogIdentity(), authorTimeMs: 1, assertions: [{ relation: 'quorum', quorum: { ...UNLISTED, gated: ['org:*', '@signed-in', '@invite', '@anyone', '@invite'] } }] })
-      expect(said.says).toEqual([{ relation: 'quorum', value: { quorum: { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], threshold: 2, approvers: 'holders:admit' } } }])
+      expect(said.says).toEqual([{ relation: 'quorum', value: { quorum: { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], need: 2, approvers: 'holders:admit' } } }])
     })
 
     it('names one organization without the others, and only the quorum changes itself', () => {
@@ -1394,14 +1394,14 @@ describe('quorum governance', () => {
     const s = setup({ grants: OPEN })
     const [a, b] = [createLogIdentity(), createLogIdentity()]
     expect(s.submit(s.owner, [...admitAs(a.id, 'admin', 'acct:a'), ...admitAs(b.id, 'admin', 'acct:b')]).ok).toBe(true)
-    expect(parseQuorum({ threshold: 2, approvers: 'holders:admit', gated: ['seal', 'govern', 'seal'] })).toEqual({ gated: ['govern', 'seal'], threshold: 2, approvers: 'holders:admit' })
-    expect(parseQuorum({ threshold: 1, approvers: 'grp:council' })).toEqual({ gated: ['govern'], threshold: 1, approvers: 'grp:council' })
+    expect(parseQuorum({ need: 2, approvers: 'holders:admit', gated: ['seal', 'govern', 'seal'] })).toEqual({ gated: ['govern', 'seal'], need: 2, approvers: 'holders:admit' })
+    expect(parseQuorum({ need: 1, approvers: 'grp:council' })).toEqual({ gated: ['govern'], need: 1, approvers: 'grp:council' })
     for (const bad of [
-      { threshold: 0, approvers: 'holders:admit' },
-      { threshold: 65, approvers: 'holders:admit' },
-      { threshold: 1, approvers: 'council' },
-      { threshold: 1, approvers: 'holders:admit', gated: [] },
-      { threshold: 1, approvers: 'holders:admit', extra: true },
+      { need: 0, approvers: 'holders:admit' },
+      { need: [3, 2], approvers: 'holders:admit' },
+      { need: 1, approvers: 'council' },
+      { need: 1, approvers: 'holders:admit', gated: [] },
+      { need: 1, approvers: 'holders:admit', extra: true },
     ]) expect(parseQuorum(bad), JSON.stringify(bad)).toBe(null)
     // A fact carrying one anyway does not decode
     const { quorum: writtenQuorum } = writeStatement({ relation: 'quorum', quorum: QUORUM })[1] as { readonly quorum: unknown }
@@ -1425,7 +1425,7 @@ describe('quorum governance', () => {
     const s = org()
     // The approvers are a group: the owner's, a's and b's accounts, and v, y and z, who have no device yet
     expect(s.submit(s.owner, ['acct:owner', 'acct:a', 'acct:b', 'acct:v', 'acct:y', 'acct:z'].map(id => ({ relation: 'group_member' as const, group: 'grp:council', member: account(id) }))).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'grp:council' } }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'grp:council' } }]).ok).toBe(true)
     const before = s.approvers()
     expect(before).toEqual(['acct:acct:a', 'acct:acct:b', 'acct:acct:owner'])
     // The attack: one person admits keys bound to approver accounts, then proposes and endorses with them
@@ -1804,7 +1804,7 @@ describe('guardian recovery', () => {
     expect([s.role(device), s.can(device, 'read', KEYS)]).toEqual(['owner', true])
     // Under a quorum, setting guardians is a proposal's
     const b = createLogIdentity()
-    expect(s.submit(s.owner, [...admitAs(b.id, 'admin', 'acct:b'), { relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:admit' } }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(b.id, 'admin', 'acct:b'), { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:admit' } }]).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'guardians', guardians: await make() }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
   })
 })

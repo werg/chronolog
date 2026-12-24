@@ -8,7 +8,7 @@
 import { CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import { CasContentInvalidError } from '@chronolog/records'
-import { WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { WasmModuleRejectedError } from './wasm-reader.js'
 
 const ERRNO_FAULT = 21
 const ERRNO_ILSEQ = 25

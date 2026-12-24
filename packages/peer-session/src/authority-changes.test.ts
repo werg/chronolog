@@ -101,7 +101,7 @@ const asksToJoin = (log: Log) => log.act(owner, [{ relation: 'admission_mode', m
   .act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }])
 const asks = (...changes: SignerChange[]): AuthorityAssertion => ({ relation: 'signers_ask', changes, step: { number: 0, hash: '0'.repeat(64) } })
 const agrees: Act = log => by(passkey, { relation: 'signers_say', ask: [...log.regs.signersAsks.keys()][0]!, word: { yes: true }, step: { number: 0, hash: '0'.repeat(64) } })(log)
-const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }])
+const byQuorum = (log: Log) => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:govern' } }])
 const proposal = { relation: 'propose' as const, nonce: 'a'.repeat(32), expiresAtMs: T0 + 100_000, assertions: [{ relation: 'default_role' as const, role: 'reader' }] }
 const releases: AuthorityAssertion = { relation: 'release', branch: 'main', treeRoot: `cas:sha256-${hex}`, entry: 'index.html', files: { 'index.html': { hash: hex, size: 1, type: 'text/html' } } }
 
@@ -140,10 +140,11 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     waits: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['topic:ledger'] } })),
     atOnce: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['branch:main'] } })),
   },
+  issuers: { waits: by(owner, { relation: 'issuers', issuers: [] }) },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
   authority_rules: { waits: by(owner, { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }) },
   seal: { waits: by(owner, { relation: 'seal', action: 'bind', resource: 'ledger' }), atOnce: by(owner, { relation: 'seal', action: 'release', resource: 'main' }) },
-  quorum: { waits: by(owner, { relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'holders:govern' } }) },
+  quorum: { waits: by(owner, { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:govern' } }) },
   guardians: { waits: withGuardianBy() },
   role: {
     waits: after(log => log.act(owner, [{ relation: 'role', name: 'helper', label: 'Helper', caps: ['read'] }]).act(owner, [{ relation: 'grant', subject: pid(writer), role: 'helper', target: PAGE }]),
@@ -198,10 +199,9 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   refresh: { atOnce: after(log => { log.act(owner, [{ relation: 'grant', subject: 'acct:ben', role: 'writer', target: 'topic:list', untilMs: log.time + 10 }]); log.time += 20 }, by(owner, { relation: 'refresh', people: ['acct:ben'] })) },
   audience: { atOnce: by(owner, { relation: 'audience', name: 'editors', question: { caps: ['write'], target: PAGE } }) },
   signers_ask: { atOnce: by(owner, asks({ admit: second.id, lists: { closings: 1 } })) },
-  signers_say: {
-    waits: after(log => log.act(owner, [asks({ admit: second.id, lists: { closings: 1 } })]), agrees),
-    atOnce: after(log => log.act(owner, [asks({ by: [], waitMs: 30 * 86_400_000 })]), agrees),
-  },
+  signers_say: { atOnce: after(log => log.act(owner, [asks({ by: [], waitMs: 30 * 86_400_000 })]), agrees) },
+  carry_out: { atOnce: after(log => log.act(owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:govern' } }]).act(owner, [proposal]), log => by(second, { relation: 'voice', proposalId: [...log.regs.proposals.keys()][0]!, says: 'yes' })(log)) },
+  outcome: { atOnce: after(byQuorum, by(owner, proposal)) },
   revoke_keyring: {
     waits: after(keyringOf(second), by(owner, { relation: 'revoke_keyring', principalHex: phone.id, keeps: [] })),
     atOnce: after(keyringOf(second), by(second, { relation: 'revoke_keyring', principalHex: phone.id, keeps: [] })),
@@ -228,7 +228,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   },
   redeem: { atOnce: after(log => log.act(owner, [invite('writer')]), redeem) },
   propose: { atOnce: after(byQuorum, by(owner, proposal)) },
-  endorse: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(second, { relation: 'endorse', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
+  voice: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(second, { relation: 'voice', proposalId: [...log.regs.proposals.keys()][0]!, says: 'yes' })(log)) },
   withdraw_proposal: { atOnce: after(log => byQuorum(log).act(owner, [proposal]), log => by(owner, { relation: 'withdraw_proposal', proposalId: [...log.regs.proposals.keys()][0]! })(log)) },
   admit: { atOnce: by(owner, { relation: 'admit', principalHex: stranger.id, accountId: 'carol' }) },
   responsible: { atOnce: by(owner, { relation: 'responsible', job: 'job-7', person: 'ben' }) },

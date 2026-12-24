@@ -136,6 +136,8 @@ export type SignerChange =
    */
   | { readonly orders: Readonly<Record<string, string>> }
   | { readonly goesOn: EndsNamed }
+  /** These confirm nobody's account any more (ids of `issuers` in the authority): a stolen one lets in people who aren't there. A step only takes them off. */
+  | { readonly distrust: readonly string[] }
 
 /**
  * Where domains go on whose voters are too few by now: for each the time T up to which exactly these votes decide (their ids, one of a voter,
@@ -503,7 +505,7 @@ export interface SignersRefusal { readonly code: 'SIGNERS_UNAUTHORIZED' | 'SIGNE
  * What a fact did: it waits, it ended the ask, it is the late yes to a step that had none (`saySigners`), or it made the step, which may name who orders from now on, and where domains
  * go on. `gone`: the steps it took the place of (none, as a rule). What stands on one of them, such as a vote, a batch or a view, counts no more.
  */
-export type SignersOutcome = 'waits' | 'stopped' | 'confirmed' | { readonly step: StepName; readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed; readonly gone: readonly StepName[] }
+export type SignersOutcome = 'waits' | 'stopped' | 'confirmed' | { readonly step: StepName; readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed; readonly distrust: readonly string[]; readonly gone: readonly StepName[] }
 
 const refuse = (code: SignersRefusal['code'], reason: string): SignersRefusal => ({ code, reason })
 const NO_WORD = refuse('SIGNERS_UNAUTHORIZED', "only the owner's proofs, their helpers and the devices that stand decide who signs")
@@ -714,9 +716,9 @@ function say(log: string, state: SignersState, id: string, fact: string, author:
   return { step, ...namedIn(ask.changes), gone: [] }
 }
 
-/** Who orders and where domains go on, by these changes. */
-export const namedIn = (changes: readonly SignerChange[]): { readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed } =>
-  ({ orders: changes.find(c => 'orders' in c)?.orders ?? {}, goesOn: changes.find(c => 'goesOn' in c)?.goesOn ?? {} })
+/** Who orders, where domains go on, and who confirms nobody any more, by these changes. */
+export const namedIn = (changes: readonly SignerChange[]): { readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed; readonly distrust: readonly string[] } =>
+  ({ orders: changes.find(c => 'orders' in c)?.orders ?? {}, goesOn: changes.find(c => 'goesOn' in c)?.goesOn ?? {}, distrust: changes.flatMap(c => ('distrust' in c ? c.distrust : [])) })
 
 // What comes in a fact
 
@@ -759,6 +761,7 @@ function isSignerChange(v: unknown): v is SignerChange {
   if ('waitMs' in v) return has(v, 'by', 'waitMs') && Array.isArray(v['by']) && v['by'].length <= MAX_COUNTERS && v['by'].every((k, i, all) => isSignerKey(k) && (i === 0 || (all[i - 1] as string) < k)) && isCount(v['waitMs']) && v['waitMs'] <= 366 * DAY
   if ('need' in v) return has(v, 'need') && (v['need'] === null || isCount(v['need'], 1))
   if ('list' in v) return has(v, 'list', 'settings') && isName(v['list']) && isListSettings(v['settings'])
+  if ('distrust' in v) return has(v, 'distrust') && Array.isArray(v['distrust']) && v['distrust'].length > 0 && v['distrust'].length <= 8 && v['distrust'].every(isSignerKey)
   if ('goesOn' in v) return has(v, 'goesOn') && every(v['goesOn'], isName, isEnd, 256)
   return has(v, 'orders') && every(v['orders'], isName, x => typeof x === 'string' && /^(?:[0-9a-f]{2})+$/u.test(x), 256)
 }

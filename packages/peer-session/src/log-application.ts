@@ -51,12 +51,12 @@ import type { Approver } from './log-approver.js'
 import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, approverKey, MAX_PROPOSAL_TTL_MS, trusting, voterName, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
 import { authorityGenesisOf, defaultDomainOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
-import { ANYONE, PAGE, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
+import { ANYONE, closesMs, PAGE, voiceShard, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import type { LogSqlBranch } from './log-sql-branch.js'
 import {
@@ -208,17 +208,20 @@ export interface KeyringEnrollment {
   readonly accountId: string | null
 }
 
-/** A pending governance proposal, with how many approver accounts endorse it now. */
+/** A pending governance proposal, with how many approver accounts say yes to it here. */
 export interface LogProposal extends ProposalRegister {
   readonly proposalId: string
-  /** Distinct accounts among its endorsers that are approvers now; it applies at the quorum's threshold. */
+  /** Accounts that say yes and count now. Where the voices stand in a domain of their own (`vote`) it is 0: `votes` has them. */
   readonly endorsements: number
 }
 
-/** A proposal made or endorsed: `applied` once its endorsements reached the threshold (it is no longer pending). */
+/** What came of a proposal, or of a word on one. */
 export interface LogProposalResult {
   readonly proposalId: string
+  /** Whether it is no longer pending: carried out, or refused by a vote that is over. */
   readonly applied: boolean
+  /** It has passed and waits: anybody's device can carry it out from then on. */
+  readonly dueMs?: number
 }
 
 /**
@@ -4279,7 +4282,7 @@ export class LogApplicationSession {
       ?? defaultDomainOf(this.genesis).domain
     if (!domains.some(d => d.domain === domain)) throw Object.assign(new Error(`BIND_DOMAIN_UNKNOWN:${domain}`), { code: 'BIND_DOMAIN_UNKNOWN' })
     const res = await this.session.bindTopic({ ...params, domain })
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
     this.#emitStatus()
   }
 
@@ -4288,11 +4291,11 @@ export class LogApplicationSession {
    * topic keeps its state and runs the new program from the fact's position on. Resolves
    * `{ submitted: false }` when the topic already runs it, so calling it on every open is safe;
    * throws with the refusal's `code` (`AUTHORITY_REBIND_STALE`, `AUTHORITY_REBIND_UNBOUND`,
-   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`).
+   * `AUTHORITY_SEALED`, `AUTHORITY_UNAUTHORIZED`; `QuorumRequiredError`, whose `assertions` go into `propose`).
    */
   async rebindTopic(params: Parameters<LogSession['rebindTopic']>[0]): Promise<{ readonly submitted: boolean; readonly programHash: string }> {
     const res = await this.session.rebindTopic(params)
-    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
+    if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
     if (res.submitted) this.#emitStatus()
     return { submitted: res.submitted, programHash: res.programHash }
   }
@@ -4304,10 +4307,10 @@ export class LogApplicationSession {
     return this.session.authority?.latest().registers.quorum ?? null
   }
 
-  /** How many approvers a proposal takes now (null without a quorum). */
+  /** How many approvers have to say yes to a proposal now, at least (null without a quorum, and where the voices stand in a domain of their own). */
   get quorumThreshold(): number | null {
     const regs = this.session.authority?.latest().registers
-    return regs?.quorum ? quorumThreshold(regs, regs.quorum) : null
+    return regs?.quorum ? quorumThreshold(this.#authorityGenesis, regs, regs.quorum) : null
   }
 
   /** The accounts that approve under the log's quorum now (`acct:<id>`, or `pid:<key id>` of a key without one). */
@@ -4319,10 +4322,27 @@ export class LogApplicationSession {
   /**
    * Put governance under a quorum, change it, or lift it (`null`). Without a quorum an owner's
    * device sets it directly (resolves `null`); with one, the change is proposed (resolves the
-   * proposal). Refused when the log's approvers could not reach the threshold.
+   * proposal). Refused when the log's approvers could not come to any decision.
+   *
+   *     await app.setQuorum({ gated: ['govern'], approvers: ['acct:ann', 'acct:ben', 'acct:eve'], need: 2 })
    */
   async setQuorum(quorum: QuorumConfig | null, options: { readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
     const assertion: AuthorityAssertion = { relation: 'quorum', quorum }
+    if (this.quorum !== null) return this.propose([assertion], options)
+    await this.#authority([assertion])
+    return null
+  }
+
+  /** Who confirms which person a device belongs to: whole keys. At first those its genesis names. */
+  get issuers(): readonly string[] { return trusting(this.#authorityGenesis, this.session.authority!.latest().registers).trustedIssuers }
+
+  /**
+   * Say who confirms accounts from now on, in place of all there are. Without a quorum an owner's device sets it directly (resolves `null`); with one, it
+   * is proposed. Whom one confirmed that is taken off stays, unless `outFromMs`: then those are out who came since that time on its word alone.
+   * Where an issuer's key was stolen, the log's signers take it off at once: `changeSigners([{ distrust: [principalOf(key)] }])`.
+   */
+  async setIssuers(issuers: readonly string[], { outFromMs, ...options }: { readonly outFromMs?: number; readonly expiresAtMs?: number } = {}): Promise<LogProposalResult | null> {
+    const assertion: AuthorityAssertion = { relation: 'issuers', issuers: [...new Set(issuers)].sort(), ...(outFromMs === undefined ? {} : { outFromMs }) }
     if (this.quorum !== null) return this.propose([assertion], options)
     await this.#authority([assertion])
     return null
@@ -4337,22 +4357,68 @@ export class LogApplicationSession {
 
   /**
    * Propose governance assertions (an approver; as `QuorumRequiredError.assertions` carries them).
-   * This device endorses it; it applies as soon as the threshold is reached, here if this device's
-   * account is enough. Lapses after `expiresAtMs` (a week by this device's clock by default).
+   * This device says yes to it, where voices stand in the authority; it applies once enough do, or its time is over,
+   * and waits first where the log says so (`QuorumConfig`). Lapses after `expiresAtMs` (by default some days after the
+   * vote on it). `fallback`: those who stand by put themselves in the place of approvers who can't decide any more; `assertions` is then empty.
    */
-  async propose(assertions: readonly AuthorityAssertion[], options: { readonly expiresAtMs?: number; readonly approved?: Approver } = {}): Promise<LogProposalResult> {
-    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16)))
-    const expiresAtMs = options.expiresAtMs ?? this.session.nowMs() + PROPOSAL_TTL_MS
-    await this.#authority([{ relation: 'propose', nonce, expiresAtMs, assertions }], withApproval(options))
-    const proposalId = proposalIdOf(this.logId, nonce, assertions)
+  async propose(assertions: readonly AuthorityAssertion[], { expiresAtMs, fallback, ...options }: { readonly expiresAtMs?: number; readonly fallback?: true; readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+    const nonce = bytesToHex(crypto.getRandomValues(new Uint8Array(16))), { quorum } = this
+    const says = fallback === true && quorum?.fallback !== undefined ? [{ relation: 'quorum' as const, quorum: (await import('./authority-decides.js')).fallbackQuorum(quorum) }] : assertions
+    const until = expiresAtMs ?? this.session.nowMs() + (fallback === true || quorum?.votes !== undefined ? MAX_PROPOSAL_TTL_MS - 3_600_000 : PROPOSAL_TTL_MS + (quorum === null ? 0 : closesMs({ need: 1, ...quorum }, says.map(a => a.relation), 0) ?? 0))
+    await this.#authority([{ relation: 'propose', nonce, expiresAtMs: until, assertions: says, ...(fallback === true ? { fallback } : {}) }], withApproval(options))
+    return this.#proposalOutcome(proposalIdOf(this.logId, nonce, says))
+  }
+
+  /** Say yes to a pending proposal (an approver); resolves whether it applied. */
+  endorse(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> { return this.voice(proposalId, 'yes', options) }
+
+  /**
+   * One's word on a pending proposal: yes, no, abstain, or `{ for }` another voter's name (`voterOf`), whose word then counts for one's own too. A
+   * person has one voice, and what they said last counts. It goes where the log's voices stand: into its authority, or the domain `quorum.votes`.
+   */
+  async voice(proposalId: string, says: Says, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
+    const p = this.#proposal(proposalId)
+    if (p?.vote === undefined) await this.#authority([{ relation: 'voice', proposalId, says }], withApproval(options))
+    else {
+      const name = voterName(this.logId, approverKey(this.session.authority!.latest().registers, this.id))
+      await this.#lands(this.submit({ updates: [{ topic: `voices/${p.vote}/${voiceShard(name, p.people!)}`, command: 'voice', input: { says: says as JsonValue } }], ...options }))
+    }
     return this.#proposalOutcome(proposalId)
   }
 
-  /** Endorse a pending proposal (an approver); resolves whether it applied. */
-  async endorse(proposalId: string, options: { readonly approved?: Approver } = {}): Promise<LogProposalResult> {
-    await this.#authority([{ relation: 'endorse', proposalId }], withApproval(options))
+  /** What an approver is called where voices are counted: whom `voice(id, { for })` names. By default this device's person. */
+  voterOf(account: string = approverKey(this.session.authority!.latest().registers, this.id)): string { return voterName(this.logId, account) }
+
+  /**
+   * Go on with a proposal (any member): count the voices once the vote is over, say in the authority what came of them, and carry the change out once
+   * its notice is over. It does what can be done now; call it again for the rest. Voices of a domain of their own are said once that domain's
+   * state is final and signed: until then it resolves with nothing changed.
+   */
+  async carryOut(proposalId: string): Promise<LogProposalResult> {
+    const p = this.#proposal(proposalId)
+    if (p?.vote === undefined || (p.passed !== undefined && p.passed.dueMs <= this.session.nowMs())) await this.#authority([{ relation: 'carry_out', proposalId }])
+    else if (p.passed === undefined) {
+      const { decisionTopic, outcomePath } = await import('./authority-decides.js'), topic = decisionTopic(p.vote), votes = this.quorum!.votes!
+      const counted = await this.query(topic, null).catch(() => null) as { readonly outcome?: string } | null
+      if (counted?.outcome === undefined) await this.#lands(this.submit({ updates: [{ topic, command: 'count', input: null }] }))
+      const shown = await this.show(votes, [{ path: outcomePath(p.vote), taker: null }])
+      // The state that is signed may be from before the count
+      if (shown !== null) await this.sayOutcome(proposalId, shown).catch((error: unknown) => { if ((error as { code?: unknown }).code !== 'AUTHORITY_PROPOSAL_WAITS') throw error })
+    }
     return this.#proposalOutcome(proposalId)
   }
+
+  /**
+   * Say in the authority what a signed state of the votes' domain has as the outcome of a proposal (any member). With another state than the one by
+   * which it passed, that has a different outcome or none, it stops the change: neither counts then.
+   */
+  async sayOutcome(proposalId: string, shown: ShownWithKeys): Promise<void> { await this.#authority([{ relation: 'outcome', proposalId }], { shown }) }
+
+  async #lands(write: ReturnType<LogApplicationSession['submit']>): Promise<void> {
+    const { outcome, rejectionCode } = await (await write).materialized()
+    if (outcome !== 'accepted') throw Object.assign(new Error(rejectionCode ?? outcome), { code: rejectionCode ?? outcome })
+  }
+  #proposal(id: string): ProposalRegister | undefined { return this.session.authority?.latest().registers.proposals.get(id) }
 
   /** Withdraw a proposal this device's account made. */
   async withdrawProposal(proposalId: string): Promise<void> {
@@ -4360,13 +4426,13 @@ export class LogApplicationSession {
   }
 
   async #proposalOutcome(proposalId: string): Promise<LogProposalResult> {
-    const applied = this.session.authority?.latest().registers.proposals.has(proposalId) !== true
+    const p = this.#proposal(proposalId), applied = p === undefined
     if (applied) {
       // What the proposal changed may leave key groups to rotate (a member removed, a policy narrowed)
       await this.#rotateStale()
       await this.#handOnKeys()
     }
-    return { proposalId, applied }
+    return { proposalId, applied, ...(p?.passed === undefined ? {} : { dueMs: p.passed.dueMs }) }
   }
 
   // --- guardian recovery ("trusted contacts"; see LogGuardiansConfig) ---
