@@ -90,8 +90,8 @@ function oneLiar(lies: () => boolean, bend: (batch: SequenceBatch, by: LogSessio
   let liar: LogSession | null = null
   return s => new Proxy(s, { get(target, name) {
     if (name !== 'sequenceHost') { const value = Reflect.get(target, name, target) as unknown; return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value }
-    return (domain: string): ReturnType<LogSession['sequenceHost']> => {
-      const side = target.sequenceHost(domain)
+    return async (domain: string): ReturnType<LogSession['sequenceHost']> => {
+      const side = await target.sequenceHost(domain)
       return { ...side, propose: (chain, agreed) => {
         const batch = side.propose(chain, agreed)
         if (!lies() || batch === null || batch === 'app-state' || (liar !== null && liar !== target)) return batch
@@ -494,7 +494,7 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     clock.t += SLACK + 10
     await owner!.publishVotes()
     await reconcilePeerSessions(owner!, other!)
-    const host = other!.sequenceHost('pay'), chain = host.chain(), batch = owner!.sequenceHost('pay').propose(chain) as SequenceBatch
+    const host = await other!.sequenceHost('pay'), chain = host.chain(), batch = (await owner!.sequenceHost('pay')).propose(chain) as SequenceBatch
     const verdict = (n: number) => host.validate({ ...batch, ids: [], stateBefore: { ...batch.stateBefore!, key: n } }, chain, false)
     expect([0, 1, 2, 3].map(verdict)).toEqual(['invalid', 'valid', 'wait', 'invalid'])
     // Another key than the log committed to

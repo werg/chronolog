@@ -637,7 +637,7 @@ describe('a domain whose batches name the application’s state', () => {
     // Not told the state: it orders nothing, and says why. Others wait for a certificate, as ever.
     expect(q.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'app-state' } })
     expect(a.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'certificate' } })
-    expect(q.sequenceHost('notes').dueAt()).not.toBeNull()
+    expect((await q.sequenceHost('notes')).dueAt()).not.toBeNull()
     const host = namesState(q, 'notes')
     expect(() => namesState(q, 'notes')).toThrow('APP_STATE_ATTACHED')
     for (let i = 0; i < 4; i++) await settle(clock, 10, a, q)
@@ -661,7 +661,7 @@ describe('a domain whose batches name the application’s state', () => {
     for (const text of ['x', 'y', 'z']) { await write(a, text); await gossip(a, q); await settle(clock, SLACK + 10, a, q) }
     expect(counts()).toEqual([1, 1, 1])
     const last = a.finality('notes').sequence!.atMs!
-    expect(q.sequenceHost('notes').dueAt()).toBe(last + 1_000)
+    expect((await q.sequenceHost('notes')).dueAt()).toBe(last + 1_000)
     clock.t = last + 999
     await settle(clock, 0, a, q)
     expect(counts()).toEqual([1, 1, 1])
@@ -669,7 +669,7 @@ describe('a domain whose batches name the application’s state', () => {
     expect(counts()).toEqual([1, 1, 1, 0])
     for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
     const quiet = counts().length, named = () => a.sequenceCertificates('notes').at(-1)!.batch.stateBefore!
-    expect(q.sequenceHost('notes').dueAt()).toBeNull()
+    expect((await q.sequenceHost('notes')).dueAt()).toBeNull()
     const before = named()
     expect(await a.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))).toMatchObject({ ok: true })
     for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
@@ -737,7 +737,7 @@ describe('a domain whose batches name the application’s state', () => {
     clock.t += SLACK + 10
     await a.publishVotes()
     await gossip(a, q)
-    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
+    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = await q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
     expect([quiet.ids.length, next.ids.length]).toEqual([0, 1])
     // The state before the next batch is the one the quiet batch began with, whatever this member's own host says
     expect(host.validate({ ...next, stateBefore: { ...quiet.stateBefore!, authority: next.stateBefore!.authority } }, host.chain(), false)).toBe('valid')
@@ -812,7 +812,7 @@ describe('a sequencer and a service that stores and relays', () => {
     await give(again, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await giveVotes(a, again)
     await give(again, 'notes', a.heldEntries('notes')!)
-    expect(again.sequenceHost('notes').propose(again.sequenceHost('notes').chain())).not.toBeNull()
+    expect((await again.sequenceHost('notes')).propose((await again.sequenceHost('notes')).chain())).not.toBeNull()
     expect(await again.publishBatches()).toEqual([])
     await sync(fresh, again)
     for (const s of [fresh, again]) {
