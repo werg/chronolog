@@ -1032,9 +1032,11 @@ export async function openObjectLogSnapshot(
       else {
         // No room: this content is packed, and the tail's with it. A commit that then loses the race left
         // content no record names yet, which the next attempt finds written.
+        // Content written here a second time is not among `puts`: its row in the tail moves like any other.
+        const packing = new Set(puts.map(({ key }) => key))
         const moved = recent.flatMap(([key, value]) => {
           main.dirty.set(CONTENT + key, null)
-          return value && 'data' in value && !forget.has(key) && !casDirty.has(key) && !writtenCas?.has(key) ? [{ key, value: decodeBase64(value.data) }] : []
+          return value && 'data' in value && !forget.has(key) && !packing.has(key) && !writtenCas?.has(key) ? [{ key, value: decodeBase64(value.data) }] : []
         })
         if (moved.length || puts.length) await commitPackedCasBatch(bucket, rootPrefix, [...moved, ...puts], [], main.bytes, options, stats)
         for (const { key, value } of [...moved, ...puts]) {

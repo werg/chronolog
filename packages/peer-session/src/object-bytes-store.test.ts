@@ -295,6 +295,48 @@ describe('object-bytes-store', () => {
     expect((await open().getContent(c, [leaves[1]!.hash])).absent).toEqual([])
   })
 
+  it('keeps content that is written again along with more than the manifest has room for', async () => {
+    clearObjectStoreCaches()
+    const { bucket } = createMemoryBucket(), prefix = 'logs/again/'
+    const again = utf8('written twice'), alone = utf8('written once')
+    await transactObjectLogStore(bucket, prefix, async s => {
+      await s.casStore.put('cas/public/again', again)
+      await s.casStore.put('cas/public/alone', alone)
+    })
+    await transactObjectLogStore(bucket, prefix, async s => {
+      await s.casStore.put('cas/public/again', again)
+      await s.casStore.put('cas/public/large', new Uint8Array(100_000).fill(1))
+    })
+
+    clearObjectStoreCaches()
+    const { casStore } = await openObjectLogSnapshot(bucket, prefix)
+    expect(await casStore.get('cas/public/alone')).toEqual(alone)
+    expect(await casStore.get('cas/public/again')).toEqual(again)
+    expect(await casStore.keys!('cas/public/')).toEqual(['cas/public/again', 'cas/public/alone', 'cas/public/large'])
+  })
+
+  it('keeps content that is written again when the commit loses its race and is tried a second time', async () => {
+    clearObjectStoreCaches()
+    const { bucket } = createMemoryBucket(), prefix = 'logs/again-raced/'
+    const small = new Map(['again', 'alone', 'between'].map(name => [`cas/public/${name}`, utf8(name)]))
+    const write = (...names: string[]) => transactObjectLogStore(bucket, prefix, async s => {
+      for (const name of names) await s.casStore.put(`cas/public/${name}`, small.get(`cas/public/${name}`)!)
+    })
+    await write('again', 'alone')
+    let tries = 0
+    await transactObjectLogStore(bucket, prefix, async s => {
+      await s.casStore.put('cas/public/again', small.get('cas/public/again')!)
+      await s.casStore.put(`cas/public/large-${++tries}`, new Uint8Array(100_000).fill(tries))
+      if (tries === 1) await write('between')
+    })
+    expect(tries).toBe(2)
+
+    clearObjectStoreCaches()
+    const { casStore } = await openObjectLogSnapshot(bucket, prefix)
+    for (const [key, value] of small) expect(await casStore.get(key), key).toEqual(value)
+    expect(await casStore.get('cas/public/large-2')).toEqual(new Uint8Array(100_000).fill(2))
+  })
+
   it('a service that finds content missing says so from then on, and holds it again once it is sent', async () => {
     const owner = createLogIdentity(), identity = createLogIdentity(), store = new MemoryBytesStore(), casStore = new MemoryBytesStore()
     const open = () => openLogServiceHost({ identity, store, casStore })

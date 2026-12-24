@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Content written a second time stays in an object store.** A page's service that keeps its log in an object store (`transactObjectLogStore`) holds small content in the log's manifest first and packs it once there is no room. If the write that filled the manifest named content it held already, that content left the manifest and was not packed: up to a minute later the service no longer had it, and said `PROLLY_NODE_MISSING` or `CONTENT_UNAVAILABLE` until somebody sent it again. Since 0.3.3.
+
 ### On-log modules
 
 ## [0.3.12] - 2026-12-24
