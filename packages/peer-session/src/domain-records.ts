@@ -8,7 +8,7 @@
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type ShownCheck } from '@chronolog/kernel'
-import { assertKnownOptions, isPrincipalId, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
@@ -196,7 +196,6 @@ export function genesisRecordsProblem(genesis: {
   readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
-  if (!isPrincipalId(genesis.creator)) return 'GENESIS_CREATOR_INVALID: the creator is named by the id of their key'
   const signers = genesisSignersProblem(genesis.signers)
   if (signers !== null) return `GENESIS_SIGNERS_INVALID: ${signers}`
   const finality = verifierBindingProblem(genesis.authorityFinality)

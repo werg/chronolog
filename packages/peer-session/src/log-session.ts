@@ -5816,7 +5816,7 @@ export class LogSession {
     const engine = this.#engines.get(params.domain), hash = engine?.programAt(params.topic), names = params.content ?? []
     const sealed = names.length > 0 && hash !== undefined && isBatch(this.#modulePrograms?.get(hash, params.domain)) && this.#states.epochs(params.domain) !== null
     return this.#whileOpen(() => this.#requested(async () => {
-      await this.#takeShown(params.shown)
+      if (params.shown !== undefined) await this.#takeShown(params.shown)
       return sealed ? write(await (await this.#batchCalls()).sealDeclared(params.domain, names)) : write()
     }))
   }
@@ -5858,7 +5858,7 @@ export class LogSession {
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
     return this.#whileOpen(async () => {
-      await this.#takeShown(params.shown)
+      if (params.shown !== undefined) await this.#takeShown(params.shown)
       const { domain } = params, topics = params.parts.map(p => p.topic)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
       for (;;) {

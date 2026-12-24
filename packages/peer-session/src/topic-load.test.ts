@@ -114,7 +114,9 @@ describe('a topic that is loaded when a program first reads it', () => {
     await vi.waitFor(async () => { expect(await texts(phone, 'small')).toEqual(['a small one']) }, { timeout: 10_000 })
     expect(await texts(phone, 'notes')).toEqual(['first'])
     expect(outcome).toBeUndefined()
-    // It signs nothing while it lacks what the state rests on
+    // Both are in, and final from the next votes on. It signs nothing while it lacks what the state rests on
+    await phone.sync()
+    expect(phone.session.pendingCount).toBe(0)
     await settle(desk)
     await phone.sync()
     expect(await phone.publishCheckpoint('app')).toEqual([])
