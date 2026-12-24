@@ -4,6 +4,8 @@
  * handler that exposes `LOG_SERVICE_METHODS`; and a client that speaks to it. There is no second
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
+import { HostCopies } from './log-host-copies.js'
+import type { ContentHost } from './content-host.js'
 import type { WholeKey } from './log-keys.js'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
@@ -23,7 +25,6 @@ import {
   type LogServiceApi,
   type LogServiceMethod,
   type LogServiceOptions,
-  type SharedContentSource,
 } from './log-session.js'
 
 export type { ShownWithKeys } from './log-session-types.js'
@@ -69,8 +70,7 @@ export type { LogAuthorityCache, LogServiceOptions }
 export {
   LOG_SERVICE_METHODS,
   LogService,
-  composeSharedContentSources,
-  parentLogSharedContentSource,
+  contentOfLog,
   createLogAuthorityCache,
   addGroupPseudonyms,
   admitPrincipal,
@@ -97,10 +97,9 @@ export {
   // Topics bound on-log to pinned modules, and the authority a participant folds itself
   LOG_SERVICE_CONTENT_BATCH_BYTES,
   // Giving a service that lost a log its history back
-  RESTORE_PAGE_ENTRIES,
-  type RestorePage,
-  type RestoreProgress,
-  type RestoreStep,
+  COPY_PAGE_ENTRIES,
+  type CopyPage,
+  type CopyStep,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
   type LogServiceApi,
@@ -111,12 +110,13 @@ export {
   type SettledCommand,
 } from './log-session.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
+export type { CopyState, HostCopies } from './log-host-copies.js'
+export { contentAt, contentInStore, contentWhile, type ContentHost } from './content-host.js'
+export type { LogHost } from './log-hosts.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
 export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
-export { recoveryCode, RecoveryNumbers, recoveryTopic, type RecoveryNumber } from './log-recovery.js'
-export type { RecoveryGuardianSpec } from './recovery-shares.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
 export {
   // Grants: what a principal holds where (docs/AUTHORITY_MODEL.md)
@@ -164,10 +164,12 @@ export interface LogServiceHost extends LogServiceApi {
   readonly relaySignalFrame: NonNullable<LogServiceApi['relaySignalFrame']>
   /** In process: the service's own signal stream (`LogService.watchSignals`). */
   readonly watchSignals: NonNullable<LogServiceApi['watchSignals']>
+  /** Where it keeps copies equal with the other hosts of its logs (`copies`). */
+  readonly copies: HostCopies | null
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'content', 'authorityCache', 'copies',
 ])
 
 /**
@@ -189,10 +191,15 @@ export function openLogServiceHost(options: {
   readonly prefetch?: (logId: string) => readonly string[] | undefined
   /** Vote in logs whose settlement policy names this service's key, as they change (default true). */
   readonly autoVote?: boolean
-  /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
-  readonly sharedContent?: SharedContentSource
+  /** Public content that belongs to no log here (`LogServiceOptions.content`). */
+  readonly content?: readonly ContentHost[]
   /** Optional isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
   readonly authorityCache?: LogAuthorityCache
+  /**
+   * Go to the other hosts of each log that lists this one (`hosts`), and keep both copies equal (`HostCopies`): for a process that
+   * runs on. One of two hosts is enough, so one that others can't reach does it. `reach`: how it gets to an address; by default over HTTP.
+   */
+  readonly copies?: { readonly reach?: (address: string) => LogServiceApi }
 }): LogServiceHost {
   assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')
   const service = new LogService({
@@ -204,7 +211,7 @@ export function openLogServiceHost(options: {
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoVote !== undefined ? { autoVote: options.autoVote } : {}),
-    ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
+    ...(options.content !== undefined ? { content: options.content } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
@@ -216,7 +223,8 @@ export function openLogServiceHost(options: {
   // In process, the service's own stream (a host serving sockets pushes from `service.signalListener`)
   const watchSignals: LogServiceHost['watchSignals'] = (request, onSignals, signal) => service.watchSignals(request, onSignals, signal)
   const relaySignalFrame: LogServiceHost['relaySignalFrame'] = (logId, frame, to, keys) => service.relaySignalFrame(logId, frame, to, keys)
-  return Object.assign(api, { address: service.address, service, call, relaySignalFrame, watchSignals })
+  const here = Object.assign(api, { address: service.address, service, call, relaySignalFrame, watchSignals })
+  return Object.assign(here, { copies: options.copies === undefined ? null : new HostCopies({ service, here, reach: options.copies.reach ?? (address => connectLogService(address)), now: options.now ?? Date.now }) })
 }
 
 // ---------------------------------------------------------------------------
@@ -609,7 +617,8 @@ export function connectLogService(
     }
     return response
   }
-  const baseClient = { ...methods, address: new URL(base, globalThis.location?.href).origin, fetchBlob }
+  const at = new URL(base, globalThis.location?.href)
+  const baseClient = { ...methods, address: at.origin, url: at.href, at: (url: string) => connectLogService(url, options), fetchBlob }
   const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
   if (Socket === undefined || !/^https?:/u.test(base)) return baseClient as unknown as LogServiceApi
   // The open signal streams. One the service answered (its first batch) carries this connection's

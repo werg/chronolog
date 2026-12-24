@@ -26,7 +26,7 @@ export function branchEntry(
       // A rebase and a publish declare what the write declared
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: [...submission.content] } : {}),
     },
-    outcomes: result.outcomes,
+    outcomes: result.outcomes.map(({ applies: _sent, ...outcome }) => outcome),
   }
 }
 

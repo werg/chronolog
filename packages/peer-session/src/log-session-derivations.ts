@@ -1,9 +1,8 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { sha256Sync, utf8 } from '@chronolog/canonical'
-import { commandRequestKey } from '@chronolog/protocol'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
-import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FactLabel, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
 import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
@@ -227,9 +226,6 @@ export const commandTopics = (entry: Pick<LogEntry, 'commands' | 'takes'>): read
 /** The commands an entry carries out: its own, or those of the entry it takes over. */
 export const commandsOf = (entry: Pick<LogEntry, 'commands' | 'takes'>) => entry.takes?.entry.commands ?? entry.commands
 
-/** The hash by which the log names what `entry` asks for: the ids of its effects are made from it, as `ctx.effectId` makes them. */
-export const requestHash = (logId: string, label: FactLabel, entry: LogEntry): string =>
-  commandRequestKey({ logId, topic: 'application', partition: label === 'public' ? 'public' : `encrypted/${label}`, author: entry.by, commandId: entry.request!.id })
 /** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */
 export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
   return [...(err.factId !== undefined && err.derivation !== undefined ? [{ factId: err.factId, derivation: err.derivation }] : []), ...err.behind]

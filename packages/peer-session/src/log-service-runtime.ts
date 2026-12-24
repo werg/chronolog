@@ -8,7 +8,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, MAX_ENTRY_CONTENT, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -21,9 +21,11 @@ import {
   readBytesMany,
   type BytesStore,
   type BytesStoreEntry,
+  type CasNode,
   type TransferOutcome,
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
+import { contentNamedIn } from '@chronolog/materializer/named-content'
 import { createAuthorityEntry, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
@@ -54,8 +56,10 @@ import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane
 import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
+import { contentFrom, contentInStore, type ContentHost } from './content-host.js'
+import { isLogHost, type LogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -64,9 +68,9 @@ import {
 } from './log-session-identity.js'
 import { assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, COPY_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod, lockboxTag } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
-import { LogStoreKeys, type StoredGenesis, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
+import { LogStoreKeys, ofThisBuild, type OfThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { genesisBytes, isGenesisOf, readGenesis } from './genesis-parts.js'
 import { contentRootOf } from './content-bytes.js'
 import { PICTURE_MAX_BYTES, type PictureSet } from './picture.js'
@@ -94,9 +98,12 @@ interface HostLogState {
   authorityVersion: string
   /** Ingress events of the current rate window only. */
   ingressEvents: Array<{ readonly principal: string; readonly eventId: string; readonly time: number }>
-  deleted: boolean
+  /** `StoredLogMeta.state`: only one that is `open` is there for whoever asks. */
+  state: StoredLogMeta['state']
   /** `StoredLogMeta.restored`. */
   restored: boolean
+  /** `StoredLogMeta.lacks`. */
+  lacks: boolean
   /** Whom this service votes as (`#voterOf`). */
   voter?: Voter
 }
@@ -156,7 +163,7 @@ type DateMark = readonly [t: number, fromMs: number, untilMs: number]
 /** When the first and the last of the entries came that `vote` hasn't looked at. */
 interface Came { readonly fromMs: number; readonly untilMs: number }
 /** A domain of a log this service votes in: the policy it votes by (null: others do), whether a batch settles its entries, and how often its topics close where they are settled singly. */
-interface VotedDomain { readonly domain: string; readonly signs: ResolvedSettlement | null; readonly ordered: boolean; readonly topics: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'> | null }
+interface VotedDomain { readonly domain: string; readonly signs: ResolvedSettlement | null; readonly topics: Pick<ResolvedSettlement, 'closingEveryMs' | 'oneLiarIn'> | null }
 const NO_DUTY: Omit<VoteDuty, 'by'> = { closed: -1, cursor: '', seen: '', deferred: [], hidden: [], open: [], asked: [] }
 /** A vote this service gave (`vote`). */
 export interface ServiceVote extends OwnVote { readonly domain: string }
@@ -214,6 +221,8 @@ const EntryKeys = {
   certificateFirsts: (logId: string, domain: string, step: string) => `${LogStoreKeys.domain(logId, domain)}/qf/${step}`,
   /** `CertificateTip`. */
   certificateTip: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qt`,
+  /** An entry that a certificate names and that wasn't here when it came: it is taken whoever wrote it. */
+  named: (logId: string, domain: string, id: string) => `${LogStoreKeys.domain(logId, domain)}/nm/${id}`,
   /** The certificates that contradict another one (evidence), by their keys. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
@@ -255,6 +264,8 @@ const NO_CONTENT: ContentMark = [ContentState.NONE, 0, 0]
 const LOOSE_CONTENT_MS = 24 * 60 * 60 * 1000
 /** Nodes a log notes as lost at most: the rest it notes as it finds these again. */
 const MAX_LOST_CONTENT = 4096
+/** What a log lacks is named up to this many at once (`compareCopies`). */
+const MAX_LACKS_NAMED = 1024
 /** Whether a log has the node and everything under it. While some node is `lost`, only a leaf shows that by itself. */
 const lostIn = (raw: Uint8Array | null): ReadonlySet<string> => new Set(raw === null ? [] : decodeRecord<readonly string[]>(raw))
 const heldWhole = (state: number, hash: string, lost: ReadonlySet<string>): boolean =>
@@ -268,13 +279,13 @@ const CONTENT_WALK_PARALLEL = 128
 /** Missing nodes named in one refusal. */
 const MAX_ABSENT_NAMED = LOG_SERVICE_HOLDS_CONTENT_HASHES
 
-type NodeRead = { readonly links: readonly string[] }
+type NodeRead = CasNode
 /** Of `hashes`, the public nodes `cas` has, each checked against its hash. */
-async function readNodes(cas: ContentAddressedStore | null, hashes: readonly string[]): Promise<ReadonlyMap<string, NodeRead>> {
-  const out = new Map<string, NodeRead>(), read = cas === null || hashes.length === 0 ? [] : await cas.getTransferBodies(hashes, 'deflate-raw', { links: true })
+async function readNodes(from: ContentHost['read'] | undefined, hashes: readonly string[]): Promise<ReadonlyMap<string, NodeRead>> {
+  const out = new Map<string, NodeRead>(), read = from === undefined || hashes.length === 0 ? [] : await from(hashes, 'deflate-raw', { links: true })
   for (const [i, node] of read.entries()) {
     if (!node.ok) throw node.error
-    if (node.value !== null) out.set(hashes[i]!, { links: node.value.links ?? [] })
+    if (node.value !== null) out.set(hashes[i]!, { links: node.value.links!, bytes: node.value.bytes! })
   }
   return out
 }
@@ -295,18 +306,26 @@ const NONE_HELD: ReadonlySet<string> = new Set()
 
 /** Where a reader stands: the store that said so (`StoredLogMeta.store`), and a place in the order things were stored, or first in the order of their times. */
 const CURSOR = /^([0-9a-f]{8})\.(?:s(\d{15})|t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~)))$/u
+/** The same over the lockboxes, for another host of the log (`#boxPage`). */
+const BOX_CURSOR = /^([0-9a-f]{8})\.(?:s(\d{15})|b(\d{15})\.(.*))$/u
+const BOX_PAGE = 128
 /** The place in the store up to which the holder of a cursor has everything. None for one of another store, or who started from a signed state. */
 const readUpTo = ({ store }: Pick<HostLogState, 'store'>, cursor = ''): string => { const at = CURSOR.exec(cursor); return at?.[1] === store ? at[2] ?? '' : '' }
 const newStoreName = (): string => bytesToHex(crypto.getRandomValues(new Uint8Array(4)))
 /** The requests that change nothing when they come again. */
 const READS: Readonly<Record<HostRequestAction, boolean>> = {
-  read: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
+  read: true, copy_size: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
   // It opens a stream, and its relay remembers it (`#checkSignalRequest`)
   signal_poll: false,
   // Asking twice is asking once
   ask_closing: true,
-  store_lockboxes: false, publish_checkpoint: false, delete_log: false, restore_log: false, put_content: false,
+  store_lockboxes: false, publish_checkpoint: false, delete_log: false, give_copy: false, put_content: false,
 }
+
+/** How long another host of a log leaves it to the first to tell others of it (`tell`). */
+const OTHER_HOST_TELLS_MS = 10_000
+
+const MAY_NOT_GIVE = 'COPY_UNAUTHORIZED: a device that governs the log gives a copy, or a host that it lists'
 
 /** The date an entry shows, or null where its author is hidden. */
 function shownAuthorTime({ entry, at }: StoredLogEntry): number | null {
@@ -363,18 +382,25 @@ export interface LogServiceOptions {
    */
   readonly voteStore?: BytesStore
   /**
-   * Public content held beyond any one log: an operator's store of admitted images, shared by every
-   * log it hosts (docs/PERFORMANCE.md#shared-content-one-copy-per-host). `getContent` reads through to it,
-   * `holdsContent` and the declared-content check take its whole graphs as held, and `putContent`
-   * accepts its roots. The service never writes or deletes it.
+   * Where public content is that belongs to no log here, each asked for what those before it don't have: an operator's images
+   * (docs/PERFORMANCE.md#shared-content-one-copy-per-host), the log that one is a copy of (`contentOfLog`), another host
+   * (`contentAt`). `getContent` reads there first, `holdsContent` and the declared-content check take what is whole there as held,
+   * and `putContent` accepts its roots. The service writes and deletes nothing there. Whoever asks without naming a log gets this and
+   * nothing else, and no part of it that may be taken back (`ContentHost.passing`).
    */
-  readonly sharedContent?: SharedContentSource
+  readonly content?: readonly ContentHost[]
   /**
    * Optional bounded cache of immutable `(logId, authorityVersion)` register + evaluation snapshots
    * (`createLogAuthorityCache`), shared across stateless per-request `LogService` instances in one
    * isolate so repeated requests skip scanning register rows and re-evaluating Datalog authority.
    */
   readonly authorityCache?: LogAuthorityCache
+}
+
+/** What a copy of a log takes (`LogService.copySize`). */
+export interface CopySize {
+  readonly bytes: number
+  readonly named: readonly { readonly hash: string; readonly bytes: number | null }[]
 }
 
 /** Opaque isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
@@ -392,135 +418,29 @@ export function createLogAuthorityCache(maxEntries = 64): LogAuthorityCache {
   return { maxEntries: Math.max(1, Math.floor(maxEntries)), entries: new Map() }
 }
 
-/**
- * Public CAS nodes shared by the logs of one host (and readable by others): read only to the
- * service. A reader checks every node against its hash, so nothing here is trusted.
- */
-export interface SharedContentSource {
-  /** The nodes, in the CAS store layout (`cas/pub/<hash>`). */
-  readonly store: BytesStore
-  /**
-   * Whether the whole graph under `hash` is held: only for one that was checked down to its last node
-   * (an admitted root, or a node under one), since nothing below is looked at or sent again after a yes.
-   * It should answer from an index, never by walking the graph. Of a graph that is still filling the
-   * answer is no; the service then takes from `store` what is there.
-   */
-  holdsWhole(hash: string): Promise<boolean>
-  /**
-   * Optional batched form of `holdsWhole`: returns a boolean per hash in the same order, avoiding
-   * repeated per-hash index/R2 checks on 256-hash `holdsContent` probes.
-   */
-  holdsManyWhole?(hashes: readonly string[]): Promise<readonly boolean[]>
-}
-
-const readOnlySharedWrite = (): Promise<never> => Promise.reject(new Error('SHARED_CONTENT_READ_ONLY'))
-
-/**
- * Expose a public parent log's store as a read-only `SharedContentSource` for its forked
- * child logs on the same host. Only reads `cas/pub/<hash>` nodes and what the parent holds whole,
- * so forked child logs inherit immutable public content (OS images, warm process
- * templates, VFS trees) with zero browser download/re-upload.
- */
-export function parentLogSharedContentSource(params: {
-  readonly logId: string
-  readonly store: BytesStore
-}): SharedContentSource {
-  const { logId, store: parent } = params
-  const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
-  const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
-    if (hashes.length === 0) return []
-    const [gone = null, ...marks] = await readBytesMany(parent, [LogStoreKeys.lostContent(logId), ...hashes.map(h => LogStoreKeys.content(logId, h))])
-    const lost = lostIn(gone)
-    return marks.map((raw, i) => raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hashes[i]!, lost))
-  }
-  return {
-    store: {
-      get: key => (isPubCasKey(key) ? parent.get(key) : Promise.resolve(null)),
-      getMany: async keys => {
-        const pubIndices: number[] = []
-        const pubKeys: string[] = []
-        for (let i = 0; i < keys.length; i++) {
-          const k = keys[i]!
-          if (isPubCasKey(k)) { pubIndices.push(i); pubKeys.push(k) }
-        }
-        const out = new Array<Uint8Array | null>(keys.length).fill(null)
-        if (pubKeys.length === 0) return out
-        const got = await readBytesMany(parent, pubKeys)
-        for (let i = 0; i < pubIndices.length; i++) out[pubIndices[i]!] = got[i] ?? null
-        return out
-      },
-      put: readOnlySharedWrite,
-      delete: readOnlySharedWrite,
+/** The public content of a log, in the store of its service: what its copies build on, such as warm processes (`LogServiceOptions.content`). Only content is read there. */
+export function contentOfLog({ logId, store }: { readonly logId: string; readonly store: BytesStore }): ContentHost {
+  const marked = (hashes: readonly string[], ...more: readonly string[]) => readBytesMany(store, [...more, ...hashes.map(h => LogStoreKeys.content(logId, h))])
+  const all = contentInStore({
+    store,
+    async whole(hashes) {
+      if (hashes.length === 0) return []
+      const [gone = null, ...marks] = await marked(hashes, LogStoreKeys.lostContent(logId)), lost = lostIn(gone)
+      return marks.map((raw, at) => raw !== null && heldWhole(decodeRecord<ContentMark>(raw)[0], hashes[at]!, lost))
     },
-    holdsWhole: async hash => (await holdsManyWhole([hash]))[0] ?? false,
-    holdsManyWhole,
-  }
-}
-
-/**
- * Chain multiple read-only `SharedContentSource`s in priority order (e.g. host-wide admitted image
- * packs first, then public ancestor log CAS stores for same-host forks).
- */
-export function composeSharedContentSources(sources: readonly SharedContentSource[]): SharedContentSource {
-  if (sources.length === 1) return sources[0]!
-  const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
-    const out = new Array<boolean>(hashes.length).fill(false)
-    if (hashes.length === 0 || sources.length === 0) return out
-    let pending = hashes.map((_, i) => i)
-    for (const src of sources) {
-      if (pending.length === 0) break
-      const asked = pending.map(i => hashes[i]!)
-      const flags = src.holdsManyWhole !== undefined
-        ? await src.holdsManyWhole(asked)
-        : await Promise.all(asked.map(h => src.holdsWhole(h)))
-      const next: number[] = []
-      for (let j = 0; j < pending.length; j++) {
-        if (flags[j]) out[pending[j]!] = true
-        else next.push(pending[j]!)
-      }
-      pending = next
-    }
-    return out
-  }
+  })
   return {
-    store: {
-      get: async key => {
-        for (const src of sources) {
-          const got = await src.store.get(key)
-          if (got !== null) return got
-        }
-        return null
-      },
-      getMany: async keys => {
-        const out = new Array<Uint8Array | null>(keys.length).fill(null)
-        if (keys.length === 0 || sources.length === 0) return out
-        let pending = keys.map((_, i) => i)
-        for (const src of sources) {
-          if (pending.length === 0) break
-          const asked = pending.map(i => keys[i]!)
-          const got = src.store.getMany
-            ? await src.store.getMany(asked)
-            : await Promise.all(asked.map(k => src.store.get(k)))
-          const next: number[] = []
-          for (let j = 0; j < pending.length; j++) {
-            const val = got[j] ?? null
-            if (val !== null) out[pending[j]!] = val
-            else next.push(pending[j]!)
-          }
-          pending = next
-        }
-        return out
-      },
-      put: readOnlySharedWrite,
-      delete: readOnlySharedWrite,
+    whole: all.whole,
+    // The store has other logs' content as well
+    async read(hashes, ...how) {
+      const [nodes, marks] = await Promise.all([all.read(hashes, ...how), marked(hashes)])
+      return nodes.map((node, at) => { const raw = marks[at] ?? null; return raw !== null && decodeRecord<ContentMark>(raw)[0] !== ContentState.NONE ? node : { ok: true, value: null } })
     },
-    holdsWhole: async hash => (await holdsManyWhole([hash]))[0] ?? false,
-    holdsManyWhole,
   }
 }
 
 const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'voteStore', 'sharedContent', 'authorityCache'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'voteStore', 'content', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints and views. It
@@ -541,7 +461,7 @@ function claimsDecided(log: HostLogState, entry: LogEntry): boolean {
 
 /** One to store, read: with the keys of who signed it, and what it says, if everybody may know. */
 type NewEntry = Omit<PendingEntry, 'pendingIndex'>
-/** An entry of the authority that waits until its device shows that it governs the log (`LogStoreKeys.adding`). */
+/** An entry of the authority that waits until its giver has given all of them (`LogStoreKeys.given`). */
 interface WaitingEntry { readonly row: StoredLogEntry; readonly keys: readonly WholeKey[] }
 /** What somebody gave, read; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
 interface ReadEntry { readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly said: LogEntry | null; readonly keys: readonly WholeKey[] }
@@ -610,12 +530,9 @@ export class LogService {
   }
   /** This call deleted content or failed: `#cas` starts anew, or it would take a node sent again as stored. */
   #contentChanged = false
-  /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
-  readonly #shared: {
-    readonly cas: ContentAddressedStore
-    readonly holdsWhole: (hash: string) => Promise<boolean>
-    readonly holdsManyWhole?: (hashes: readonly string[]) => Promise<readonly boolean[]>
-  } | null
+  /** `LogServiceOptions.content`: all of it for a request that names a log, and what is given to anybody. */
+  readonly #shared: ContentHost | null
+  readonly #sharedWithAll: ContentHost | null
   readonly #authorityCache: LogAuthorityCache | null
 
   /** Logs loaded from the store, by id. */
@@ -666,12 +583,10 @@ export class LogService {
     this.store = store as ServiceStore
     this.cas = new ContentAddressedStore({ store: this.store })
     this.#cas = new ContentAddressedStore({ store: this.#callStore })
-    const shared = options?.sharedContent
-    this.#shared = shared === undefined ? null : {
-      cas: new ContentAddressedStore({ store: shared.store }),
-      holdsWhole: hash => shared.holdsWhole(hash),
-      ...(shared.holdsManyWhole !== undefined ? { holdsManyWhole: (hashes: readonly string[]) => shared.holdsManyWhole!(hashes) } : {}),
-    }
+    const content = options?.content ?? []
+    const lasting = content.filter(host => host.passing !== true)
+    this.#shared = content.length === 0 ? null : contentFrom(content)
+    this.#sharedWithAll = lasting.length === 0 ? null : contentFrom(lasting)
     this.#authorityCache = options?.authorityCache ?? null
     if (this.#autoVote) void this.#resumeVotes().catch(() => undefined)
   }
@@ -701,6 +616,7 @@ export class LogService {
         this.#tx = null
         // One step, whatever the size: the store has all of the call or nothing
         if (tx.size > 0) await this.store.conditionalBatch(null, [...tx].map(([key, value]) => ({ key, value })))
+        for (const logId of this.#hostsChanged) try { this.hostsListener?.(logId) } catch { /* its own fault */ }
         for (const change of this.#authorityChanges) {
           // The operator's listener never undoes a stored fact
           try { this.authorityListener?.(...change) } catch { /* its own fault */ }
@@ -721,6 +637,7 @@ export class LogService {
         throw err
       } finally {
         this.#authorityChanges.length = 0
+        this.#hostsChanged.clear()
         if (this.#contentChanged) {
           this.cas = new ContentAddressedStore({ store: this.store })
           this.#cas = new ContentAddressedStore({ store: this.#callStore })
@@ -811,13 +728,8 @@ export class LogService {
     return ofThisBuild(await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId)))
   }
 
-  /** The log being restored under this id, if one is. */
-  async #restoring(logId: string): Promise<OfThisBuild<StoredGenesis> | null> {
-    return ofThisBuild(await this.#get<StoredGenesis>(LogStoreKeys.restoring(logId)))
-  }
-
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, deleted: log.deleted, ...(log.restored ? { restored: true } : {}) }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(log.genesis), store: log.store, state: log.state, ...(log.restored ? { restored: true } : {}), ...(log.lacks ? { lacks: true } : {}) }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -829,6 +741,7 @@ export class LogService {
   /** Store the register rows that `registers` has otherwise than `stored` (null: every row). Returns the name of the new state. */
   #putAuthority(logId: string, stored: AuthorityRegisters | null, registers: AuthorityRegisters, before = ''): string {
     const changes = registerRowChanges(stored, registers)
+    if (JSON.stringify(stored?.hosts ?? null) !== JSON.stringify(registers.hosts)) this.#noteHosts(logId, registers.hosts)
     for (const row of changes) {
       const key = LogStoreKeys.authorityRow(logId, registerRowPath(row))
       if (row.value === undefined) this.#del(key)
@@ -838,6 +751,74 @@ export class LogService {
     this.#put(LogStoreKeys.auth(logId), { version } satisfies StoredAuthority)
     if (stored?.sources !== registers.sources || stored.groupMembers !== registers.groupMembers) this.#follow(logId, stored, registers)
     return version
+  }
+
+  // --- The other hosts of a log (`HostCopies`) ---
+
+  /** Called when a log lists other hosts than before, or is gone. */
+  hostsListener: ((logId: string) => void) | null = null
+  readonly #hostsChanged = new Set<string>()
+  /** When another host of a log last asked something here, by log and host. */
+  readonly #heard = new Map<string, number>()
+
+  #noteHosts(logId: string, hosts: readonly LogHost[] | null): void {
+    if (isLogHost(hosts, this.identity.id) && hosts!.length > 1) this.#put(LogStoreKeys.copied(logId), 1)
+    else this.#del(LogStoreKeys.copied(logId))
+    this.#hostsChanged.add(logId)
+  }
+
+  /** The logs whose authority lists this host beside others. */
+  copiedLogs(): Promise<readonly string[]> {
+    return this.#run(async () => (await this.#keys(LogStoreKeys.copied())).map(key => key.slice(LogStoreKeys.copied().length)))
+  }
+
+  /** Where a log is kept, by its authority here. `open`: false while this host doesn't have all of it yet. Null: it isn't here. */
+  hostsOf(logId: string): Promise<{ readonly genesis: DomainLogGenesis; readonly open: boolean; readonly hosts: readonly LogHost[] | null; readonly settlesInBatches: readonly string[] } | null> {
+    return this.#run(async () => {
+      this.#touched.add(logId)
+      const log = this.#logs.get(logId) ?? await this.#load(logId)
+      if (log === null || log.state === 'deleted') return null
+      return { genesis: log.genesis, open: log.state === 'open', hosts: log.authority.hosts, settlesInBatches: log.genesis.domains.flatMap(({ domain }) => (this.#laneSegmentsOf(log, domain) === null ? [] : [domain])) }
+    })
+  }
+
+  /** Content that a log names and that this host doesn't have. */
+  lacksOf(logId: string): Promise<readonly string[]> {
+    return this.#run(async () => { this.#touched.add(logId); const log = this.#logs.get(logId) ?? await this.#load(logId); return log === null || log.state === 'deleted' ? [] : this.#lacking(log) })
+  }
+
+  heardFrom(logId: string, host: PrincipalId): number | null { return this.#heard.get(`${logId}/${host}`) ?? null }
+  #hearHost({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): void {
+    if (isLogHost(authority.hosts, by)) this.#heard.set(`${genesis.logId}/${by}`, this.#now())
+  }
+
+  /** How far this host has read the lockboxes, here and at another host of the log. */
+  boxesRead(logId: string, host: PrincipalId): Promise<readonly [here: string, there: string]> {
+    return this.#run(async () => await this.#get<readonly [string, string]>(LogStoreKeys.boxesRead(logId, host)) ?? ['', ''])
+  }
+  noteBoxesRead(logId: string, host: PrincipalId, read: readonly [here: string, there: string]): Promise<void> {
+    return this.#run(async () => {
+      const before = await this.#get<readonly [string, string]>(LogStoreKeys.boxesRead(logId, host))
+      if ((before === null || before[0] !== read[0] || before[1] !== read[1]) && (await this.#meta(logId))?.state === 'open') this.#put(LogStoreKeys.boxesRead(logId, host), read)
+    })
+  }
+
+  /** Lockboxes after a cursor: first all that are here by their places (`b<seq>.<place>`), then those that came since (`s<seq>`). */
+  async #boxPage(log: HostLogState, cursor: string): Promise<{ readonly lockboxes: readonly GroupLockbox[]; readonly more: boolean; readonly next: string }> {
+    const { genesis: { logId }, store, authority } = log, at = BOX_CURSOR.exec(cursor), [, , seq, startSeq, place] = at?.[1] === store ? at : []
+    const inForce = (rows: readonly (GroupLockbox | null)[]) => rows.filter(lb => lb !== null).filter(lb => this.#inForce(authority, lb))
+    const page = async (prefix: string, after: string): Promise<{ readonly rows: readonly BytesStoreEntry[]; readonly more: boolean }> => {
+      const rows: BytesStoreEntry[] = []
+      for await (const row of this.store.iteratePrefix(prefix, { after: prefix + after, limit: BOX_PAGE + 1 })) if (row.key > prefix + after) { rows.push(row); if (rows.length > BOX_PAGE) break }
+      return { rows: rows.slice(0, BOX_PAGE), more: rows.length > BOX_PAGE }
+    }
+    if (seq === undefined) {
+      const start = startSeq ?? String(this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0).padStart(15, '0'), prefix = LogStoreKeys.lockboxes(logId), { rows, more } = await page(prefix, place ?? '')
+      return { lockboxes: inForce(rows.map(({ value }) => decodeRecord<GroupLockbox>(value))), more, next: more ? `${store}.b${start}.${rows.at(-1)!.key.slice(prefix.length)}` : `${store}.s${start}` }
+    }
+    const prefix = LogStoreKeys.lockboxCame(logId), { rows, more } = await page(prefix, seq)
+    const places = [...new Set(rows.map(({ value }) => decodeRecord<string>(value)))]
+    return { lockboxes: inForce(await this.#getMany<GroupLockbox>(places)), more, next: rows.length === 0 ? cursor : `${store}.s${rows.at(-1)!.key.slice(prefix.length)}` }
   }
 
   /** Which logs this one goes by, for them. What it goes by now, or somebody who came in by it, may be news already. */
@@ -1018,17 +999,17 @@ export class LogService {
     }
   }
 
-  /** A log, loaded from the store on first use. */
-  async #getLog(logId: string): Promise<HostLogState> {
-    const log = await this.#findLog(logId)
+  /** A log, loaded from the store on first use, that anybody finds here. `by`: another host of the log, which fills it while nobody else does. */
+  async #getLog(logId: string, by?: PrincipalId): Promise<HostLogState> {
+    const log = await this.#findLog(logId, by)
     if (log === null) throw new Error(`LOG_NOT_FOUND:${logId}`)
     return log
   }
 
-  async #findLog(logId: string): Promise<HostLogState | null> {
+  async #findLog(logId: string, by?: PrincipalId): Promise<HostLogState | null> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (log === null || log.deleted) return null
+    if (log === null || !(log.state === 'open' || (log.state === 'filling' && by !== undefined && isLogHost(log.authority.hosts, by)))) return null
     if (log.authorityEvalFor !== log.authority) {
       log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
       log.authorityEvalFor = log.authority
@@ -1063,7 +1044,7 @@ export class LogService {
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
       )
       meta = loadedMeta
-      if (meta === null || meta.deleted) return null
+      if (meta === null || meta.state === 'deleted') return null
       auth = loadedAuth
       ingress = loadedIngress
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
@@ -1084,8 +1065,8 @@ export class LogService {
       }
     } else {
       meta = await this.#meta(logId)
-      // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
-      if (meta === null || meta.deleted) return null
+      // A deleted log keeps only its meta record: it is not found until restored (`giveCopy`)
+      if (meta === null || meta.state === 'deleted') return null
       const [loadedAuth, loadedIngress, loadedRegisters] = await readTogether(
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
@@ -1108,8 +1089,9 @@ export class LogService {
       fold: cachedFold,
       authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
-      deleted: meta.deleted,
+      state: meta.state,
       restored: meta.restored === true,
+      lacks: meta.lacks === true,
     }
     this.#storedRegisters.set(log, authority)
     this.#touched.add(logId)
@@ -1133,6 +1115,7 @@ export class LogService {
     }
     this.#put(LogStoreKeys.lockbox(logId, lb.group, lb.epoch, lb.recipientHex), lb)
     this.#put(LogStoreKeys.recipientLockbox(logId, lb.recipientHex, lb.group, lb.epoch), lb)
+    if (log.authority.hosts !== null) this.#put(LogStoreKeys.lockboxCame(logId, String(await this.#nextSeq()).padStart(15, '0')), LogStoreKeys.lockbox(logId, lb.group, lb.epoch, lb.recipientHex))
     const announced = this.#announce(logId)
     if (announced.lockboxes === null) return
     if (announced.lockboxes.length < NOTICE_MAX_ENTRIES) announced.lockboxes.push(lockboxTag(logId, lb))
@@ -1178,10 +1161,9 @@ export class LogService {
     }
     if (
       this.#logs.has(genesis.logId) ||
-      (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null ||
-      (await this.#getBytes(LogStoreKeys.restoring(genesis.logId))) !== null
+      (await this.#getBytes(LogStoreKeys.meta(genesis.logId))) !== null
     ) {
-      throw new Error('LOG_EXISTS: a log with this genesis is already open or being restored')
+      throw new Error('LOG_EXISTS: a log with this genesis is already open')
     }
     const window = genesis.ingressRateLimit?.windowMs
     if (window !== undefined && (!Number.isSafeInteger(window) || window <= 0)) {
@@ -1197,7 +1179,7 @@ export class LogService {
     const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
       genesis, store: newStoreName(), authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
-      authorityVersion: '', ingressEvents: [], deleted: false, restored: false,
+      authorityVersion: '', ingressEvents: [], state: 'open', restored: false, lacks: false,
     }
     this.#touched.add(logId)
     this.#logs.set(logId, log)
@@ -1286,6 +1268,7 @@ export class LogService {
       return { ok: false, reason: `REQUEST_UNAUTHORIZED:${need}` }
     }
     if (once !== null) this.#useNonce(once, req.issuedAtMs)
+    this.#hearHost(log, signerHex)
     // Whoever writes only under a pseudonym never hands its key in with an entry, and those who read the entry ask for it here
     if (need !== null) await this.#keepKey(log.genesis.logId, req.signer, null)
     return { ok: true, signerHex }
@@ -1347,10 +1330,11 @@ export class LogService {
     request: SignedHostRequest<{ readonly lockboxes: readonly GroupLockbox[] }>,
   ): Promise<{ readonly ok: true; readonly present: readonly number[] } | { readonly ok: false; readonly reason: string }> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId)
+      const log = await this.#getLog(logId, idOf(request.signer))
       const checked = await this.#checkRequest(log, request, 'store_lockboxes', 'read')
       if (!checked.ok) return checked
       const lockboxes = request.body.lockboxes
+      if (isLogHost(log.authority.hosts, checked.signerHex)) return await this.#copyLockboxes(log, lockboxes)
       const canDistribute =
         this.#allows(log, checked.signerHex, 'admit', logId) ||
         this.#allows(log, checked.signerHex, 'courier', logId)
@@ -1370,6 +1354,19 @@ export class LogService {
       if (boxes.fresh.length > 0) this.#appended.add(logId)
       return { ok: true as const, present: boxes.present }
     })
+  }
+
+  /** Lockboxes that another host took: whoever sealed them was judged there. Those in force whose place is empty here come in. */
+  async #copyLockboxes(log: HostLogState, lockboxes: readonly GroupLockbox[]): Promise<{ readonly ok: true; readonly present: readonly number[] }> {
+    const present: number[] = []
+    for (const [i, lb] of lockboxes.entries()) {
+      const kept = isPrincipalId(lb?.recipientHex) && this.#inForce(log.authority, lb) ? await this.#get<GroupLockbox>(LogStoreKeys.lockbox(log.genesis.logId, lb.group, lb.epoch, lb.recipientHex)) : lb
+      if (kept !== null && this.#inForce(log.authority, kept)) { present.push(i); continue }
+      if (kept === lb) continue
+      await this.#putLockbox(log, lb)
+      this.#appended.add(log.genesis.logId)
+    }
+    return { ok: true, present }
   }
 
   /**
@@ -1807,7 +1804,7 @@ export class LogService {
 
   /**
    * A log's entries of the authority as stored (any order). Each was checked once, when it was admitted
-   * (`#submitAuthorityEntry`, `restoreRecords`): folds take them on the store's word, bound to the
+   * (`#submitAuthorityEntry`, `giveCopy`): folds take them on the store's word, bound to the
    * id they are stored under (a record whose entry has another id is left out).
    */
   async #authorityEntries(logId: string): Promise<LogEntry[]> {
@@ -1890,6 +1887,8 @@ export class LogService {
    * under the latest authority, now. The evaluation is the one kept with the registers.
    */
   #allows(log: HostLogState, principalHex: PrincipalId, cap: string, resource: string): boolean {
+    // Another host of the log may fetch whatever this one has. It gets no key
+    if (cap === 'read' && isLogHost(log.authority.hosts, principalHex)) return true
     return canOn(authorityStateOf(authorityGenesisOf(log.genesis), log.authority, log.authorityEval), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
   }
 
@@ -2160,7 +2159,7 @@ export class LogService {
         // Unauthenticated public boot is strictly read-only: await committed writes and read concurrently.
         await this.#awaitCommitted()
         const cached = this.#logs.get(request.logId)
-        log = cached !== undefined && !cached.deleted ? cached : await this.#run(() => this.#getLog(request.logId))
+        log = cached !== undefined && cached.state === 'open' ? cached : await this.#run(() => this.#getLog(request.logId))
         seqNow = this.#seq ?? (await this.#getCommitted<number>(LogStoreKeys.seq)) ?? 0
       } else {
         const auth = await this.#run(async () => {
@@ -2234,7 +2233,7 @@ export class LogService {
       const keys = await this.#keysBesides(log, domainResults.map(({ domain, known, page }) => ({ after: known, rows: [...page.entries, ...signed[domain] ?? []] })), offered.flatMap(cp => cp.votes))
       return {
         authenticated, principalHex, genesis: log.genesis, keys,
-        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(log.restored ? { restored: log.store } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, votes, voteCursors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}), ...(this.#sharedWithAll === null ? {} : { givesContent: true as const }), ...(log.restored ? { restored: log.store } : {}),
         lockboxes,
       }
     })()
@@ -2374,7 +2373,7 @@ export class LogService {
   ): Promise<SubmitEntryResult[]> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
-    if (!log || log.deleted) return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
+    if (!log || log.state !== 'open') return items.map(() => ({ ok: false, code: 'UNKNOWN_LOG', reason: `Log ${logId} not found` }))
     const spec = genesisRecordOf(log.genesis, domain), on = votedOn(domain)
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
@@ -2542,6 +2541,9 @@ export class LogService {
     const read = spec === undefined ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${on === null ? '' : 'of the votes on '}${on ?? ''} not found` } as const : this.#readGiven(log.genesis.logId, spec, given, signers)
     if ('ok' in read) return signers?.needsKey() === true ? KEY_NEEDED : await this.#tells(log, on, signers) ? read : STRANGER
     const { row, outer, said, keys } = read, { genesis } = log, { logId, createdAtMs } = genesis, { domain, label } = row
+    // A batch names it, so it has its place in the order: nobody's rights at its date, nor a key that was replaced since, change that. Asked only where it would be refused
+    let noted: boolean | undefined
+    const isNamed = async (): Promise<boolean> => (noted ??= on === null && (await this.#get(EntryKeys.named(logId, domain, row.id))) !== null)
     // A withdrawn entry is never sequenced again, however it is sealed
     if (log.authority.withdrawn.has(domainFactKey(domain, row.id))) return refuse('UNAUTHORIZED', 'FACT_WITHDRAWN: a moderator withdrew this entry')
     // A retry of an entry this log holds is answered with the one it holds, before anything that can
@@ -2579,12 +2581,12 @@ export class LogService {
       const epoch = bytesToHex(outer.entry.sealing.epoch), epochs = log.authority.groups.get(label)
       if (epochs?.epochs.has(epoch) !== true) return { ok: false, code: 'EPOCH_UNKNOWN', reason: `Group ${label} has no epoch ${epoch} on the log` }
       // Sealed under a key from before the last change of it
-      if (epoch !== epochs.currentEpoch) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: label, currentEpoch: epochs.currentEpoch, epoch }
+      if (epoch !== epochs.currentEpoch && !await isNamed()) return { ok: false, code: 'EPOCH_ROTATION_REQUIRED', group: label, currentEpoch: epochs.currentEpoch, epoch }
       // Sealed under an epoch a reader's `until` passed before the entry's date (a hidden one: before
       // now), it would reach that reader: the writer keeps it queued and seals it again once it has started
       // the group's next epoch (`epochReaderExpired`)
       const judgedAt = shown ?? this.#now()
-      if (await this.#epochOver(log, label, epoch, judgedAt, evaluations)) return { ok: false, code: 'EPOCH_EXPIRED', group: label, epoch, reason: `EPOCH_EXPIRED: a reader of ${label}@${epoch} lost read before ${judgedAt}; start the next epoch and seal it again` }
+      if (await this.#epochOver(log, label, epoch, judgedAt, evaluations) && !await isNamed()) return { ok: false, code: 'EPOCH_EXPIRED', group: label, epoch, reason: `EPOCH_EXPIRED: a reader of ${label}@${epoch} lost read before ${judgedAt}; start the next epoch and seal it again` }
       // Who hides signs as one of the epoch's listed pseudonyms, so holds its key
       if (hidden && !keys.some(([, whole]) => epochs.pseudonyms.get(epoch)?.has(pseudonymHash(whole)) === true)) return refuse('INVALID_SIGNATURE', `ENTRY_PSEUDONYM: its signer is none of the hidden authors of ${label}@${epoch}`)
     }
@@ -2608,6 +2610,7 @@ export class LogService {
         if (free && writer.entry === said) continue
         if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, row.at, domain)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
+        if (standing === undefined && await isNamed()) continue
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
         if (standing.joins === undefined) guest = standing
       }
@@ -2624,7 +2627,7 @@ export class LogService {
     // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each names a command of the same guest, which was
     if (guest !== undefined && commandTopics(said!).length > 0) {
       const { by: key, parts } = writingOf(said!), refused = this.#countGuest(log, [domain], { key, account: guest.account, bytes: encodeKernelCbor(parts).length })
-      if (refused !== null) return refused
+      if (refused !== null && !await isNamed()) return refused
     }
 
     // At most so many writes in each window, votes aside. A hidden sender is counted by its pseudonym, under
@@ -2651,10 +2654,11 @@ export class LogService {
     return pending
   }
 
-  getLatestCheckpoint(logId: string, domain: string, options?: LogReader): Promise<BootCheckpoint | null> {
+  getLatestCheckpoint(logId: string, domain: string, options?: LogReader): Promise<PublishedCheckpoint | null> {
     return this.#run(async () => {
       await this.#checkDomainRead(await this.#getLog(logId), domain, options?.reader)
-      return this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+      const checkpoint = await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+      return checkpoint === null ? null : { ...checkpoint, state: (await this.#get<readonly string[]>(LogStoreKeys.contentNames(logId, contentNamer.state(domain))))?.[0] ?? null }
     })
   }
 
@@ -2670,13 +2674,13 @@ export class LogService {
    */
   publishCheckpoint(logId: string, request: SignedHostRequest<PublishedCheckpoint>): Promise<BootCheckpoint> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId), { domain, throughMs, before, votes, state, bundle, picture } = request.body
+      const log = await this.#getLog(logId, idOf(request.signer)), { domain, throughMs, before, votes, state, bundle, picture } = request.body
       if (this.#isStranger(log, idOf(request.signer))) throw new Error('CHECKPOINT_UNAUTHORIZED')
       if (domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${String(domain)}`)
       const asked = await this.#checkRequest(log, request, 'publish_checkpoint', null)
       if (!asked.ok) throw new Error(`CHECKPOINT_UNAUTHORIZED:${asked.reason}`)
       const signers = signersOf(logId, log.authority), purpose = rootsList(signers.lists, domain), list = signers.lists.get(purpose)!, by = idOf(request.signer)
-      if (!Object.hasOwn(list.signers, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : `domain:${domain}`, this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
+      if (!Object.hasOwn(list.signers, by) && !isLogHost(log.authority.hosts, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : `domain:${domain}`, this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
       if (bundle !== undefined) {
         const roots: unknown = bundle.roots, refs: unknown = bundle.refs
         if (!Array.isArray(roots) || !Array.isArray(refs) || roots.length === 0 || roots.length > 256 || refs.length !== roots.length
@@ -2743,6 +2747,7 @@ export class LogService {
     cursor: string,
     options: {
       readonly votesAfter?: string
+      readonly boxesAfter?: string
       readonly have?: readonly string[]
       readonly limit?: number
     } | undefined,
@@ -2757,6 +2762,8 @@ export class LogService {
     const have = haveOf(options?.have), rest = (rows: readonly StoredLogEntry[]) => have.size === 0 ? rows : rows.map(row => have.has(row.copy) ? withoutBytes(row) : row)
     const entries = rest(page.entries), { rows: votesLeft, signed } = votesTogether(rest(votes.entries))
     const keys = await this.#keysBesides(log, [{ after: cursor, rows: entries }, { after: options?.votesAfter, rows: signed }])
+    const boxes = options?.boxesAfter === undefined ? null : await this.#boxPage(log, options.boxesAfter)
+    if (boxes !== null) return { entries, votes: votesLeft, keys, lockboxes: boxes.lockboxes, nextBoxes: boxes.next, more: page.more || votes.more || boxes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
     return { entries, votes: votesLeft, keys, more: page.more || votes.more, next: page.next, nextVotes: votes.next, ...(log.restored ? { restored: log.store } : {}) }
   }
 
@@ -2773,6 +2780,8 @@ export class LogService {
     options?: LogReader & {
       /** The cursor of the votes on the domain (`nextVotes` of the last page), '' from the first; absent: none are given. */
       readonly votesAfter?: string
+      /** For another host of the log: the cursor of its lockboxes (`nextBoxes` of the last page), '' from the first; absent: none are given. */
+      readonly boxesAfter?: string
       /** Copies the asker handed in itself, at most `PULL_HAVE_MAX`: of these the page has the row, without `entry`. */
       readonly have?: readonly string[]
       readonly limit?: number
@@ -2782,7 +2791,7 @@ export class LogService {
       return (async () => {
         await this.#awaitCommitted()
         let log = this.#logs.get(logId)
-        if (log === undefined || log.deleted) log = await this.#run(() => this.#getLog(logId))
+        if (log === undefined || log.state !== 'open') log = await this.#run(() => this.#getLog(logId))
         await this.#checkDomainRead(log, domain, undefined)
         return this.#pullAfterPage(log, domain, cursor, options, true)
       })()
@@ -2790,6 +2799,10 @@ export class LogService {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
+      if (options?.boxesAfter !== undefined) {
+        const asked = await this.#checkRequest(log, options.reader!, 'read', null)
+        if (!asked.ok || !isLogHost(log.authority.hosts, asked.signerHex)) throw new Error('PULL_UNAUTHORIZED')
+      }
       return this.#pullAfterPage(log, domain, cursor, options, false)
     })
   }
@@ -2803,7 +2816,7 @@ export class LogService {
    * `accepted` counts those kept or held already. `lacks` is the lowest height whose batch the ones
    * given here go on from and this service does not hold; null if there is none.
    */
-  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly lacks: number | null; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
+  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly lacks: number | null; readonly wants: readonly string[]; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
     return this.#run(async () => {
       if (!Array.isArray(certificates) || certificates.length > PUT_CERTIFICATES_BATCH) throw new Error(`CERTIFICATES_BATCH_INVALID: at most ${PUT_CERTIFICATES_BATCH} certificates`)
       const log = await this.#getLog(logId)
@@ -2811,9 +2824,9 @@ export class LogService {
       const telling = isOpen(log.genesis)
       if (segments === null && telling) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
       const accepted: PackedCertificate[] = []
-      const rejected: { index: number; reason: string }[] = []
+      const rejected: { index: number; reason: string }[] = [], wants: string[] = []
       for (const [index, packed] of (certificates as readonly PackedCertificate[]).entries()) {
-        const reason = segments === null ? 'CERTIFICATE_UNVERIFIED' : await this.#putCertificate(log, domain, segments, packed)
+        const reason = segments === null ? 'CERTIFICATE_UNVERIFIED' : await this.#putCertificate(log, domain, segments, packed, wants)
         if (reason === null) accepted.push(packed)
         // Anybody may bring one, so of a private log the answer tells nothing but that
         else rejected.push({ index, reason: telling ? reason : 'CERTIFICATE_UNVERIFIED' })
@@ -2822,8 +2835,15 @@ export class LogService {
       for (const { height, prev } of accepted) {
         if (height > 1 && height - 1 < (lacks ?? height) && (await this.#getBytes(EntryKeys.certificate(logId, domain, height - 1, prev))) === null) lacks = height - 1
       }
-      return { accepted: accepted.length, rejected, lacks }
+      return { accepted: accepted.length, rejected, lacks, wants: wants.slice(0, MAX_WANTED) }
     })
+  }
+
+  /** Those of `ids`, entries of `domain`, that aren't here. */
+  async #absentEntries(logId: string, domain: string, ids: readonly string[]): Promise<string[]> {
+    const found = await this.#getMany<string>(ids.map(id => LogStoreKeys.fact(logId, domain, id)))
+    const left = ids.filter((_, i) => found[i] === null), isHere = await Promise.all(left.map(async id => (await this.#stored(logId, domain, id)).length > 0))
+    return left.filter((_, i) => !isHere[i])
   }
 
   /** Null where the domain settles no batches, or there is none of this name. */
@@ -2832,7 +2852,7 @@ export class LogService {
     return segments.some(s => s.lane === 'settled-sequence') ? segments : null
   }
 
-  async #putCertificate(log: HostLogState, domain: string, segments: readonly LaneSegment[], packed: PackedCertificate): Promise<string | null> {
+  async #putCertificate(log: HostLogState, domain: string, segments: readonly LaneSegment[], packed: PackedCertificate, wants: string[]): Promise<string | null> {
     const { logId } = log.genesis
     let c: SequenceCertificate
     try { c = unpackCertificate(logId, domain, packed) } catch { return 'CERTIFICATE_INVALID' }
@@ -2847,6 +2867,7 @@ export class LogService {
     if ((await lanes.runtime.take(c, bindings)) !== 'added') return 'CERTIFICATE_UNVERIFIED'
     if (!(await this.#noteCertificate(EntryKeys.certificateSlot(logId, domain, step.hash, height), logId, domain, key))) return 'CERTIFICATE_HEIGHT_FULL'
     this.#put(key, packCertificate(c))
+    for (const id of await this.#absentEntries(logId, domain, c.batch.ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
     // One that goes on from another step's batch is the first of its own, whichever of the two came sooner
     const below = height === 1 ? null : await this.#get<PackedCertificate>(EntryKeys.certificate(logId, domain, height - 1, prev))
     const firsts = height === 1 || (below !== null && !sameStep(below.step, step)) ? [{ key, step }] : []
@@ -2908,8 +2929,12 @@ export class LogService {
         const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
         if (held) evidence.push(held)
       }
+      const named = EntryKeys.named(logId, domain, ''), noted: string[] = []
+      for await (const row of this.store.iteratePrefix(named, { limit: MAX_WANTED })) noted.push(row.key.slice(named.length))
+      const wants = noted.length === 0 ? [] : await this.#absentEntries(logId, domain, noted), wanted = new Set(wants)
+      for (const id of noted) if (!wanted.has(id)) this.#del(named + id)
       const tip = await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain))
-      return { certificates, evidence, more, tip: tip === null ? null : { height: tip.height, head: tip.head } }
+      return { certificates, evidence, more, wants, tip: tip === null ? null : { height: tip.height, head: tip.head } }
     })
   }
 
@@ -3044,15 +3069,15 @@ export class LogService {
   }
 
   /**
-   * Entries came that this service may owe a vote for. It looks once that is due (`quietMs`), so many of them cost one look, and at once where a batch
-   * waits for the authority or a calendar says when to vote. When is kept with the entry: a service that stops before then still owes it.
+   * Entries came that this service may owe a vote for. It looks once that is due (`quietMs`), so many of them cost one look, and at once where a
+   * calendar says when to vote. When is kept with the entry: a service that stops before then still owes it.
    */
   async #cameNow(log: HostLogState): Promise<void> {
     if (!this.#signsFor(log)) return
     const { logId } = log.genesis, now = this.#now()
     const came = this.#came.get(logId), domains = this.#votedDomains(log)
     this.#came.set(logId, { fromMs: came?.fromMs ?? now, untilMs: now })
-    if (came === undefined) await this.#voteBy(logId, log.authority.signersAsks.size > 0 || domains.some(d => d.ordered || d.topics !== null) ? now : now + Math.min(...domains.flatMap(d => d.signs?.quietMs ?? [])))
+    if (came === undefined) await this.#voteBy(logId, log.authority.signersAsks.size > 0 || domains.some(d => d.topics !== null) ? now : now + Math.min(...domains.flatMap(d => d.signs?.quietMs ?? [])))
   }
 
   /** `vote` runs at `at` at the latest. */
@@ -3067,7 +3092,7 @@ export class LogService {
   #scheduleVote(logId: string, delayMs: number): void {
     if (!this.#autoVote) return
     const log = this.#logs.get(logId)
-    if (log === undefined || log.deleted || !this.#signsFor(log)) return
+    if (log === undefined || log.state !== 'open' || !this.#signsFor(log)) return
     this.#wakeVote(logId, delayMs)
   }
 
@@ -3083,7 +3108,14 @@ export class LogService {
   #tellSoon(): void {
     const logs = [...this.#telling]
     this.#telling.clear()
-    if (this.#autoVote && logs.length > 0) queueMicrotask(() => { for (const logId of logs) void this.tell(logId).catch(() => { perfCount('service.news.failed') }) })
+    if (!this.#autoVote) return
+    const tell = (logId: string): void => { void this.tell(logId).catch(() => { perfCount('service.news.failed') }) }
+    for (const logId of logs) {
+      // The first host of a log tells it. Another one looks a little later, and finds nothing left to say unless that one is away
+      const first = this.#logs.get(logId)?.authority.hosts?.find(h => h.keeps === 'all')
+      if (first === undefined || first.key === this.identity.id) queueMicrotask(() => { tell(logId) })
+      else { const timer = setTimeout(() => { tell(logId) }, OTHER_HOST_TELLS_MS); (timer as { unref?: () => void }).unref?.() }
+    }
   }
 
   #wakeVote(logId: string, delayMs: number): void {
@@ -3170,7 +3202,7 @@ export class LogService {
     const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): VotedDomain[] => {
       const policies = this.#policiesOf(log, domain), topics = policies.find(p => p.closingEveryMs !== null) ?? null
       const signs = topics === null ? this.#dutyPolicy(log, domain) : null, ordered = isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)
-      return ordered || policies.length > 0 ? [{ domain, signs, ordered, topics }] : []
+      return ordered || policies.length > 0 ? [{ domain, signs, topics }] : []
     })
     return domains.some(d => d.signs !== null) ? domains : []
   }
@@ -3198,14 +3230,14 @@ export class LogService {
   /**
    * Somebody waits until `throughMs` is closed: this service votes soon where it is a voter, and tells the others who listen (`LogChangeNotice.asked`).
    * It closes past that time also where nothing is dated there: whoever asks may wait to hear that an entry of theirs can't count any more. Only who may
-   * write in the domain can ask, so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
+   * write in the domain can ask, and who may read the log for the authority, which whoever orders a domain waits for; so often (`AskBudget`), and for no later time than an entry could have now. Anything else is dropped, and nobody is told.
    */
   askClosing(logId: string, request: SignedHostRequest<{ readonly domain: string; readonly throughMs: number }>): Promise<void> {
     return this.#run(async () => {
       const log = await this.#getLog(logId), { domain, throughMs } = request.body, now = this.#now()
       if (!(await this.#checkRequest(log, request, 'ask_closing', null)).ok || !Number.isSafeInteger(throughMs) || throughMs < 0) return
       const by = idOf(request.signer), policy = this.#policiesOf(log, domain).at(-1)
-      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
+      if (policy === undefined || throughMs > now + policy.maxFutureSkewMs || !(this.#allows(log, by, domain === AUTHORITY_DOMAIN ? 'read' : 'write', logId) || (domainLabel(genesisRecordOf(log.genesis, domain)) === 'public' && opensWrites(log.authority)))) return
       const budget = this.#askBudgets.get(logId) ?? new AskBudget()
       this.#askBudgets.set(logId, budget)
       if (!budget.take(log.authority.accountOf(by) ?? by, policy.intervalMs, now)) return
@@ -3252,9 +3284,9 @@ export class LogService {
     const now = this.#now(), from = closesFrom(duty, policy), lastAt = async () => (await voter.journal.last(domain, 'entry'))?.n ?? null, unlisted = duty.cursor !== duty.seen || duty.deferred.some(c => c[1]! <= now)
     const openIn = (d: VoteDuty): OpenDate[] => [
       // Whoever had a right until then could still date something before that
-      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, ordered, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
-      // A batch settles an entry only once the authority is final past it: that asks for it at once. The times of a calendar everybody has known for long
-      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t) - (ordered && of !== domain ? policy.quietMs : 0), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
+      ...openEnds(authorityGenesisOf(log.genesis), log.authority, domain, d.closed).map(end => ({ ...end, unlisted: false })), ...over.flatMap(({ domain: of, topics, duty: { open, asked } }) => open.flatMap(([t, , untilMs]) =>
+      // The times of a calendar everybody has known for long
+      t > d.closed ? [{ t, knownMs: topics !== null ? t : Math.max(untilMs, t), unlisted: of === domain && d === duty && unlisted, asked: topics !== null || asked.some(a => a <= t) }] : []))]
     if (openIn(duty).length === 0) return { duty, nextAt: null }
     const last = await lastAt(), due = voteDueAt(policy, openIn(duty), last, now)
     if (due === null || due > now) return { duty, nextAt: due }
@@ -3309,24 +3341,17 @@ export class LogService {
   }
 
   /**
-   * Content-Intrinsic Negentropy reconciliation (§11.1):
-   * Keyed STRICTLY by `(date, copy)` (or `(0, copy)` where the author is hidden) —
-   * NEVER by sequencer-assigned positions!
+   * Compare what is here of some domains, and of the votes on them (`votesDomain`), with another copy, all of them in one call. By
+   * `(date, copy)` strictly (`(0, copy)` where the author is hidden), never by a position in a store. One round where both are equal.
    */
-  reconcileUnsequenced(
-    logId: string,
-    domain: string,
-    incoming: NegentropyMessage,
-    options?: LogReader,
-  ): Promise<{
-    readonly nextMessage: NegentropyMessage | null
-    readonly haveIds: readonly string[]
-    readonly needIds: readonly string[]
-  }> {
+  compareCopies(logId: string, given: CopyMessages, options?: LogReader): Promise<CopiesCompared> {
     return this.#run(async () => {
-      const log = await this.#getLog(logId)
-      await this.#checkDomainRead(log, domain, options?.reader)
-      return this.#negentropy(logId, domain).reconcile(incoming)
+      const log = await this.#getLog(logId), domains = Object.keys(given)
+      if (domains.length > 2 * logRecordsOf(log.genesis).length) throw new Error('COMPARE_INVALID')
+      for (const domain of domains) await this.#checkDomainRead(log, domain, options?.reader)
+      const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0, out: Record<string, CopyCompared> = {}
+      for (const domain of domains) out[domain] = await this.#negentropy(logId, domain).reconcile(given[domain]!)
+      return { domains: out, next: `${log.store}.s${String(seq).padStart(15, '0')}`, lacks: await this.#lacking(log) }
     })
   }
 
@@ -3367,93 +3392,146 @@ export class LogService {
     })
   }
 
-  async #checkRestoreRequest(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }> | undefined, step: RestoreStep): Promise<PrincipalId> {
-    if (request === undefined) throw new Error('RESTORE_UNAUTHORIZED: a signed restore_log request is required')
-    const problem = request.body?.step !== step ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'restore_log', logId)
-    if (problem !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${problem}`)
-    const signerHex = idOf(request.signer)
-    const nonceKey = `restore:${logId}:${signerHex}:${request.nonce}`
-    const refused = await this.#checkFresh(request.issuedAtMs, nonceKey)
-    if (refused !== null) throw new Error(`RESTORE_UNAUTHORIZED: ${refused}`)
-    this.#useNonce(nonceKey, request.issuedAtMs)
-    return signerHex
-  }
-
-  async #restoreProgress(genesis: DomainLogGenesis): Promise<RestoreProgress> {
-    const counts: Record<string,number> = {}
-    for (const {domain} of logRecordsOf(genesis)) counts[domain] = (await this.#scan(EntryKeys.entries(genesis.logId,domain))).length
-    return counts
-  }
-
-  beginRestore(params: {
-    readonly genesis: DomainLogGenesis
-    readonly request: SignedHostRequest<{ readonly step: RestoreStep }>
-  }): Promise<RestoreProgress> {
-    return this.#run(async () => {
-      const genesis = asRead(params.genesis), logId = genesis.logId
-      assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
-      assertForkBaseBeforeGenesis(genesis)
-      await this.#checkRestoreRequest(logId, params.request, 'begin')
-      const existing = await this.#restoring(logId)
-      if (existing !== null) {
-        return this.#restoreProgress(existing.genesis)
-      }
-      const meta = await this.#meta(logId)
-      // What this device has beyond a restored log is added to it. Nobody hears yet how much is there
-      if (meta?.restored === true && !meta.deleted) return {}
-      const cached = this.#logs.get(logId)
-      if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
-        throw new Error('LOG_EXISTS: this service holds the log')
-      }
-      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
-        if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
-      }
-      this.#put(LogStoreKeys.restoring(logId), { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis) } satisfies StoredGenesis)
-      return this.#restoreProgress(genesis)
-    })
-  }
-
   /**
-   * Verify every presented entry (`checkedEntry`) and vote before staging it at a fresh storage position;
-   * repeating a page is idempotent. One sealed for an epoch that is over by now was given in time: it goes back as it is.
+   * Take what another copy of the log holds, a page at a time: from a device that governs the log, or from another host that its
+   * authority lists. That copy has these entries already, so nothing is decided on their arrival (`submitEntries`): each one and each
+   * vote is only verified and stored, and a page given twice changes nothing.
+   *
+   * The entries of the authority come first and wait apart until the giver says that these were its last: only all of them together
+   * say what holds, and whether it may give at all. A log that isn't here isn't found by anybody else before the giver has given all
+   * of it. Then it opens, as one of which more can be elsewhere (`StoredLogMeta.restored`).
    */
-  restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
-    return this.#run(async () => {
-      const by = await this.#checkRestoreRequest(logId,request,'records')
-      const staged = await this.#restoring(logId)
-      if (!staged) {
-        const log = await this.#restored(logId)
-        if (log === null) throw new Error('RESTORE_NOT_BEGUN')
-        return this.#addRecords(log, page, by)
+  async giveCopy(logId: string, page: CopyPage, request: SignedHostRequest<CopyStep>): Promise<void> {
+    const refused = await this.#run(async () => {
+      const by = await this.#checkCopyRequest(logId, page, request), { end } = request.body
+      this.#touched.add(logId)
+      const there = async () => { const log = this.#logs.get(logId) ?? await this.#load(logId); return log === null || log.state === 'deleted' ? null : log }
+      let held = await there()
+      const genesis = held?.genesis ?? this.#givenGenesis(logId, page.genesis)
+      // Before anything of the page is read: whoever may not give isn't told which domains there are
+      if (held !== null && page.domain !== AUTHORITY_DOMAIN && !this.#mayGive(held, by)) throw new Error(MAY_NOT_GIVE)
+      if (held !== null) this.#hearHost(held, by)
+      const { entries, votes } = await this.#checkedPage(genesis, page), waits = page.domain === AUTHORITY_DOMAIN && entries.length > 0
+      if (waits || held?.state !== 'open') this.#put(LogStoreKeys.givenAt(this.#now(), logId, by), 1)
+      // (Its votes come in pages of their own, once its entries are here)
+      if (page.domain === AUTHORITY_DOMAIN && votes.length === 0) {
+        for (const { row, keys } of entries) if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, row.copy) === null) this.#put(LogStoreKeys.given(logId, by) + row.copy, { row, keys } satisfies WaitingEntry)
+        const no = end === 'page' ? null : await this.#takeAuthority(held, genesis, by)
+        if (no !== null || end !== 'log') return no
+        held = await there()
+      } else if (waits) throw new Error('COPY_PAGE_INVALID')
+      if (held === null) throw new Error('LOG_NOT_FOUND: the entries of its authority come first')
+      const log = held
+      if (!this.#mayGive(log, by)) throw new Error(MAY_NOT_GIVE)
+      if (page.domain !== AUTHORITY_DOMAIN) {
+        const { withdrawn, hidden } = log.authority
+        const bare = entries.map((entry): NewEntry => {
+          const { entry: body, ...stub } = entry.row, at = domainFactKey(page.domain, stub.id)
+          if (withdrawn.has(at)) return { row: stub, said: null, keys: [] }
+          if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('COPY_ENTRY_INVALID')
+          return entry
+        })
+        const fresh = await this.#storeCopies(genesis, bare)
+        for (const entry of fresh) await this.#noteGuest(log, entry)
+        await this.#noteGiven(logId, fresh)
       }
-      const { entries, votes } = await this.#checkedPage(staged.genesis, page)
-      await this.#storeRestored(staged.genesis, votes)
-      await this.#storeRestored(staged.genesis, entries)
-      return this.#restoreProgress(staged.genesis)
+      const added = await this.#storeCopies(genesis, votes), key = this.#voterKey(log)
+      if (log.state === 'open') {
+        await this.#cameNow(log)
+        if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
+      } else if (end === 'log') {
+        log.state = 'open'
+        this.#saveMeta(log)
+        this.#appended.add(logId)
+        const opened = this.#announce(logId)
+        opened.entries = null
+        opened.sealed = null
+        // While it was filled it wasn't found, for those it goes by either
+        this.#follow(logId, null, log.authority)
+        this.#oweNews(logId)
+        await this.#cameNow(log)
+      }
+      return null
     })
+    if (refused !== null) throw new Error(refused)
+  }
+
+  async #checkCopyRequest(logId: string, page: CopyPage, request: SignedHostRequest<CopyStep> | undefined): Promise<PrincipalId> {
+    if (request === undefined) throw new Error('COPY_UNAUTHORIZED: a signed give_copy request is required')
+    const problem = request.body?.domain !== page?.domain || !['page', 'domain', 'log'].includes(request.body.end) ? 'REQUEST_MISMATCH' : this.#requestProblem(request, 'give_copy', logId)
+    if (problem !== null) throw new Error(`COPY_UNAUTHORIZED: ${problem}`)
+    const by = idOf(request.signer), nonceKey = `copy:${logId}:${by}:${request.nonce}`
+    const refused = await this.#checkFresh(request.issuedAtMs, nonceKey)
+    if (refused !== null) throw new Error(`COPY_UNAUTHORIZED: ${refused}`)
+    this.#useNonce(nonceKey, request.issuedAtMs)
+    return by
+  }
+
+  /** The genesis that came with a page of a log that isn't here. */
+  #givenGenesis(logId: string, given: DomainLogGenesis | undefined): DomainLogGenesis {
+    if (given === undefined) throw new Error('LOG_NOT_FOUND: its genesis comes with it')
+    const genesis = asRead(given)
+    if (genesis.logId !== logId) throw new Error('COPY_PAGE_INVALID')
+    assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
+    assertForkBaseBeforeGenesis(genesis)
+    return genesis
+  }
+
+  /** Whether `by` may give this log what its own copy has: a device by `mayRestore`, or a host that the authority lists. */
+  #mayGive({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
+    return isLogHost(authority.hosts, by) || (!this.#isSuspended({ genesis, authority }, by) && mayRestore(authorityGenesisOf(genesis), authority, by, this.#now()))
+  }
+
+  /** All that `by` had of the authority is here: it joins what the log has, or begins the log, if together they let it. Otherwise what it gave goes, and this answers why. */
+  async #takeAuthority(log: HostLogState | null, genesis: DomainLogGenesis, by: PrincipalId): Promise<string | null> {
+    const { logId } = genesis, rows = await this.#scan(LogStoreKeys.given(logId, by))
+    if (log !== null && rows.length === 0) return this.#mayGive(log, by) ? null : MAY_NOT_GIVE
+    const given = rows.map(({ value }): NewEntry => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: row.entry === undefined ? null : readEntry(decodeEntry(row.entry)) } })
+    const { registers } = await this.#authorityAt({ genesis }, undefined, given.filter(({ said }) => said !== null))
+    for (const { key } of rows) this.#del(key)
+    if (!this.#mayGive({ genesis, authority: registers }, by)) return MAY_NOT_GIVE
+    if (log !== null) { await this.#addAuthority(log, given); await this.#noteGiven(logId, given.map(({ row }) => row)); return null }
+    // Whoever deleted it here decided that. Only a person's device takes that back, no other host
+    if ((await this.#meta(logId))?.state === 'deleted' && isLogHost(registers.hosts, by)) return 'LOG_DELETED: this host deleted the log'
+    this.#put(LogStoreKeys.meta(logId), { protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), store: newStoreName(), state: 'filling', restored: true } satisfies StoredLogMeta)
+    await this.#storeCopies(genesis, given)
+    await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
+    this.#putAuthority(logId, null, registers)
+    this.#logs.delete(logId)
+    await this.#load(logId)
+    await this.#noteGiven(logId, given.map(({ row }) => row))
+    return null
+  }
+
+  /** Drop what somebody began to give and didn't give to the end: what waits of the authority, and a log that never opened. */
+  async #dropGiven(logId: string, by: string): Promise<void> {
+    const log = this.#logs.get(logId) ?? await this.#load(logId)
+    // One that lists this host is being filled by it, however long the other hosts are away (`HostCopies`)
+    if (log?.state === 'filling' && !isLogHost(log.authority.hosts, this.identity.id)) { await this.#deleteLog(log); this.#del(LogStoreKeys.meta(logId)); this.#logs.delete(logId) }
+    else for (const key of await this.#keys(LogStoreKeys.given(logId, by))) this.#del(key)
   }
 
   /** The page's entries, and the votes on them as entries of their own domain, with the keys of who signed them: every one verified. */
-  async #checkedPage(genesis: DomainLogGenesis, page: RestorePage): Promise<{ readonly entries: readonly NewEntry[]; readonly votes: readonly NewEntry[] }> {
+  async #checkedPage(genesis: DomainLogGenesis, page: CopyPage): Promise<{ readonly entries: readonly NewEntry[]; readonly votes: readonly NewEntry[] }> {
     const spec = logRecordsOf(genesis).find(d=>d.domain===page.domain)
     const entries = page.entries ?? [], votes = page.votes ?? []
-    if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
+    if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > COPY_PAGE_ENTRIES) throw new Error('COPY_PAGE_INVALID')
     const records = votesRecord(spec), keyOf = keysBeside(page.keys)
     const whole = ({ row, entry: said }: CheckedEntry): NewEntry => ({ row, said, keys: signerKeys([row.entry!], keyOf) })
-    const given = (votes as readonly Uint8Array[]).map(vote => { try { return entryRow(genesis.logId, records, vote) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID', { cause: err }) } })
+    const given = (votes as readonly Uint8Array[]).map(vote => { try { return entryRow(genesis.logId, records, vote) } catch (err) { throwHostFault(err); throw new Error('COPY_ENTRY_INVALID', { cause: err }) } })
     // What stands for the last of a page came with the page before
     const named = new Set<string>()
     for (const { outer } of given) if (outer.entry.seal === null && await this.#followed(genesis.logId, outer)) named.add(voteName(outer.entry.head.by, outer.id))
     const standing = votesStanding(given.map(({ outer }) => outer), keyOf, named)
     return {
       votes: given.map(({ row, outer }) => {
-        if (!standing.has(outer)) throw new Error('RESTORE_ENTRY_INVALID')
+        if (!standing.has(outer)) throw new Error('COPY_ENTRY_INVALID')
         return whole({ row, outer, entry: 'sealing' in outer.entry ? null : readEntry(outer.entry, outer) })
       }),
       entries: (entries as readonly StoredLogEntry[]).map(entry => {
         // Of one whose content the log took back there is the place alone
         const checked = entry?.entry instanceof Uint8Array ? checkedEntry(genesis, spec, entry.entry, keyOf) : null
-        if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('RESTORE_ENTRY_INVALID')
+        if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('COPY_ENTRY_INVALID')
         if (checked !== null) return whole(checked)
         const { domain, label, id, copy, at } = entry
         return { row: { domain, label, id, copy, at, ...(entry.pruned === true ? { pruned: true as const } : {}) }, said: null, keys: [] }
@@ -3462,7 +3540,7 @@ export class LogService {
   }
 
   /** Store the checked ones that aren't here yet, each at a fresh position; answers with those. */
-  async #storeRestored(genesis: DomainLogGenesis, entries: readonly NewEntry[]): Promise<StoredLogEntry[]> {
+  async #storeCopies(genesis: DomainLogGenesis, entries: readonly NewEntry[]): Promise<StoredLogEntry[]> {
     const { logId } = genesis, fresh: StoredLogEntry[] = []
     for (const entry of entries) {
       const { domain, copy } = entry.row
@@ -3471,59 +3549,9 @@ export class LogService {
     return fresh
   }
 
-  /** The log, if it is one that a device gave back and that still takes what others have beyond it. */
-  async #restored(logId: string): Promise<HostLogState | null> {
-    const log = this.#logs.get(logId) ?? await this.#load(logId)
-    return log !== null && !log.deleted && log.restored ? log : null
-  }
-
-  #governs({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
-    return !this.#isSuspended({ genesis, authority }, by) && capable(authorityGenesisOf(genesis), authority, by, 'govern', PAGE, this.#now())
-  }
-
-  /** Whether `by` may open or drop a staged log, by the authority in it (`mayRestore`). */
-  #mayRestore({ genesis, authority }: Pick<HostLogState, 'genesis' | 'authority'>, by: PrincipalId): boolean {
-    return !this.#isSuspended({ genesis, authority }, by) && mayRestore(authorityGenesisOf(genesis), authority, by, this.#now())
-  }
-
-  /**
-   * Add a page to a restored log, from a device that governs it. The log may have been given back by an older copy that
-   * doesn't know this device yet. Then its authority entries wait apart, for this device alone, until together with the
-   * log's own they show that it governs: they join the log then, and the other domains follow.
-   */
-  async #addRecords(log: HostLogState, page: RestorePage, by: PrincipalId): Promise<RestoreProgress> {
-    const { genesis } = log, { logId } = genesis, waiting = LogStoreKeys.adding(logId, by)
-    const { entries, votes } = await this.#checkedPage(genesis, page)
-    if (!this.#governs(log, by)) {
-      if (page.domain !== AUTHORITY_DOMAIN) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
-      for (const { row, keys } of entries) if (await this.#storedCopy(logId, AUTHORITY_DOMAIN, row.copy) === null) this.#put(waiting + row.copy, { row, keys } satisfies WaitingEntry)
-      const rows = await this.#scan(waiting)
-      const added = rows.map(({ value }) => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: readEntry(decodeEntry(row.entry!)) } })
-      const { registers } = await this.#authorityAt(log, undefined, added)
-      if (!this.#governs({ genesis, authority: registers }, by)) return {}
-      for (const row of rows) this.#del(row.key)
-      await this.#addAuthority(log, added)
-    } else if (page.domain === AUTHORITY_DOMAIN) {
-      await this.#addAuthority(log, entries)
-    } else {
-      const { withdrawn, hidden } = log.authority
-      const bare = entries.map((entry): NewEntry => {
-        const { entry: body, ...stub } = entry.row, at = domainFactKey(page.domain, stub.id)
-        if (withdrawn.has(at)) return { row: stub, said: null, keys: [] }
-        if (body === undefined && stub.pruned !== true && !hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
-        return entry
-      })
-      for (const entry of await this.#storeRestored(genesis, bare)) await this.#noteGuest(log, entry)
-    }
-    const added = await this.#storeRestored(genesis, votes), key = this.#voterKey(log)
-    if (added.some(({ entry }) => bytesToHex(outerEntry(entry!).entry.head.by) === key.id)) await this.#forgot(log, await this.#voterOf(log))
-    await this.#cameNow(log)
-    return this.#restoreProgress(genesis)
-  }
-
-  /** Authority entries that a restored log lacked, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
+  /** Authority entries that another copy has, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
   async #addAuthority(log: HostLogState, entries: readonly NewEntry[]): Promise<void> {
-    if ((await this.#storeRestored(log.genesis, entries)).length === 0) return
+    if ((await this.#storeCopies(log.genesis, entries)).length === 0) return
     const before = log.authority, { registers } = await this.#authorityAt(log)
     log.authority = registers
     log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), registers)
@@ -3531,6 +3559,7 @@ export class LogService {
     log.fold = null
     this.#saveAuthority(log)
     await this.#forgetWithdrawn(log, before)
+    await this.#cameNow(log)
   }
 
   /** What the authority withdrew or hid since `before` goes from every domain. */
@@ -3542,7 +3571,7 @@ export class LogService {
     }
   }
 
-  /** Note the sign-in that a guest's entry from a restore carries (signals). */
+  /** Note the sign-in that a guest's entry from another copy carries (signals). */
   async #noteGuest(log: HostLogState, row: StoredLogEntry): Promise<void> {
     const { genesis } = log, { logId } = genesis, spec = genesisRecordOf(genesis, row.domain)
     if (row.entry === undefined || spec === undefined || domainLabel(spec) !== 'public') return
@@ -3553,81 +3582,6 @@ export class LogService {
     if (signedIn === null) return
     const key = EntryKeys.signedInGuest(logId, entry.by)
     this.#put(key, laterSignedInGuest(await this.#get<SignedInGuest>(key), signedIn))
-  }
-
-  /**
-   * Open the staged log, as one that takes what other devices have beyond it (`StoredLogMeta.restored`). This service votes on in
-   * it only if all it signed there is back (`#voterOf`). For a device that added to such a log it is the end of that: nothing is staged.
-   */
-  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<DomainLogGenesis> {
-    return this.#run(async () => {
-      const staged = await this.#restoring(logId)
-      const added = staged === null ? await this.#restored(logId) : null
-      if (staged === null && added === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
-      const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
-      if (added !== null) {
-        for (const row of await this.#scan(LogStoreKeys.adding(logId, signerHex))) this.#del(row.key)
-        if (!this.#governs(added, signerHex)) throw new Error('RESTORE_UNAUTHORIZED: only a device that governs the log adds to it')
-        return added.genesis
-      }
-      const { genesis } = staged!
-      const state = await this.#authorityAt({genesis})
-      if (!this.#mayRestore({ genesis, authority: state.registers }, signerHex)) {
-        throw new Error('RESTORE_UNAUTHORIZED: only who governs the restored log opens it, or who made it while nobody who governs it was there')
-      }
-      for (const {domain} of genesis.domains) {
-        for (const row of await this.#scan(EntryKeys.entries(logId,domain))) {
-          const entry = decodeRecord<StoredLogEntry>(row.value)
-          const at = domainFactKey(domain, entry.id)
-          if (state.registers.withdrawn.has(at)) {
-            this.#stripBody(row.key, entry)
-            await this.#nameContent(logId, contentNamer.entry(entry.copy), [])
-            await this.#nameContent(logId, contentNamer.results(entry.copy), [])
-          } else if (entry.entry === undefined && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
-        }
-      }
-      await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
-      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis: genesisBytes(genesis), store: newStoreName(), deleted: false, restored: true } satisfies StoredLogMeta)
-      this.#putAuthority(logId, null, state.registers)
-      this.#logs.delete(logId)
-      this.#del(LogStoreKeys.restoring(logId))
-      this.#appended.add(logId)
-      const restored = this.#announce(logId)
-      restored.entries = null
-      restored.sealed = null
-      const log = await this.#getLog(logId)
-      for (const spec of genesis.domains) {
-        if (domainLabel(spec) === 'public') for (const row of await this.#scan(EntryKeys.entries(logId, spec.domain))) await this.#noteGuest(log, decodeRecord<StoredLogEntry>(row.value))
-      }
-      return genesis
-    })
-  }
-
-  /**
-   * Drop a staged restore, a batch of records per call: call again until it answers `done`. Asked
-   * by this service or by an admin as the staged authority says.
-   */
-  abortRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<{ readonly done: boolean }> {
-    return this.#run(async () => {
-      const staged = await this.#restoring(logId)
-      if (staged === null) throw new Error('RESTORE_NOT_BEGUN: no restore of this log is staged')
-      const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
-      if (signerHex !== this.identity.id) {
-        const state = await this.#authorityAt(staged)
-        if (!this.#mayRestore({ genesis: staged.genesis, authority: state.registers }, signerHex)) {
-          throw new Error('RESTORE_UNAUTHORIZED')
-        }
-      }
-      let removed = 0
-      for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
-        if (e.key === LogStoreKeys.restoring(logId) || e.key === LogStoreKeys.meta(logId)) continue
-        this.#del(e.key)
-        if (++removed >= 5_000) return { done: false }
-      }
-      await this.#deleteContent(logId)
-      this.#del(LogStoreKeys.restoring(logId))
-      return { done: true }
-    })
   }
 
   // --- The content a log holds, and who names it ---
@@ -3641,22 +3595,26 @@ export class LogService {
     }
   }
 
-  /** Mark nodes (with their links) whose whole graph the log holds: from here on each counts as naming what it links. */
-  async #markWhole(logId: string, nodes: ReadonlyMap<string, readonly string[]>): Promise<void> {
+  /** Mark nodes whose whole graph the log holds: from here on each counts as naming what it links, and what a program only names (`contentNamedIn`): that stays as long, but may come later. */
+  async #markWhole(logId: string, nodes: ReadonlyMap<string, NodeRead>): Promise<void> {
     const hashes = [...nodes.keys()]
     const marks = await this.#getMany<ContentMark>(hashes.map(hash => LogStoreKeys.content(logId, hash)))
-    const links = new Map<string, number>()
+    const links = new Map<string, number>(), fresh: string[] = [], named: string[] = []
     for (const [i, hash] of hashes.entries()) {
       const [state, uses, kept] = marks[i] ?? NO_CONTENT
       if (state >= ContentState.WHOLE) continue
       this.#put(LogStoreKeys.content(logId, hash), [ContentState.WHOLE, uses, kept] satisfies ContentMark)
-      for (const link of nodes.get(hash)!) links.set(link, (links.get(link) ?? 0) + 1)
+      const node = nodes.get(hash)!, names = contentNamedIn(node.bytes)
+      for (const link of [...node.links, ...names]) links.set(link, (links.get(link) ?? 0) + 1)
+      fresh.push(hash); named.push(...names)
     }
     const linked = [...links]
     for (const [i, mark] of (await this.#getMany<ContentMark>(linked.map(([hash]) => LogStoreKeys.content(logId, hash)))).entries()) {
       const [state, uses, kept] = mark ?? NO_CONTENT
       this.#put(LogStoreKeys.content(logId, linked[i]![0]), [state, uses + linked[i]![1], kept] satisfies ContentMark)
     }
+    this.#lacksNoMore(logId, fresh)
+    await this.#noteLacks(logId, named)
   }
 
   /** Roots put before anything names them stay until something has: then they go with the last that does. */
@@ -3709,7 +3667,7 @@ export class LogService {
         ])))
         for (const [i, { hash }] of batch.entries()) {
           const [encoded, elsewhere] = read[i]!
-          if (encoded !== null) next.push(...decodeCasNode(encoded).links)
+          if (encoded !== null) { const node = decodeCasNode(encoded); next.push(...node.links, ...contentNamedIn(node.bytes)) }
           this.#del(LogStoreKeys.content(logId, hash))
           dropped.push(hash)
           if (!elsewhere) { this.#del(`cas/pub/${hash}`); deleted++ }
@@ -3719,7 +3677,49 @@ export class LogService {
     }
     if (deleted > 0) this.#contentGone()
     await this.#foundContent(logId, dropped)
+    this.#lacksNoMore(logId, dropped)
     return deleted
+  }
+
+  /** The log names this content: what isn't here with all it links is noted until it comes (`#lacksNoMore`). */
+  async #noteLacks(logId: string, hashes: readonly string[]): Promise<void> {
+    const log = this.#logs.get(logId)
+    if (log === undefined || hashes.length === 0) return
+    const marks = await this.#getMany<ContentMark>(hashes.map(hash => LogStoreKeys.content(logId, hash))), left = hashes.filter((_, i) => { const state = marks[i]?.[0]; return state !== ContentState.LEAF && state !== ContentState.WHOLE })
+    const shared = await this.#sharedManyWhole(left)
+    for (const [i, hash] of left.entries()) {
+      if (shared[i]) continue
+      this.#put(LogStoreKeys.lackedContent(logId, hash), 1)
+      if (!log.lacks) { log.lacks = true; this.#saveMeta(log) }
+    }
+  }
+
+  #lacksNoMore(logId: string, hashes: readonly string[]): void {
+    if (this.#logs.get(logId)?.lacks === true) for (const hash of hashes) this.#del(LogStoreKeys.lackedContent(logId, hash))
+  }
+
+  /** What another copy gave names this content, which it may not have had itself. */
+  async #noteGiven(logId: string, entries: readonly StoredLogEntry[]): Promise<void> {
+    for (let roots = [...new Set(entries.flatMap(row => (row.entry === undefined ? [] : contentOf(row))))]; roots.length > 0;) {
+      const absent = await this.#absentContent(logId, roots)
+      if (absent === null) return
+      const under = new Set(absent.map(({ root }) => root))
+      await this.#noteLacks(logId, [...under])
+      roots = roots.filter(root => !under.has(root))
+    }
+  }
+
+  /** Content that the log names and that isn't here: what never came, and nodes that were lost. */
+  async #lacking(log: HostLogState): Promise<readonly string[]> {
+    const { logId } = log.genesis, prefix = LogStoreKeys.lackedContent(logId), lacks = [...await this.#lost(logId)]
+    if (log.lacks) {
+      const rows = (await this.#keys(prefix)).map(key => key.slice(prefix.length)), came = await this.#sharedManyWhole(rows), never = rows.filter((_, i) => !came[i])
+      // Shared content has got it since
+      this.#lacksNoMore(logId, rows.filter((_, i) => came[i]))
+      if (never.length === 0) { log.lacks = false; this.#saveMeta(log) }
+      lacks.push(...never)
+    }
+    return lacks.slice(0, MAX_LACKS_NAMED)
   }
 
   /**
@@ -3780,8 +3780,8 @@ export class LogService {
   }
 
   /**
-   * Delete nodes put more than a day ago that no root took in: uploads broken off. A host runs it now
-   * and then. What an entry named goes when the last entry naming it is withdrawn, without a sweep.
+   * Delete what was broken off more than a day ago: nodes that no root took in, and entries of an authority that its giver didn't
+   * give to the end (`giveCopy`). A host runs it now and then. What an entry named goes when the last entry naming it is withdrawn, without a sweep.
    */
   sweepContent(): Promise<{ readonly deleted: number }> {
     return this.#run(async () => {
@@ -3790,6 +3790,13 @@ export class LogService {
         const [, at, logId] = key.split('/') as [string, string, string]
         if (Number(at) > this.#now() - LOOSE_CONTENT_MS) break
         deleted += await this.#dropContent(logId, decodeRecord<readonly string[]>(value), true)
+        this.#del(key)
+      }
+      const begun = (await this.#scan('given/')).map(({ key }) => ({ key, at: Number(key.split('/')[1]), who: key.split('/').slice(2).join('/') }))
+      const going = new Set(begun.filter(({ at }) => at > this.#now() - LOOSE_CONTENT_MS).map(({ who }) => who))
+      for (const { key, at, who } of begun) {
+        if (at > this.#now() - LOOSE_CONTENT_MS) break
+        if (!going.has(who)) await this.#dropGiven(...who.split('/') as [string, string])
         this.#del(key)
       }
       return { deleted }
@@ -3810,13 +3817,55 @@ export class LogService {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'delete_log', 'govern')
       if (!checked.ok) throw new Error(checked.reason)
-      for (const key of await this.#keys(LogStoreKeys.log(logId))) this.#del(key)
-      this.#del(EntryKeys.nextVote(logId))
-      log.deleted = true
-      this.#saveMeta(log)
-      const { deleted, shared } = await this.#deleteContent(logId)
+      const { deleted, shared } = await this.#deleteLog(log)
       return { deletedLogId: logId, deletedNodes: deleted, sharedNodes: shared }
     })
+  }
+
+  /**
+   * What another copy of the log would take (signed `copy_size` request by whoever governs): `bytes` of its own, and apart from it the images
+   * that its programs name and that it doesn't keep itself, each with its size where that is known. It reads all of the log's content once.
+   */
+  async copySize(request: SignedHostRequest<Record<string, never>>): Promise<CopySize> {
+    const { logId } = request, hashes = await this.#run(async () => {
+      const checked = await this.#checkRequest(await this.#getLog(logId), request, 'copy_size', 'govern')
+      if (!checked.ok) throw new Error(checked.reason)
+      return (await this.#keys('content/')).flatMap(key => { const [, hash, holder] = key.split('/') as [string, string, string]; return holder === logId ? [hash] : [] })
+    })
+    const kept = new Set<string>(), named = new Set<string>()
+    let bytes = 0
+    for await (const { value } of this.store.iteratePrefix(LogStoreKeys.log(logId))) bytes += value.length
+    for (let i = 0; i < hashes.length; i += CONTENT_DROP_PARALLEL) for (const [j, raw] of (await Promise.all(hashes.slice(i, i + CONTENT_DROP_PARALLEL).map(hash => this.#cas.getRaw(hash, 'public')))).entries()) {
+      if (raw === null) continue
+      kept.add(hashes[i + j]!)
+      bytes += raw.length
+      for (const hash of contentNamedIn(decodeCasNode(raw).bytes)) named.add(hash)
+    }
+    const apart = [...named].filter(hash => !kept.has(hash)).sort(), sizes: (number | null)[] = []
+    for (let i = 0; i < apart.length; i += LOG_SERVICE_HOLDS_CONTENT_HASHES) sizes.push(...await this.#sizes(this.#shared, apart.slice(i, i + LOG_SERVICE_HOLDS_CONTENT_HASHES)))
+    return { bytes, named: apart.map((hash, i) => ({ hash, bytes: sizes[i]! })) }
+  }
+
+  async #sizes(from: ContentHost | null, hashes: readonly string[]): Promise<readonly (number | null)[]> {
+    return hashes.length === 0 ? [] : await from?.size?.(hashes) ?? hashes.map(() => null)
+  }
+
+  /** How many bytes the content that is given to anybody takes under each of `hashes`, or null where that isn't known. */
+  async contentSize(hashes: readonly string[]): Promise<readonly (number | null)[]> {
+    if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES || !hashes.every(hash => typeof hash === 'string' && /^[0-9a-f]{64}$/u.test(hash))) throw new Error('CONTENT_INVALID')
+    return this.#sizes(this.#sharedWithAll, hashes)
+  }
+
+  async #deleteLog(log: HostLogState): Promise<{ readonly deleted: number; readonly shared: number }> {
+    const { logId } = log.genesis
+    for (const key of await this.#keys(LogStoreKeys.log(logId))) this.#del(key)
+    this.#del(EntryKeys.nextVote(logId))
+    this.#noteHosts(logId, null)
+    // Nothing happens there any more
+    for (const watcher of this.#watchers) if (watcher.logId === logId) watcher.end()
+    log.state = 'deleted'
+    this.#saveMeta(log)
+    return this.#deleteContent(logId)
   }
 
   /**
@@ -3857,13 +3906,13 @@ export class LogService {
    * lacks a node. Then no root is kept, but the nodes that came stay, loose like any without a root, so nobody sends them twice.
    */
   async #ingestContent(request: PutContentRequest): Promise<{ readonly stored: number; readonly plainNodes: ReadonlyMap<string, Uint8Array>; readonly refused: string | null }> {
-    const log = await this.#getLog(request.logId)
+    const log = await this.#getLog(request.logId, idOf(request.signer))
     const checked = await this.#checkRequest(log, request, 'put_content', null)
     if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
     const body: unknown = request.body
     const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
     let guest: { readonly account: string | null } | undefined
-    if (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex, this.#now())) {
+    if (!isLogHost(log.authority.hosts, checked.signerHex) && (!isJoined(log.authority, checked.signerHex) || !this.#writesIn(log, log.authority, checked.signerHex, this.#now()))) {
       guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, this.#now())
       if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
     }
@@ -3903,20 +3952,21 @@ export class LogService {
       const refused = this.#countGuest(log, domains, { key: checked.signerHex, account: guest.account, bytes: 0 })
       if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
     }
-    const uploadedLinks = new Map(nodes.map(n => [n.hash, decodeCasNode(n.encoded).links] as const))
+    const sent = new Map(nodes.map(n => [n.hash, decodeCasNode(n.encoded)] as const))
     if (nodes.length > 0) await this.#cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
     await this.#foundContent(request.logId, nodes.map(n => n.hash))
+    this.#lacksNoMore(request.logId, nodes.flatMap(n => (sent.get(n.hash)!.links.length === 0 ? [n.hash] : [])))
     // A leaf is whole at once; an internal node once its graph is checked, under a root.
     const marks = await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))
     for (const [i, { hash }] of nodes.entries()) {
       const [state, uses, kept] = marks[i] ?? NO_CONTENT
-      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, hash), [uploadedLinks.get(hash)!.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
+      if (state === ContentState.NONE) this.#put(LogStoreKeys.content(request.logId, hash), [sent.get(hash)!.links.length === 0 ? ContentState.LEAF : ContentState.NODE, uses, kept] satisfies ContentMark)
     }
     // Each root must have its full graph here, sent now or held before: it is then marked whole,
     // so `holdsContent` and future CoW deltas recognize it in O(1). Roots missing a
     // node are refused (`CONTENT_UNAVAILABLE:<hash>,…`): kept, they would be named held while a reader
     // finds the node missing.
-    const absent = await this.#absentContent(request.logId, rootHashes, uploadedLinks)
+    const absent = await this.#absentContent(request.logId, rootHashes, sent)
     if (absent === null) await this.#keepRoots(request.logId, rootHashes)
     // The rest is loose until a root takes it in
     const loose = (await this.#getMany<ContentMark>(nodes.map(n => LogStoreKeys.content(request.logId, n.hash)))).flatMap((m, i) => (m !== null && m[1] === 0 && m[2] === 0 ? [nodes[i]!.hash] : []))
@@ -3932,41 +3982,41 @@ export class LogService {
    *
    * Leaf nodes (0 links) are marked on upload, and verified roots and their internal subtrees are marked `WHOLE` in
    * `LogStoreKeys.content`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read
-   * unchanged leaves or already-complete subtrees. Shared content (`sharedContent`) is asked in batch before the log's own
+   * unchanged leaves or already-complete subtrees. Shared content (`content`) is asked in batch before the log's own
    * marks, so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
    */
-  async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<readonly [AbsentNode, ...AbsentNode[]] | null> {
+  async #absentContent(logId: string, roots: readonly string[], sent?: ReadonlyMap<string, NodeRead>): Promise<readonly [AbsentNode, ...AbsentNode[]] | null> {
     const todo = [...new Set(roots)], linkedBy = new Map<string, string | null>(todo.map(root => [root, null])), absent: AbsentNode[] = []
     if (todo.length === 0) return null
     const lost = await this.#lost(logId), wrong = await this.#vouchedWrongly(lost)
-    const whole = new Map<string, readonly string[]>(), back: string[] = []
+    const whole = new Map<string, NodeRead>(), back: string[] = []
     for (let at = 0; at < todo.length && absent.length < MAX_ABSENT_NAMED;) {
       const frontier = todo.slice(at, at + CONTENT_WALK_PARALLEL)
       at += frontier.length
-      const links = new Map<string, readonly string[]>()
-      const asked = frontier.filter(hash => { const sent = uploadedLinks?.get(hash); if (sent !== undefined) links.set(hash, sent); return sent === undefined })
+      const read = new Map<string, NodeRead>()
+      const asked = frontier.filter(hash => { const node = sent?.get(hash); if (node !== undefined) read.set(hash, node); return node === undefined })
       const flags = await this.#sharedManyWhole(asked), vouched = new Set(asked.filter((_, i) => flags[i]))
       const rest = wrong ? asked : asked.filter(hash => !vouched.has(hash))
       const marks = await this.#getMany<ContentMark>(rest.map(hash => LogStoreKeys.content(logId, hash)))
       const open = rest.map((hash, i) => ({ hash, state: marks[i]?.[0] ?? ContentState.NONE })).filter(({ hash, state }) => !heldWhole(state, hash, lost))
-      for (const [hash, node] of await readNodes(this.#cas, open.filter(({ hash, state }) => state !== ContentState.NONE && !lost.has(hash)).map(({ hash }) => hash))) links.set(hash, node.links)
-      const elsewhere = open.filter(({ hash }) => !links.has(hash))
+      for (const [hash, node] of await readNodes(this.#readOwn, open.filter(({ hash, state }) => state !== ContentState.NONE && !lost.has(hash)).map(({ hash }) => hash))) read.set(hash, node)
+      const elsewhere = open.filter(({ hash }) => !read.has(hash))
       // Vouched for one by one, but not as a graph any more (`wrong`): these are gone through where they are
-      for (const [hash, node] of await readNodes(this.#shared?.cas ?? null, elsewhere.filter(({ hash }) => vouched.has(hash)).map(({ hash }) => hash))) {
-        links.set(hash, node.links)
+      for (const [hash, node] of await readNodes(this.#shared?.read, elsewhere.filter(({ hash }) => vouched.has(hash)).map(({ hash }) => hash))) {
+        read.set(hash, node)
         if (lost.has(hash)) back.push(hash)
       }
       for (const { hash, state } of elsewhere) {
-        if (links.has(hash) || absent.length >= MAX_ABSENT_NAMED) continue
+        if (read.has(hash) || absent.length >= MAX_ABSENT_NAMED) continue
         let root = hash
         for (let above = linkedBy.get(root); above != null; above = linkedBy.get(root)) root = above
         absent.push({ hash, root, linkedBy: linkedBy.get(hash) ?? null, inLog: state === ContentState.NONE ? 'never stored' : 'stored once, its bytes are gone', vouched: vouched.has(hash) })
       }
       for (const hash of frontier) {
-        const below = links.get(hash)
-        if (below === undefined || below.length === 0) continue
-        whole.set(hash, below)
-        for (const link of below) if (!linkedBy.has(link)) { linkedBy.set(link, hash); todo.push(link) }
+        const node = read.get(hash)
+        if (node === undefined || node.links.length === 0) continue
+        whole.set(hash, node)
+        for (const link of node.links) if (!linkedBy.has(link)) { linkedBy.set(link, hash); todo.push(link) }
       }
     }
     if (absent.length > 0) return absent as [AbsentNode, ...AbsentNode[]]
@@ -3978,7 +4028,7 @@ export class LogService {
   /** What is missing and where this host looked, in words for whoever has to find out why. */
   async #tellAbsent([{ hash, root, linkedBy, inLog, vouched }, ...more]: readonly [AbsentNode, ...AbsentNode[]]): Promise<string> {
     const shared = this.#shared === null ? 'there is none' : vouched ? 'vouched for and not there'
-      : (await readNodes(this.#shared.cas, [hash])).size > 0 ? 'there, but not vouched for with all it links' : 'not there'
+      : (await readNodes(this.#shared.read, [hash])).size > 0 ? 'there, but not vouched for with all it links' : 'not there'
     return `${hash}${linkedBy === null ? '' : `, linked by ${linkedBy === root ? '' : `${linkedBy} under `}${root}`}, is missing (in the log: ${inLog}; in shared content: ${shared})${more.length > 0 ? `, and ${more.length} more` : ''}`
   }
 
@@ -3994,12 +4044,11 @@ export class LogService {
     return lost.size > 0 && (await this.#sharedManyWhole([...lost])).includes(true)
   }
 
-  /** Batched shared-content whole-graph check (`sharedContent.holdsManyWhole` when available). */
-  async #sharedManyWhole(hashes: readonly string[]): Promise<readonly boolean[]> {
-    if (this.#shared === null || hashes.length === 0) return new Array<boolean>(hashes.length).fill(false)
-    return this.#shared.holdsManyWhole !== undefined
-      ? this.#shared.holdsManyWhole(hashes)
-      : Promise.all(hashes.map(hash => this.#shared!.holdsWhole(hash)))
+  readonly #readOwn: ContentHost['read'] = (...asked) => this.#cas.getTransferBodies(...asked)
+
+  /** Of which of them shared content has all (`ContentHost.whole`). */
+  async #sharedManyWhole(hashes: readonly string[], shared = this.#shared): Promise<readonly boolean[]> {
+    return shared === null || hashes.length === 0 ? hashes.map(() => false) : shared.whole(hashes)
   }
 
   /**
@@ -4007,10 +4056,10 @@ export class LogService {
    * whose graph the log was found to hold (`contentComplete`), or one shared content holds whole.
    * A writer asks before it publishes (`LogSession.publishContent`) and sends nothing under a held
    * node. Read-only: runs concurrently outside `#queue` with parallel lookups.
-   * Checks `sharedContent` first so OS images, kits, and public parent lineage nodes resolve in
+   * Checks shared content (`content`) first so OS images, kits, and public parent lineage nodes resolve in
    * batch before querying per-log CAS storage for remaining hashes.
    */
-  holdsContent(logId: string, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
+  holdsContent(logId: string | null, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
     if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES) {
       return Promise.reject(new Error('CONTENT_INVALID'))
     }
@@ -4021,9 +4070,10 @@ export class LogService {
       if (!seen.has(hash)) { seen.add(hash); unique.push(hash) }
     }
     return (async () => {
+      if (logId === null) { const flags = await this.#sharedManyWhole(unique, this.#sharedWithAll); return { held: unique.filter((_, i) => flags[i]) } }
       await this.#awaitCommitted()
-      const loaded = this.#logs.get(logId)
-      if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
+      // Also of a log that another host is still filling
+      if (!['open', 'filling'].includes(this.#logs.get(logId)?.state ?? '')) await this.#run(() => this.#getLog(logId))
       if (unique.length === 0) return { held: [] }
       const lost = lostIn((await readBytesMany(this.store, [LogStoreKeys.lostContent(logId)]))[0] ?? null)
       const flags = await this.#vouchedWrongly(lost) ? [] : await this.#sharedManyWhole(unique), held = new Set(unique.filter((_, i) => flags[i]))
@@ -4047,7 +4097,7 @@ export class LogService {
    * does not hold is left out, never reported absent.
    */
   getContent(
-    logId: string,
+    logId: string | null,
     hashes: readonly string[],
     options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
@@ -4055,10 +4105,9 @@ export class LogService {
     return (async () => {
       await this.#awaitCommitted()
       options?.signal?.throwIfAborted()
-      const loaded = this.#logs.get(logId)
-      if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
+      if (logId !== null && this.#logs.get(logId)?.state !== 'open') await this.#run(() => this.#getLog(logId))
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
-      const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
+      const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none', shared = logId === null ? this.#sharedWithAll : this.#shared
       const nodes: TransferredCasNode[] = []
       const absent: string[] = []
       const sent = new Set<string>()
@@ -4074,16 +4123,16 @@ export class LogService {
       const transferOptions = wantsLinks ? { links: true } : {}
       // The external image store has no revision signal. Share pending reads there,
       // but never use a log's private grant as evidence that the image contains a hash.
-      const readTransfer = async (cas: ContentAddressedStore, batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
+      const readTransfer = async (from: ContentHost['read'], batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
         if (batch.length === 0) return []
-        const local = cas === this.#cas
+        const local = from === this.#readOwn, cas = this.#cas
         if (local && (cas.readCacheIdentity !== this.#transferIdentity || cas.sweepEpoch !== this.#transferEpoch)) {
           this.#invalidateTransfers()
           this.#transferIdentity = cas.readCacheIdentity
           this.#transferEpoch = cas.sweepEpoch
         }
         const generation = this.#transferGeneration
-        const prefix = `${local ? generation : 'shared'}:${compression}:${wantsLinks ? 1 : 0}:`
+        const prefix = `${local ? generation : logId === null ? 'all' : 'shared'}:${compression}:${wantsLinks ? 1 : 0}:`
         const out = new Array<Promise<TransferOutcome>>(batch.length)
         const missing: string[] = []
         const indices: number[] = []
@@ -4096,7 +4145,7 @@ export class LogService {
           else { missing.push(hash); indices.push(i) }
         }
         if (missing.length) {
-          const fresh = cas.getTransferBodies(missing, compression, transferOptions)
+          const fresh = from(missing, compression, transferOptions)
           for (const [j, hash] of missing.entries()) {
             const key = prefix + hash
             const read = fresh.then(results => {
@@ -4121,28 +4170,28 @@ export class LogService {
         const resolved = (async () => {
           options?.signal?.throwIfAborted()
           const sharedOut = new Map<string, TransferOutcome>()
-          if (this.#shared !== null) {
-            const theirs = await readTransfer(this.#shared.cas, batch)
+          if (shared !== null) {
+            const theirs = await readTransfer(shared.read, batch)
             batch.forEach((hash, i) => {
               const item = theirs[i]!
               if (!item.ok || item.value !== null) sharedOut.set(hash, item)
             })
           }
           options?.signal?.throwIfAborted()
-          const unshared = this.#shared === null ? batch : batch.filter(hash => !sharedOut.has(hash))
+          const unshared = shared === null ? batch : batch.filter(hash => sharedOut.get(hash)?.ok !== true)
           const own = new Map<string, TransferOutcome>()
-          if (unshared.length > 0) {
+          if (unshared.length > 0 && logId !== null) {
             const marks = await readBytesMany(this.store, unshared.map(hash => LogStoreKeys.content(logId, hash)))
             options?.signal?.throwIfAborted()
             const owned = unshared.filter((_, i) => marks[i] !== null && decodeRecord<ContentMark>(marks[i]!)[0] !== ContentState.NONE)
             if (owned.length > 0) {
-              const mine = await readTransfer(this.#cas, owned)
+              const mine = await readTransfer(this.#readOwn, owned)
               owned.forEach((hash, i) => own.set(hash, mine[i]!))
               const gone = owned.filter((_, i) => { const item = mine[i]!; return item.ok && item.value === null })
               if (gone.length > 0) await this.#run(() => this.#loseContent(logId, gone)).catch(() => undefined)
             }
             // Shared content that vouches for a node and doesn't have it: then the word on what lies above it is wrong too
-            const strange = this.#shared === null ? [] : unshared.filter(hash => !owned.includes(hash)), vouched = await this.#sharedManyWhole(strange)
+            const strange = shared === null ? [] : unshared.filter(hash => !owned.includes(hash)), vouched = await this.#sharedManyWhole(strange)
             const gaps = strange.filter((_, i) => vouched[i])
             if (gaps.length > 0) await this.#run(() => this.#loseContent(logId, gaps, true)).catch(() => undefined)
           }
@@ -4151,10 +4200,9 @@ export class LogService {
         const out = new Map<string, Promise<Got>>()
         for (const hash of batch) {
           const got = resolved.then(({ sharedOut, own }) => {
-            const sharedItem = sharedOut.get(hash)
-            if (sharedItem !== undefined) return outcome(sharedItem)
-            const item = own.get(hash)
-            return item === undefined ? null : outcome(item)
+            const theirs = sharedOut.get(hash), item = own.get(hash) ?? theirs
+            // Where shared content fails, the log may have the node itself
+            return item === undefined ? null : outcome(item.ok && item.value === null && theirs !== undefined ? theirs : item)
           })
           got.catch(() => {})
           out.set(hash, got)
@@ -4386,7 +4434,7 @@ export class LogService {
   }
 
   /** In-process signal streams (`watchSignals`): each hears what is relayed after its request for it. */
-  readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: PrincipalId; readonly push: (signal: RelayedSignal) => void }>()
+  readonly #watchers = new Set<{ readonly logId: string; readonly signerHex: PrincipalId; readonly push: (signal: RelayedSignal) => void; readonly end: () => void }>()
 
   /** A relayed signal to the host's listener and to in-process watchers: a change notice as each watcher may see it (`#signalFor`). */
   #emitSignal(logId: string, signal: RelayedSignal): void {
@@ -4399,7 +4447,7 @@ export class LogService {
     for (const w of this.#watchers) {
       if (w.logId !== logId || signal.from === w.signerHex || (signal.to !== null && signal.to !== w.signerHex)) continue
       // Who was removed since hears no more, also of that
-      if (log === undefined || log.deleted) { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) w.push(this.#signalFor(log, w.signerHex, signal))
+      if (log === undefined || log.state !== 'open') { if (signal.topic === LOG_CHANGED_SIGNAL) w.push(signal) } else if (this.#hearsSignals(log, w.signerHex)) w.push(this.#signalFor(log, w.signerHex, signal))
     }
   }
 
@@ -4422,8 +4470,11 @@ export class LogService {
     if (signal.aborted) return
     const first = await this.authorizeSignalWatch(request)
     if (signal.aborted) return
-    let cursor = first.cursor
+    let cursor = first.cursor, end!: () => void
+    const ended = new Promise<void>(resolve => { end = resolve })
+    signal.addEventListener('abort', end, { once: true })
     const watcher = {
+      end,
       logId: request.logId, signerHex: first.signerHex,
       push: (item: RelayedSignal) => {
         cursor = Math.max(cursor, item.seq)
@@ -4436,8 +4487,9 @@ export class LogService {
     try {
       onSignals({ ring: first.ring, cursor: first.cursor, signals: first.signals })
       // The listener may stop on its first batch
-      if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
+      if (!signal.aborted) await ended
     } finally {
+      signal.removeEventListener('abort', end)
       this.#watchers.delete(watcher)
     }
   }
@@ -4546,6 +4598,10 @@ export type LogServiceApi = {
 } & {
   /** Whom requests over this connection are made out to (`SignedHostRequest.to`): the web origin it goes to, or in process the short name of the service's key. */
   readonly address: string
+  /** Where it goes, as a log's list of hosts names it (`hosts`). None in process. */
+  readonly url?: string
+  /** The same kind of connection to another host (`url`). */
+  readonly at?: (url: string) => LogServiceApi
   /**
    * Relay a signed signal frame (`LogService.relaySignalFrame`). Across a network it goes on the
    * open signal stream, never by request. A connection without signals has neither this nor
@@ -4570,7 +4626,7 @@ export type LogServiceApi = {
    * Returns `null` when the host does not serve blob streams or the root is absent.
    */
   readonly fetchBlob?: (
-    logId: string,
+    logId: string | null,
     rootHash: string,
     options?: {
       readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'

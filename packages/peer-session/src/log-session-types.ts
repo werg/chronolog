@@ -10,7 +10,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry, NegentropyMessage } from '@chronolog/kernel'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
@@ -334,6 +334,8 @@ export interface BootResponse {
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
+  /** The service has public content that belongs to no log, and gives it to whoever asks without naming one (`getContent`). */
+  readonly givesContent?: true
   /** As in `PullAfterResponse`. */
   readonly restored?: string
 }
@@ -422,12 +424,36 @@ export type SubmitEntryResult =
    */
   | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: string; readonly reason: string }
 
-/** The step of a restore a `restore_log` request authorizes (so one step's request cannot run another). */
-export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
+/** What one copy of a log asks another as they compare (`LogService.compareCopies`), by domain, or by the domain of the votes on one. */
+export type CopyMessages = Readonly<Record<string, NegentropyMessage>>
 
-/** Number of distinct entries staged per domain. */
-export type RestoreProgress = Readonly<Record<string, number>>
-export interface RestorePage {
+export interface CopyCompared {
+  /** Null: this one is compared. */
+  readonly nextMessage: NegentropyMessage | null
+  /** Copies there that are missing here. */
+  readonly haveIds: readonly string[]
+  /** Copies here that are missing there. */
+  readonly needIds: readonly string[]
+}
+
+export interface CopiesCompared {
+  readonly domains: Readonly<Record<string, CopyCompared>>
+  /** The cursor where everything there ends, of each domain. */
+  readonly next: string
+  /** Content that the log names and that isn't there, some of it where that is much (`MAX_LACKS_NAMED`). */
+  readonly lacks: readonly string[]
+}
+
+/** What a `give_copy` request says of the page beside it: its domain, and what ends with it. `domain`: the giver has no more entries of it; `log`: it has given all. */
+export interface CopyStep {
+  readonly domain: string
+  readonly end: 'page' | 'domain' | 'log'
+}
+
+/** Some of what one copy of a log has of a domain, for another (`LogService.giveCopy`). */
+export interface CopyPage {
+  /** Where the other doesn't have the log yet. */
+  readonly genesis?: DomainLogGenesis
   readonly domain: string
   readonly entries?: readonly StoredLogEntry[]
   /** Votes on `domain`, as they were given. */
@@ -966,19 +992,6 @@ export interface LogSessionOptions {
   readonly residentTopics?: readonly string[]
   /** Per-topic interest group & sparing background update configuration (`session.interests`). */
   readonly topicAffinity?: TopicAffinityOptions
-  /**
-   * Other places that may hold the log's public content (another host's shared store of an image,
-   * a mirror), asked after this log's host and linked peers, in order, for the nodes a content read
-   * misses: the host is down, lacks them, or sent bytes that do not hash to their names. Nothing a
-   * source sends is trusted: a node is taken only when it hashes to its name.
-   */
-  readonly contentSources?: readonly ContentFallback[]
-}
-
-/** A fallback source of public content nodes (`LogSessionOptions.contentSources`). */
-export interface ContentFallback {
-  /** The nodes of `hashes` it gives, each as its stored encoding (plain or compressed); it may give fewer, or throw. */
-  getNodes(hashes: readonly string[], options?: { readonly signal?: AbortSignal }): Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>
 }
 
 /** How a session prefetches while idle (`LogSessionOptions.idlePrefetch`). */
@@ -1148,6 +1161,9 @@ export interface PullAfterResponse {
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
   readonly nextVotes: string
+  /** For another host of the log (`boxesAfter`): the lockboxes past its cursor, and how to go on. */
+  readonly lockboxes?: readonly GroupLockbox[]
+  readonly nextBoxes?: string
   /** Where the service has the log back from a device, and signs nothing in it (`StoredLogMeta.restored`): the name of its store. */
   readonly restored?: string
 }
@@ -1188,6 +1204,8 @@ export interface CertificatePage {
   readonly more: boolean
   /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
   readonly tip: { readonly height: number; readonly head: string } | null
+  /** Entries that the certificates here name and that the service doesn't hold, at most `MAX_WANTED`: whoever has one gives it. */
+  readonly wants: readonly string[]
 }
 
 /** Whether anything can make the domain final: signers who vote, or a verifier that certifies its batches. */

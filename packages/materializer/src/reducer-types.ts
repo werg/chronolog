@@ -30,8 +30,8 @@ export interface ReducerEvent {
 export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue> {
   /** This command's own id: nobody else's has it, nor one of the same author that does something else. */
   readonly opId: string
-  /** In `applyFrom` alone: the topic that sent these commands (`applies`), and the hash of its program. Only the fold sets it. */
-  readonly from?: { readonly topic: string; readonly program: string }
+  /** In `applyFrom` alone: the topic that sent these commands (`applies`), the hash of its program, and the id of the command it sent them with. Only the fold sets it. */
+  readonly from?: { readonly topic: string; readonly program: string; readonly opId: string }
   readonly factId?: string
   readonly author: string
   readonly authorTimestampMs: number
@@ -91,8 +91,8 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   authorLastOpId(author: string): string | null
   /** Look up the signed timestamp (ms) of `author`'s last accepted operation. */
   authorLastOpTime(author: string): number | null
-  /** Derive a deterministic, idempotent effect identifier for `(slot, generation)`. */
-  effectId(slot: string, generation?: number): string
+  /** The id of what this command sets off: made of its entry's id, its place there and `slot`. */
+  effectId(slot: string): string
   /**
    * What this topic's newest commands returned as their `result`, oldest first. For a query an
    * application asks; null in a command and in a query a program asks: no write depends on results.

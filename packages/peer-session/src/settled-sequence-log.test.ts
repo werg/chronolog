@@ -1,5 +1,5 @@
-import { give } from './entries.fixture.js'
-import { describe, expect, it, vi } from 'vitest'
+import { give, held } from './entries.fixture.js'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { bytesToHex, sha256Sync, utf8, NO_STEP } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -232,8 +232,11 @@ describe('a domain its sequencer orders', () => {
       }
       const runs = new Map<string, number>()
       for (const [, , , ctx] of reduce.mock.calls) runs.set(ctx.factId, (runs.get(ctx.factId) ?? 0) + 1)
-      expect([finalTexts(a).length, finalTexts(q).length].every(n => n >= 10 && (order !== 'in authored order' || n < 20))).toBe(true)
-      expect(written.map(id => runs.get(id))).toEqual(written.map(() => 2))
+      const inOrder = order !== 'in authored order'
+      // By their dates the last ones are still open. A batch settles what is there
+      for (const s of [a, q]) if (inOrder) expect(finalTexts(s)).toHaveLength(20); else { expect(finalTexts(s).length).toBeGreaterThanOrEqual(10); expect(finalTexts(s).length).toBeLessThan(20) }
+      // Until the authority is final for the first time, a batch goes by what it was before anybody was let in: another state than the live one
+      expect(written.map(id => runs.get(id))).toEqual(written.map((_, i) => inOrder && i < 3 ? 4 : 2))
     } finally { reduce.mockRestore() }
   }, 120_000)
 
@@ -326,6 +329,249 @@ describe('a domain its sequencer orders', () => {
   }, 180_000)
 })
 
+describe('batches and the authority', () => {
+  const HOLD = 2 * SLACK
+  /** What counted, in the final order, and the ids of what the final order refused. */
+  const accepted = (s: LogSession) => s.finalCommands('notes', { limit: 100 }).filter(c => c.parts.every(p => p.outcome === 'accepted')).map(c => (c.parts[0] as { input: unknown }).input)
+  const refused = (s: LogSession) => s.finalCommands('notes', { limit: 100 }).filter(c => c.parts.some(p => p.outcome === 'rejected')).map(c => c.factId)
+  /** The log above with an admin who can remove and take in but signs for nothing, and all that is there so far final. */
+  async function governedLog() {
+    const clock = { t: 1_000_000 }, [owner, admin, writer, sequencer] = [0, 1, 2, 3].map(() => createLogIdentity()) as [Identity, Identity, Identity, Identity]
+    const { genesis, entries } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, signers: withPasskey(owner),
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING) }],
+      initialAuthority: [...admitAs(admin.publicKeyHex, 'admin'), ...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
+    })
+    const [a, m, w, q] = [owner, admin, writer, sequencer].map(who => open(genesis, who, clock)) as [LogSession, LogSession, LogSession, LogSession]
+    await give(a, AUTHORITY_DOMAIN, entries)
+    await gossip(a, m, w, q)
+    clock.t += 10
+    await write(a, 'first')
+    await gossip(a, q)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, w, q)
+    expect(accepted(q)).toEqual(['first'])
+    return { clock, genesis, owner, admin, writer, a, m, w, q }
+  }
+  /** A moment passes and the sequencer does what is due; nobody votes on the authority. */
+  const order = async (clock: Clock, ms: number, ...sessions: LogSession[]) => {
+    clock.t += ms
+    await gossip(...sessions)
+    for (const s of sessions) await s.publishBatches()
+    await gossip(...sessions)
+  }
+
+  it('an entry is final with the next batch: it waits for no vote on the authority, nor for a change that can\'t reach it', async () => {
+    const { clock, a, m, w, q } = await governedLog(), until = q.finality(AUTHORITY_DOMAIN).finalThroughMs!
+    clock.t += 5
+    expect(await m.submitAuthority([{ relation: 'display_name', displayName: 'somebody' }])).toMatchObject({ ok: true })
+    expect(await m.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'writer'))).toMatchObject({ ok: true })
+    clock.t += 5
+    await write(w, 'x')
+    await order(clock, 1, a, m, w, q)
+    for (const s of [a, w, q]) expect(accepted(s)).toEqual(['first', 'x'])
+    const { batch } = q.sequenceCertificates('notes').at(-1)!
+    expect([batch.authorityMs, batch.atMs]).toEqual([until, clock.t])
+  }, 120_000)
+
+  it('waits for a removal that is on its way; it counts from its place in the order on, whatever date the removed one gives its entries', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog()
+    const early = await write(w, 'dated before')
+    clock.t += 5
+    await write(a, 'y')
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    const height = q.finality('notes').sequence!.height
+    await order(clock, 1, a, m, w, q)
+    expect(q.finality('notes').sequence!.height).toBe(height)
+    // It says when it looks again
+    expect(q.nextVoteDueAt()).toBeLessThanOrEqual(clock.t + HOLD)
+    await settle(clock, SLACK + 10, a, m, q)
+    for (const s of [a, m, q]) {
+      expect(accepted(s)).toEqual(['first', 'y'])
+      expect(refused(s)).toEqual([early])
+    }
+  }, 120_000)
+
+  it('ends what a removed one can bring as soon as its removal is final, also where no entry waits', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog(), { height } = q.finality('notes').sequence!
+    const early = await write(w, 'dated before')
+    // Two changes that one closing covers share a batch
+    for (const principalHex of [writer.id, q.identity.id]) {
+      clock.t += 5
+      expect(await m.submitAuthority(principalHex === writer.id ? [{ relation: 'revoke_device', principalHex }] : [{ relation: 'revoke_grant', subject: `pid:${principalHex}`, role: 'reader', target: 'page' }])).toMatchObject({ ok: true })
+    }
+    const removedMs = m.authority!.latestTimeMs
+    await order(clock, 1, a, m, q)
+    await settle(clock, SLACK + 10, a, m, q)
+    const { batch } = q.sequenceCertificates('notes').at(-1)!
+    expect([batch.height, batch.ids, batch.authorityMs >= removedMs]).toEqual([height + 1, [], true])
+    // And no more than one for it
+    for (let i = 0; i < 3; i++) await order(clock, 20, a, m, q)
+    expect(q.finality('notes').sequence!.height).toBe(height + 1)
+    await give(q, 'notes', [held(w, 'notes', early)!])
+    await order(clock, 1, a, m, q)
+    for (const s of [a, m, q]) expect(accepted(s)).toEqual(['first'])
+  }, 120_000)
+
+  it.each(['heard of the batch', 'was refused by the service before there was a batch'])('takes nothing back that has its place in the order: the service judged its author removed at its date, and that device %s', async how => {
+    const clock = { t: 1_000_000 }, [owner, writer, sequencer] = [0, 1, 2].map(() => createLogIdentity()) as [Identity, Identity, Identity]
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
+    const genesis = await createLog(host, {
+      creator: owner, creatorAccountId: 'owner', finality: POLICY, signers: withPasskey(owner),
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING) }],
+      initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
+    })
+    const [a, w, q] = [owner, writer, sequencer].map(who => open(genesis, who, clock, { host })) as [LogSession, LogSession, LogSession]
+    for (let i = 0; i < 3; i++) { clock.t += SLACK + 10; for (const s of [a, w, q]) await s.syncWithHost() }
+    expect(await a.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    clock.t += 5
+    // Whoever orders hasn't heard of the removal yet
+    const id = await write(w, 'x')
+    await gossip(w, q)
+    const refusal = async () => (await w.syncWithHost()).rejected.map(r => [r.factId, r.code])
+    if (how !== 'heard of the batch') {
+      expect(await refusal()).toEqual([[id, 'UNAUTHORIZED']])
+      expect(w.factStatus('notes', id)).toBe('unknown')
+    }
+    clock.t += 1
+    expect(await q.publishBatches()).toHaveLength(1)
+    if (how === 'heard of the batch') {
+      await gossip(w, q)
+      expect(accepted(w)).toEqual(['x'])
+      expect(await refusal()).toEqual([])
+      expect([accepted(w), w.pendingCount]).toEqual([['x'], 0])
+    }
+    await q.syncWithHost()
+    // From the service alone, and it owes nobody anything more
+    const fresh = open(genesis, createLogIdentity(), clock, { host })
+    for (const s of [a, fresh]) {
+      await s.syncWithHost()
+      expect(accepted(s)).toEqual(['x'])
+    }
+    expect((await host.certificatesAfter(genesis.logId, 'notes', 0)).wants).toEqual([])
+  }, 120_000)
+
+  it('makes no batch for a removal alone where one with entries goes by it already', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog(), { height } = q.finality('notes').sequence!
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    clock.t += 5
+    await write(a, 'y')
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, w, q)
+    const since = q.sequenceCertificates('notes').filter(c => c.batch.height > height)
+    expect(since.filter(c => c.batch.authorityMs - m.authority!.latestTimeMs >= 0)).toHaveLength(since.length)
+    expect(accepted(q)).toEqual(['first', 'y'])
+    expect(q.finality('notes').sequence!.height).toBe(height + 1)
+  }, 120_000)
+
+  it('takes nothing from a removed one in a batch dated more than the window after the removal, though whoever orders never hears of it', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog()
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    const removedMs = m.authority!.latestTimeMs, { height } = q.finality('notes').sequence!
+    for (let i = 0; i < 10; i++) {
+      clock.t += WINDOW / 4
+      await gossip(a, m)
+      for (const s of [a, m]) await s.publishVotes()
+      await give(q, 'notes', [held(w, 'notes', await write(w, `after ${i}`))!])
+      await q.publishBatches()
+    }
+    const named = q.sequenceCertificates('notes').filter(c => c.batch.height > height && c.batch.ids.length > 0)
+    expect(named.length).toBeGreaterThan(0)
+    expect(clock.t).toBeGreaterThan(removedMs + 2 * WINDOW)
+    expect(Math.max(...named.map(c => c.batch.atMs))).toBeLessThanOrEqual(removedMs + WINDOW)
+    // Once it hears of the removal, nothing more; what got in stays
+    const got = accepted(q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, q)
+    for (const s of [a, m, q]) expect(accepted(s)).toEqual(got)
+  }, 120_000)
+
+  it('is not stopped by changes that never get final: neither one, nor many by the same author', async () => {
+    const { clock, writer, a, m, w, q } = await governedLog()
+    const from = clock.t
+    await write(w, 'x')
+    expect(await m.submitAuthority([{ relation: 'revoke_device', principalHex: writer.id }])).toMatchObject({ ok: true })
+    await order(clock, 1, m, w, q)
+    expect(accepted(q)).toEqual(['first'])
+    await order(clock, HOLD + 1, m, w, q)
+    // The owner, who signs for the authority, is gone: what the removed one wrote gets in before the removal does
+    expect(accepted(q)).toEqual(['first', 'x'])
+    for (const text of ['y', 'z']) {
+      expect(await m.submitAuthority([{ relation: 'grant', subject: `pid:${a.identity.id}`, role: 'reader', target: 'topic:list', ...(text === 'z' ? { untilMs: clock.t + 10_000 } : {}) }])).toMatchObject({ ok: true })
+      await write(a, text)
+      await order(clock, 1, a, m, q)
+      expect(accepted(q)).toContain(text)
+    }
+    expect(clock.t - from).toBeLessThan(WINDOW)
+  }, 120_000)
+
+  it('leaves out who is not let in yet for good, and holds nobody else up for that', async () => {
+    const { clock, genesis, a, m, q } = await governedLog(), late = createLogIdentity()
+    expect(await m.submitAuthority(admitAs(late.publicKeyHex, 'writer'))).toMatchObject({ ok: true })
+    const n = open(genesis, late, clock)
+    await gossip(a, m, q, n)
+    clock.t += 5
+    const x = await write(n, 'x')
+    await write(a, 'y')
+    await order(clock, 1, a, m, n, q)
+    expect(accepted(q)).toEqual(['first', 'y'])
+    expect(q.factStatus('notes', x)).toBe('provisional')
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, n, q)
+    for (const s of [a, n, q]) expect(accepted(s)).toEqual(['first', 'y', 'x'])
+  }, 120_000)
+
+  it('judges a right that ends by the clock at the time of the batch, also on a log that was quiet for a week', async () => {
+    for (const quiet of [0, 7 * 24 * 60 * 60_000]) {
+      const { clock, writer, a, m, w, q } = await governedLog()
+      const ends = clock.t + SLACK + 100
+      expect(await m.submitAuthority([{ relation: 'revoke_grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page' }, { relation: 'grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page', untilMs: ends }])).toMatchObject({ ok: true })
+      await gossip(a, m, w, q)
+      await settle(clock, SLACK + 10, a, m, w, q)
+      expect(q.finality(AUTHORITY_DOMAIN).finalThroughMs!).toBeLessThan(ends)
+      clock.t = ends - 1
+      const x = await write(w, 'x')
+      clock.t = ends + 1 + quiet
+      await write(a, 'y')
+      if (quiet > 0) for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, w, q)
+      else await order(clock, 1, a, m, w, q)
+      for (const s of [a, w, q]) {
+        expect(accepted(s)).toEqual(['first', 'y'])
+        expect(refused(s)).toEqual([x])
+      }
+    }
+  }, 120_000)
+
+  it('names no entry under an authority from longer ago than the window, and goes on once that is final again', async () => {
+    const { clock, a, m, q } = await governedLog()
+    clock.t += WINDOW + SLACK
+    await write(a, 'x')
+    await order(clock, 1, a, m, q)
+    expect(accepted(q)).toEqual(['first'])
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, q)
+    expect(accepted(q)).toEqual(['first', 'x'])
+  }, 120_000)
+
+  it('asks the voters of the authority for the time it needs, also for an entry that nobody else has', async () => {
+    const { clock, a, w, q } = await governedLog(), asked: (readonly [string, number])[] = []
+    onTestFinished(q.onAsk((domain, throughMs) => { asked.push([domain, throughMs]); a.heardAsk(domain, throughMs, q.identity.id) }))
+    clock.t += WINDOW + SLACK
+    const x = held(w, 'notes', await write(w, 'x'))!
+    await give(q, 'notes', [x])
+    // Once for one time, and again where nobody answered
+    for (let i = 0; i < 3; i++) { clock.t += 1; await q.publishBatches() }
+    expect([accepted(q), asked]).toEqual([['first'], [[AUTHORITY_DOMAIN, x.said.head.at]]])
+    const again = q.nextVoteDueAt()!
+    expect(again - clock.t).toBeLessThanOrEqual(2 * SLACK + 1)
+    clock.t = again
+    await q.publishBatches()
+    expect([asked.length, q.nextVoteDueAt()! - clock.t]).toEqual([2, 4 * SLACK + 2])
+    // The voters never saw the entry
+    clock.t += SLACK + 10
+    await a.publishVotes()
+    await giveVotes(a, q)
+    await q.publishBatches()
+    expect(a.knownFact('notes', x.said.id)).toBeUndefined()
+    expect(accepted(q)).toEqual(['first', 'x'])
+  }, 120_000)
+})
+
 describe('certificates over changes of the certifying key', () => {
   it('show each change to somebody who has the genesis alone; no key certifies past its time', async () => {
     const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
@@ -391,7 +637,7 @@ describe('a domain whose batches name the application’s state', () => {
     // Not told the state: it orders nothing, and says why. Others wait for a certificate, as ever.
     expect(q.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'app-state' } })
     expect(a.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'certificate' } })
-    expect(q.sequenceHost('notes').dueAt()).not.toBeNull()
+    expect((await q.sequenceHost('notes')).dueAt()).not.toBeNull()
     const host = namesState(q, 'notes')
     expect(() => namesState(q, 'notes')).toThrow('APP_STATE_ATTACHED')
     for (let i = 0; i < 4; i++) await settle(clock, 10, a, q)
@@ -415,7 +661,7 @@ describe('a domain whose batches name the application’s state', () => {
     for (const text of ['x', 'y', 'z']) { await write(a, text); await gossip(a, q); await settle(clock, SLACK + 10, a, q) }
     expect(counts()).toEqual([1, 1, 1])
     const last = a.finality('notes').sequence!.atMs!
-    expect(q.sequenceHost('notes').dueAt()).toBe(last + 1_000)
+    expect((await q.sequenceHost('notes')).dueAt()).toBe(last + 1_000)
     clock.t = last + 999
     await settle(clock, 0, a, q)
     expect(counts()).toEqual([1, 1, 1])
@@ -423,7 +669,7 @@ describe('a domain whose batches name the application’s state', () => {
     expect(counts()).toEqual([1, 1, 1, 0])
     for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
     const quiet = counts().length, named = () => a.sequenceCertificates('notes').at(-1)!.batch.stateBefore!
-    expect(q.sequenceHost('notes').dueAt()).toBeNull()
+    expect((await q.sequenceHost('notes')).dueAt()).toBeNull()
     const before = named()
     expect(await a.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))).toMatchObject({ ok: true })
     for (let i = 0; i < 5; i++) await settle(clock, WINDOW, a, q)
@@ -491,11 +737,11 @@ describe('a domain whose batches name the application’s state', () => {
     clock.t += SLACK + 10
     await a.publishVotes()
     await gossip(a, q)
-    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
+    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = await q.sequenceHost('notes'), next = host.propose(host.chain()) as SequenceBatch
     expect([quiet.ids.length, next.ids.length]).toEqual([0, 1])
     // The state before the next batch is the one the quiet batch began with, whatever this member's own host says
-    expect(host.validate({ ...next, stateBefore: { ...quiet.stateBefore!, authority: next.stateBefore!.authority } }, host.chain())).toBe('valid')
-    expect(host.validate({ ...next, stateBefore: { ...next.stateBefore!, root: stateOf(['other']) } }, host.chain())).toBe('invalid')
+    expect(host.validate({ ...next, stateBefore: { ...quiet.stateBefore!, authority: next.stateBefore!.authority } }, host.chain(), false)).toBe('valid')
+    expect(host.validate({ ...next, stateBefore: { ...next.stateBefore!, root: stateOf(['other']) } }, host.chain(), false)).toBe('invalid')
     await q.flush()
     await q.close()
     const again = await LogSession.open(options(genesis, sequencer, clock, { store })), height = a.sequenceCertificates('notes').length
@@ -566,7 +812,7 @@ describe('a sequencer and a service that stores and relays', () => {
     await give(again, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await giveVotes(a, again)
     await give(again, 'notes', a.heldEntries('notes')!)
-    expect(again.sequenceHost('notes').propose(again.sequenceHost('notes').chain())).not.toBeNull()
+    expect((await again.sequenceHost('notes')).propose((await again.sequenceHost('notes')).chain())).not.toBeNull()
     expect(await again.publishBatches()).toEqual([])
     await sync(fresh, again)
     for (const s of [fresh, again]) {

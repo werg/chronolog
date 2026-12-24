@@ -16,6 +16,7 @@ import {
   canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
 import type { ApprovalRule, AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
+import { readHosts, writeHosts } from './log-hosts.js'
 import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import type { MigrationProgramSpec } from './binding-sync.js'
@@ -295,6 +296,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   target_policy: record({ target: must('target', matching(v => isTarget(v) && targetKind(v) !== 'page')), inherit: must('inherit', yes) }),
   join: record({ accountId: must('account', account), ...attestation }, a => a.limit === undefined || a.inviteId === undefined),
   open_join: record({}),
+  hosts: record({ hosts: orNull('hosts', { write: writeHosts, read: v => readHosts(v, key.read) ?? undefined }) }),
   approval: record({ approval: orNull('approval', record<ApprovalRule>({ origin: must('origin', matching(isOrigin)), on: must('on', guarded), by: may('by', keys), need: may('need', count(2, 2)) })) }),
   history_retention: record({ retention: orNull('retention', own<HistoryRetention>(parseHistoryRetention, parseHistoryRetention)) }),
   ban: record({ subject: must('who', subject(s => ['device', 'account'].includes(subjectKind(s) ?? ''))), banned: must('banned', yes) }),

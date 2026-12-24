@@ -610,32 +610,76 @@ function parentDir(p: string): string {
   return idx <= 0 ? '/' : p.slice(0, idx)
 }
 
-interface PkgFileIndex {
-  readonly files: Map<string, string>
-  readonly dirs: Set<string>
+type PackageEntryKind = 'file' | 'dir'
+
+/** What a package or tree node lists: each file's blob, and each directory's entries. */
+interface FileIndex {
+  readonly files: ReadonlyMap<string, string>
+  readonly dirs: ReadonlyMap<string, ReadonlyMap<string, PackageEntryKind>>
+}
+
+/** A mounted package as one run sees it. */
+interface PackageMount {
+  readonly root: FileIndex
   /** The library's tree (`tool.libRoot`): a file below `/lib` faults in it, not in the whole package. */
   readonly lib?: string
-  /** Set until the library's files are indexed. */
-  libRoot?: string
+  /** The library's files, once the run looked below `/lib`. */
+  library?: FileIndex
   /** The program file each of the package's commands runs, and the one any other name runs. */
   readonly bin?: Readonly<Record<string, string>>
   readonly entry?: string
 }
 
-function indexFiles(idx: PkgFileIndex, entries: Readonly<Record<string, string>>, prefix = ''): void {
+/** The index of `entries` below `prefix`; `dir` is a directory of it even when it holds nothing. */
+function fileIndex(entries: Readonly<Record<string, string>>, prefix = '', dir?: string): FileIndex {
+  const files = new Map<string, string>()
+  const dirs = new Map<string, Map<string, PackageEntryKind>>([['/', new Map()]])
+  const add = (path: string, kind: PackageEntryKind): void => {
+    for (let at = path; at !== '/'; at = parentDir(at), kind = 'dir') {
+      const parent = parentDir(at), name = at.slice(at.lastIndexOf('/') + 1), names = dirs.get(parent)
+      if (names === undefined) { dirs.set(parent, new Map([[name, kind]])); continue }
+      if (kind === 'file' || !names.has(name)) names.set(name, kind)
+      return
+    }
+  }
+  if (dir !== undefined) { dirs.set(dir, new Map()); add(dir, 'dir') }
   for (const [path, ref] of Object.entries(entries)) {
     // Decoded package and tree keys are normalized relative POSIX paths.
     const full = prefix + '/' + path
-    idx.files.set(full, parseCasRef(ref))
-    for (let dir = parentDir(full); !idx.dirs.has(dir); dir = parentDir(dir)) idx.dirs.add(dir)
+    files.set(full, parseCasRef(ref))
+    add(full, 'file')
   }
+  return { files, dirs }
+}
+
+// Every attempt of every step looks through the same packages, thousands of files, and asks the same
+// files' sizes and inodes. All of it follows from the content, so it is kept by hash; a run takes it
+// only once its own store has answered for the node (`getSyncView` of its partition).
+/** Package and tree nodes' files, and libraries' (below `/lib`), by the node's hash. */
+const packageIndexes = new Map<string, FileIndex>()
+const libraryIndexes = new Map<string, FileIndex>()
+const MAX_INDEXES = 128
+const blobSizes = new Map<string, number>()
+/** Inodes by path below `/pkg`. */
+const pathInodes = new Map<string, number>()
+const MAX_FILE_FACTS = 65_536
+
+/** `cache`'s value for `key`, made when it has none; the oldest goes when `max` are held. */
+function kept<T>(cache: Map<string, T>, max: number, key: string, make: () => T): T {
+  let value = cache.get(key)
+  if (value === undefined) {
+    value = make()
+    if (cache.size >= max) cache.delete(cache.keys().next().value!)
+    cache.set(key, value)
+  }
+  return value
 }
 
 /** Whether a package path is its library directory or below it. */
 const inLib = (rel: string): boolean => rel === '/lib' || rel.startsWith('/lib/')
 
 /** Whether a fault on the file at `rel` loads the package's library whole: a file below its `/lib`. */
-const inLibTree = (idx: PkgFileIndex, rel: string): boolean => idx.lib !== undefined && rel.startsWith('/lib/')
+const inLibTree = (idx: PackageMount, rel: string): boolean => idx.lib !== undefined && rel.startsWith('/lib/')
 
 /**
  * Most file roots one lookup fault loads (`MissingContentNodesError`): the file's own and those of
@@ -648,7 +692,7 @@ const PACKAGE_LIST_FAULT_NODES = 4096
 
 export type PackageMountNode =
   | { readonly kind: 'dir'; readonly ino: number }
-  | { readonly kind: 'file'; readonly ino: number; readonly reader: BlobDagReader }
+  | { readonly kind: 'file'; readonly ino: number; readonly size: number; readonly reader: BlobDagReader }
 
 /**
  * The immutable `/pkg/<name>` view a process sees: each named `chronolog-pkg/v1`, `chronolog-tree/v1`
@@ -663,7 +707,7 @@ export class PackageMounts {
   readonly #partition: CasPartition | 'any'
   readonly #packages: Readonly<Record<string, string>>
   readonly #pathInodes: boolean
-  readonly #indexes = new Map<string, PkgFileIndex>()
+  readonly #mounts = new Map<string, PackageMount>()
   /** Packages whose `/lib` this run looked at (a library put on a search path), by name. */
   readonly #libraries = new Set<string>()
 
@@ -689,7 +733,8 @@ export class PackageMounts {
   // and readdir in sync, independent of access order and graph pagination.
   // Requests predating this opt-in keep their original observable values.
   #inode(path: string, legacy: number): number {
-    return this.#pathInodes ? 2 ** 48 + Number.parseInt(digestStr('/pkg' + path).slice(0, 12), 16) : legacy
+    if (!this.#pathInodes) return legacy
+    return kept(pathInodes, MAX_FILE_FACTS, path, () => 2 ** 48 + Number.parseInt(digestStr('/pkg' + path).slice(0, 12), 16))
   }
 
   /**
@@ -708,8 +753,8 @@ export class PackageMounts {
   #unheldLibraries(hash: string): never {
     const libs: string[] = []
     for (const name of this.#libraries) {
-      const libRoot = this.#indexes.get(name)?.libRoot
-      if (libRoot !== undefined && this.#cas.getSyncView(libRoot, this.#partition) === null) libs.push(libRoot)
+      const mount = this.#mounts.get(name)
+      if (mount?.lib !== undefined && mount.library === undefined && this.#cas.getSyncView(mount.lib, this.#partition) === null) libs.push(mount.lib)
     }
     throw new MissingContentNodesError(hash, libs)
   }
@@ -718,41 +763,60 @@ export class PackageMounts {
    * The index of package `name`, with its library's files when `lib` (a path below `/lib`, or a
    * listing of it): `stat` of `/lib` itself needs the package's root alone.
    */
-  #index(name: string, lib: boolean): PkgFileIndex | null {
-    let idx = this.#indexes.get(name)
-    if (idx === undefined) {
+  #index(name: string, below: boolean): PackageMount | null {
+    let mount = this.#mounts.get(name)
+    if (mount === undefined) {
       if (!Object.hasOwn(this.#packages, name)) return null
       const hash = parseCasRef(this.#packages[name]!)
       const node = this.#cas.getSyncView(hash, this.#partition)
       if (node === null) return this.#unheldRoots(hash)
       const pkg = packageNodeOf(node)
       const lib = pkg?.tool?.libRoot === undefined ? undefined : parseCasRef(pkg.tool.libRoot)
-      idx = {
-        files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}),
-        ...(pkg?.tool?.bin !== undefined ? { bin: pkg.tool.bin } : {}), ...(pkg?.wasm !== undefined ? { entry: pkg.wasm.entry } : {}),
-      }
-      if (pkg !== null) {
-        indexFiles(idx, pkg.files)
-        if (lib !== undefined) idx.dirs.add('/lib')
-      } else if (isWasmMagic(node.bytes)) {
-        idx.files.set('/' + name + '.wasm', hash)
-      } else {
-        try {
-          indexFiles(idx, treeNodeOf(node).entries)
-        } catch {
+      const program = (): FileIndex => fileIndex({ [name + '.wasm']: casRef(hash) })
+      let root: FileIndex
+      if (pkg !== null) root = kept(packageIndexes, MAX_INDEXES, hash, () => fileIndex(pkg.files, '', lib === undefined ? undefined : '/lib'))
+      else if (isWasmMagic(node.bytes)) root = program()
+      else {
+        try { root = kept(packageIndexes, MAX_INDEXES, hash, () => fileIndex(treeNodeOf(node).entries)) } catch {
           // Chunked executable. Validate the blob structure at first file access.
-          idx.files.set('/' + name + '.wasm', hash)
+          root = program()
         }
       }
-      this.#indexes.set(name, idx)
+      mount = {
+        root, ...(lib !== undefined ? { lib } : {}),
+        ...(pkg?.tool?.bin !== undefined ? { bin: pkg.tool.bin } : {}), ...(pkg?.wasm !== undefined ? { entry: pkg.wasm.entry } : {}),
+      }
+      this.#mounts.set(name, mount)
     }
-    if (idx.libRoot !== undefined && lib) {
-      const tree = this.#cas.getSyncView(idx.libRoot, this.#partition)
-      if (tree === null) return this.#unheldLibraries(idx.libRoot)
-      indexFiles(idx, treeNodeOf(tree).entries, '/lib')
-      delete idx.libRoot
+    if (mount.lib !== undefined && mount.library === undefined && below) {
+      const tree = this.#cas.getSyncView(mount.lib, this.#partition)
+      if (tree === null) return this.#unheldLibraries(mount.lib)
+      mount.library = kept(libraryIndexes, MAX_INDEXES, mount.lib, () => fileIndex(treeNodeOf(tree).entries, '/lib'))
     }
-    return idx
+    return mount
+  }
+
+  /** The blob of the file at `rel`: the library's own files go before the package's. */
+  #blob(mount: PackageMount, rel: string): string | undefined {
+    return mount.library?.files.get(rel) ?? mount.root.files.get(rel)
+  }
+
+  /** The entries of the directory `rel`, sorted by name, or null when it is not one. */
+  #entries(mount: PackageMount, rel: string): (readonly [string, PackageEntryKind])[] | null {
+    const own = mount.root.dirs.get(rel), library = mount.library?.dirs.get(rel)
+    if (own === undefined && library === undefined) return null
+    return [...new Map([...own ?? [], ...library ?? []])].sort(byFirst)
+  }
+
+  /** The file at `rel` (blob `hash`), seen at `sub`: its size is read now, and may fault; its content when `reader` is asked for. */
+  #fileNode(mount: PackageMount, rel: string, hash: string, sub: string): Extract<PackageMountNode, { kind: 'file' }> {
+    const open = (): BlobDagReader => this.#open(mount, rel, hash, rel)
+    return { kind: 'file', ino: this.#inode(sub, 5), size: this.#size(mount, rel, hash), get reader() { return open() } }
+  }
+
+  #size(mount: PackageMount, rel: string, hash: string): number {
+    const read = (): number => this.#open(mount, rel, hash, rel).byteLength
+    return this.#cas.getSyncView(hash, this.#partition) === null ? read() : kept(blobSizes, MAX_FILE_FACTS, hash, read)
   }
 
   /** The program the command `name` runs (`/pkg/<name>` spawned), as a file; null when no such command is mounted. */
@@ -760,8 +824,8 @@ export class PackageMounts {
     const idx = this.#index(name, false)
     if (idx === null) return null
     const rel = '/' + (idx.bin !== undefined && Object.hasOwn(idx.bin, name) ? idx.bin[name]! : idx.entry ?? `${name}.wasm`)
-    const hash = idx.files.get(rel)
-    return hash === undefined ? null : { kind: 'file', ino: this.#inode(`/${name}${rel}`, 5), reader: this.#open(idx, rel, hash, rel) }
+    const hash = this.#blob(idx, rel)
+    return hash === undefined ? null : this.#fileNode(idx, rel, hash, `/${name}${rel}`)
   }
 
   /** The node at `sub` (normalized, relative to `/pkg`), or null when there is none. */
@@ -771,11 +835,10 @@ export class PackageMounts {
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     const idx = this.#index(parts[0]!, rel.startsWith('/lib/'))
     if (idx === null) return null
-    if (rel === '/lib' && idx.libRoot !== undefined) this.#libraries.add(parts[0]!)
-    if (idx.dirs.has(rel)) return { kind: 'dir', ino: this.#inode(sub, 4) }
-    const hash = idx.files.get(rel)
-    if (hash === undefined) return null
-    return { kind: 'file', ino: this.#inode(sub, 5), reader: this.#open(idx, rel, hash, rel) }
+    if (rel === '/lib' && idx.lib !== undefined && idx.library === undefined) this.#libraries.add(parts[0]!)
+    if (idx.root.dirs.has(rel) || idx.library?.dirs.has(rel) === true) return { kind: 'dir', ino: this.#inode(sub, 4) }
+    const hash = this.#blob(idx, rel)
+    return hash === undefined ? null : this.#fileNode(idx, rel, hash, sub)
   }
 
   /**
@@ -787,7 +850,7 @@ export class PackageMounts {
    * rest of the package: a program that only looks at its executable (CPython resolving
    * `sys.executable`) loads one node of it.
    */
-  #open(idx: PkgFileIndex, rel: string, hash: string, near: string): BlobDagReader {
+  #open(idx: PackageMount, rel: string, hash: string, near: string): BlobDagReader {
     if (inLibTree(idx, rel)) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.lib!))
     return openBlobDagSync(this.#cas, hash, this.#partition, missing => {
       if (missing !== hash) throw new MissingContentTreeError(missing, hash)
@@ -796,13 +859,14 @@ export class PackageMounts {
   }
 
   /** The roots of the files in the directory of `near` (outside the library) that the store does not hold. */
-  #unheldBeside(idx: PkgFileIndex, near: string): string[] {
+  #unheldBeside(idx: PackageMount, near: string): string[] {
     const dir = parentDir(near)
     const prefix = dir === '/' ? '/' : `${dir}/`
     const out: string[] = []
-    for (const [file, hash] of [...idx.files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+    for (const [name, kind] of this.#entries(idx, dir) ?? []) {
       if (out.length >= PACKAGE_LOOKUP_FAULT_NODES) break
-      if (!file.startsWith(prefix) || file.slice(prefix.length).includes('/') || inLibTree(idx, file)) continue
+      if (kind !== 'file' || inLibTree(idx, prefix + name)) continue
+      const hash = this.#blob(idx, prefix + name)!
       if (this.#cas.getSyncView(hash, this.#partition) === null) out.push(hash)
     }
     return out
@@ -818,13 +882,13 @@ export class PackageMounts {
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     // A package's library tree is indexed when a path in it is first asked for.
     const idx = this.#index(parts[0]!, rel === '/' || inLib(rel))
-    if (idx === null || !idx.dirs.has(rel)) return null
+    if (idx === null || this.#entries(idx, rel) === null) return null
     const prefix = rel === '/' ? '/' : `${rel}/`
-    const below = [...idx.files].filter(([file]) => file.startsWith(prefix))
+    const below = [...new Map([...idx.root.files, ...idx.library?.files ?? []])].filter(([file]) => file.startsWith(prefix))
     // Every size is asked for, so one fault loads the files' roots of all the directories below
     const unheld = below.map(([, hash]) => hash).filter(hash => this.#cas.getSyncView(hash, this.#partition) === null)
     if (unheld.length > 0) throw new MissingContentNodesError(unheld[0]!, unheld.slice(0, PACKAGE_LIST_FAULT_NODES))
-    const out = below.map(([file, hash]) => ({ path: file.slice(prefix.length), hash, size: this.#open(idx, file, hash, file).byteLength }))
+    const out = below.map(([file, hash]) => ({ path: file.slice(prefix.length), hash, size: this.#size(idx, file, hash) }))
     return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   }
 
@@ -834,16 +898,7 @@ export class PackageMounts {
     const parts = sub.slice(1).split('/')
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
     const idx = this.#index(parts[0]!, inLib(rel))
-    if (idx === null || !idx.dirs.has(rel)) return null
-    const prefix = rel === '/' ? '/' : `${rel}/`
-    const seen = new Map<string, 'file' | 'dir'>()
-    for (const d of idx.dirs) {
-      if (d !== rel && d.startsWith(prefix) && !d.slice(prefix.length).includes('/')) seen.set(d.slice(prefix.length), 'dir')
-    }
-    for (const f of idx.files.keys()) {
-      if (f.startsWith(prefix) && !f.slice(prefix.length).includes('/')) seen.set(f.slice(prefix.length), 'file')
-    }
-    return [...seen.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-      .map(([name, kind], i) => ({ name, kind, ino: this.#inode(sub + '/' + name, 200 + i) }))
+    const entries = idx === null ? null : this.#entries(idx, rel)
+    return entries === null ? null : entries.map(([name, kind], i) => ({ name, kind, ino: this.#inode(sub + '/' + name, 200 + i) }))
   }
 }

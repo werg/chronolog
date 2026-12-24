@@ -193,6 +193,9 @@
       "@chronolog/peer-session/link-stream": [
         "./packages/peer-session/src/link-stream.ts"
       ],
+      "@chronolog/peer-session/entrance": [
+        "./packages/peer-session/src/entrance.ts"
+      ],
       "@chronolog/peer-session/passkey": [
         "./packages/peer-session/src/passkey.ts"
       ],

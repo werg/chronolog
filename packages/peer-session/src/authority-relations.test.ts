@@ -42,6 +42,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }, { accountId: 'ann', ...attested, limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'tendriller.dev/choir' } }],
   open_join: [{}],
   domain_guest_limits: [{ domain: 'app', limits: { perKey: 3 } }, { domain: 'app', limits: null }],
+  hosts: [{ hosts: [{ address: 'https://one.test/log', keeps: 'all', key: ann }, { address: 'https://files.test/', keeps: 'content' }] }, { hosts: null }],
   approval: [{ approval: { origin: 'https://home.example', on: ['branch:main', 'topic:source'] } }, { approval: { origin: 'http://localhost:8080', on: ['topic:source'], by: [ann] } }, { approval: null }],
   history_retention: [{ retention: { keep: 'auto', minAgeMs: 86_400_000 } }, { retention: null }],
   ban: [{ subject: 'acct:ann', banned: true }, { subject: `pid:${ann}`, banned: false }],

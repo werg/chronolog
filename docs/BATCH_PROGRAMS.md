@@ -63,7 +63,6 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 | `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
 | `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
 | `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
-| `requestOf` | The hash that the ids of a write's effects are made from |
 
 - **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that

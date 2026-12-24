@@ -7,7 +7,7 @@ import { judgeMessage } from '../../materializer/src/batch-messages.js'
 import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set, signed } from '../../materializer/src/batch-program.test-support.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
+  admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, sequencerPolicy, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
@@ -58,16 +58,17 @@ class Shelf extends MemoryBytesStore {
   }
 }
 
-async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?: MemoryBytesStore, bind = true) {
+/** `orderer`: the owner's device orders the domain with this key. */
+async function setUp(sealed: boolean, people: readonly string[] = PEOPLE, store?: MemoryBytesStore, bind = true, orderer?: LogPrincipalIdentity) {
   const clock = { t: 1_000_000 }
   const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
-    domains: [domainOf(sealed)], ...groupsOf(sealed),
+    domains: [{ ...domainOf(sealed), ...(orderer === undefined ? {} : { finality: sequencerPolicy(orderer.publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }) }], ...groupsOf(sealed),
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...[reader, other].flatMap(r => admitAs(r.publicKeyHex, 'reader'))],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   const open = (identity: LogPrincipalIdentity, store?: MemoryBytesStore, log: DomainLogGenesis = genesis) =>
-    giveKeys(new LogSession({ logId: log.logId, genesis: log, identity, domains: log.domains, modules: { cas, sandbox }, now: () => clock.t, ...(store === undefined ? {} : { store }) }))
+    giveKeys(new LogSession({ logId: log.logId, genesis: log, identity, domains: log.domains, modules: { cas, sandbox }, now: () => clock.t, ...(orderer !== undefined && identity === owner ? { orderingKey: orderer } : {}), ...(store === undefined ? {} : { store }) }))
   const a = open(owner, store)
   await giveTo(a, AUTHORITY, facts)
   clock.t += 1
@@ -154,6 +155,58 @@ it('a key that the log has never seen enters a payment, and so does one that it 
   for (const s of [mine, stranger, removed, far]) await s.close()
 }, 60_000)
 
+it('an orderer takes in what such a key pays, once it is final what program runs there', async () => {
+  const { a, clock, open, module } = await setUp(false, PEOPLE, undefined, false, createLogIdentity()), stranger = open(createLogIdentity())
+  onTestFinished(async () => { await a.close(); await stranger.close() })
+  // The authority is final up to before the program is bound
+  clock.t += SLACK + 10
+  await a.publishVotes()
+  clock.t += 1
+  expect(await a.bindTopic({ domain: DOMAIN, topic: TOPICS, module, ...await bindingOf(PEOPLE) })).toMatchObject({ ok: true })
+  await reconcilePeerSessions(a, stranger)
+  clock.t += 1
+  const paid = await send(stranger, pay('p1', 'p2', 30))
+  await reconcilePeerSessions(a, stranger)
+  // Nobody votes for longer than batches are held back for the authority: they go on without the payment
+  for (let round = 0; round < 4; round++) {
+    clock.t += SLACK + 10
+    await a.publishBatches()
+  }
+  expect(a.factStatus(DOMAIN, paid.factId)).not.toBe('final')
+  for (let round = 0; round < 4; round++) {
+    clock.t += SLACK + 10
+    await a.publishBatches()
+    await a.publishVotes()
+  }
+  await reconcilePeerSessions(a, stranger)
+  await stranger.foldsHeld()
+  for (const s of [a, stranger]) expect([s.factStatus(DOMAIN, paid.factId), await balance(s, 'p2')]).toEqual(['final', 1_030])
+}, 60_000)
+
+it('a payment counts at the time of its batch: one dated before those of the batch before it stops nobody who folds both batches at once', async () => {
+  const { a, clock, open } = await setUp(false, PEOPLE, undefined, true, createLogIdentity()), far = open(writer)
+  onTestFinished(async () => { await a.close(); await far.close() })
+  const settles = async () => { for (let round = 0; round < 3; round++) { clock.t += SLACK + 10; await a.publishBatches(); await a.publishVotes() } }
+  await settles()
+  await reconcilePeerSessions(a, far)
+  // Written first, on a device that is away
+  const y = await send(far, pay('p1', 'p2', 1_000), clock.t)
+  clock.t += 50
+  const x = await send(a, pay('p1', 'p3', 600), clock.t)
+  await settles()
+  await reconcilePeerSessions(a, far)
+  await settles()
+  const placed = a.sequenceCertificates(DOMAIN).filter(c => c.batch.ids.length > 0).map(c => c.batch.ids)
+  expect(placed).toEqual([[x.factId], [y.factId]])
+  const cold = await coldCopy(a, open)
+  onTestFinished(() => cold.close())
+  for (const s of [a, cold]) {
+    expect([x, y].map(({ factId }) => s.factStatus(DOMAIN, factId))).toEqual(['final', 'final'])
+    // What was ordered first has the money, whatever its date. The other one costs its payer a unit
+    expect([await balance(s, 'p1'), await balance(s, 'p2'), await balance(s, 'p3')]).toEqual([399, 1_000, 1_600])
+  }
+}, 60_000)
+
 describe.each([['public', false], ['private', true]])('a session with a batch program in a %s domain', (_, sealed) => {
   it('folds a payment, answers what is asked, and tells what changed', async () => {
     const { a, clock } = await setUp(sealed)
@@ -162,12 +215,11 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     clock.t += 10
     await send(a, pay('p1', 'p2', 30))
     expect([await balance(a, 'p1'), await balance(a, 'p2')]).toEqual([970, 1_030])
-    const { factId } = await send(a, give('p1', 'p3', 5))
+    await send(a, give('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
     const after = a.captureSnapshot(), ask = { name: READ, ask: utf8('p1') }
     expect(amountOf(await a.queryAtSnapshot(before, DOMAIN, 't0', ask) as Uint8Array)).toBe(1_000)
     expect(amountOf(await a.queryAtSnapshot(after, DOMAIN, 't0', ask) as Uint8Array)).toBe(965)
-    expect(a.requestOf(DOMAIN, factId)).toMatch(/^[0-9a-f]{64}$/u)
     expect(await a.batchTopics(DOMAIN, 't0')).toEqual(['t0'])
     // A program that breaks the interface: whoever writes hears of it at once
     await expect(a.boundOf(DOMAIN, 't0', bad('bound', 'garbage'))).rejects.toThrow('BATCH_PROGRAM_FAULT: message')

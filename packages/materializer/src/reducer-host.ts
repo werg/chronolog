@@ -40,6 +40,8 @@ export interface ReducerSandbox {
    * it in process (`runDerivationJob`).
    */
   runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
+  /** How many `background` jobs may run at a time: fewer than its workers, and none without them. */
+  readonly backgroundRuns?: number
   /** Share a pre-compiled WASI continuation `WebAssembly.Module` across all pool workers. */
   useWasmContinuation?(moduleHash: string, module: WebAssembly.Module): void
   /** Share a verified flat checkpoint `MerklePageFile` memory image across all pool workers. */
@@ -882,6 +884,9 @@ function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: stri
 let inProcessEndpoint: (() => ReducerWorkerEndpoint) | undefined
 export function registerInProcessReducerEndpoint(create: () => ReducerWorkerEndpoint): void { inProcessEndpoint ??= create }
 
+/** Compiles nobody waits on hold hundreds of megabytes each. */
+const MAX_BACKGROUND_RUNS = 4
+
 class WorkerSandbox implements ReducerSandbox {
   readonly #host: WorkerReducerHost
   readonly #sid: number
@@ -901,6 +906,7 @@ class WorkerSandbox implements ReducerSandbox {
   get builtins(): QuickJsSandboxOptions['builtins'] { return this.#options.builtins }
   get jetRegistry(): QuickJsSandboxOptions['jetRegistry'] { return this.#options.jetRegistry }
   get auditMode(): boolean { return this.#options.auditMode === true }
+  get backgroundRuns(): number { return this.#host.parallel ? Math.min(MAX_BACKGROUND_RUNS, this.#host.cap >> 1) : 0 }
 
   /**
    * Whether this sandbox's calls must run in process: its jet registry holds a live jet a reducer
@@ -982,9 +988,11 @@ class WorkerSandbox implements ReducerSandbox {
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
       // A derivation job is long work from its start: by default it waits behind everything else;
       // one a call waits on takes that call's priority and never queues (`DeriveScheduling`)
+      if (env.background === true && !this.#host.parallel) throw new ComputeSkippedError(job.kind)
       const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true })
       this.#host.markJob(worker)
       try {
+        if (env.background === true && worker.loopback) throw new ComputeSkippedError(job.kind)
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
         return await this.#runJobOn(worker, job, env)

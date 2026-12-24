@@ -25,6 +25,9 @@ export const LogStoreKeys = {
   fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
   lockbox: (logId: string, group: string, epoch: string, recipientHex: string) =>
     `log/${logId}/lb/${seg(group)}/${epoch}/${recipientHex}`,
+  /** Which lockbox came when, kept only where the log has another host, which reads by it. */
+  lockboxCame: (logId: string, seq = '') => `log/${logId}/lba/${seq}`,
+  lockboxes: (logId: string) => `log/${logId}/lb/`,
   recipientLockboxes: (logId: string, recipientHex: string) => `log/${logId}/lbr/${recipientHex}/`,
   recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: string) =>
     `log/${logId}/lbr/${recipientHex}/${seg(group)}/${epoch}`,
@@ -40,15 +43,21 @@ export const LogStoreKeys = {
   /** The content roots an entry or a checkpoint names, by who names them (`contentNamer`). */
   contentNames: (logId: string, namer: string) => `log/${logId}/n/${namer}`,
   /** Content nodes of the log whose bytes a read found missing, until a device sends them again. */
+  /** Content that something in the log names and that never came: a copy got the entry without it. */
+  lackedContent: (logId: string, hash = '') => `log/${logId}/lacks/${hash}`,
   lostContent: (logId: string) => `log/${logId}/lost`,
   /** Nodes put ahead of the root that takes them in, by when: what is still loose a day later goes (`sweepContent`). */
   looseContent: (atMs: number, logId: string, hash: string) => `loose/${pad(atMs)}/${logId}/${hash}`,
   /** A log's exported views (their trees and values), apart from its content: nobody fetches them by hash. */
   viewNodes: (logId: string) => `log/${logId}/x/`,
-  /** A log being restored from a replica's history (`beginRestore`), until `completeRestore`. */
-  restoring: (logId: string) => `log/${logId}/restoring`,
-  /** The authority entries that one device adds to a restored log, until they show that it governs it (`restoreRecords`). */
-  adding: (logId: string, by: string) => `log/${logId}/adding/${by}/`,
+  /** Entries of the authority that one device or host gives from its copy, until it says that they are all (`giveCopy`). */
+  given: (logId: string, by: string) => `log/${logId}/given/${by}/`,
+  /** Who was giving when, by the hour: what isn't given to the end a day later goes (`sweepContent`). */
+  givenAt: (atMs: number, logId: string, by: string) => `given/${pad(Math.floor(atMs / 3_600_000) * 3_600_000)}/${logId}/${by}`,
+  /** How far this host has read the lockboxes, here and at another host of the log (`HostCopies`). */
+  boxesRead: (logId: string, host: string) => `log/${logId}/host/${host}`,
+  /** The logs whose authority lists this host beside others. */
+  copied: (logId = '') => `copied/${logId}`,
   seq: 'service/seq',
 } as const
 
@@ -100,11 +109,14 @@ export interface StoredAuthority {
 export interface StoredLogMeta extends StoredGenesis {
   /** Names this store of the log, drawn as it was opened or restored. Its cursors say it: one given out by an earlier store means nothing here. */
   readonly store: string
-  readonly deleted: boolean
+  /** `filling`: another copy is giving it, and it isn't all here yet (`LogService.giveCopy`). Nobody finds it before. */
+  readonly state: 'open' | 'filling' | 'deleted'
   /**
    * The log was given back by a device, or this service met a vote of its own that it doesn't know: more of it can
-   * be elsewhere. A device that governs adds what its copy has beyond this one (`beginRestore`), and a key of this
+   * be elsewhere. A device that governs adds what its copy has beyond this one (`giveCopy`), and a key of this
    * service that has no journal may have voted here before, so it does no more.
    */
   readonly restored?: true
+  /** Some of the content that the log names never came (`lackedContent`). */
+  readonly lacks?: true
 }

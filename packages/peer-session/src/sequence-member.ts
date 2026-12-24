@@ -65,7 +65,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
   if (orderingKey === null) throw new Error('ORDERING_KEY_MISSING: a session votes with its orderingKey')
   // It must outlast the process: a member that forgets what it voted for could vote twice at one height
   if (signing === null) throw new Error('SIGNING_JOURNAL_MISSING: a session votes only with a journal of what its orderingKey signed (`signing`)')
-  const side = session.sequenceHost(domain)
+  const side = await session.sequenceHost(domain)
   const clock = options.clock ?? { now: side.now, after }
   let driver: BatchVoter | CrashCommittee | null = null
   /** The committee the driver was opened for, or that refused to open: each is tried once. */

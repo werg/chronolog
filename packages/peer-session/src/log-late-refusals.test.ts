@@ -185,11 +185,10 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await b.close()
   }, 120_000)
 
-  it('signs a rebaseable write again on the current state under its operation id: it lands exactly once', async () => {
+  it('signs a rebaseable write again on the current state as the same request: it lands exactly once', async () => {
     const { a, b, open, store } = await notesLog()
     const seen: LogRefusal[] = []
     a.onRefusal(r => seen.push(r))
-    await expect(a.submit({ updates: [{ topic: 'notes', input: 'x' }], onLateRefusal: 'rebase' })).rejects.toThrow(/REBASE_NEEDS_OPERATION_ID/u)
     const stale = await staleWrite(a, b, 'three', { operationId: 'input.three', onLateRefusal: 'rebase' })
     // A second tab of the same device opens on the same store and follows the same write: only one
     // of them signs it again
@@ -207,7 +206,9 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     expect(inspected.revisions).toEqual([{ factId: stale.id, code: 'ASSUMPTION_FAILED:notes' }])
     expect(inspected.opId).not.toBe(stale.id)
     // The same request: signed under the same command id, so programs see one operation
-    expect(a.session.knownFact('notes', inspected.opId)?.request!.id).toBe('input.three')
+    const requests = [stale.id, inspected.opId].map(id => a.session.knownFact('notes', id)?.request)
+    expect(requests[1]).toEqual({ id: 'input.three', ends: expect.any(Number) as number })
+    expect(requests[0]).toEqual(requests[1])
     expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
     await a.sync()
     await tab.sync()

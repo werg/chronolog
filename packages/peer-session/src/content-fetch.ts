@@ -1,4 +1,4 @@
-import { compressedCasBodyPlainLength, decodeCasNode, hashCasNodes, inflateCasTransferFrame, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
+import { casNodeHashMatches, compressedCasBodyPlainLength, computeCasHash, decodeCasNode, hashCasNodes, inflateCasTransferFrame, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
 
 /** Local admission limits for one public content-graph traversal, including cached nodes. */
 export interface ContentFetchLimits {
@@ -24,6 +24,12 @@ export const CONTENT_TREE_FETCH_LIMITS: ContentFetchLimits = Object.freeze({
 interface ContentResponse {
   readonly nodes: readonly { readonly hash: string; readonly encoded: Uint8Array; readonly partition: 'public' | 'private' }[]
   readonly absent: readonly string[]
+}
+
+/** Whether `bytes` (a node's encoding, or a raw leaf) hash to `hash`. */
+export function casNodeNamed(hash: string, bytes: Uint8Array): boolean {
+  if (casNodeHashMatches(hash, bytes)) return true
+  try { return computeCasHash(bytes, []) === hash } catch { return false }
 }
 
 const HASH = /^[0-9a-f]{64}$/u

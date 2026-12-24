@@ -6,7 +6,7 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
  * This device's writes, followed until final: a write the fold showed accepted and that is refused
  * later (an earlier-authored write arrived and moved a topic it assumed, its signers refused it as
  * late, the service refused it) never expires unseen. A write submitted with
- * `onLateRefusal: 'rebase'` is signed again on the current state under the same operation id;
+ * `onLateRefusal: 'rebase'` is signed again on the current state as the same request;
  * otherwise, and once rebasing gives up, the refusal is recorded in the device store, listed by
  * `refusals()` (after a reopen too, and in every tab) until the app acknowledges it.
  */
@@ -93,7 +93,7 @@ export interface OwnWritesAccess {
   readonly closed: () => boolean
   /** What the write is now, given its attempts (the access follows rewrites the session made). */
   state(record: OwnWriteRecord): { readonly state: OwnWriteState; readonly attempts: readonly string[] }
-  /** Sign the write again on the current state, under its operation id: the new fact's id. */
+  /** Sign the write again on the current state, as the same request: the new fact's id. */
   rebase(record: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string>
 }
 

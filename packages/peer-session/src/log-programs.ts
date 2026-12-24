@@ -348,18 +348,6 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // Present where the log lets something of this topic change only with an approval: whether this entry has one
           ...(ctx.approved !== undefined ? { approved: ctx.approved } : {}),
         },
-        // `ctx.effectId(slot)`: the request identity `(logId, application, scope, author, commandId)`,
-        // so a retried request derives the same effect ids
-        effectIdentity: {
-          request: {
-            logId: options.logId,
-            topic: 'application',
-            partition: ctx.label === 'public' ? 'public' : `encrypted/${ctx.label}`,
-            author: ctx.authorHex,
-            commandId: ctx.request.id,
-          },
-          prefix: '',
-        },
         named: [...new Set([...ctx.updates.map(u => u.topic), ...ctx.expects])],
         readOnly: false,
         maxFuel: Math.max(1, ctx.meter.remaining),

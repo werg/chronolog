@@ -11,7 +11,7 @@ export function errorMessage(err: unknown): string {
 export const MAX_LOCKBOX_PRESENCE = 4096
 
 /** Maximum entries per restore request. */
-export const RESTORE_PAGE_ENTRIES = 1024
+export const COPY_PAGE_ENTRIES = 1024
 
 /** The ingress rate window when a log names none. */
 export const DEFAULT_INGRESS_WINDOW_MS = 60_000
@@ -30,6 +30,9 @@ export const BOOT_DELTA_ENTRIES = 256
 
 /** Most certificates of the `settled-sequence` lane one `putCertificates` call takes. */
 export const PUT_CERTIFICATES_BATCH = 16
+
+/** Entries one answer about certificates names at most as missing (`CertificatePage.wants`). */
+export const MAX_WANTED = 256
 
 /** Bytes of proofs and ids one `putCertificates` call carries at most, beyond its first certificate. */
 export const PUT_CERTIFICATES_BYTES = 512 * 1024
@@ -209,18 +212,17 @@ export const LOG_SERVICE_METHODS = [
   'putCertificates',
   'submitEntries',
   'submitTogether',
-  'reconcileUnsequenced',
+  'compareCopies',
   'entriesNamed',
   'keys',
   'genesisOf',
-  'beginRestore',
-  'restoreRecords',
-  'completeRestore',
-  'abortRestore',
+  'giveCopy',
   'deleteLog',
+  'copySize',
   'putContent',
   'getContent',
   'holdsContent',
+  'contentSize',
 ] as const satisfies readonly (keyof LogService)[]
 
 export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]

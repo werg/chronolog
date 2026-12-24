@@ -1,5 +1,6 @@
 import { sha256 } from 'chronolog:crypto';
 import { branchAdmissionOf, branchWriteAllowed } from '../../../../protocol/src/branch-policy.ts';
+import { causeOf } from './shared/cause.mjs';
 import { nameContent } from './shared/content-map.mjs';
 import { withDb } from './shared/sqlite-db.mjs';
 
@@ -390,7 +391,7 @@ function push(db, ctx, tx, input) {
       listedAt = Math.max(listedAt, row[1] + 1);
     }
     db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, files, bytes, committed_at, listed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.treeSha, item.treeRef, item.files, item.bytes, parsed.committedAt, listedAt, generation, tx.opId], { mode: 'admin' });
+      [parsed.sha, item.raw, parsed.treeSha, item.treeRef, item.files, item.bytes, parsed.committedAt, listedAt, generation, causeOf(tx)], { mode: 'admin' });
     parsed.parents.forEach((p, idx) => db.exec('INSERT INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
     added.push(parsed.sha);
     trees.push(['commits', 1, item.treeRef]);
@@ -413,7 +414,7 @@ function push(db, ctx, tx, input) {
       return { ok: false, code: 'source:missing_tag_target', detail: parsed.targetSha };
     }
     db.exec('INSERT INTO tags(sha, raw, target_sha, target_type, op_id) VALUES(?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.targetSha, parsed.targetType, tx.opId], { mode: 'admin' });
+      [parsed.sha, item.raw, parsed.targetSha, parsed.targetType, causeOf(tx)], { mode: 'admin' });
     added.push(parsed.sha);
   }
 
@@ -458,7 +459,7 @@ function push(db, ctx, tx, input) {
       if (outcome !== 'conflict') return { ok: false, code: 'source:too_many_refs' };
       conflictRef = null; // the commits stay stored and addressable by SHA
     } else {
-      db.exec('INSERT INTO refs(name, sha, op_id) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET sha = excluded.sha, op_id = excluded.op_id', [target, newSha, tx.opId], { mode: 'admin' });
+      db.exec('INSERT INTO refs(name, sha, op_id) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET sha = excluded.sha, op_id = excluded.op_id', [target, newSha, causeOf(tx)], { mode: 'admin' });
     }
   }
   return { ok: true, ref, sha: newSha, outcome, conflictRef, oldSha: current, added, trees };

@@ -1,7 +1,8 @@
 /** People in a page because of what they are in another log (docs/SHOWN.md §1). */
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { createLogIdentity, LogEntrance } from '@chronolog/peer-session'
+import { createLogIdentity } from '@chronolog/peer-session'
+import { LogEntrance } from '@chronolog/peer-session/entrance'
 import { closeAll, newLog, openLog, service, soon } from './logs.mjs'
 
 const olga = createLogIdentity(), ann = createLogIdentity()

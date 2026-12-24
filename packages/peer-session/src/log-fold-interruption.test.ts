@@ -2,7 +2,7 @@ import { QuickJsSandbox, type ReducerInvocationInput, type ReducerSandbox } from
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
-import { LogApplicationSession } from './log-application.js'
+import { LogApplicationSession, type LogOperationInspection } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -271,9 +271,11 @@ describe('a fold interrupted by a fault of this device', () => {
     await vi.waitFor(() => { expect(page2.status.interruptedFolds).toMatchObject([{ reason: 'host-fault', resting: true }]) }, { timeout: 30_000 })
     expect(runs).toBe(3)
     // It rests, whatever else is folded and synced meanwhile, and the write behind it says so
-    const op = await page2.write('doc', 'see', { ref: null })
+    const op = await page2.write('doc', 'see', { ref: null }), told: LogOperationInspection[] = [], end = new AbortController()
+    const listening = (async () => { for await (const seen of page2.operations.subscribe({ operationId: op.operationId, signal: end.signal })) told.push(seen) })().catch(() => undefined)
     for (let i = 0; i < 3; i++) await page2.sync()
     await new Promise(resolve => setTimeout(resolve, 1_500))
+    expect(told.at(-1)).toMatchObject({ materialized: null, pending: { reason: 'host-fault', resting: true, message: expect.stringContaining('could not allocate memory') as string } })
     expect(await op.inspect()).toMatchObject({ status: 'provisional', materialized: null, pending: { reason: 'host-fault', resting: true } })
     expect(runs).toBe(3)
     failing = false
@@ -281,6 +283,9 @@ describe('a fold interrupted by a fault of this device', () => {
     expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
     expect(runs).toBe(4)
     expect(page2.status.interruptedFolds).toEqual([])
+    await vi.waitFor(() => { expect(told.at(-1)).toMatchObject({ materialized: { outcome: 'accepted' }, pending: null }) })
+    end.abort()
+    await listening
     await page2.close()
     await writer.close()
   }, 120_000)

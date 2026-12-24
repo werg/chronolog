@@ -8,10 +8,11 @@ import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
 import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
+import { LogEntrance, type LogEntered } from './log-entrance.js'
 import {
-  createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
+  createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession,
   LogService, LogSession, reconcilePeerSessions, sealGroupLockbox, seatSecretsIn, signHostRequest,
-  type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
+  type AuthorityAssertion, type HostRequestAction, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
 const GROUP = 'b2'.repeat(32), DOMAIN = 'payroll'
@@ -110,17 +111,16 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
     submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
     submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, ...note }] }),
-    reconcileUnsequenced: host => host.reconcileUnsequenced(logId, domain, { v: 1, ranges: [] }, reader()),
+    compareCopies: host => host.compareCopies(logId, { [domain]: { v: 1, ranges: [] } }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
     genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),
-    beginRestore: host => host.beginRestore({ genesis: { v: 2, logId } } as never),
-    restoreRecords: host => host.restoreRecords(logId, {} as never, req('restore_log', { step: {} as never })),
-    completeRestore: host => host.completeRestore(logId, req('restore_log', { step: {} as never })),
-    abortRestore: host => host.abortRestore(logId, req('restore_log', { step: {} as never })),
+    giveCopy: host => host.giveCopy(logId, { domain, keys: [] }, req('give_copy', { domain, end: 'log' })),
     deleteLog: host => host.deleteLog(req('delete_log', {})),
     putContent: host => host.putContent(req('put_content', { nodes: [node], roots: [node.hash] })),
     getContent: host => host.getContent(logId, ['a'.repeat(64)]),
     holdsContent: host => host.holdsContent(logId, ['a'.repeat(64)]),
+    contentSize: host => host.contentSize(['a'.repeat(64)]),
+    copySize: host => host.copySize(req('copy_size', {})),
   }
 }
 
@@ -188,7 +188,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
         boot: () => p.host.boot({ logId: p.logId }), pull: () => p.host.pullAfter(p.logId, 'authority', ''), domain: () => p.host.pullAfter(p.logId, DOMAIN, ''),
         genesis: () => p.host.genesisOf(p.logId), checkpoint: () => p.host.getLatestCheckpoint(p.logId, 'authority'), keys: () => p.host.keys(p.logId, [p.owner.id]),
         certificates: () => p.host.certificatesAfter(p.logId, 'authority', 0), ids: () => p.host.entriesNamed(p.logId, 'authority', []),
-        reconcile: () => p.host.reconcileUnsequenced(p.logId, 'authority', { v: 1, ranges: [] }),
+        reconcile: () => p.host.compareCopies(p.logId, { authority: { v: 1, ranges: [] } }),
       })) {
         const answer = await answerOf(call)
         expect(answer, name).toMatch(/^refused (?:LOG_PRIVATE|PULL_UNAUTHORIZED)/u)
@@ -494,8 +494,8 @@ describe('one signed read request serves for the log until it is five minutes ol
       () => p.host.standing(p.logId, taken), () => p.host.fetchLockbox(p.logId, taken), () => p.host.listLockboxes(p.logId, taken),
       () => p.host.lockboxPresence(p.logId, taken), () => p.host.storeLockboxes(p.logId, taken), () => p.host.putContent(taken), () => p.host.deleteLog(taken),
       () => p.service.authorizeSignalWatch(taken),
-      () => p.host.restoreRecords(p.logId, {} as never, taken), () => p.host.completeRestore(p.logId, taken), () => p.host.abortRestore(p.logId, taken),
-    ]) expect(await answerOf(call)).toMatch(/REQUEST_MISMATCH|REQUEST_INVALID|BODY_INVALID|RESTORE_UNAUTHORIZED|RESTORE_NOT_BEGUN/u)
+      () => p.host.giveCopy(p.logId, { domain: DOMAIN, keys: [] }, taken),
+    ]) expect(await answerOf(call)).toMatch(/REQUEST_MISMATCH|REQUEST_INVALID|BODY_INVALID|COPY_UNAUTHORIZED/u)
     expect((await p.host.pullAfter(p.logId, DOMAIN, '', { reader })).entries).toHaveLength(1)
   })
 

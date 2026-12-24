@@ -157,7 +157,7 @@ function getArguments(url: URL): unknown {
 
 async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
   const args = decodeCompactContentQuery(new URL(request.url))
-  if (args === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getContent requires compact query parameters l and h' })
+  if (args === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getContent requires the compact query parameter h, and l where it names a log' })
   try {
     const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
@@ -216,7 +216,7 @@ async function blobByGet(
   handlerOptions?: Pick<LogServiceHandlerOptions, 'maxStreamPackBytes' | 'maxStreamPackNodes'>,
 ): Promise<Response> {
   const parsed = decodeCompactBlobQuery(new URL(request.url))
-  if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires compact query parameters l and h' })
+  if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires the compact query parameter h, and l where it names a log' })
   const { logId, hash, mediaType, encoding } = parsed
   const wantGzip = encoding === 'gzip'
   const contentType = mediaType === 'wasm'

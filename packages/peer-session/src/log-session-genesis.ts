@@ -114,7 +114,7 @@ export function forkBaseThroughMs(base: ForkBase): number | null {
  * (`forkBaseThroughMs`). The base is every parent fact through its last tail fact in authored
  * order, so each one is dated before the copy and refused there as any fact dated before its
  * genesis (`BEFORE_GENESIS`): a base fact the copy folded into its initial bindings never enters it
- * again, by a family import or by direct delivery. Refused at `openLog`, `beginRestore` and by
+ * again, by a family import or by direct delivery. Refused at `openLog`, `giveCopy` and by
  * every session (`FORK_BASE_AFTER_GENESIS`).
  */
 export function assertForkBaseBeforeGenesis(genesis: Pick<DomainLogGenesis, 'createdAtMs' | 'origin'>): void {

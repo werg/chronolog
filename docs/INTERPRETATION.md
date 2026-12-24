@@ -32,9 +32,8 @@ Never treat an arbitrary host-supplied JSON value as a verified permission merel
 
 ## Identity and acceptance
 
-A command's identity is its logical request (`commandRequestKey`: log, owner topic, public or
-encrypted-group partition, author and command ID), so equivalent retries keep one identity. Effect
-IDs (`applicationEffectId`) derive from that request, a slot and a generation. Pinned engine and
+An entry is named by its id, and what it asks for by its request, which a retry keeps
+([the signed format](ENTRY_FORMAT.md#3-one-id-one-signature)). Pinned engine and
 journal manifests are named by `interpretationCommitment`. More evidence for the same facts does not
 change what was computed. Missing data, unsupported execution and deterministic application rejection have
 different results. If a program imports declared SQLite but the host lacks the pinned driver, replay
@@ -47,15 +46,8 @@ components within it. A transaction can inspect immutable `tx.intent`,
 `tx.updates`, its zero-based `tx.updateIndex`, and the
 working state of earlier component updates. Rejection discards all application writes and new intentions.
 
-A logical request has a signed log/owner, immutable public or encrypted-group scope, author and command ID. Receipts preserve its canonical key across fork partition projections. Equivalent retries do not duplicate
-effects; conflicting semantic input under the same key is rejected. Effect IDs use that logical
-request, a deterministic slot and an explicit generation. A fresh generation is an explicit new
-intention. A command can call `ctx.effectId(slot, generation = 0)` to store the same identity in
-application state and emit an event with `{ topic, slot, generation, payload }`. Unspecified event
-slots are `update/${tx.updateIndex}/event/${localOrdinal}`, where the ordinal indexes that component
-update's returned event array. Explicit semantic slots are shared across the atomic request and
-must be unique. For a retained feed, declare that same slot on the emitted event and store
-`ctx.effectId(slot)` as its row key. Top-level queries have no current command identity.
+A command names what it sets off with `ctx.effectId(slot)`: a hash of the entry's id, the command's place in the entry and the slot. So the same
+entry gives the same ids on every device, and another entry gives others. A query has no entry and can't ask for one.
 
 The runtime never silently creates a new signed request after a later authority change.
 

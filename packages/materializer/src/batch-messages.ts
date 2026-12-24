@@ -74,7 +74,7 @@ const topicOf = (topic: BatchTopic | BatchUnseenTopic): CborValue => topic.state
   : record({ name: topic.name, root: topic.state?.root, keys: keysOf(topic.keys) })
 const bytesOf = ({ payload, seal }: BatchBytes): Fields => ({ payload, seal })
 const factOf = (fact: BatchFact): CborValue =>
-  record({ id: fact.id, request: fact.request, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact) })
+  record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact) })
 
 const beforeOf = (before: BatchBefore): Fields => ({ from: hexToBytes(before.module), was: before.config })
 const soOf = (root: Uint8Array | undefined, next: BatchPlaceToGoOn): CborValue => record({ root, at: next.at, left: BigInt(next.left) })
@@ -494,7 +494,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
         if (a.has('so')) a.map('so', s => { nextOf(s); if (s.has('root')) s.hash('root') })
         return null
       }) : r.map('fact', f => {
-        f.hash('id'); f.hash('request'); f.whole('atMs')
+        f.hash('id'); f.whole('atMs')
         if (f.has('author')) f.hash('author')
         return { payload: f.bytes('payload'), seal: f.bytes('seal') }
       }),

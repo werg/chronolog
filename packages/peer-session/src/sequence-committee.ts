@@ -45,8 +45,11 @@ export interface SequenceCommitteeHost {
    * Asked only under a policy with `stateBefore`.
    */
   appState?(chain: SequenceChain, format: string, key?: number): string | null
-  /** Judge a peer's batch over `chain`. Its height, `prev`, times, form and the application's state are checked already. */
-  validate(batch: SequenceBatch, chain: SequenceChain): BatchVerdict | Promise<BatchVerdict>
+  /**
+   * Judge a peer's batch over `chain`. Its height, `prev`, times, form and the application's state are checked already.
+   * `stands`: enough members are for it already, or its proposer alone answers for what it left out: what came to be known since counts no more.
+   */
+  validate(batch: SequenceBatch, chain: SequenceChain, stands: boolean): BatchVerdict | Promise<BatchVerdict>
   /** The new state keys this member holds, for a driver whose members tell each other. */
   stateKeys?(): readonly number[]
   /** This member puts `batch` to the vote (what `propose` gave). */
@@ -200,7 +203,7 @@ export interface VerdictNotes {
 }
 
 /** What a member makes of a batch over `chain`: its place, form, time and application state here, the rest by the host. */
-export async function batchVerdict(options: SequenceCommitteeOptions, now: number, chain: SequenceChain, batch: SequenceBatch, seen: VerdictNotes): Promise<BatchVerdict> {
+export async function batchVerdict(options: SequenceCommitteeOptions, now: number, chain: SequenceChain, batch: SequenceBatch, stands: boolean, seen: VerdictNotes): Promise<BatchVerdict> {
   if (batch.height !== chain.height + 1 || batch.prev !== chain.head || batch.atMs <= chain.atMs || batch.authorityMs < chain.authorityMs) return 'invalid'
   if (certificateProblem({ v: 1, logId: options.logId, domain: options.domain, batch, proof: new Uint8Array() }) !== null) return 'invalid'
   if (batch.stateBefore?.format !== options.policy.stateBefore) return 'invalid'
@@ -214,7 +217,7 @@ export async function batchVerdict(options: SequenceCommitteeOptions, now: numbe
     const other = otherAppState(options, chain, batch)
     if (other !== null) { seen.mismatch(other); return 'invalid' }
   }
-  return await options.host.validate(batch, chain)
+  return await options.host.validate(batch, chain, stands)
 }
 
 export function appStateStatus(options: SequenceCommitteeOptions, mismatch: AppStateMismatch | null): SequenceCommitteeStatus['appState'] {

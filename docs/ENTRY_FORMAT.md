@@ -213,7 +213,8 @@ counts. All others are refused with `operation:counted` and the id of that one, 
 - **The person** is the account that the key belongs to at the entry's date, or the key itself where it has none.
 - **Refused by its date:** an end earlier than the entry's date (`operation:over`), or more than 32 days after it (`operation:too_far`).
 - **Signed anew,** a late entry keeps id and end. If the new date is past the end, it is refused with `operation:over`, and the person is told so.
-- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name.
+- **In an application** it is `submit({ …, once: { name, ends } })`: the device works out the id from the name. A write that the device may sign again
+  while the first entry isn't out for good (`onLateRefusal: 'rebase'`) has an end by itself, 32 days after its date.
 - **The mark** is that of a row which can be taken once: `K(once)` over `BLAKE3(CBOR([taker, [log, domain], map])) ‖ place`. `map` is the path of the map
   that the row stands in, `place` where the state tree keeps the row's own key (`STATE_TREE.md` §1). For a request `taker` is the person, log and domain
   are its own, `map` is `["request", ends]` and the key is the request's id. For a row of another log ([Going by another log](SHOWN.md)) `taker` is where
@@ -284,7 +285,8 @@ Every signature is ML-DSA-65 (FIPS 204) over the message itself, with the contex
 
 **Whatever is signed names its signer by this id:** entries, votes and the roots in them, live signals, the authority's statements, and the genesis with
 its settlement policies. Whole keys stand in three places only: the genesis's `issuers`, who are not on the log and could not be asked for theirs, the
-members of an ordering policy (a pure verifier checks their batches, whose certificates name them by their place there), and an invitation, whose key signs
+members of an ordering policy (every reader needs all of them to check a batch, whose certificate names them by their place there, and whoever orders
+need not be a device of the log, so nobody could be asked for theirs; ids would save nothing), and an invitation, whose key signs
 once and belongs to nobody.
 
 **Keys travel beside, each once.** Whoever sends something signed adds a list of whole keys, `[scheme, key]`: those the other side lacks as far as the
@@ -667,6 +669,7 @@ enters it in the authority first.
 | `open_join` | |
 | `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account`, or `seat` [source, number]: somebody who came in by their seat in another log |
 | `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |

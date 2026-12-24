@@ -6,11 +6,8 @@ export { seedStandardModules }
 export * from '../../protocol/src/effect-values.js'
 export * from './effect-release.js'
 export * from './effect-delivery.js'
-/**
- * The ids `ctx.effectId` gives a program, for a reader that holds the signed request and no session.
- * The request's topic is `application`; its `commandId` is the id of the entry's request.
- */
-export { applicationEffectId, commandRequestKey, type CommandRequestIdentity } from '@chronolog/protocol'
+/** The ids `ctx.effectId` gives a program, for a reader that holds the entry and no session. */
+export { effectId } from '@chronolog/kernel'
 
 /**
  * Put the closed `chronolog/effects` program on a page log's `topic` (default `effects`) and seal

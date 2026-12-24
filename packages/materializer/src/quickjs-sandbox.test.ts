@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, perfCounters, utf8 } from '@chronolog/canonical'
-import { applicationEffectId, type JsonValue } from '@chronolog/protocol'
+import { effectId } from '@chronolog/kernel'
+import type { JsonValue } from '@chronolog/protocol'
 import type { DomainAuthorHead } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { CRYPTO_BUILTIN_ID, OperationalTimeoutError, QuickJsSandbox, type ReducerInvocationInput } from './quickjs-sandbox.js'
@@ -143,17 +144,16 @@ describe('QuickJsSandbox ctx', () => {
     const { sandbox, input } = await setup(`
       export default { reduce(state, tx, ctx) {
         if (!ctx.can('writer')) ctx.reject('denied');
-        return { ok: true, state: [ctx.topic('t'), ctx.effectId('send'), ctx.effectId('send', 1)] };
+        return { ok: true, state: [ctx.topic('t'), ctx.effectId('send'), ctx.effectId('other')] };
       } };
     `)
     context.onTestFinished(() => sandbox.dispose())
-    const request = { logId: 'ab'.repeat(32), topic: 'application', partition: 'public', author: TX.author, commandId: TX.operationId } as const
     const run = (grants: string[]) => value(sandbox, input({
       topics: { t: 3 }, authorityGrants: { [TX.author]: grants },
-      effectIdentity: { request, prefix: '' },
+      tx: { ...TX, factId: 'cd'.repeat(32), updateIndex: 2 },
     }))
     expect(await run(['writer'])).toEqual({ ok: true, state: [
-      3, applicationEffectId(request, 'send'), applicationEffectId(request, 'send', 1),
+      3, ...['send', 'other'].map(slot => bytesToHex(effectId(hexToBytes('cd'.repeat(32)), 2, slot))),
     ] })
     expect(await run([])).toMatchObject({ ok: false, code: 'denied' })
   })

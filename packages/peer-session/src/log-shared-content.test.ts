@@ -3,6 +3,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { contentInStore } from './content-host.js'
+import { catWasm, RUNNER } from './wasi-cat.fixture.js'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -15,7 +17,6 @@ import {
   createLogIdentity,
   type DomainLogGenesis,
   type LogPrincipalIdentity,
-  type ContentFallback,
   type LogServiceApi,
 } from './log-session.js'
 
@@ -43,7 +44,7 @@ async function sharedImage() {
   return {
     img,
     store,
-    source: { store, holdsWhole: async (hash: string) => img.nodes.has(hash) },
+    source: contentInStore({ store, whole: async hashes => hashes.map(hash => img.nodes.has(hash)) }),
   }
 }
 
@@ -114,7 +115,7 @@ describe('an image every page of a host shares', () => {
 
   it('the service answers only from records: a shared root, a checked root, never a node it was not told is whole', async () => {
     const shared = await sharedImage()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [shared.source] })
     const genesis = await page(host, createLogIdentity())
     const other = 'ab'.repeat(32)
     expect(await host.holdsContent(genesis.logId, [shared.img.root, other, shared.img.root])).toEqual({ held: [shared.img.root] })
@@ -153,57 +154,10 @@ describe('an image every page of a host shares', () => {
   })
 })
 
-// --- A WASI program that prints one file: `cat <path>` with the path built in ---
-
-const uleb = (n: number): number[] => { const out: number[] = []; let v = n >>> 0; do { let b = v & 0x7f; v >>>= 7; if (v !== 0) b |= 0x80; out.push(b) } while (v !== 0); return out }
-const str = (s: string): number[] => { const b = utf8(s); return [...uleb(b.byteLength), ...b] }
-const section = (id: number, body: number[]): number[] => [id, ...uleb(body.length), ...body]
-const i32 = (n: number): number[] => {
-  const out: number[] = [0x41]
-  let v = n | 0, more = true
-  while (more) { let b = v & 0x7f; v >>= 7; if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) more = false; else b |= 0x80; out.push(b) }
-  return out
-}
-function catWasm(path: string): Uint8Array {
-  const at = 64, name = utf8(path)
-  const data = new Uint8Array(at + name.byteLength)
-  data.set(name, at)
-  const IOV = 0, NREAD = 8, FD = 12, BUF = 512
-  const body = [0,
-    // path_open(3, 0, path, len, 0, 0, 0, 0, &fd)
-    ...i32(3), ...i32(0), ...i32(at), ...i32(name.byteLength), ...i32(0), 0x42, 0, 0x42, 0, ...i32(0), ...i32(FD), 0x10, 2, 0x1a,
-    // fd_read(fd, iov{BUF, 256}, 1, &n)
-    ...i32(IOV), ...i32(BUF), 0x36, 2, 0, ...i32(IOV + 4), ...i32(256), 0x36, 2, 0,
-    ...i32(FD), 0x28, 2, 0, ...i32(IOV), ...i32(1), ...i32(NREAD), 0x10, 1, 0x1a,
-    // fd_write(1, iov{BUF, n}, 1, &n)
-    ...i32(IOV + 4), ...i32(NREAD), 0x28, 2, 0, 0x36, 2, 0,
-    ...i32(1), ...i32(IOV), ...i32(1), ...i32(NREAD), 0x10, 0, 0x1a,
-    0x0b]
-  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, [3, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0, 0x60, 9, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f, 1, 0x7f]),
-    ...section(2, [3, ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0, 0, ...str('wasi_snapshot_preview1'), ...str('fd_read'), 0, 0,
-      ...str('wasi_snapshot_preview1'), ...str('path_open'), 0, 2]),
-    ...section(3, [1, 1]),
-    ...section(5, [1, 0x01, 1, 2]),
-    ...section(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 3]),
-    ...section(10, [1, ...uleb(body.length), ...body]),
-    ...section(11, [1, 0x00, ...i32(0), 0x0b, ...uleb(data.byteLength), ...data]),
-  ])
-}
-
-const RUNNER = `import { derive } from 'chronolog:derive';
-export default {
-  reduce(state, tx, ctx) {
-    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['cat'], timeMs: tx.authorTimestampMs, intentId: tx.opId }, context: {} });
-    return { ok: true, state: out.rejected ?? out.stdout };
-  },
-  query(state) { return state ?? null; },
-};`
-
 describe('a run of a descriptor that names an image', () => {
   it('a device that votes opens the page with the requests and the bytes of one that does not', async () => {
     const { img, source } = await sharedImage()
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: source }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [source] }), owner = createLogIdentity(), reader = createLogIdentity(), voter = createLogIdentity(), seen = traffic()
     const finality = { signers: { roles: ['owner'] }, quietMs: 600_000, intervalMs: 0 } as const
     const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['os'], finality }] })
     const { session, cas } = await device(host, genesis, owner, seen)
@@ -248,7 +202,7 @@ describe('a run of a descriptor that names an image', () => {
     const unused = (await putTreeDag(sharedCas, Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`f${i}`, new Uint8Array(70_000).fill(i)])), 'public')).ref
     const imageRef = await putWasiImage(sharedCas, { data, unused })
     const imageNodes = await sharedCas.reachable([imageRef.slice('cas:sha256-'.length)])
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store, holdsWhole: async h => imageNodes.has(h) } })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [contentInStore({ store, whole: async hashes => hashes.map(h => imageNodes.has(h)) })] })
     const owner = createLogIdentity()
     const genesis = await page(host, owner)
 
@@ -297,9 +251,9 @@ function faulty(host: LogServiceApi, fault: { tamper?: string; down?: boolean })
   })
 }
 
-async function reader(host: LogServiceApi, genesis: DomainLogGenesis, who: LogPrincipalIdentity, contentSources?: readonly ContentFallback[]) {
+async function reader(host: LogServiceApi, genesis: DomainLogGenesis, who: LogPrincipalIdentity) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...(contentSources ? { contentSources } : {}) })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   return { session, cas }
 }
 
@@ -315,27 +269,11 @@ function link(a: LogSession, b: LogSession, budget?: number) {
   return { serving, asking, violations, stop: () => stop.abort() }
 }
 
-/** Another host's shared store of the image, as a fallback source (its public node route). */
-function otherHost(store: MemoryBytesStore, asked: string[][], tamper: string | null = null): ContentFallback {
-  const cas = new ContentAddressedStore({ store })
-  return {
-    async getNodes(hashes) {
-      asked.push([...hashes])
-      const out = []
-      for (const hash of hashes) {
-        const raw = await cas.getRaw(hash, 'public')
-        if (raw !== null) out.push({ hash, encoded: hash === tamper ? Uint8Array.from(raw, (b, i) => i === 0 ? b ^ 1 : b) : raw })
-      }
-      return out
-    },
-  }
-}
-
 describe('a content read the host fails', () => {
   it('a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails', async () => {
     const shared = await sharedImage()
     const { img } = shared
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [shared.source] })
     const owner = createLogIdentity()
     const genesis = await page(service, owner)
     const bad = [...img.nanoNodes].find(h => h !== img.nano)!
@@ -363,36 +301,10 @@ describe('a content read the host fails', () => {
     } finally { linked.stop() }
   }, 120_000)
 
-  it('with the host down, the read takes the nodes from another host, skipping a source whose bytes do not hash', async () => {
-    const shared = await sharedImage()
-    const { img } = shared
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
-    const owner = createLogIdentity()
-    const genesis = await page(service, owner)
-    const fault = { down: true }
-    const host = faulty(service, fault)
-
-    await expect((await reader(host, genesis, owner)).session.fetchContent([img.nano])).rejects.toThrow('HOST_DOWN')
-
-    const askedBad: string[][] = [], askedGood: string[][] = []
-    const r = await reader(host, genesis, owner, [otherHost(shared.store, askedBad, img.nano), otherHost(shared.store, askedGood)])
-    await expect(r.session.fetchContent([img.nano])).resolves.toBe(img.nanoNodes.size)
-    const sharedCas = new ContentAddressedStore({ store: shared.store })
-    for (const hash of img.nanoNodes) expect(await r.cas.getRaw(hash, 'public'), 'every node the read took hashes to its name').toEqual(await sharedCas.getRaw(hash, 'public'))
-    // The first source's wrong root was refused, and only it was asked of the second
-    expect(askedBad[0]).toEqual([img.nano])
-    expect(askedGood[0], 'a refused node is asked of the next source').toEqual([img.nano])
-    // Only the nodes nano reads, never bc's
-    expect(new Set([...askedBad, ...askedGood].flat().filter(h => !img.nanoNodes.has(h)))).toEqual(new Set())
-    // Nothing anywhere: the host's error stands
-    const none = await reader(host, genesis, owner, [{ getNodes: async () => [] }])
-    await expect(none.session.fetchContent([img.bc])).rejects.toThrow('HOST_DOWN')
-  }, 120_000)
-
   it('a peer answering a node with other bytes, or one it was not asked for, breaks the link', async () => {
     const shared = await sharedImage()
     const { img } = shared
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [shared.source] })
     const owner = createLogIdentity()
     const genesis = await page(service, owner)
     const peer = await reader(service, genesis, owner)
@@ -413,7 +325,7 @@ describe('a content read the host fails', () => {
   it('a peer serves only nodes it holds, within its link\'s byte budget, and names the rest at once', async () => {
     const shared = await sharedImage()
     const { img } = shared
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: shared.source })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [shared.source] })
     const owner = createLogIdentity()
     const genesis = await page(service, owner)
     const peer = await reader(service, genesis, owner)
@@ -476,8 +388,8 @@ it('stages immutable batches concurrently and claims roots only after every uplo
 }, 30000)
 
 
-it('composeSharedContentSources + parentLogSharedContentSource exposes a public parent log CAS read-through to a forked child log', async () => {
-  const { composeSharedContentSources, parentLogSharedContentSource } = await import('./log-service.js')
+it('a log that is a copy of another reads the content of that one, and nothing else its store has', async () => {
+  const { contentOfLog } = await import('./log-service.js')
   const shared = await sharedImage()
   const parentStore = new MemoryBytesStore()
   const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore })
@@ -488,14 +400,13 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   const ckpt = await writer.cas.put(utf8('warm-cpython-ckpt'), [leaf], 'public')
   await writer.session.publishContent([ckpt])
 
-  const childSource = composeSharedContentSources([
-    shared.source,
-    parentLogSharedContentSource({ logId: parentGenesis.logId, store: parentStore }),
-  ])
+  // Another log of the same store
+  const other = await page(parentHost, owner), beside = await device(parentHost, other, owner, traffic()), theirs = await beside.cas.put(utf8('of another log'), [], 'public')
+  await beside.session.publishContent([theirs])
   const childHost = new LogService({
     identity: createLogIdentity(),
     store: new MemoryBytesStore(),
-    sharedContent: childSource,
+    content: [shared.source, contentOfLog({ logId: parentGenesis.logId, store: parentStore })],
   })
   const childGenesis = await page(childHost, owner)
   // Child reports both admitted shared image AND parent-published checkpoint as held whole!
@@ -505,8 +416,8 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   const got = await childHost.getContent(childGenesis.logId, [ckpt], { closure: true })
   expect(got.absent).toEqual([])
   expect(got.nodes.map(n => n.hash).sort()).toEqual([ckpt, leaf].sort())
-  // Non-public keys are never exposed through parentLogSharedContentSource
-  expect(await childSource.store.get(`log/${parentGenesis.logId}/meta`)).toBeNull()
+  expect((await childHost.getContent(childGenesis.logId, [theirs])).absent).toEqual([theirs])
+  expect((await childHost.getContent(null, [ckpt, theirs])).absent).toEqual([theirs])
 })
 
 it('a progress listener does not force another walk of a complete public tree', async () => {

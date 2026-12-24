@@ -20,7 +20,7 @@ export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
-import { wasiProgramBuilds, type ProgramBuilds } from './program-builds.js'
+import { BuildsAhead, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
@@ -40,6 +40,8 @@ function isWasiQuantum(inputs: JsonValue): boolean {
   const quantum = inputs.quantum
   return quantum != null && typeof quantum === 'object' && !Array.isArray(quantum)
 }
+
+const buildsAhead = new WeakMap<object, BuildsAhead>()
 
 /** A granted ref names content that is no descriptor. The reducer sees `DERIVE_DESCRIPTOR_INVALID`. */
 class NoDescriptorError extends Error {
@@ -212,6 +214,7 @@ export interface DerivationTableOptions {
   readonly sandbox: {
     invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult>
     runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
+    readonly backgroundRuns?: number
   }
   /** Descriptors (`cas:sha256-`) the binding may ask for. */
   readonly allowed: ReadonlySet<string>
@@ -254,6 +257,8 @@ export interface DerivationTableOptions {
    * eligible claims in `trust` mode. `sealed`: in a private domain, where copies of them lie, by one claimer or several.
    */
   readonly fetchClaimNodes?: (hashes: readonly string[], sealed?: readonly (readonly [hash: string, at: string])[]) => Promise<void>
+  /** A program names this image: the image and all it links belong to no log, and are asked for without naming one. */
+  readonly imageNamed?: (hash: string) => Promise<void>
   /**
    * A claimed answer came with its claimers' working set as advice (`hotPages`, a
    * `chronolog-machine-hot-pages/v1` node): a session may prefetch the pages its machine or process
@@ -997,6 +1002,7 @@ export class DerivationTable implements DeriveHost {
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
       reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}), ...(run.usage !== undefined ? { usage: run.usage } : {}) }
     if (run.observed !== undefined) this.#observed.set(answer, run.observed)
+    if (d.profile === WASI_PROC_V3_PROFILE && run.libraries !== undefined) this.#buildAhead(d, run.libraries)
     if (d.profile !== CONTINUATION_PROFILE) return answer
     // A reducer can execute without a ContinuationChain. Persist the exact predecessor
     // before making it eligible for a later request, including after a failed write.
@@ -1038,6 +1044,7 @@ export class DerivationTable implements DeriveHost {
     const fetch = this.#options.fetchClaimNodes
     if (fetch === undefined || d.profile !== WASI_PROC_V3_PROFILE || d.image === undefined) return
     const hash = parseCasRef(d.image)
+    await this.#options.imageNamed?.(hash).catch(() => {})
     if ((await this.#options.cas.get(hash, this.#readPartition)) !== null) return
     await fetch([hash]).catch(() => {})
   }
@@ -1099,6 +1106,7 @@ export class DerivationTable implements DeriveHost {
     }
     const roots = async (): Promise<void> => {
       if (d.image !== undefined) {
+        await this.#options.imageNamed?.(parseCasRef(d.image)).catch(() => {})
         const image = await unheld([parseCasRef(d.image)])
         if (image.length > 0) await fetch(image, { links: false })
       }
@@ -1767,6 +1775,32 @@ export class DerivationTable implements DeriveHost {
     return res.ok && res.value === true
   }
 
+  /** `builds` for a run: one it takes is fetched first. */
+  #runBuilds(builds: ProgramBuilds): WasiProgramBuilds {
+    return wasiProgramBuilds(builds, this.#options.prefetchRun)
+  }
+
+  /** One for all tables over a sandbox: a step's preview, its commit and the step that loads the library share it. */
+  get #ahead(): BuildsAhead {
+    const { sandbox } = this.#options
+    let ahead = buildsAhead.get(sandbox)
+    if (ahead === undefined) buildsAhead.set(sandbox, ahead = new BuildsAhead())
+    return ahead
+  }
+
+  /** The builds a process of `d` takes when it loads `libraries`, made (or fetched) on workers with nothing better to do. */
+  #buildAhead(d: WasiProcV3Descriptor, libraries: readonly string[]): void {
+    const { sandbox, builds, cas, prefetchRun } = this.#options
+    const runs = sandbox.backgroundRuns ?? 0
+    if (builds === undefined || sandbox.runJob === undefined) return
+    for (const file of libraries) {
+      this.#ahead.add(`${this.partition}:${d.program}:${file}`, runs, this.#runBuilds(builds), async programBuilds => {
+        if (prefetchRun !== undefined) await prefetchRun([parseCasRef(file)])
+        await sandbox.runJob!({ kind: 'side-build', descriptor: d, file, partition: this.partition }, { cas, programBuilds, background: true })
+      })
+    }
+  }
+
   /**
    * A WASI run, where the sandbox's host runs reducer calls (`ReducerSandbox.runJob`: a reducer
    * worker, so a long run never stalls this thread), else here. `runDerivationJob` runs it either way.
@@ -1779,7 +1813,7 @@ export class DerivationTable implements DeriveHost {
     // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
       ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
-      ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds, this.#options.prefetchRun) }) }
+      ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }) }
     if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
@@ -1794,7 +1828,7 @@ export class DerivationTable implements DeriveHost {
    * names what it had read by then; a machine host that fails names nothing, so its read set is the
    * whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[]; usage?: UsageVector }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[]; libraries?: readonly string[]; usage?: UsageVector }> {
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({
@@ -1854,7 +1888,8 @@ export class DerivationTable implements DeriveHost {
       // No cross-view reuse for a quantum that queried a log topic.
       const log = (res.reads as { log?: unknown } | undefined)?.log
       const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
-      return { ...used, output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
+      return { ...used, output: res.output, reads: storedWasiProcV3Reads(reads as JsonValue, request.context), observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}),
+        ...('libraries' in res && res.libraries !== undefined ? { libraries: res.libraries } : {}) }
     }
     await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []

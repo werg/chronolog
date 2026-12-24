@@ -20,16 +20,16 @@ function b64uToHex(b64u: string): string | null {
 }
 
 /**
- * Encode compact `GET /getContent` query string (`l=<logId>&h=<b64u1>,<b64u2>[&e=deflate-raw][&c=1]`).
+ * Encode compact `GET /getContent` query string (`[l=<logId>&]h=<b64u1>,<b64u2>[&e=deflate-raw][&c=1]`).
  * Base64url 43-char hashes fit ~64 hashes in < 3 KiB, staying 100% GET-cacheable at browser + CDN.
  */
 export function encodeCompactContentQuery(
-  logId: string,
+  logId: string | null,
   hashes: readonly string[],
   options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
 ): string {
   const params = new URLSearchParams()
-  params.set('l', logId)
+  if (logId !== null) params.set('l', logId)
   if (hashes.length > 0) {
     params.set('h', hashes.map(h => (HEX32_RE.test(h) ? hexToB64u(h) : h)).join(','))
   }
@@ -43,13 +43,14 @@ export function encodeCompactContentQuery(
 /** Decode compact `GET /getContent` query string into `getContent(logId, hashes, options?)` arguments. */
 export function decodeCompactContentQuery(
   url: URL,
-): [string, string[]] | [string, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
+): [string | null, string[]] | [string | null, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
   for (const key of url.searchParams.keys()) {
     if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
-  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  if (logId !== null && (logId.length === 0 || logId.length > 256)) return null
   const rawH = url.searchParams.get('h')
+  if (logId === null && rawH === null) return null
   const hashes: string[] = []
   if (rawH !== null && rawH.length > 0) {
     const parts = rawH.split(',')
@@ -74,17 +75,17 @@ export type CompactBlobMediaType = 'wasm' | 'octet-stream' | 'pack'
 export type CompactBlobEncoding = 'gzip'
 
 /**
- * Encode compact `GET /getBlob` query string (`l=<logId>&h=<b64uRootHash>[&t=wasm|pack][&e=gzip]`).
+ * Encode compact `GET /getBlob` query string (`[l=<logId>&]h=<b64uRootHash>[&t=wasm|pack][&e=gzip]`).
  * Streams a public CAS leaf, `chronolog-blob/v1` DAG, `MerklePageFile` image, or `CLPK` v1 CAS
  * subgraph pack as one immutable HTTP response.
  */
 export function encodeCompactBlobQuery(
-  logId: string,
+  logId: string | null,
   rootHash: string,
   options?: { readonly mediaType?: CompactBlobMediaType; readonly encoding?: CompactBlobEncoding },
 ): string {
   const params = new URLSearchParams()
-  params.set('l', logId)
+  if (logId !== null) params.set('l', logId)
   params.set('h', HEX32_RE.test(rootHash) ? hexToB64u(rootHash) : rootHash)
   if (options?.mediaType === 'wasm' || options?.mediaType === 'pack') params.set('t', options.mediaType)
   if (options?.encoding === 'gzip') params.set('e', 'gzip')
@@ -95,7 +96,7 @@ export function encodeCompactBlobQuery(
 export function decodeCompactBlobQuery(
   url: URL,
 ): {
-  readonly logId: string
+  readonly logId: string | null
   readonly hash: string
   readonly mediaType: CompactBlobMediaType
   readonly encoding?: CompactBlobEncoding
@@ -104,7 +105,7 @@ export function decodeCompactBlobQuery(
     if (key !== 'l' && key !== 'h' && key !== 't' && key !== 'e' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
-  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  if (logId !== null && (logId.length === 0 || logId.length > 256)) return null
   const rawH = url.searchParams.get('h')
   if (rawH === null || rawH.length === 0) return null
   const hash = b64uToHex(rawH) ?? (HEX32_RE.test(rawH) ? rawH : null)

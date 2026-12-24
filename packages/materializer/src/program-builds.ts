@@ -141,6 +141,85 @@ export function wasiProgramBuilds(builds: ProgramBuilds, fetch?: (hashes: readon
   }
 }
 
+/**
+ * Builds made before a run asks for them, on workers nobody waits on: a step that puts libraries on
+ * its drive (pip installing a wheel) is followed by the program that loads them, whose `dlopen`s
+ * would compile them one after the other inside a step.
+ */
+export class BuildsAhead {
+  /** What was asked for, so a step's preview and its commit ask once. */
+  readonly #added = new Set<string>()
+  readonly #queue: (() => Promise<void>)[] = []
+  #running = 0
+  /** Builds being made here now, by key, until the job making them ended. */
+  readonly #making = new Map<string, Promise<void>>()
+  /** Builds a step was told there are none of: it compiles them itself. */
+  readonly #inSteps = new Set<string>()
+
+  /** Make the build `id` names with `build`, at most `runs` at a time. Advice: one that fails is left to the `dlopen`. */
+  add(id: string, runs: number, builds: WasiProgramBuilds, build: (builds: WasiProgramBuilds) => Promise<unknown>): void {
+    if (runs < 1 || this.#added.has(id)) return
+    if (this.#added.size >= 4096) this.#added.clear()
+    this.#added.add(id)
+    this.#queue.push(async () => {
+      const keys: string[] = []
+      let end!: () => void
+      const ended = new Promise<void>(resolve => { end = resolve })
+      try {
+        await build({
+          // Its first question, asked once a worker runs it: from here on a step waits for this build.
+          // The key itself for one that is in hand already: there is nothing to make.
+          find: (key, pinned) => {
+            if (this.#inSteps.has(key) || this.#making.has(key)) return key
+            keys.push(key)
+            this.#making.set(key, ended)
+            return builds.find(key, pinned)
+          },
+          built: (key, programRef, format) => builds.built(key, programRef, format),
+        })
+      } catch {
+        this.#added.delete(id)
+      } finally {
+        for (const key of keys) this.#making.delete(key)
+        end()
+      }
+    })
+    void this.#start(runs)
+  }
+
+  async #start(runs: number): Promise<void> {
+    while (this.#running < runs && this.#queue.length > 0) {
+      this.#running++
+      try { await this.#queue.shift()!() } finally { this.#running-- }
+    }
+  }
+
+  /**
+   * `builds` as a step asks for them: a build being made now is waited for, not made twice. One still
+   * queued is not: its worker may be the one that would wait.
+   */
+  forRun(builds: WasiProgramBuilds): WasiProgramBuilds {
+    return {
+      find: async (key, pinned) => {
+        const root = await builds.find(key, pinned)
+        if (root !== undefined) return root
+        const making = this.#making.get(key)
+        if (making !== undefined) {
+          await making
+          const made = await builds.find(key, pinned)
+          if (made !== undefined) return made
+        }
+        this.#inSteps.add(key)
+        return undefined
+      },
+      built: async (key, programRef, format) => {
+        await builds.built(key, programRef, format)
+        this.#inSteps.delete(key)
+      },
+    }
+  }
+}
+
 /** The key of side module `sideHash`'s build for `main`: its limits and profile. */
 export function sideBuildKey(main: WasmContinuationProgram, sideHash: string): string {
   return continuationBuildKey(sideHash, sideCompileOptions(main))

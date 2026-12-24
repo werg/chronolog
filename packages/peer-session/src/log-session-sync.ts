@@ -52,6 +52,8 @@ export interface LogSessionSyncAccess {
   /** Whether an item had waited so long at `at`, on this device's clock (`now`), that its signers may have closed its date. */
   agedAt(item: PendingOutboxItem, at: number): boolean
   now(): number
+  /** Whether a certificate held here names the write `factId`: it has its place in the order, and nobody can refuse it any more. */
+  isOrdered(domain: string, factId: string): boolean
   readonly entries: EntryLogs
   readonly store: LogSessionStore | null
   readonly getGroupKey: LogSession['getGroupKey']
@@ -81,11 +83,12 @@ export interface LogSessionSyncAccess {
 /**
  * Send the outbox. `checkedAt`: when the writes past their window were last settled; one that came
  * past it since stops its domain there (`agedMeanwhile`), to be settled before it and the later ones go.
+ * `ordered`: the service refused one that has its place in the order already. It stays, and goes again once the service has the batch.
  */
-export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: number): Promise<SessionSyncResult & { readonly agedMeanwhile: boolean }> {
-  let agedMeanwhile = false
+export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: number): Promise<SessionSyncResult & { readonly agedMeanwhile: boolean; readonly ordered: boolean }> {
+  let agedMeanwhile = false, ordered = false
   if (!session.host || !session.online) {
-    return { agedMeanwhile, pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
+    return { agedMeanwhile, ordered, pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
   }
 
   let pushedCount = 0
@@ -107,6 +110,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   const refuse = (domain: string, item: PendingOutboxItem, code: string, reason?: string) => {
     rejected.push({ factId: item.factId, code, ...(reason !== undefined ? { reason } : {}) })
     if (RETRYABLE_SUBMIT_CODES.has(code)) return
+    if (session.isOrdered(domain, item.factId)) { ordered = true; return }
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
@@ -234,7 +238,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
 
   if (done.size) await session.store?.flush()
-  return { agedMeanwhile, pulledCount: 0, pushedCount, rewrappedCount, rejected }
+  return { agedMeanwhile, ordered, pulledCount: 0, pushedCount, rewrappedCount, rejected }
 }
 
 /** What the service is given of `items`, which are sealed by now. */

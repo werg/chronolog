@@ -19,7 +19,13 @@ import type { ResolveRegistry } from './log-session-finality.js'
 import type { OrderingLane, VerifierBinding } from './log-session-types.js'
 import { sequenceProfile } from './program-registry.js'
 import { SequenceRuntime, sequenceBindingRef, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type HeldSince, type SettledBatch, type Since } from './sequence-runtime.js'
-import { isSequencePolicy, sequenceGenesis, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { isSequencePolicy, sequenceGenesis, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+
+/** Whether the chain only waits for its next certificate. One that names an unknown step may be a forgery, and holds nobody up. */
+export const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'step'
+/** Where a batch stands: of two at one place, one is a lie. */
+export const batchPlace = (domain: string, { step, height }: Pick<SequenceBatch, 'step' | 'height'>): string => `${stepPlace(domain, step)}${height}`
+export const stepPlace = (domain: string, step: StepName): string => `${domain}\0${step.hash}\0`
 
 export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
 
@@ -52,6 +58,8 @@ export interface LaneRecord extends DomainDecisions {
   readonly order: readonly string[]
   /** For each of them the position its topics' bindings are read at: the authority cut of its batch, or its author time where it settled in authored order. */
   readonly cuts: readonly number[]
+  /** Of each, its batch's time; its own where no batch settled it. */
+  readonly times: readonly number[]
   /** For each of them the floor of its batch; null where it settled in authored order. */
   readonly floors: readonly (number | null)[]
   readonly chain: SequenceChain
@@ -161,7 +169,7 @@ export class SessionLanes {
   /** Decide `domain` over its lane segments, in order: each only once the one before it is decided whole. */
   decide(domain: string, input: LaneInput): LaneRecord {
     const decisions = new Map<string, FactDecision>()
-    const order: string[] = [], cuts: number[] = [], floors: (number | null)[] = []
+    const order: string[] = [], cuts: number[] = [], times: number[] = [], floors: (number | null)[] = []
     const base = input.base
     let through: number | null = base?.throughMs ?? null
     let last: SequenceRecord | null = null
@@ -178,7 +186,8 @@ export class SessionLanes {
       if (Number.isFinite(segment.from) && segment.from - 1 > input.ceiling) break
       last = null
       if (segment.lane === 'authored-order') {
-        const inside = held.filter(f => f.t >= segment.from && f.t <= segment.until && base?.log.settled.has(f.id) !== true)
+        // Those a batch of the lane before settled, whatever their date, are done
+        const inside = held.filter(f => f.t >= segment.from && f.t <= segment.until && base?.log.settled.has(f.id) !== true && decisions.get(f.id) !== 'accepted')
         const decided = input.authored(segment, inside)
         const cut = decided?.finalThroughMs ?? null
         const final: VerifierHeldFact[] = []
@@ -187,7 +196,7 @@ export class SessionLanes {
           if (d !== undefined) decisions.set(f.id, d)
           if (d === 'accepted' && cut !== null && f.t <= cut) final.push(f)
         }
-        for (const f of final.sort(compareAuthored)) { order.push(f.id); cuts.push(f.t); floors.push(null) }
+        for (const f of final.sort(compareAuthored)) { order.push(f.id); cuts.push(f.t); times.push(f.t); floors.push(null) }
         waitingOn = decided?.waitingOn ?? []
         if (cut !== null) through = Math.max(through ?? cut, Math.min(cut, segment.until))
         if (cut === null || cut < segment.until) break
@@ -198,6 +207,7 @@ export class SessionLanes {
         const end = record.ends.get(segment.until)
         const settled = record.order.slice(taken, end)
         cuts.push(...record.cuts.slice(taken, end))
+        times.push(...record.times.slice(taken, end))
         floors.push(...record.floors.slice(taken, end))
         taken = end ?? record.order.length
         order.push(...settled)
@@ -213,7 +223,7 @@ export class SessionLanes {
       }
     }
     const record: LaneRecord = {
-      decisions, finalThroughMs: through, waitingOn, order, cuts, floors, chain: this.runtime.position(domain).chain,
+      decisions, finalThroughMs: through, waitingOn, order, cuts, times, floors, chain: this.runtime.position(domain).chain,
       waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
     }
     this.#records.set(domain, record)

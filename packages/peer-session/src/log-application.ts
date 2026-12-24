@@ -24,7 +24,7 @@ import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeer
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, ShownRow, GuestLimits, EntryRequest } from '@chronolog/kernel'
-import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf } from '@chronolog/kernel'
+import { decodeEntry, readEntry, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, type StepName, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -66,7 +66,7 @@ import {
   type LogBranchSubmitResult,
   type PersistedBranchSummary,
 } from './log-branch.js'
-import { RecoveryNumbers, type RecoveryNumber } from './log-recovery.js'
+import type { RecoveryNumber, RecoveryNumbers } from './log-recovery.js'
 import type { RecoveryGuardianSpec } from './recovery-shares.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
@@ -107,6 +107,10 @@ import {
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRowsOptions, SignedState } from './show-rows.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
+import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
+import type { LogHost } from './log-hosts.js'
+import type { HostState } from './log-host-list.js'
+import type { CopySize } from './log-service-runtime.js'
 import { backoffMs } from './backoff.js'
 import type { FollowedLine } from './release-lines.js'
 import { unpackCertificate } from './settled-sequence.js'
@@ -275,8 +279,15 @@ export interface LogInvitation {
   readonly role: string
   readonly maxUses: number
   readonly expiresAtMs: number
+  /**
+   * Where the log is kept besides the host in use, at most `INVITE_HOSTS - 1` addresses. Whoever gets the invitation opens the log with them
+   * (`hosts: { also }`), and so gets in where the first host fails. None for a log with one host.
+   */
+  readonly also?: readonly string[]
 }
 
+/** How many hosts an invitation names. */
+export const INVITE_HOSTS = 2
 
 /** One write of a submission: a topic and its reducer input (the reducer's `tx.payload`). */
 export interface LogTopicUpdate {
@@ -384,7 +395,7 @@ export interface LogSubmission {
    * earlier-authored write arrived and moved a topic it assumed, its signers or the service refused
    * it). `report` (the default): the refusal is recorded on the device (`refusals()`, `onRefusal`)
    * until the app acknowledges it. `rebase`: when the code is one of `rebaseOn`, the session signs
-   * the same updates again on the current state, under the same `operationId` (required), each
+   * the same updates again on the current state, as the same request, which the log counts once (for 32 days, or as `once` says), each
    * assumed topic assumed at its last write then; at most `MAX_REBASES` times, then reported. Only
    * for a write whose effect is right on any state its assumptions allow (append-only input). A
    * write refused at once in the fold is never rebased (the app saw that refusal), only reported.
@@ -929,7 +940,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane',
@@ -1008,6 +1019,8 @@ export interface OpenLogApplicationOptions {
   readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
   readonly syncIntervalMs?: number
+  /** Other hosts that keep the log, for a device that hasn't read yet which ones it lists (`HostChoice`). */
+  readonly hosts?: LogHostsOptions
   readonly now?: () => number
   /**
    * Where writes go by default (`LogSubmission.target`): `family` writes every public-domain
@@ -1729,6 +1742,10 @@ export class LogApplicationSession {
       app.#emitStatus()
     }
     app.builtins = builtins
+    // Before it asks for anything: a call that nobody watches waits as long as the connection lets it
+    await app.#chooseHosts()
+    // It may be about to join: what that takes comes beside the rest
+    if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
     hints = app.#hints = new LogBuiltinHints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
       ...(derive !== undefined ? { derive } : {}),
@@ -2203,8 +2220,6 @@ export class LogApplicationSession {
     if (onLateRefusal !== 'report' && onLateRefusal !== 'rebase') throw Object.assign(new Error('ON_LATE_REFUSAL_INVALID'), { code: 'ON_LATE_REFUSAL_INVALID' })
     const approver = typeof submission.approved === 'object' ? submission.approved : undefined
     if (approver !== undefined && onLateRefusal === 'rebase') throw Object.assign(new Error('REBASE_OF_APPROVED'), { code: 'REBASE_OF_APPROVED' })
-    // A rebase is the same request signed again: it needs the request's name
-    if (onLateRefusal === 'rebase' && operationId === undefined) throw Object.assign(new Error('REBASE_NEEDS_OPERATION_ID'), { code: 'REBASE_NEEDS_OPERATION_ID' })
     if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
       throw Object.assign(new Error('REBASE_ON_INVALID'), { code: 'REBASE_ON_INVALID' })
     }
@@ -2232,6 +2247,8 @@ export class LogApplicationSession {
     const commandOf = commandOfUpdate
     // This device's clock, kept above all that votes have closed (no service clock is trusted)
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
+    // What a write is refused for may fall away again once it was written anew, and then both would count: so the log counts them once
+    if (onLateRefusal === 'rebase' && request?.ends === undefined) request = { id: request?.id ?? bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), ends: authorTimeMs + MAX_REQUEST_MS }
     const publicDomain = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
     if (submission.target === 'family' && !publicDomain) {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
@@ -2463,7 +2480,7 @@ export class LogApplicationSession {
     return { state: rejected ?? { kind: 'pending' }, attempts }
   }
 
-  /** Sign write `own` again on the current state, under its operation id (`onLateRefusal: 'rebase'`). */
+  /** Sign write `own` again on the current state, as the same request (`onLateRefusal: 'rebase'`). */
   async #rebase(own: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string> {
     const [first, ...rest] = decodeLogWire(own.updates) as { readonly topic: string; readonly command: string; readonly input: unknown }[]
     const domain = own.domain
@@ -4070,7 +4087,7 @@ export class LogApplicationSession {
    * person's vote: not `applied` while other approvers have to confirm (`approvalByProposal`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
-    const { applied, standing } = await this.session.entrance.approveJoinWith(keyring)
+    const { applied, standing } = await this.#atSomeHost(async () => (await this.session.entrance()).approveJoinWith(keyring))
     await this.#hear(standing)
     return { applied }
   }
@@ -4278,17 +4295,17 @@ export class LogApplicationSession {
   }
 
   /** This device's side of the numbers it compares with the guardians (`RecoveryNumbers`). */
-  get #recoveryNumbers(): RecoveryNumbers { return new RecoveryNumbers({ store: this.#store, logId: this.logId, identity: this.session.identity }) }
+  async #ownNumbers(): Promise<RecoveryNumbers> { return new (await import('./log-recovery.js')).RecoveryNumbers({ store: this.#store, logId: this.logId, identity: this.session.identity }) }
 
   /** Ask the log's guardians to recover its recovery role onto this device (`LogEntrance.requestRecovery`). */
   async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly code: string; readonly readyAtMs: number }> {
-    const { standing, ...res } = await this.session.entrance.requestRecovery({ ...options, numbers: this.#recoveryNumbers })
+    const { standing, ...res } = await this.#atSomeHost(async () => (await this.session.entrance()).requestRecovery({ ...options, numbers: await this.#ownNumbers() }))
     await this.#hear(standing)
     return res
   }
 
   /** The four digits each guardian that has begun to answer compares with this device (`LogEntrance.recoveryNumbers`). Ask again while the request is shown. */
-  recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.session.entrance.recoveryNumbers(this.#recoveryNumbers) }
+  async recoveryNumbers(): Promise<readonly RecoveryNumber[]> { return this.#atSomeHost(async () => (await this.session.entrance()).recoveryNumbers(await this.#ownNumbers())) }
 
   /** Cancel a pending recovery request (an admitter, a device of the recovered account, or the requesting device). */
   async cancelRecovery(requestDeviceHex: string): Promise<void> {
@@ -4301,7 +4318,7 @@ export class LogApplicationSession {
    * member needs to be online. `role`: the page role the device holds now (`pageRoleOf`).
    */
   async completeRecovery(): Promise<{ readonly role: string | null; readonly keys: number }> {
-    const keyring = await this.session.entrance.completeRecovery()
+    const keyring = await this.#atSomeHost(async () => (await this.session.entrance()).completeRecovery())
     await this.#boot()
     const keys = await this.session.adoptGroupKeys(keyring)
     await this.sync()
@@ -4923,7 +4940,8 @@ export class LogApplicationSession {
       if (!taken) throw new ChangeRefused('INVITE_REFUSED', 'the invitation has no effect: this device may not invite any more')
     }
     this.#expectReader()
-    return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
+    const also = this.session.hosts.filter(address => address !== this.session.host?.url).slice(0, INVITE_HOSTS - 1)
+    return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs, ...(also.length > 0 ? { also } : {}) }
   }
 
   async revokeInvite(inviteId: string): Promise<void> {
@@ -4997,7 +5015,7 @@ export class LogApplicationSession {
     let entered: string
     this.#joining++
     try {
-      const { id, standing, lockboxes } = await this.session.entrance.join(how, this.session.seatSecrets)
+      const { id, standing, lockboxes } = await this.#atSomeHost(async () => (await this.session.entrance()).join(how, this.session.seatSecrets))
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.session.ingestPeerLockboxes(lockboxes)
       this.session.takeStanding(standing)
@@ -5844,6 +5862,95 @@ export class LogApplicationSession {
     this.#kick(0)
   }
 
+  #hosts: HostChoice | null = null
+
+  /** Where the log is kept, as its authority lists it; null where it has only the host it was opened at. */
+  get hosts(): readonly LogHost[] | null { return this.session.authority?.latest().registers.hosts ?? null }
+
+  /**
+   * Keep another copy of all of the log at the host with this address (needs `govern`; under a quorum it is proposed, and this is called again once
+   * that applied). The host fetches it from the others by itself. Called again, it tells a host that wasn't there the last time.
+   * With `keeps: 'content'` it is a place that has public content by its hash, for all logs: devices ask it for images without saying which log
+   * they read, and for whatever the other hosts lack. It gets nothing of the log.
+   */
+  async addHost(address: string, { keeps = 'all' }: { readonly keeps?: LogHost['keeps'] } = {}): Promise<LogProposalResult | null> {
+    const first = this.#firstHost(), list = await import('./log-host-list.js'), change = await list.hostAdded(this.session, first, address, keeps)
+    const proposed = change === null ? null : await this.#sayOrPropose(change)
+    if (proposed === null && keeps === 'all') await list.begin(this.session, this.genesis, first.at!(address))
+    return proposed
+  }
+
+  /** Keep no copy at that host any more: it leaves the list, and deletes what it has. Throws where it is listed no longer and didn't answer: called again, it is asked again. */
+  async removeHost(address: string): Promise<LogProposalResult | null> {
+    const first = this.#firstHost(), list = await import('./log-host-list.js'), had = this.hosts?.find(h => h.address === address), change = list.hostRemoved(this.session, first, address)
+    const proposed = change === null ? null : await this.#sayOrPropose(change)
+    if (proposed === null && had?.keeps !== 'content') await list.deleteCopy(this.session, first.at!(address))
+    return proposed
+  }
+
+  /** How each host's copy stands to the others': whether it is whole, or what it lacks. */
+  async hostStates(): Promise<readonly HostState[]> {
+    return (await import('./log-host-list.js')).hostStates(this.session, this.genesis, this.#firstHost())
+  }
+
+  /**
+   * What another copy of the log would take (needs `govern`), to say before somebody adds a host: the log's own bytes, and apart from them the images
+   * that its programs name, which a host keeps once for all its logs. `bytes` is null for an image whose size nobody knows.
+   */
+  async copySize(): Promise<CopySize> {
+    return (await import('./log-host-list.js')).copySize(this.session)
+  }
+
+  /** Delete the log at every host that has it (needs `govern`). Devices keep what they have. Gives the hosts that didn't do it, with why: called again, they are asked again. */
+  async deleteLog(): Promise<readonly { readonly address: string; readonly error: string }[]> {
+    return (await import('./log-host-list.js')).deleteEverywhere(this.session, this.#firstHost())
+  }
+
+  #firstHost(): LogServiceApi {
+    const { host } = this.#openOptions
+    if (host == null) throw new Error('SESSION_NO_HOST')
+    return host
+  }
+
+  async #sayOrPropose(change: AuthorityAssertion): Promise<LogProposalResult | null> {
+    try { await this.#authority([change]) } catch (err) {
+      if (isQuorumRequired(err)) return this.propose([change])
+      throw err
+    }
+    return null
+  }
+
+  /** Once the log has another host than the one it was opened at, this device goes there where that one fails it. A log with one host costs nothing. */
+  async #chooseHosts(): Promise<void> {
+    const first = this.#openOptions.host ?? null, { hosts } = this.#openOptions
+    if (this.#hosts !== null || first?.at === undefined || [...this.session.hosts, ...hosts?.also ?? []].every(url => url === first.url)) return
+    const { HostChoice } = await import('./log-host-choice.js')
+    if (this.#hosts === null && !this.#closed) this.session.watchHost(this.#hosts = new HostChoice(this.session, first, hosts))
+  }
+
+  /** `ask`, and where the host in use fails it, the same at the next one that answers. */
+  async #atSomeHost<T>(ask: () => Promise<T>): Promise<T> {
+    for (;;) {
+      const { host } = this.session
+      try { return await ask() } catch (err) { if (!await this.#wentOn(host, err)) throw err }
+    }
+  }
+
+  /** Whether this device is at another host than `host`, which failed it with `err`. */
+  async #wentOn(host: LogServiceApi | null, err: unknown): Promise<boolean> {
+    await this.#chooseHosts()
+    if (this.#hosts === null || (this.session.host === host && !await this.#hosts.failed(err))) return false
+    this.#atOtherHost()
+    return true
+  }
+
+  /** This device is at another host: everything is asked and given there anew. */
+  #atOtherHost(): void {
+    this.#serviceLostKeys()
+    this.#keysAsked = ''
+    this.#syncAgain = true
+  }
+
   /** The page or its user asks for the service: also one that said the log is gone is asked again. */
   #asked(): void {
     this.#hostGone = false
@@ -5964,7 +6071,7 @@ export class LogApplicationSession {
     const asked = this.#allKeysAsked
     this.#allKeysAsked = false
     if (!this.session.online) { this.#silent(); await this.#onLinks(!asked); return }
-    const known = this.session.outside !== null
+    const known = this.session.outside !== null, { host } = this.session
     let adding = false, answered = false, lookedMs = Date.now()
     this.#deliveryAhead = true
     // One that opens the session delivers everything too: nobody else saw this change just now
@@ -6039,11 +6146,14 @@ export class LogApplicationSession {
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
       this.#hints?.afterSync()
       answered = true
+      await this.#chooseHosts()
+      if (await this.#hosts?.served() === true) this.#atOtherHost()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#historyLost()
       // A loop that ended because the log was gone, or the service spoke another protocol
       if (this.#relayWanted()) this.#startSignalLoop()
       if (undelivered !== null) this.#failed(undelivered)
     } catch (err) {
+      if (this.session.outside === null && await this.#wentOn(host, err)) return
       // Refused because it does not read the log is no fault: `status.standing` says it
       if (this.session.outside === null || adding) { this.#failed(err); this.#silent(); await this.#onLinks(!asked) }
       else this.#heardOutside(known)

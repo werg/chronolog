@@ -20,6 +20,10 @@ export interface LogSessionPersistenceAccess {
   /** Builds this device made, by build key. */
   readonly ownBuilds: Map<string, string>
   readonly serviceCursors: Map<string, string>
+  /** The host in use, where it isn't the one the log was opened at (`ServiceCursor.host`). */
+  readonly otherHost: string | undefined
+  /** What is here was read at another host. */
+  readElsewhere(): void
   readonly voteCursors: Map<string, string>
   addedToRestored(added: AddedToRestored | null): void
   /** Take the votes on `domain` that this device's store kept. */
@@ -140,7 +144,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   session.addedToRestored(loaded.addedToRestored)
-  for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) }
+  // What was read at another host says nothing of this one
+  for (const [d, c] of loaded.serviceCursors) if (c.host === session.otherHost) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) } else session.readElsewhere()
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     const without = (d: string): void => {
@@ -248,7 +253,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     // the sibling's base holds, so this session would fold the tail alone
     const advance = (domain:string) => {
       const next = loaded.serviceCursors.get(domain)
-      if (!next || session.serviceCursors.has(domain)) return false
+      if (!next || next.host !== session.otherHost || session.serviceCursors.has(domain)) return false
       const stored = loaded.checkpointBases.get(domain)
       if (stored === null || !sameCheckpointBase(stored, session.publishedBase(domain))) return false
       session.serviceCursors.set(domain, next.entries)

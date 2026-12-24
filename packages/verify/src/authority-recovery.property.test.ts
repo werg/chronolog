@@ -20,7 +20,7 @@ import {
   type LogGuardiansConfig,
   type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
-import { createGuardians, deriveRecoveryKeyring, openRecoveryShare } from '../../peer-session/src/recovery-shares.js'
+import { createGuardians, deriveRecoveryKeyring, openRecoveryShare } from '@chronolog/peer-session/entrance'
 
 const LOG = 'c'.repeat(64)
 /** A key group only a named group (`grp:ops`, empty here) is granted: below its cut, only governors read it. */
