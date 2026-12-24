@@ -119,8 +119,8 @@ describe('bounded public content retrieval', () => {
     await reader.bootFromHost()
     await reader.fetchContent([next])
     for (const hash of [next, source.left, right]) expect(await readerCas.get(hash, 'public')).not.toBeNull()
-    // A lazy reader that fetched only the root node (links: false) learns its unfetched children
-    // are held by the host, so publishing a CoW sibling root skips holdsContent and uploads only new nodes.
+    // A lazy reader that fetched only the root node (links: false) lacks its children: publishing a CoW
+    // sibling root uploads only new nodes and asks nothing, the host finds the rest.
     const lazyCas = fresh()
     const lazyReader = new LogSession({
       logId: genesis.logId, identity, host, domains: genesis.domains,
