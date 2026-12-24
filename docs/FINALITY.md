@@ -205,6 +205,11 @@ outcome follows the new entry (`LogSession.revisedWrite`). Only the signers' vot
 device gives one up because time passed. Not written again are one whose date the caller asked for (`authorTimeMs`), and one that would undo something newer
 ([below](#late-writes-keep-their-order)). Such a write reads as refused with its reason (`refusalOf`, `operations.subscribe`), and is counted as `session.ownWrite.refused:<code>`.
 
+**Voters who are enough to decide can keep a write out for good.** They close each date without listing it, however often it is written again, and it stays provisional
+where it was made. Votes alone can't prevent that, and `leftOut(factId)` tells the writer: how often it was left out, and which voters did so
+every time. Voters who sign for the authority as well also decide whether anybody takes their vote away. Where that worries people, see
+[one device with several votes](#a-person-with-most-of-the-devices).
+
 **A device dates by what it has learnt**, or a slow one would come too late for ever where others write all the time. A signer that gets an entry
 whose date is off by more than a quarter of a second says what its clock was. So does the service. The device takes how far that is
 from when it sent the entry, and dates the next ones by it. So a slow line, a clock that is behind and one that is ahead are one thing. It goes by as many
@@ -374,7 +379,7 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 ### Members who validate while present
 
 With `signers: { keys, present: { oneLiarIn } }` whoever holds `anchor` on the page votes while they are there, one key a person
-(`member-presence.ts`). `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
+(`member-presence.ts`). A person is an account: a device that belongs to none never votes, or somebody with many of them would count as many people. `keys` are those who vote until that is settled for the first time. The authority's policy has to say it too,
 with the same number: it settles who is there, by its own votes, for every domain of the log that goes by it. No service has a part in it.
 
 Who votes stays the same for a period of an hour and is fixed five minutes before it begins.
@@ -426,14 +431,24 @@ but that it closed. What one of them left open is settled by it also after its p
 
 #### Votes by tag
 
-*The parts are there and tested, and no session uses them yet.* Nearly all of a vote is its signature. Inside a group a tag of 16 bytes for each recipient can stand in its place, made
-with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown.
+Nearly all of a vote is its signature. Where at least 16 vote together, a tag of 16 bytes for each recipient stands in its place, made
+with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown. All of it is in public domains that settle each topic by itself.
+
+- **Only votes that do nothing but name what comes next** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. Everything else a voter says
+  is signed at once: closings, steps on a settlement, roots, presence.
+- **One signature stands for all before it**, as in every chain of votes. So the next closing makes a whole minute of them good for anybody. A voter signs its last vote earlier where a settlement
+  begins, since a proposal names only votes that everybody can check, and where somebody waits for an entry (`askClosing`) who isn't in the group.
+- **Nobody is offered a vote that no signature stands for** (`KeptEntry.tagged`), neither the service nor a device outside the group. Those in the group aren't sent it a second time when it is signed for, and ask for one
+  that they miss.
 
 - **The key of a pair** (`pair-keys.ts`) comes out of two boxes: each of the two makes one for the other's wrap key, which the authority names (ML-KEM-768). Only the holder of a wrap key learns what is
   in a box for it, so nothing here is signed. A box that somebody else sends in another's name leads to a key that neither uses, since both show each other that they have the same one. A device keeps the key,
   and one that lost it makes a new box.
 - **On its way** (`vote-spread.ts`) a vote goes from link to link, each time with the tags for those whom that link is closest to on the ring of all ids. In a group of 500 with the 14 links that the
   mesh makes, it reaches everybody once, after 3.8 hops on average and 7 at most, with some 60 bytes of tags each.
+- **Whom no link leads to** gets it through the service's relay (`tag-mail.ts`), from the voter that no other link is closer to them than. One frame holds the vote with a tag for each of them, and the relay
+  gives each its own part and keeps nothing. What is in it proves itself, so the frame isn't signed: it shows the relay by a [hash chain](PAGE_PEERS.md) whose it is, with one signature every two minutes. A relay
+  that drops such a vote, or changes it, does what it could do with a signed one: whoever misses it asks for it.
 
 - **Whoever isn't in a group** doesn't need its votes. Its members say in their votes which entries came in with each closing (`came`, [ENTRY_FORMAT.md §11](ENTRY_FORMAT.md)), and what more of them say than
   may lie is so. The device compares it with what it holds. If that comes to something else, it asks any of them for the list, which the digest checks. `PlaceVoter` says it with `saysCame`, and
@@ -718,6 +733,16 @@ the authority state just before `t`. The authority domain is decided in time ord
 at `t` is decided with `S(t)` from the accepted authority facts before it. Signer sets therefore
 change as admins are admitted and removed, and every replica derives the same set for every `t` up to
 the authority domain's final cut. A numeric quorum larger than `n` is capped at `n`.
+
+### A person with most of the devices
+
+By `roles` each device of an owner or administrator has a vote, not each person. A proposal's approvals count people
+([AUTHORITY_MODEL](AUTHORITY_MODEL.md)), but someone with three of five devices decides alone what becomes final. They can't
+write in anybody's name, or change what is final. They can leave out what somebody writes for as long as they like, and also the entry that would remove them.
+
+With [`present`](#members-who-validate-while-present) each person has one vote, whatever number of devices they have. It is worth it where several people hold something in common
+and don't rely on each other: a group's money, a ledger. It costs a vote an hour by one device of each person, two more files to load, and nothing becomes final
+while too many are away. No service breaks ties.
 
 ### With or without a service
 

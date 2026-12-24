@@ -88,7 +88,7 @@ const later = [
   {
     // What only members who vote and may lie need (log-session-members.ts)
     entries: ['index', 'browser', 'worker', 'log-service'],
-    inputs: /^packages\/peer-session\/src\/(?:log-session-(?:member-code|closings|places|presence)|vote-closings?|place-(?:histories|voter)|topic-histories|voting-periods|member-(?:groups|call)|agreement|vote-agreements)\.ts$/u,
+    inputs: /^packages\/peer-session\/src\/(?:log-session-(?:member-code|closings|places|presence|tags)|pair-keys|vote-spread|vote-closings?|place-(?:histories|voter)|topic-histories|voting-periods|member-(?:groups|call)|agreement|vote-agreements)\.ts$/u,
   },
   {
     // A page's tab takes no part in the log by itself

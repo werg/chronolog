@@ -493,6 +493,7 @@ export function serveLogApplication(
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
     givenUp: (domain?: string) => session.givenUp(domain),
     'givenUp.acknowledge': (domain?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(domain, factIds) },
+    'writes.leftOut': (factId: string, domain?: string) => session.leftOut(factId, domain),
     'orderer.toFollow': (domain?: string) => session.ordererToFollow(domain),
     'orderer.follow': (domain?: string) => session.followOrderer(domain),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
@@ -771,6 +772,7 @@ export interface RemoteLogApplication {
   /** `LogApplicationSession.givenUp`, on the owner's device: read it again on each change. */
   givenUp(domain?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
   acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
+  leftOut(factId: string, domain?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
   ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
   followOrderer(domain?: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once'>): Promise<RemoteLogOperation>
@@ -1353,6 +1355,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
     givenUp: domain => call('givenUp', domain),
     acknowledgeGivenUp: async (domain, factIds) => { await call('givenUp.acknowledge', domain, factIds) },
+    leftOut: (factId, domain) => call('writes.leftOut', factId, domain),
     ordererToFollow: domain => call('orderer.toFollow', domain),
     followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>

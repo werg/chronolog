@@ -20,10 +20,9 @@ import { decodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
-import { giveVotes, said, votesBy } from './votes.fixture.js'
+import { giveVotes, said, signedVote, votesBy } from './votes.fixture.js'
 import { loadCommitteeEngine } from './native.js'
 import { votesDomain } from './entry-log.js'
-import { signedVote } from './votes.fixture.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -324,6 +323,59 @@ describe('finality with no service', () => {
     expect(w.revisedWrite(away) !== undefined).toBe(outcome === 'refused')
     expect(w.requeuePending(away)).toBe(false)
     expect(liveState(w)).toEqual(outcome === 'refused' ? ['while away'] : [])
+  }, 60_000)
+
+  it('whoever has most of the voting devices can keep out what somebody else writes for as long as they like, and the writer sees who does', async () => {
+    const clock = { t: 90_000 }, ben = createLogIdentity(), ada = createLogIdentity(), max = [0, 1, 2].map(() => createLogIdentity())
+    const { genesis, entries: facts } = buildLogGenesis({
+      creator: ben, creatorAccountId: 'ben', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+      initialAuthority: [...admitAs(ada.publicKeyHex, 'admin', 'ada'), ...max.flatMap(d => admitAs(d.publicKeyHex, 'admin', 'max'))],
+    })
+    const a = open(genesis, ada, clock), b = open(genesis, ben, clock), m = open(genesis, max[0]!, clock), last = new Map<string, string>()
+    await give(b, 'authority', facts)
+    await gossip(a, b, m)
+    // Max's three devices close every time as soon as they hear of something, and name all but what ada wrote
+    const without = async (domain: string): Promise<void> => {
+      const rows = domain === 'authority' ? b.peerItems(domain).map(({ id, timestamp }) => ({ copy: String(id), at: timestamp })).filter(({ at }) => at <= genesis.createdAtMs) : m.peerItems(domain).map(({ id, timestamp }) => ({ copy: String(id), at: timestamp })).filter(({ copy }) => !adas.has(copy))
+      for (const key of max) {
+        const place = `${key.id}/${domain}`, vote = await signedVote(key, { logId: genesis.logId, domain, at: clock.t, closed: clock.t, after: last.get(place) ?? null, list: last.has(place) ? [] : rows.map(r => [r.copy, r.at] as [string, number]) })
+        last.set(place, vote.id)
+        for (const s of [a, b, m]) await s.ingestPeerVotes(domain, [vote.entry], { keys: vote.keys })
+      }
+    }
+    const adas = new Set<string>()
+    // Who votes besides the creator is said in the genesis, which the creator alone makes final
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, b)
+    await gossip(a, b, m)
+    clock.t += 10
+    let id = await write(a, 'from ada')
+    const TRIES = 12
+    for (let i = 0; i < TRIES; i++) {
+      adas.add(id)
+      await gossip(a, b, m)
+      // What is written again is dated further ahead each time, so that slow voters hear of it. These wait for its date
+      clock.t = Math.max(clock.t + 200, ...a.peerItems('notes').map(item => item.timestamp))
+      await without('authority')
+      await without('notes')
+      expect([a.factStatus('notes', id), b.factStatus('notes', id)]).toEqual(['refused', 'refused'])
+      expect(a.leftOut('notes', id)).toEqual({ times: i + 1, by: max.map(d => d.id).sort() })
+      // It is written again by itself, and shown to its writer all the while
+      await a.writeLateAgain()
+      const next = a.revisedWrite(id)
+      expect(next).toBeDefined()
+      expect(liveState(a)).toEqual(['from ada'])
+      id = next!
+    }
+    expect(finalTexts(b)).toEqual([])
+    // The same three decide about the authority. So the others can't take their vote away either
+    clock.t += 200
+    const out = createAuthorityEntry({ logId: genesis.logId, author: ben, authorTimeMs: clock.t, assertions: max.map(d => ({ relation: 'revoke_device' as const, principalHex: d.id })) })
+    for (const s of [a, b]) await give(s, 'authority', [out])
+    clock.t += 200
+    await without('authority')
+    for (const s of [a, b]) expect(s.authority!.has(out.said.id)).toBe(true)
+    expect([a.factStatus('authority', out.said.id), b.factStatus('authority', out.said.id)]).toEqual(['refused', 'refused'])
+    expect(b.authority!.can(max[0]!.id, 'anchor', genesis.logId, clock.t)).toBe(true)
   }, 60_000)
 
   it('a fact withdrawn after it was final leaves the final state of a device that hears of it over a link', async () => {

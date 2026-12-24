@@ -1,0 +1,130 @@
+import { bytesToHex, hexToBytes, NO_STEP, principalIdSync } from '@chronolog/canonical'
+import { voteParts } from '@chronolog/kernel'
+import { MemoryBytesStore } from '@chronolog/records'
+import { describe, expect, it } from 'vitest'
+import { wantedNeighbours } from './log-peer-mesh.js'
+import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
+import { ONE_TAG } from './tag-mail.js'
+import { MAX_TAGGED_BYTES, SessionTags, type PairHalf, type TagLink, type TaggedVote } from './log-session-tags.js'
+import { signVote } from './own-votes.js'
+
+const LOG = 'ab'.repeat(32), PAY = 'pay'
+const people = (n: number): LogPrincipalIdentity[] => Array.from({ length: n }, (_, i) => createLogIdentity({ signingSeed: new Uint8Array(32).fill(i + 1), wrapSeed: new Uint8Array(64).fill(i + 1) })).sort((a, b) => (a.id < b.id ? -1 : 1))
+
+/** `group` linked as the mesh links them. Whatever is sent arrives, in order, once `settle` runs. */
+function mesh(group: readonly LogPrincipalIdentity[], fanout: number, stores = group.map(() => new MemoryBytesStore())) {
+  const ids = new Set(group.map(p => p.id)), wrap = new Map(group.map(p => [p.id, bytesToHex(p.wrapPublicKey)])), clock = { t: 1_000 }
+  const got = group.map(() => [] as string[]), queue: (() => void | Promise<void>)[] = [], cost = { votes: 0, voteBytes: 0, halves: 0, halfBytes: 0 }
+  const links = group.map((): TagLink[] => [])
+  const all = group.map((identity, i) => new SessionTags({
+    logId: LOG, identity, store: stores[i]!, now: () => clock.t, wrapKeyOf: id => wrap.get(id), companions: domain => (domain === PAY ? [...ids].filter(id => id !== identity.id) : []), voters: () => ids,
+    take: async (domain, votes) => { got[i]!.push(...votes.map(entry => `${domain}/${bytesToHex(entry).slice(-16)}`)) }, domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links[i]!, relay: () => null,
+  }))
+  const ends = new Map<string, ReturnType<typeof link>>()
+  /** What `a` says to `b`. */
+  const link = (a: number, b: number): { -readonly [K in keyof TagLink]: TagLink[K] } => ({
+    peer: group[b]!.id,
+    sendTagged: vote => { cost.votes++; cost.voteBytes += vote.entry.length + vote.tags.length; queue.push(() => { all[b]!.receive(ends.get(`${b}/${a}`)!, vote) }) },
+    sendPair: half => { cost.halves++; cost.halfBytes += half.box.length + 80; queue.push(() => all[b]!.receiveHalf(ends.get(`${b}/${a}`)!, half)) },
+  })
+  for (const [a, p] of group.entries()) for (const id of wantedNeighbours(p.id, ids, fanout)) { const b = group.findIndex(q => q.id === id), one = link(a, b); ends.set(`${a}/${b}`, one); links[a]!.push(one) }
+  const settle = async (): Promise<void> => { while (queue.length > 0) await queue.shift()!() }
+  const prepare = async (): Promise<void> => { for (const tags of all) await tags.prepare(ids); await settle() }
+  return { all, ends, got, queue, clock, cost, settle, prepare, stores }
+}
+async function vote(by: LogPrincipalIdentity, at = 1_000, signed = false): Promise<{ readonly copy: Uint8Array; readonly entry: Uint8Array }> {
+  const head = { log: hexToBytes(LOG), domain: `votes/${PAY}`, by: principalIdSync(by.publicKey), at }
+  return signVote(by, head, [['after', null], ...voteParts({ places: [{ under: NO_STEP, from: 0, topic: 'account/ada', after: new Uint8Array(32), entry: new Uint8Array(32).fill(1) }] })], undefined, signed)
+}
+
+describe('votes by tag between devices', () => {
+  it.each([[5, 8], [24, 8], [40, 14]])('%i voters with at most %i links: all have keys after one round, and each gets a vote once', async (n, fanout) => {
+    const group = people(n), net = mesh(group, fanout)
+    expect(net.all[0]!.reaches(PAY)).toEqual([])
+    await net.prepare()
+    for (const tags of net.all) expect(tags.reaches(PAY).length).toBe(n - 1)
+    // Keys are made once
+    const { halves } = net.cost
+    net.clock.t += 60_000
+    await net.prepare()
+    expect(net.cost.halves).toBe(halves)
+    for (const from of [0, 3]) {
+      const before = net.cost.voteBytes, { copy, entry } = await vote(group[from]!)
+      net.all[from]!.send(PAY, copy, entry)
+      await net.settle()
+      expect(net.got.map(g => g.splice(0).length)).toEqual(group.map((_, i) => (i === from ? 0 : 1)))
+      if (process.env['GROUP_COST'] !== undefined) console.log(JSON.stringify({ n, bytesEach: (net.cost.voteBytes - before) / n, entry: entry.length, halfBytesEach: net.cost.halfBytes / n }))
+    }
+  })
+
+  it('are taken only from who votes, with the tag that the two alone can make, and never where they are signed', async () => {
+    const group = people(5), [ada, ben, eve] = group as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity], net = mesh(group, 8), sent: TaggedVote[] = []
+    await net.prepare()
+    /** The tags `by` makes for ben. */
+    const tagsBy = async (by: LogPrincipalIdentity, { copy, entry }: Awaited<ReturnType<typeof vote>>) => {
+      const one = net.all[group.indexOf(by)]!, end = net.ends.get(`${group.indexOf(by)}/1`)!, send = end.sendTagged
+      end.sendTagged = v => { sent.push(v) }
+      one.send(PAY, copy, entry)
+      end.sendTagged = send
+      await net.settle()
+      net.got.forEach(g => g.splice(0))
+      return sent.pop()!.tags
+    }
+    // Eve is the one who brings all of it
+    const give = async (entry: Uint8Array, tags: Uint8Array) => { net.ends.get('2/1')!.sendTagged({ domain: PAY, entry, tags }); await net.settle(); return net.got[1]!.splice(0).length }
+    const adas = await vote(ada), other = await vote(ada, 2_000), eves = await vote(eve), tags = await tagsBy(ada, adas), place = hexToBytes(ben.id).subarray(0, 8)
+    expect(tags.length).toBe(ONE_TAG)
+    expect(await give(adas.entry, tags)).toBe(1)
+    // For another vote of hers, for one of somebody else, with one bit changed, none at all, or eve's own on ada's vote
+    expect(await give(other.entry, tags)).toBe(0)
+    expect(await give(eves.entry, tags)).toBe(0)
+    expect(await give(adas.entry, tags.map((b, i) => (i === ONE_TAG - 1 ? b ^ 1 : b)))).toBe(0)
+    expect(await give(adas.entry, new Uint8Array(0))).toBe(0)
+    expect(await give(adas.entry, tags.subarray(1))).toBe(0)
+    const evesTags = await tagsBy(eve, eves)
+    expect(await give(eves.entry, evesTags)).toBe(1)
+    expect(await give(adas.entry, evesTags)).toBe(0)
+    // What is signed goes the other way, and nobody votes who has no vote
+    const signed = await vote(ada, 3_000, true)
+    expect(await give(signed.entry, await tagsBy(ada, signed))).toBe(0)
+    expect(await give((await vote(createLogIdentity())).entry, new Uint8Array([...place, ...new Uint8Array(16)]))).toBe(0)
+    expect(await give(new Uint8Array(MAX_TAGGED_BYTES + 1), tags)).toBe(0)
+  })
+
+  it('a false tag that comes first keeps no right one back, and nobody can flood others through this device', async () => {
+    const group = people(24), net = mesh(group, 8)
+    await net.prepare()
+    const { copy, entry } = await vote(group[0]!), ids = group.map(p => hexToBytes(p.id).subarray(0, 8))
+    // One tells all its neighbours nonsense about the vote of another
+    const false_ = new Uint8Array(ids.flatMap(id => [...id, ...new Uint8Array(16).fill(9)]))
+    for (const [name, end] of net.ends) if (name.startsWith('5/')) end.sendTagged({ domain: PAY, entry, tags: false_ })
+    await net.settle()
+    expect(net.got.flat()).toEqual([])
+    net.all[0]!.send(PAY, copy, entry)
+    await net.settle()
+    expect(net.got.map(g => g.length)).toEqual(group.map((_, i) => (i === 0 ? 0 : 1)))
+    // So many of a kind in a minute from one link, and no more
+    const [name, end] = [...net.ends].find(([n]) => n.startsWith('5/'))!, to = Number(name.split('/')[1]), before = net.cost.halves
+    const half: PairHalf = { from: group[5]!.id, to: group[(to + 9) % 24]!.id, box: new Uint8Array(1088), confirms: null, waits: true }
+    for (let i = 0; i < 2_000; i++) end.sendPair(half)
+    await net.settle()
+    expect(net.cost.halves - before - 2_000).toBeLessThan(5 * 12 * 24)
+  })
+
+  it('a device that starts anew has its keys from its store, and one whose store is gone makes new ones', async () => {
+    const group = people(5), net = mesh(group, 8)
+    await net.prepare()
+    const again = mesh(group, 8, net.stores)
+    await again.prepare()
+    expect(again.cost.halves).toBe(0)
+    expect(again.all[0]!.reaches(PAY).length).toBe(4)
+    const lost = mesh(group, 8, net.stores.map((s, i) => (i === 2 ? new MemoryBytesStore() : s)))
+    await lost.prepare()
+    lost.clock.t += 6_000
+    await lost.prepare()
+    const { copy, entry } = await vote(group[2]!)
+    lost.all[2]!.send(PAY, copy, entry)
+    await lost.settle()
+    expect(lost.got.map(g => g.length)).toEqual([1, 1, 0, 1, 1])
+  })
+})

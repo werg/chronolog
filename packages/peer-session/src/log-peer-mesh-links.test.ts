@@ -55,7 +55,7 @@ function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overr
     lastReadBy: () => [],
     heardFrom: () => undefined,
     identity: { id: SELF, publicKeyHex: '1a'.repeat(1952) },
-    onPeerFacts: off, onVotes: off, onEvidence: off, onAuthorityHistory: off, askForKeys: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off, onAsk: off, attachCommitteeLink: off, onSequenceLane: () => false,
+    tags: null, tagLinks: new Set(), onPeerFacts: off, onVotes: off, onEvidence: off, onAuthorityHistory: off, askForKeys: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off, onAsk: off, attachCommitteeLink: off, onSequenceLane: () => false,
     interests: { onChange: off, joined: () => [], mode: 'all', wireTopics: () => '*' },
     peerDomains: () => [],
   }

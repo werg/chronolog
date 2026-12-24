@@ -39,6 +39,8 @@ import type { ApplicationWorkerEndpoint } from './worker-transport.js'
 export const DEFAULT_MAX_NEIGHBOURS = 8
 export const DEFAULT_MAX_GROUP_NEIGHBOURS = 8
 export const DEFAULT_MAX_LINKS = 16
+/** Links among those who settle something together and tag their votes: with so many each vote gets to 500 of them in three steps (vote-spread.ts). */
+const VOTER_NEIGHBOURS = 14
 export const DEFAULT_DIAL_CONCURRENCY = 3
 /** Failures a protocol violation counts as: the violating peer is held `retry.baseMs · 2^5` (capped at `retry.maxMs`, less up to a quarter). */
 const VIOLATION_FAILURES = 5
@@ -464,6 +466,8 @@ export class LogPeerMesh {
       if (members.length === 0) continue
       for (const member of wantedNeighbours(me, members, this.#maxGroupNeighbours)) add(member, `group:${topic}`)
     }
+    const settling = new Set(this.#host.session.tags?.settling())
+    if (settling.has(device)) for (const member of wantedNeighbours(me, online.filter(e => settling.has(e.device)).map(id), VOTER_NEIGHBOURS)) add(member, 'group:voters')
     // At most maxLinks: requested (0), then shared topic/signal groups (1), then background ring neighbours (2).
     // Reserve a small floor of ring neighbours so global mesh connectivity stays intact under heavy group focus.
     const isGroup = (reasons: string[]) => reasons.some(r => r.startsWith('group:'))

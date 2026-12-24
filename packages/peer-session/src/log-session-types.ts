@@ -862,6 +862,8 @@ export interface LogSessionOptions {
    * Without it this device counts closings and votes, and leaves the agreeing on them to other voters.
    */
   readonly engine?: (kind: CommitteeKind) => Promise<ProtocolEngineFactory>
+  /** From how many voters on a group's votes go by tag (docs/FINALITY.md, "Votes by tag"). For tests. */
+  readonly tagsFrom?: number
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with

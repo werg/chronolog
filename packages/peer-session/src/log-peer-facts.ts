@@ -39,6 +39,9 @@
  * per link as bodies; it never fetches a node to serve it. The asker takes a node only if it asked
  * for it and it hashes to its name: any other answer is a violation, and the link closes.
  *
+ * New entries and votes go out over all links as they come. Whoever had them all by another link says so (`enough`), and from then on
+ * is only told which there are (`have`), until it asks for one that no other link brought. A device gives its own to every link in full.
+ *
  * Nothing from a peer is trusted: entries need their author's signature, those of private domains travel
  * only sealed and are opened with the group's key, votes need their
  * voter's signature and chain. A member sends a domain only to a peer the log lets read it (a
@@ -61,6 +64,8 @@ import { MAX_KEYS_ASKED, idOfKey, type WholeKey, wholeKeys } from './log-keys.js
 import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry, NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
+import { outerEntry } from './entry-log.js'
+import type { PairHalf, TagLink } from './log-session-tags.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { reportFault } from './report-fault.js'
@@ -81,6 +86,8 @@ const MAX_DOMAIN_CHARS = 128
 /** Rounds one reconciliation runs at most; the next link open continues past it. */
 const MAX_ROUNDS = 64
 const FACT_ID = /^[0-9a-f]{64}$/u
+/** How long a device gathers names of what it has before it tells them, how long whoever lacks one waits for another link to bring it, and how often it looks. */
+const HAVES_MS = 40, HAVE_WAIT_MS = 250, HAVE_TRIES = 8
 const BODY_REF = /^cas:sha256-[0-9a-f]{64}$/u
 /** Largest program body a link carries (a pinned verifier or interpreter; the sequence verifier is ~1.5 MB). */
 export const PEER_BODY_MAX_BYTES = 16 << 20
@@ -142,10 +149,14 @@ export type PeerFactMessage =
   /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). The first one says what is compared (`PeerSpan`). */
   | { readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number; readonly span?: PeerSpan }
   | { readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
+  /** The sender has these, new, and doesn't send them: the receiver said it gets those of `d` from elsewhere first (`enough`). */
+  | { readonly t: 'have'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
+  /** What the sender got live over this link had come over another one: from now on it is told what is new in `d` (`have`), until it asks for something. */
+  | { readonly t: 'enough'; readonly d: string }
   /** Entries of `d` as they were signed, and sealed in a private domain. `keys`: whole keys of signers the link has not carried yet. */
-  | { readonly t: 'entries'; readonly d: string; readonly entries: readonly Uint8Array[]; readonly keys?: readonly WholeKey[]; readonly results?: readonly ResultNode[] }
+  | { readonly t: 'entries'; readonly d: string; readonly entries: readonly Uint8Array[]; readonly live?: true; readonly keys?: readonly WholeKey[]; readonly results?: readonly ResultNode[] }
   /** Votes on `d`, each an entry as it was signed and sealed (docs/ENTRY_FORMAT.md). */
-  | { readonly t: 'votes'; readonly d: string; readonly votes: readonly Uint8Array[]; readonly keys?: readonly WholeKey[] }
+  | { readonly t: 'votes'; readonly d: string; readonly votes: readonly Uint8Array[]; readonly live?: true; readonly keys?: readonly WholeKey[] }
   /** How far the sender's certificates of `d` reach (docs/SOVEREIGN_DOMAINS.md §3): it wants those after. */
   | { readonly t: 'sequence'; readonly d: string; readonly height: number; readonly head: string }
   /** Certificates of `d`, by height; `more`: the sender holds others, for the asker to ask again. */
@@ -154,6 +165,10 @@ export type PeerFactMessage =
   | { readonly t: 'seats'; readonly domains: readonly string[] }
   /** A frame of `d`'s committee driver, opaque here. */
   | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
+  /** A vote on `d` with tags for some of its voters in place of a signature (`TaggedVote`). */
+  | { readonly t: 'tagged'; readonly d: string; readonly entry: Uint8Array; readonly tags: Uint8Array }
+  /** Half of the key that two voters tag their votes with, on its way from one to the other (`PairHalf`). */
+  | ({ readonly t: 'pair' } & PairHalf)
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
   /** The sender waits until `through` is closed: who votes on `d` votes soon (`LogSession.heardAsk`). */
   | { readonly t: 'ask'; readonly d: string; readonly through: number }
@@ -211,6 +226,7 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
     if (!Array.isArray(items) || items.length > max) fail('PEER_FACT_LIST_INVALID')
     return items
   }
+  const live = (): { readonly live?: true } => (value.live === true ? { live: true } : {})
   const beside = (): { readonly keys?: readonly WholeKey[] } => {
     const keys = value.keys === undefined ? [] : list('keys', MAX_KEYS_ASKED)
     if (!keys.every(k => idOfKey(k) !== null)) fail('PEER_FACT_KEY_INVALID')
@@ -224,17 +240,19 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       if (value.round === 0 && value.m !== null ? !isRecord(span) || !time(span.from) || !time(span.need) || !time(span.reach) : span !== undefined) fail('PEER_FACT_NEG_INVALID')
       return { t: 'neg', d, s: value.s as ItemSet, m: value.m as unknown as NegentropyMessage | null, round: value.round as number, ...(span !== undefined ? { span: span as unknown as PeerSpan } : {}) }
     }
+    case 'enough': return { t: 'enough', d: domain() }
+    case 'have':
     case 'want': {
       const d = domain()
       if (!ITEM_SETS.includes(value.s)) fail('PEER_FACT_WANT_INVALID')
       const ids = list('ids', MAX_WANT_IDS)
       if (!ids.every(id => typeof id === 'string' && FACT_ID.test(id))) fail('PEER_FACT_WANT_INVALID')
-      return { t: 'want', d, s: value.s as ItemSet, ids: ids as string[] }
+      return { t: value.t, d, s: value.s as ItemSet, ids: ids as string[] }
     }
     case 'votes': {
       const d = domain(), votes = list('votes', BATCH_ITEMS)
       if (!votes.every(v => v instanceof Uint8Array)) fail('PEER_FACT_VOTE_INVALID')
-      return { t: 'votes', d, votes, ...beside() }
+      return { t: 'votes', d, votes, ...live(), ...beside() }
     }
     case 'sequence': {
       const d = domain()
@@ -251,6 +269,16 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       const d = domain()
       if (!(value.frame instanceof Uint8Array)) fail('PEER_FACT_SEQUENCE_INVALID')
       return { t: 'committee', d, frame: value.frame }
+    }
+    case 'tagged': {
+      const d = domain(), { entry, tags } = value
+      if (!(entry instanceof Uint8Array) || !(tags instanceof Uint8Array)) fail('PEER_FACT_TAGGED_INVALID')
+      return { t: 'tagged', d, entry, tags }
+    }
+    case 'pair': {
+      const { from, to, box, confirms, waits } = value
+      if (!isPrincipalId(from) || !isPrincipalId(to) || !(box instanceof Uint8Array) || !(confirms === null || confirms instanceof Uint8Array) || typeof waits !== 'boolean') fail('PEER_FACT_PAIR_INVALID')
+      return { t: 'pair', from, to, box, confirms, waits }
     }
     case 'seats': {
       const domains = list('domains', MAX_SEATS)
@@ -281,7 +309,7 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
         if (!isRecord(n) || typeof n.hash !== 'string' || !NODE_HASH.test(n.hash) ||
           !(n.bytes instanceof Uint8Array) || (left -= n.bytes.length) < 0) fail('PEER_FACT_NODE_INVALID')
       }
-      return { t: 'entries', d, entries, ...beside(), ...(results.length ? { results: results as ResultNode[] } : {}) }
+      return { t: 'entries', d, entries, ...live(), ...beside(), ...(results.length ? { results: results as ResultNode[] } : {}) }
     }
     case 'ask': {
       const d = domain(), { through } = value
@@ -752,8 +780,13 @@ export class PeerFactLink {
       this.#send({ t: 'hint', d: domain, request, commands, expects })
     })
     const detachAsk = this.#o.session.onAsk((domain, through, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, through }) })
-    const detachCommittee = this.#o.session.attachCommitteeLink(this)
-    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee() }
+    const detachCommittee = this.#o.session.attachCommitteeLink(this), { peer } = this.#o
+    const tags = this.#tags = peer === undefined ? null : {
+      peer, sendTagged: ({ domain, entry, tags }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'tagged', d: domain, entry, tags }) },
+      sendPair: half => { if (!this.#closed) this.#send({ t: 'pair', ...half }) },
+    }
+    if (tags !== null) this.#o.session.tagLinks.add(tags)
+    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -809,6 +842,11 @@ export class PeerFactLink {
     if (page.length > 0) this.#send({ t: 'certificates', d: domain, certificates: page.map(packCertificate), more: page.length < lacks.length })
   }
 
+  /** This link as votes by tag use it, while it runs. */
+  #tags: TagLink | null = null
+  /** Votes this device asked the peer for since it lacks them. */
+  readonly #missed = new Set<string>()
+
   /** The domains whose committee frames the peer takes, as it last said. */
   #peerSeats: ReadonlySet<string> = new Set()
 
@@ -834,8 +872,54 @@ export class PeerFactLink {
     this.#askCertificates(domain)
   }
 
-  #wantItems(domain: string, set: ItemSet, ids: readonly string[]): void {
-    for (let at = 0; at < ids.length; at += MAX_WANT_IDS) this.#send({ t: 'want', d: domain, s: set, ids: ids.slice(at, at + MAX_WANT_IDS) })
+  // --- Each new item once: over the link that is first, and over the others only its name ---
+
+  /** The domains of which the peer gets what is new from elsewhere first. */
+  readonly #told = new Set<string>()
+  /** The domains of which this device said so to the peer. */
+  readonly #enough = new Set<string>()
+  /** What the peer has to be told that this device has, for a moment: often more is about to come. */
+  readonly #haves = new Map<string, string[]>()
+  #tellHaves(domain: string, set: ItemSet, ids: readonly string[]): void {
+    const key = `${set}:${domain}`, waits = this.#haves.get(key)
+    if (waits !== undefined) { waits.push(...ids); return }
+    const all = [...ids]
+    this.#haves.set(key, all)
+    void this.#track(this.#pause(HAVES_MS).then(() => {
+      this.#haves.delete(key)
+      this.#wantItems(domain, set, all, 'have')
+    }))
+  }
+  /** The peer has these. What no other link brings in time is asked for here. */
+  async #heardHave(domain: string, set: ItemSet, ids: readonly string[]): Promise<void> {
+    for (const id of ids) this.#peerHas.add(`${set}:${id}`)
+    const { session } = this.#o
+    for (let left = ids, mine: string[] = [], tries = 0; ; tries++) {
+      for (const id of mine) session.peerAsked.delete(id)
+      left = session.peerMisses(domain, set, left)
+      if (left.length === 0 || tries > HAVE_TRIES || this.#closed) return
+      mine = tries === 0 ? [] : left.filter(id => !session.peerAsked.has(id))
+      for (const id of mine) { session.peerAsked.add(id); this.#enough.delete(domain) }
+      this.#wantItems(domain, set, mine)
+      await this.#pause(HAVE_WAIT_MS)
+    }
+  }
+  /** Something new came live. If all of it was here by way of another link, the peer needn't send it any more. */
+  #cameTwice(domain: string, set: ItemSet, { accepted, added }: { readonly accepted: readonly string[]; readonly added: readonly string[] }): void {
+    if (accepted.length === 0 || added.length > 0 || this.#enough.has(domain) || !this.#o.session.cameByLinks(domain, set, accepted, this.#o.peer)) return
+    this.#enough.add(domain)
+    this.#send({ t: 'enough', d: domain })
+  }
+  #pause(ms: number): Promise<void> {
+    return new Promise(resolve => {
+      const timer = setTimeout(done, ms), { signal } = this.#o
+      function done(): void { clearTimeout(timer); signal.removeEventListener('abort', done); resolve() }
+      signal.addEventListener('abort', done, { once: true })
+    })
+  }
+
+  #wantItems(domain: string, set: ItemSet, ids: readonly string[], t: 'want' | 'have' = 'want'): void {
+    for (let at = 0; at < ids.length; at += MAX_WANT_IDS) this.#send({ t, d: domain, s: set, ids: ids.slice(at, at + MAX_WANT_IDS) })
   }
 
   /** Begin to compare `set` after `span.from`. */
@@ -979,7 +1063,7 @@ export class PeerFactLink {
   /** Send the peer votes on `domain` it is not known to hold. */
   pushVotes(domain: string, copies: readonly string[]): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
-    const lacks = copies.filter(copy => !this.#peerHas.has(`v:${copy}`))
+    const lacks = (this.#o.session.tags?.lacks(domain, copies, this.#o.peer) ?? copies).filter(copy => !this.#peerHas.has(`v:${copy}`))
     if (lacks.length > 0) void this.#sendItems(domain, 'v', lacks, true)
   }
 
@@ -1060,28 +1144,32 @@ export class PeerFactLink {
   /** The peer gave these, so it needn't get them. */
   #noteKeys(keys: readonly WholeKey[] | undefined): void { for (const key of keys ?? []) this.#keysSent.add(idOfKey(key)!) }
 
-  async #sendItems(domain: string, set: ItemSet, ids: readonly string[], skipOwnAuthor = false): Promise<void> {
+  /** Whether the peer is only told of these. This device's own goes out over every link at once: nobody can have had it before. */
+  #byName(domain: string, entries: readonly Uint8Array[]): boolean { return this.#told.has(domain) && !entries.some(entry => bytesToHex(decodeAnyEntry(entry).head.by) === this.#o.session.identity.id) }
+  async #sendItems(domain: string, set: ItemSet, ids: readonly string[], live = false): Promise<void> {
     await this.#track((async () => {
       const session = this.#o.session
       if (set === 'v') {
         const earlier = this.#earlier.get(`v:${domain}`)?.votes
         const votes = [...ids.flatMap(id => earlier?.get(id)?.entry ?? []), ...session.peerVotes(domain, ids)]
-          .filter(vote => !skipOwnAuthor || this.#o.peer === undefined || bytesToHex(decodeAnyEntry(vote).head.by) !== this.#o.peer)
+          .filter(vote => !live || this.#o.peer === undefined || bytesToHex(decodeAnyEntry(vote).head.by) !== this.#o.peer)
         for (const copy of ids) this.#peerHas.add(`v:${copy}`)
+        if (live && this.#byName(domain, votes)) return this.#tellHaves(domain, 'v', votes.map(vote => bytesToHex(outerEntry(vote).copy)))
         this.#votesSent += votes.length
-        for (const batch of batches(votes)) this.#send({ t: 'votes', d: domain, votes: batch, ...this.#keysBeside(batch) })
+        for (const batch of batches(votes)) this.#send({ t: 'votes', d: domain, votes: batch, ...live ? { live } : {}, ...this.#keysBeside(batch) })
         return
       }
       const { entries: held, keptBack } = await session.peerEntries(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
       const all = [...held, ...earlier === undefined ? [] : ids.flatMap(copy => { const entry = earlier.held.get(copy); return entry === undefined ? [] : [{ copy, entry }] })]
       // On unsolicited live push, never echo a peer's own entry (nor its vote, above) back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own.
-      const entries = skipOwnAuthor && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
+      const entries = live && this.#o.peer !== undefined ? all.filter(({ entry }) => bytesToHex(decodeAnyEntry(entry).head.by) !== this.#o.peer) : all
       for (const id of ids) if (!keptBack.has(id)) this.#peerHas.add(`f:${id}`)
+      if (live && this.#byName(domain, entries.map(({ entry }) => entry))) return this.#tellHaves(domain, 'f', entries.map(({ copy }) => copy))
       for (const batch of batches(entries)) {
         const copies = batch.map(({ copy }) => copy), bytes = batch.map(({ entry }) => entry), results = session.peerResults(domain, copies, this.#remainingBudget(), this.#peerHasNodes)
         for (const node of results) this.#notePeerNode(node.hash)
-        if (this.#send({ t: 'entries', d: domain, entries: bytes, ...this.#keysBeside(bytes), ...(results.length ? { results } : {}) })) {
+        if (this.#send({ t: 'entries', d: domain, entries: bytes, ...live ? { live } : {}, ...this.#keysBeside(bytes), ...(results.length ? { results } : {}) })) {
           session.noteSent(copies)
           this.#factsSent += copies.length
         } else for (const copy of copies) this.#peerHas.delete(`f:${copy}`)
@@ -1261,14 +1349,26 @@ export class PeerFactLink {
       }
       case 'want':
         if (!this.#accepts(message.d)) return
+        this.#told.delete(message.d)
         for (const id of message.ids) this.#peerHas.delete(`${message.s}:${id}`)
         await this.#sendItems(message.d, message.s, message.ids)
+        return
+      case 'have':
+        // Not waited for: what comes meanwhile is what it waits for
+        if (this.#accepts(message.d)) void this.#track(this.#heardHave(message.d, message.s, message.ids))
+        return
+      case 'enough':
+        if (this.#accepts(message.d)) this.#told.add(message.d)
         return
       case 'votes': {
         if (!this.#accepts(message.d)) return
         this.#noteKeys(message.keys)
         const result = await session.ingestPeerVotes(message.d, message.votes, { from: this, ...(message.keys === undefined ? {} : { keys: message.keys }) })
         for (const copy of result.accepted) this.#peerHas.add(`v:${copy}`)
+        if (message.live === true) this.#cameTwice(message.d, 'v', result)
+        const missed = (session.tags?.missed(message.d, result.accepted) ?? []).filter(copy => !this.#missed.has(copy))
+        for (const copy of missed) this.#missed.add(copy)
+        if (missed.length > 0) this.#send({ t: 'want', d: message.d, s: 'v', ids: missed })
         const again = session.peerListedAgain(message.d)
         if (again.length > 0) this.#send({ t: 'want', d: message.d, s: 'f', ids: again })
         this.#reject(result.rejected)
@@ -1310,6 +1410,12 @@ export class PeerFactLink {
       case 'seats':
         this.#peerSeats = new Set(message.domains)
         return
+      case 'tagged':
+        if (this.#tags !== null && this.#accepts(message.d)) session.tags?.receive(this.#tags, { domain: message.d, entry: message.entry, tags: message.tags })
+        return
+      case 'pair':
+        if (this.#tags !== null) await session.tags?.receiveHalf(this.#tags, message)
+        return
       case 'committee':
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)
         return
@@ -1323,6 +1429,7 @@ export class PeerFactLink {
         this.#noteKeys(keys)
         const result = await session.ingestPeerEntries(message.d, message.entries, { from: this, ...(keys === undefined ? {} : { keys }), ...(results === undefined ? {} : { results }) })
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
+        if (message.live === true) this.#cameTwice(message.d, 'f', result)
         this.#factsReceived += result.added.length
         this.#reject(result.rejected - result.broken)
         const apart = this.#o.peer === undefined ? null : session.clockApart(message.d, result.accepted, this.#o.peer)

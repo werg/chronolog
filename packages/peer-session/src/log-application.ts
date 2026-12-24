@@ -18,7 +18,9 @@ import { defaultReducerHost } from './reducer-host-default.js'
 import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime } from './builtin-providers.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
-import { LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import type { TagRelay } from './log-session-tags.js'
+import type { TagMailer } from './tag-mail.js'
+import { LOG_VOTES_TOPIC, LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -945,7 +947,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
@@ -975,6 +977,8 @@ export interface OpenLogApplicationOptions {
   readonly gatherMs?: LogSessionOptions['gatherMs']
   /** Whether this device votes where members vote while they are there; `validate` changes it later. */
   readonly validates?: LogSessionOptions['validates']
+  /** From how many voters on votes go by tag (`LogSessionOptions.tagsFrom`). */
+  readonly tagsFrom?: LogSessionOptions['tagsFrom']
   readonly engine?: LogSessionOptions['engine']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
@@ -1717,6 +1721,7 @@ export class LogApplicationSession {
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
       ...(options.validates !== undefined ? { validates: options.validates } : {}),
+      ...(options.tagsFrom !== undefined ? { tagsFrom: options.tagsFrom } : {}),
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
@@ -1765,6 +1770,7 @@ export class LogApplicationSession {
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
+    app.session.tagRelay = app.#tagRelay
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
@@ -2453,6 +2459,9 @@ export class LogApplicationSession {
   acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): void { this.session.acknowledgeGivenUp(domain ?? this.#defaultDomain(), factIds) }
 
   onGivenUp(listener: (entries: readonly GivenUp[]) => void): () => void { return this.session.onGivenUp(listener) }
+
+  /** How often the voters left out this device's write `factId`, and which of them did so every time (`LogSession.leftOut`). */
+  leftOut(factId: string, domain?: string): ReturnType<LogSession['leftOut']> { return this.session.leftOut(domain ?? this.#defaultDomain(), factId) }
 
   /** The question this device's person has to answer before `domain` goes on (`LogSession.ordererToFollow`); null while there is none. */
   ordererToFollow(domain?: string): ReturnType<LogSession['ordererToFollow']> { return this.session.ordererToFollow(domain ?? this.#defaultDomain()) }
@@ -6754,12 +6763,7 @@ export class LogApplicationSession {
       isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
-      // One relay send at a time, in order, on the signal stream
-      relay: (_topic, frame, to, withKey) => {
-        const sent = app.#relayChain.then(() => app.session.relaySignalFrame(frame, to, withKey))
-        app.#relayChain = sent.then(() => undefined, () => undefined)
-        return sent.then(() => undefined)
-      },
+      relay: (frame, to) => app.#relayFrame(frame, to),
       wakeRelay: () => app.#startSignalLoop(),
       affinityTopics: () => app.session.interests.joined(),
     }, {
@@ -6773,6 +6777,37 @@ export class LogApplicationSession {
   }
 
   #relayChain: Promise<void> = Promise.resolve()
+
+  /** Votes by tag over the service (tag-mail.ts), for those whom no link leads to. Only who votes with many others loads what they need. */
+  readonly #tagRelay: TagRelay & { take(payload: unknown): Promise<void> } = {
+    online: () => {
+      const { presence } = this.#signalsEngine
+      // Whoever votes so has to be seen, and to listen
+      if (!presence.active) presence.start()
+      return this.#pushed ? new Set(presence.online().map(e => e.device)) : new Set()
+    },
+    send: mail => { void this.#tagMailer().then(mailer => { mailer.send(mail) }).catch(() => undefined) },
+    take: async payload => {
+      const { tags } = this.session
+      if (tags !== null) await tags.receiveMail(this.#tagRelay, (await import('./tag-mail.js')).openTagMail((payload as { m?: unknown } | null)?.m))
+    },
+  }
+  #mailer: Promise<TagMailer> | null = null
+  #tagMailer(): Promise<TagMailer> {
+    return this.#mailer ??= import('./tag-mail.js').then(({ TagMailer }) => new TagMailer({
+      logId: this.logId, identity: this.identity, now: this.#openOptions.now ?? Date.now,
+      relay: async (frame, to) => { if (!this.#paused) await this.#relayFrame(frame, to) },
+    }))
+  }
+  /** One at a time, in order, on the signal stream. The relay may have nothing by this device yet: with the key beside the frame it can check it. */
+  async #relayFrame(frame: Uint8Array, to: PrincipalId | null, withKey = false): Promise<void> {
+    const sent = this.#relayChain.then(() => this.session.relaySignalFrame(frame, to, withKey))
+    this.#relayChain = sent.then(() => undefined, () => undefined)
+    try { await sent } catch (error) {
+      if (withKey || !String((error as Error)?.message).includes('SIGNAL_AUTHOR_UNKNOWN')) throw error
+      await this.#relayFrame(frame, to, true)
+    }
+  }
 
   /**
    * Who may send signals here, as the relay admits them, judged by the latest authority: a reader;
@@ -7013,6 +7048,11 @@ export class LogApplicationSession {
               } catch { this.#moved() }
             }
             this.#heardChange(relayed.payload)
+            continue
+          }
+          if (relayed.topic === LOG_VOTES_TOPIC) {
+            // Nobody waits for it, and what isn't right in it is dropped
+            void this.#tagRelay.take(relayed.payload).catch(() => undefined)
             continue
           }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)

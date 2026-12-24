@@ -8,7 +8,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import type { CommitteeClock } from './clock.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
-import { OwnVotes, type OwnVote, type OwnVotesHost, type SayVote } from './own-votes.js'
+import type { OwnVotes, OwnVote, OwnVotesHost, SayVote } from './own-votes.js'
 import type { AgreeingVote } from './vote-agreements.js'
 import { agreeingOf, VoteBook, voteOf } from './vote-book.js'
 import type { VoteEvidence } from './vote-decision.js'
@@ -24,7 +24,11 @@ export interface SessionVotesHost {
   readonly clock: CommitteeClock
   /** The votes on a domain held here. */
   votesOn(domain: string): readonly LogEntry[]
-  give(domain: string, entry: Uint8Array): Promise<void>
+  give(domain: string, entry: Uint8Array, id: string): Promise<void>
+  /** Whether no signature stands for a vote held here yet. */
+  onlyTagged(domain: string, copy: string): boolean
+  /** Whether a vote that only names what comes next may go out by tag now (`OwnVotesHost.tags`). */
+  byTag(domain: string): boolean
   /** Null where this device can't read the domain. It then votes openly: it only knows what everybody may see. */
   seal(domain: string, contents: Uint8Array, id: Uint8Array): Promise<EntrySealing | null>
   under(domain: string): StepName
@@ -59,15 +63,18 @@ export class SessionVotes {
 
   /** Count these, whose signatures were right. Whether any decision could change. */
   take(domain: string, entries: readonly LogEntry[]): boolean {
+    let shown = false
     const book = this.book(domain), before = book.version, agreeing = this.#agreeing.get(domain) ?? { ids: new Set<string>(), votes: [] }, known = agreeing.votes.length
     for (const entry of entries) {
       const steps = agreeing.ids.has(entry.id) ? null : agreeingOf({ ...entry, id: hexToBytes(entry.id) })
       if (steps !== null) { agreeing.ids.add(entry.id); agreeing.votes.push(steps) }
       const vote = voteOf({ ...entry, id: hexToBytes(entry.id) })
-      if (vote !== null) book.add(vote)
+      if (vote === null) continue
+      if (this.#host.onlyTagged(domain, entry.copy)) book.addTagged(vote)
+      else { book.add(vote); shown = book.shown(vote.id) || shown }
     }
     if (agreeing.votes.length > known) this.#agreeing.set(domain, agreeing)
-    else if (book.version === before) return false
+    else if (book.version === before && !shown) return false
     this.#taken++
     return true
   }
@@ -109,6 +116,12 @@ export class SessionVotes {
     }
   }
 
+  /** Have a signature stand for all that this session said on `domain` so far (`OwnVotes.show`). */
+  async show(domain: string): Promise<void> {
+    const own = this.#own.get(domain)
+    if (own !== undefined && this.votes) await (await own).show()
+  }
+
   /** Give these steps on a closing in one vote; its id, or null where this key can't vote now. They answer for themselves, whatever the log's last step is. */
   async agree(domain: string, agreements: readonly AgreementStep[]): Promise<string | null> {
     return (await this.vote(domain, () => ({ under: NO_STEP, agreements })))?.id ?? null
@@ -131,8 +144,9 @@ export class SessionVotes {
 
   async #open(domain: string): Promise<OwnVotes> {
     const { logId, identity, clock } = this.#host
-    const journal = await this.journal()
-    return OwnVotes.open({ logId, domain, key: identity, journal, host: this.#ownHost(domain), clock })
+    // Whoever never votes never loads them
+    const [journal, code] = await Promise.all([this.journal(), import('./own-votes.js')])
+    return code.OwnVotes.open({ logId, domain, key: identity, journal, host: this.#ownHost(domain), clock })
   }
 
   /**
@@ -141,7 +155,6 @@ export class SessionVotes {
    */
   async #openJournal(): Promise<ProtocolStepJournal> {
     const { store, logId, identity } = this.#host
-    // Whoever never votes never loads it
     const { ProtocolStepJournal } = await import('@chronolog/materializer/protocol-step-journal')
     return ProtocolStepJournal.openOrBegin({ store: store ?? new MemoryBytesStore(), logId, signer: identity.publicKeyHex, owner: bytesToHex(crypto.getRandomValues(new Uint8Array(16))) })
   }
@@ -155,9 +168,10 @@ export class SessionVotes {
     return {
       heldFrom: atMs => this.#mine(domain).filter(v => v.atMs >= atMs),
       forked: () => this.book(domain).forks.some(f => f.by === this.self),
-      give: ({ entry }) => this.#host.give(domain, entry),
+      give: ({ entry, id }) => this.#host.give(domain, entry, id),
       seal: (contents, head, root) => host.seal(domain, contents, entryId(head, root)),
       under: () => this.#host.under(domain),
+      tags: () => this.#host.byTag(domain),
     }
   }
 

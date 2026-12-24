@@ -7,6 +7,7 @@ import type * as MemberCode from './log-session-member-code.js'
 import type { SessionClosings, SessionClosingsHost } from './log-session-closings.js'
 import type { SessionPlaces, SessionPlacesHost } from './log-session-places.js'
 import type { SessionPresence, SessionPresenceHost } from './log-session-presence.js'
+import type { SessionTags, SessionTagsHost } from './log-session-tags.js'
 
 /** Once one session has needed it, all have it. */
 let code: typeof MemberCode | null = null
@@ -15,10 +16,11 @@ export interface SessionMembersHost {
   readonly closings: SessionClosingsHost
   readonly places: SessionPlacesHost
   readonly presence: SessionPresenceHost
+  readonly tags: SessionTagsHost
   /** The code is there: decide these again. */
   ready(domains: readonly string[]): Promise<void>
 }
-export interface MemberVoting { readonly closings: SessionClosings; readonly places: SessionPlaces; readonly presence: SessionPresence }
+export interface MemberVoting { readonly closings: SessionClosings; readonly places: SessionPlaces; readonly presence: SessionPresence; readonly tags: SessionTags }
 
 export class SessionMembers {
   readonly #host: SessionMembersHost
@@ -36,8 +38,8 @@ export class SessionMembers {
   for(domain: string): MemberVoting | null {
     if (this.#on !== null || this.#closed) return this.#on
     if (code !== null) {
-      const { closings, places, presence } = this.#host
-      return this.#on = { closings: new code.SessionClosings(closings), places: new code.SessionPlaces(places), presence: new code.SessionPresence(presence) }
+      const { closings, places, presence, tags } = this.#host
+      return this.#on = { closings: new code.SessionClosings(closings), places: new code.SessionPlaces(places), presence: new code.SessionPresence(presence), tags: new code.SessionTags(tags) }
     }
     this.#waiting.add(domain)
     this.#loading ??= import(/*! @chronolog-lazy */ './log-session-member-code.js').then(module => {
