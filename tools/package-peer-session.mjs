@@ -36,7 +36,8 @@ const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'ut
 // Keep the public name and its actual implementation together, including renamed log modules.
 // Build browser main-thread entries (`./browser`, `./live-view`, `./passkey`) each as one file, so
 // browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
-// `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
+// `worker`) that run in a separate realm and would otherwise defeat tree-shaking. `./browser` takes the live
+// view from `./live-view`'s file: a page that uses both holds it once.
 const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
   .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
   .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
@@ -59,6 +60,15 @@ const pureExternals = [
   // The resumable compiler loads it on first use.
   'binaryen',
 ];
+
+const LIVE_VIEW = './live-view.mjs';
+/** @type {import('esbuild').Plugin} */
+const liveViewFile = {
+  name: 'live-view-file',
+  setup(b) {
+    b.onResolve({ filter: /^\.\/live-view\.js$/ }, args => args.kind === 'entry-point' ? undefined : { path: LIVE_VIEW, external: true, sideEffects: false });
+  },
+};
 
 const [bundled, browserBundled] = await Promise.all([
   build({
@@ -97,6 +107,7 @@ const [bundled, browserBundled] = await Promise.all([
         external: pureExternals,
         outExtension: { '.js': '.mjs' },
         chunkNames: 'chunks/browser-[name]-[hash]',
+        plugins: [liveViewFile],
       })
     : null,
 ]);
@@ -157,6 +168,7 @@ assert(
     value.path.startsWith('node:') ||
     value.path === 'module' ||
     value.path === './webrtc.mjs' ||
+    value.path === LIVE_VIEW ||
     value.path === 'quickjs-emscripten-core' ||
     value.path === '@jitl/quickjs-ng-wasmfile-release-sync' ||
     (value.path === 'binaryen' && value.kind === 'dynamic-import')),
@@ -251,7 +263,7 @@ if (browserBundled !== null) {
   const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs'))?.text;
   assert(whole, 'The browser entry was not bundled');
   const left = await build({
-    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: pureExternals,
+    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: [...pureExternals, LIVE_VIEW],
   });
   const bytes = left.outputFiles[0].contents.length;
   assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`);
