@@ -10,11 +10,11 @@ import type { GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
-import { can as canOn, capsOf, holdsWithin, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
+import { can as canOn, capsOf, holdsWithin, PAGE, targetKind, topicTarget, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey, factsNamedIn,
   AuthorityRegisters,
   applyAuthorityEntry,
-  bindingProgramHash,
+  approvedHere,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
@@ -35,6 +35,7 @@ import { domainFactKey, factsNamedIn,
   type BindRegister,
   type GuestEntry,
 } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
 import { laneOfPolicy, RULE_SOURCE_MAX_BYTES, settlesTopics } from './domain-records.js'
 import { DRAW_MS, mayDraw, seedOf } from './member-groups.js'
@@ -555,6 +556,12 @@ export class LogAuthorityView {
   ): boolean {
     const at = this.atTime(cutTimeMs)
     return canDecideDerivation(authorityGenesisOf(this.#genesis), at.registers, signerHex, opts)
+  }
+
+  /** Whether `entry` was approved as this log asks for (`approvedHere`); undefined where nothing of `topic` needs that at `cutTimeMs`. */
+  approved(entry: LogEntry, topic: string, cutTimeMs: number): boolean | undefined {
+    const { registers } = this.atTime(cutTimeMs), { approval } = registers
+    return approval === null || !approval.on.includes(topicTarget(topic)) ? undefined : approvedHere(registers, entry)
   }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */

@@ -75,6 +75,9 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | A `BatchHost` that knows no keys | It has `key(by)`: the key with this id |
 | `boundOf` | It also gives `signers`. Whoever makes entries without a session puts them into the draft's `signers`; `ENTRY_NEEDS_KEY:<topic>` where one is missing |
 | `vfs:topic_denied` for a process's files, `proc:applies_itself`, `release:atomic_writes_required`, `registry:nothing_to_apply` | `proc:topic_denied`; the others are gone |
+| `source` with `protectMain`, `recoverMain`, `mergeMain`, `{ kind: 'mergeReview' }`, `{ kind: 'recoveryReview' }` and a service's receipt | `setApproval({ origin, on: ['topic:source'] })`, then a `push` with `expectedRevision` and `approved`, an approver such as `openApproval` ([approvals](docs/APPROVALS.md)). `source:approval_required` without one |
+| `submit({ approved: true })` was all there was | `approved` also takes an `Approver`, whose key signs the entry. `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic` and `rebindTopic` take one too |
+| `letSign`, `changeSigners` and `answerSigners` took a passkey as a key the page holds | They take the approval window (`openApproval`) in its place |
 
 ### Outer shell
 
@@ -108,6 +111,8 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
   - *An approval of a release is one command.* `chronolog/release-channel` sends the refs and packages on itself.
   - `op.commandIds` has the ids of a write's commands, and `operations.get` finds the write by one.
   - Until the vote, a write under the name of an earlier one by the same person hid that one on other devices, also if it said something else. Now only the same write does.
+- **A log can ask for its owner's approval.** `setApproval` names the topics and branches that change only so, and the page that may ask. The owner agrees with a passkey in a window on an origin of its own, which reads what it shows from what it signs. Every device checks
+  the signature, and nobody relies on a service's word. A tab can change who signs too (`whoSigns`, `changeSigners` on a remote session). `need: 2` asks for two of the owner's keys, the second from a device or from a window at another host. New: `@chronolog/peer-session/approval`, `@chronolog/peer-session/approval-window`, `tx.approved` for programs, the statement `approval`, `replaces` in `release`.
 - **Each domain counts its own guests, and a write past the limit waits instead of being lost or sent in vain.** Breaking.
   - `guest_limits` is now `domain_guest_limits { domain, limits }`, `perLog` is `perDomain`, `maxFactBytes` is `maxEntryBytes`; `setGuestLimits(limits, domain?)` and `guestLimits(domain?)` name the domain. Counts are no longer shared by all public domains, so these no longer share one final cut: a domain whose signers are away holds up no other.
   - The fold counts, before a program runs, in a row of 16 bytes for each key and account under the domain's signed root (`spend`, `spendGuest` in `@chronolog/kernel`). Windows begin at multiples of `windowMs`. What goes past has the outcome `GUEST_LIMIT:<when it can go>` or `GUEST_ENTRY_TOO_LARGE:<bytes>`, no longer the refusal `quota`.

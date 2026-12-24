@@ -1,0 +1,150 @@
+/** What an entry of the log's authority changes, as the approval window shows it (docs/APPROVALS.md). One statement each: two would hide one behind the other. */
+import type { SignerChange } from '@chronolog/authority'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement } from '@chronolog/kernel'
+import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
+import type { EntryReader } from './approval-entry.js'
+import type { ShownChange, ShownWrite } from './approval-view.js'
+import { NotShown, type ObjectReader } from './approval-window.js'
+import { AUTHORITY_DOMAIN } from './authority-values.js'
+import { readStatement } from './authority-relations.js'
+import type { AuthorityAssertion } from './datalog-authority.js'
+import { readProgram, readProposal, readRelease, type BoundProgram } from './named-bytes.js'
+
+type Said<Relation extends AuthorityAssertion['relation']> = Extract<AuthorityAssertion, { readonly relation: Relation }>
+type Write = ShownWrite & { readonly yes: string }
+
+const inWords = (of: unknown): string => JSON.stringify(of, (_, v: unknown) => (v instanceof Uint8Array ? bytesToHex(v) : typeof v === 'bigint' ? String(v) : v), 2) ?? 'nothing'
+/** A value as its text, where it is another than before. */
+const valueChange = (name: string, before: unknown, after: unknown): ShownChange[] => {
+  const bytes = (v: unknown) => (v === undefined || v === null ? null : utf8(inWords(v))), a = bytes(before), b = bytes(after)
+  if ((a === null && b === null) || (a !== null && b !== null && bytesToHex(encodeKernelCbor(before)) === bytesToHex(encodeKernelCbor(after)))) return []
+  return [{ name, how: a === null ? 'added' : b === null ? 'removed' : 'changed', open: async () => ({ before: a, after: b }) }]
+}
+/** Bytes named by some id, before and after. Read at once: what can't be read must stop the approval, not surprise whoever opens it. */
+async function bytesChange(name: string, before: string | undefined, after: string | undefined, read: (id: string) => Promise<Uint8Array>, note?: string): Promise<ShownChange[]> {
+  if (before === after) return []
+  const bytes = async (id: string | undefined) => (id === undefined ? null : read(id)), [a, b] = await Promise.all([bytes(before), bytes(after)])
+  return [{ name, how: a === null ? 'added' : b === null ? 'removed' : 'changed', ...(note === undefined ? {} : { note }), open: async () => ({ before: a, after: b }) }]
+}
+const eachName = (a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): string[] => [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()
+
+async function release({ branch, treeRoot, entry, files, replaces }: Said<'release'>, object: ObjectReader): Promise<Write> {
+  if (replaces === undefined) throw new NotShown('This doesn\'t say what it takes the place of, so nobody can see what changes.')
+  const before = readRelease(await object({ sha256: replaces }))
+  if (before === null) throw new NotShown('What is published now can\'t be read.')
+  const was = before.files ?? {}, file = (sha256: string) => object({ sha256 })
+  // Programs read a release by its tree, and browsers by its files: both have to be the same
+  const refs = await Promise.all(Object.entries(files).map(async ([path, f]) => [path, casRef(computeBlobDagHash(await file(f.hash)))] as const))
+  if (casRef(computeCasHash(...treeOf(refs))) !== treeRoot) throw new NotShown('The page says two different things about what is to be published. Nothing was approved.')
+  const changes = (await Promise.all(eachName(was, files).map(async path => {
+    const [a, b] = [was[path], files[path]], type = a !== undefined && b !== undefined && a.type !== b.type ? `(${a.type} → ${b.type})` : undefined
+    return a?.hash === b?.hash ? (type === undefined ? [] : valueChange(path, a, b)) : bytesChange(path, a?.hash, b?.hash, file, type)
+  }))).flat()
+  return {
+    title: `Publish on ${branch}?`, yes: 'Publish it', changes,
+    facts: [['Branch', branch], ['Opens with', entry], ['Files', String(Object.keys(files).length)]],
+    ...(changes.length === 0 ? { warnings: ['No file changes.'] } : {}),
+  }
+}
+const treeOf = (entries: readonly (readonly [string, string])[]): [Uint8Array, readonly string[]] => {
+  const { bytes, links } = encodeTreeNode({ format: 'chronolog-tree/v1', entries: Object.fromEntries(entries) })
+  return [bytes, links]
+}
+
+/** Another program for topics, or their first. */
+async function program(a: Said<'bind'> | Said<'rebind'>, object: ObjectReader): Promise<Write> {
+  let was: BoundProgram | null = null
+  if (a.relation === 'rebind') {
+    was = readProgram(await object({ program: a.from.programHash }))
+    if (was === null) throw new NotShown('The program that runs now can\'t be read.')
+  }
+  const source = (module: string) => object({ module }), topics = a.topics.join(', ')
+  return {
+    title: `${was === null ? 'Start' : 'Change'} the program of ${topics}?`, yes: was === null ? 'Start it' : 'Change it',
+    facts: [['For', topics], ...(a.relation === 'bind' ? [['In', a.domain] as const] : []), ['Runs under', a.interpreter ?? 'the usual interpreter'], ['Is now', a.relation === 'rebind' ? a.from.programHash : 'nothing']],
+    warnings: ['A program decides alone what may be written there, and by whom.'],
+    changes: [
+      ...await bytesChange('Program', was?.module, a.module, source),
+      ...(await Promise.all(eachName(was?.imports ?? {}, a.imports).map(name => bytesChange(name, was?.imports[name], a.imports[name], source, '(it imports this)')))).flat(),
+      ...valueChange('What it exports', was?.exportName, a.exportName), ...valueChange('Built-in parts', was?.builtins, a.builtins),
+      ...valueChange('Settings', was?.config, a.config), ...valueChange('Begins with', null, a.initialState),
+    ],
+  }
+}
+
+function approval({ approval: rule }: Said<'approval'>): Write {
+  if (rule === null) return { title: 'End all approvals there?', yes: 'End them', facts: [], warnings: ['After this, whoever may change things there does it without asking you here.'] }
+  const names = (kind: string) => rule.on.filter(t => t.startsWith(`${kind}:`)).map(t => t.slice(kind.length + 1)).join(', ') || 'none'
+  return {
+    title: 'Change what needs your approval?', yes: 'Change it',
+    facts: [['Page that may ask', rule.origin], ['Programs guarded', names('topic')], ['Published branches guarded', names('branch')], ...(rule.by === undefined ? [] : [['Who may approve', rule.by.join('\n')] as const]),
+      ['It takes', rule.need === undefined ? 'one key: your passkey here' : 'two keys: your passkey, and a device or a second passkey of yours']],
+    warnings: ['What isn\'t named here is changed without asking you.'],
+  }
+}
+
+const list = (keys: readonly string[]): string => keys.join('\n')
+/** One change of who signs, as facts. Every kind there is stands here, so a new one can't pass unseen. */
+function signerChange(change: SignerChange): (readonly [string, string])[] {
+  if ('remove' in change) return [['No longer signs', list(change.remove)]]
+  if ('admit' in change) return [['New device that signs', change.admit], ['With this weight', inWords(change.lists)], ...(change.until === undefined ? [] : [['Until', new Date(change.until).toISOString()] as const])]
+  if ('proofs' in change) return [['Passkeys and codes from now on, and no others', Object.entries(change.proofs).map(([key, kind]) => `${kind}: ${key}`).join('\n') || 'none'], ['Helpers', change.helpers === null ? 'none' : inWords(change.helpers)]]
+  if ('service' in change) return [['Service', change.service], ['Its place takes', change.with ?? 'nobody']]
+  if ('by' in change) return [['Who counts the days', change.by.length < 2 ? change.by[0] ?? 'nobody' : `at least half of these:\n${list(change.by)}`], ['How long', `${change.waitMs / 86_400_000} days`]]
+  if ('need' in change) return [['How many devices decide', change.need === null ? 'one owner has it' : String(change.need)]]
+  if ('settings' in change) return [['List', change.list], ['Its rules', inWords(change.settings)]]
+  if ('orders' in change) return [['Who orders', inWords(change.orders)]]
+  throw new NotShown('This changes who signs in a way this window doesn\'t know.')
+}
+const KEYS = 'This window knows keys only by these numbers. Compare each with the one on the device it belongs to: what the page calls it may be wrong.'
+
+async function signers(a: Said<'signers_ask'> | Said<'signers_say'>, object: ObjectReader, log: string): Promise<Write> {
+  let { step } = a, changes: readonly SignerChange[], no = false
+  if (a.relation === 'signers_ask') changes = a.changes
+  else {
+    const asked = readEntry(decodeEntry(await object({ entry: a.ask }))), said = asked.says.length === 1 && bytesToHex(asked.head.log) === log ? statementOf(asked.says[0]!) : null
+    if (said?.relation !== 'signers_ask' || 'from' in a.word || ('yes' in a.word && Object.keys(a.word.yes).length > 0)) throw new NotShown('This answers something that can\'t be read.')
+    ;({ changes, step } = said)
+    no = 'no' in a.word
+  }
+  return {
+    title: no ? 'Stop this change of who signs?' : 'Change who signs for this log?', yes: no ? 'Stop it' : 'Change it',
+    facts: [...changes.flatMap(signerChange), ['After change number', String(step.number)]], warnings: no ? [] : [KEYS],
+  }
+}
+
+const statementOf = ({ relation, value }: EntryStatement) => readStatement(relation, value)
+
+export const readAuthority: EntryReader = async ({ log, domain, entry, object }) => {
+  if (domain !== AUTHORITY_DOMAIN || entry.says.length !== 1 || entry.commands.length + entry.expects.length + entry.content.length > 0) return null
+  const a = statementOf(entry.says[0]!)
+  if (a?.relation === 'propose' || a?.relation === 'endorse') {
+    let of = a.relation === 'propose' ? a.assertions : null
+    if (a.relation === 'endorse') {
+      const read = readProposal(await object({ sha256: a.proposalId }))
+      if (read?.log === log) of = read.says.flatMap(([relation, value]) => readStatement(relation, value) ?? [])
+      if (of === null || of.length !== read!.says.length) throw new NotShown('What was proposed can\'t be read.')
+    }
+    const shown = of?.length === 1 ? await change(of[0]!, object, log) : null
+    return shown && { ...shown, warnings: [...shown.warnings ?? [], 'More than one has to agree to this. It happens with the last yes that it takes, which may be yours.'] }
+  }
+  return a === null ? null : change(a, object, log)
+}
+
+/** One statement. Null: nothing this window knows to show. */
+async function change(a: AuthorityAssertion, object: ObjectReader, log: string): Promise<Write | null> {
+  switch (a.relation) {
+    case 'release': return release(a, object)
+    case 'unrelease': return { title: `Take back what is published on ${a.branch}?`, yes: 'Take it back', facts: [['Branch', a.branch]] }
+    case 'route': return {
+      title: 'Change who gets which branch?', yes: 'Change it',
+      facts: [['Who', a.key === 'default' ? 'everybody without a rule of their own' : a.key], ['Gets', a.branch ?? 'what everybody gets']],
+      ...(a.branch === null ? {} : { warnings: [`What is on ${a.branch} isn't shown here. Unless that branch is guarded too, what they get can change later without asking you.`] }),
+    }
+    case 'bind': case 'rebind': return program(a, object)
+    case 'approval': return approval(a)
+    case 'signers_ask': case 'signers_say': return signers(a, object, log)
+    default: return null
+  }
+}

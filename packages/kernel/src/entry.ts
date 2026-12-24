@@ -151,9 +151,9 @@ export function partsTree(seed: Uint8Array, parts: readonly EntryPart[]): { read
   return { levels, places }
 }
 
-/** What `approved` holds for these parts: the leaf of each `do/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
+/** What `approved` holds for these parts: the leaf of each `do/n` and `say/n`, in their order. Salted, so whoever is shown it learns nothing of a part they aren't shown. */
 export const approvalOf = (seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array[] =>
-  parts.flatMap((part, i) => part[0].startsWith('do/') ? [partDigest(part, entrySalt(seed, i))] : [])
+  parts.flatMap((part, i) => /^(?:do|say)\//u.test(part[0]) ? [partDigest(part, entrySalt(seed, i))] : [])
 
 /** The root over all parts: in a private entry it stands in clear, and the parts don't. */
 export function entryRoot(seed: Uint8Array, parts: readonly EntryPart[]): Uint8Array {

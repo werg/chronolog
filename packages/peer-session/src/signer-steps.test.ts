@@ -2,9 +2,11 @@
 import { USUAL_WAIT_MS } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { approvedBy } from './approved-by.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
+import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
 
 const ADA = 'acct:ada', DAY = 24 * 60 * 60 * 1000
@@ -59,6 +61,24 @@ describe('who signs for a page, with every other device away', () => {
     const later = await p.signIn()
     expect(await p.devices(later)).toEqual([p.laptop.id, phone.id].sort())
     expect(p.on(later)).toMatchObject({ roots: [p.laptop.id, phone.id].sort(), list: [p.laptop.id, phone.id].sort() })
+    await p.close()
+  }, 120_000)
+
+  it('a tab whose session runs in a Worker asks and answers with the device, and with a key that signs in a window', async () => {
+    const p = await page(), laptop = await p.open(p.laptop), phone = await p.signIn(), { port1, port2 } = new MessageChannel()
+    const stop = serveLogApplication(laptop, port1), tab = await connectLogApplication(port2)
+    const inWindow = approvedBy(p.passkey, 'https://home.example'), other = createLogIdentity()
+    const now = await tab.whoSigns()
+    expect([now.creator, Object.keys(now.devices), Object.keys(now.proofs)]).toEqual([p.laptop.id, [p.laptop.id], [p.passkey.id]])
+    // With both it is done at once. One of them alone takes the days, and the other says yes later
+    expect((await tab.changeSigners([{ proofs: { [p.passkey.id]: 'passkey', [other.id]: 'passkey' }, helpers: null }], { approved: inWindow })).step?.number).toBe(1)
+    const { ask, step } = await tab.changeSigners([{ proofs: { [p.passkey.id]: 'passkey' }, helpers: null }])
+    expect(step).toBeNull()
+    expect(await tab.signersWaiting()).toMatchObject([{ ask, by: p.laptop.id }])
+    expect((await tab.answerSigners(ask, { approved: inWindow, device: false })).step?.number).toBe(2)
+    expect(Object.keys((await tab.whoSigns()).proofs)).toEqual([p.passkey.id])
+    expect(await p.devices(phone)).toEqual([p.laptop.id])
+    stop(); port1.close(); port2.close()
     await p.close()
   }, 120_000)
 

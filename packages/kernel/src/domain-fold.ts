@@ -429,6 +429,8 @@ export interface DomainFoldContext {
    * guest's. Absent for a device that joined without one and for anyone's write.
    */
   readonly account?: string
+  /** Where some of what the topic holds changes only with an approval: whether this entry has one that counts (`AuthorityOracle.approved`). Absent elsewhere. */
+  readonly approved?: boolean
   readTopic(topic: string): unknown
   /**
    * For a host to call before work that costs more than running the command again (a derivation):
@@ -501,6 +503,11 @@ export interface AuthorityOracle {
    * `undefined`: neither, and always for a joined device.
    */
   guest?(entry: LogEntry, topic: string, position: number, timeMs: number): GuestStanding | undefined
+  /**
+   * Whether an approver of the log was asked about just what `entry` says, by the page that may ask (docs/APPROVALS.md).
+   * Undefined where nothing of `topic` needs that.
+   */
+  approved?(entry: LogEntry, topic: string, position: number): boolean | undefined
   /** The account member device `principalHex` signed in as at `position` (absent: none). */
   account?(principalHex: string, position: number): string | undefined
 }
@@ -1858,6 +1865,7 @@ export class DomainFoldEngine {
           const guest = joins !== undefined ? undefined : standing
           const writer = joins !== undefined || (guest === undefined && row.authority.can(authorHex, 'write', topic, row.authorityPosition))
           const account = standing !== undefined ? (standing.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
+          const approved = row.authority.approved?.(writing, topic, row.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -1951,6 +1959,7 @@ export class DomainFoldEngine {
               row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
+            ...(approved !== undefined ? { approved } : {}),
             readTopic: targetTopic => {
               note(targetTopic)
               if (this.hasTopic(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
@@ -2008,6 +2017,7 @@ export class DomainFoldEngine {
               const applyInput = { command: APPLY, arguments: { commands } }
               applyUpdates.push({ topic: target, command: APPLY, input: applyInput })
               const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
+              const targetApproved = row.authority.approved?.(writing, target, row.authorityPosition)
               const applyCtx: DomainFoldContext = {
                 authorHex: ctx.authorHex,
                 factId: ctx.factId,
@@ -2036,6 +2046,7 @@ export class DomainFoldEngine {
                 can: (action, resource, pHex) => ctx.can(action, resource, pHex),
                 ...(targetGuest !== undefined ? { guest: targetGuest } : {}),
                 ...(targetAccount !== undefined ? { account: targetAccount } : {}),
+                ...(targetApproved !== undefined ? { approved: targetApproved } : {}),
                 readTopic: topic => ctx.readTopic(topic),
                 beforeWork,
               }

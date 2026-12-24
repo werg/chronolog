@@ -7,6 +7,7 @@ import {
   admitPrincipal,
   buildLogGenesis,
   computeImportChunkDigest,
+  admitKeyringAs,
   createAuthorityEntry,
   createLog,
   createLogIdentity,
@@ -203,8 +204,10 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const owner = createLogIdentity()
     const admin = createLogIdentity()
     const reader = createLogIdentity()
+    const passkey = createLogIdentity()
     const pageGenesis = await createLog(host, {
       creator: owner,
+      signers: { proofs: { [passkey.id]: 'passkey' } },
       finality: { signers: { keys: [owner.id] }, quorum: 1, slackMs: 50, intervalMs: 0 },
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
@@ -237,6 +240,18 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       assertions: [{ relation: 'track', id: 'main', rule }],
     }) })
     expect(trackRes.ok).toBe(true)
+
+    clock += 1
+    // From here on what runs changes only with an approval (docs/APPROVALS.md), and what comes along the line it follows still does by itself
+    const guarded = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
+      logId: pageGenesis.logId, author: owner, authorTimeMs: clock,
+      assertions: [...admitKeyringAs(passkey.id, 'owner', 'approval', false), { relation: 'approval', approval: { origin: 'https://home.example', on: ['topic:notes'] } }],
+    }) })
+    expect(guarded.ok).toBe(true)
+    const otherLine = await handIn(host, pageGenesis.logId, { domain: 'authority', ...createAuthorityEntry({
+      logId: pageGenesis.logId, author: owner, authorTimeMs: clock, assertions: [{ relation: 'track', id: 'main', rule: { ...rule, delayMs: 0 } }],
+    }) })
+    expect(otherLine).toMatchObject({ ok: false, code: 'APPROVAL_REQUIRED' })
 
     // Guard 1: Admin (`bind`, NOT `govern`) tries to redirect tracked alias to `channel/dev` -> REJECTED!
     const rogueCut = signExportedViewCut(m1, { logId: channelGenesis.logId, domain: 'release', viewName: 'channel/dev', cutTimeMs: clock, viewRoot: draft1.viewRoot })

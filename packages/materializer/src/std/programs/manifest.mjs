@@ -28,7 +28,7 @@
 export const STANDARD_PROGRAMS = [
   { name: 'chronolog/reducer', release: 4, file: 'reducer.mjs', builtins: [] },
   { name: 'chronolog/schema', release: 1, file: 'schema.mjs', builtins: [] },
-  { name: 'chronolog/publications', release: 6, file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
+  { name: 'chronolog/publications', release: 7, file: 'publications.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/rls', release: 2, file: 'rls.mjs', builtins: [] },
   { name: 'chronolog/sql', release: 4, file: 'sql.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/sqlite-helpers', release: 2, file: 'sqlite-helpers.mjs', builtins: ['chronolog:sqlite'] },
@@ -38,7 +38,7 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/workflow', release: 2, file: 'workflow.mjs', builtins: [] },
   { name: 'chronolog/vfs', release: 5, file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto', 'chronolog:blob'] },
   { name: 'chronolog/proc-tree', release: 6, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
-  { name: 'chronolog/source', release: 5, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
+  { name: 'chronolog/source', release: 6, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/builders', release: 5, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 2, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/release-channel', release: 3, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },

@@ -210,6 +210,7 @@ function oracleOf(view: LogAuthorityView, spec: DomainRecord): AuthorityOracle {
     declaredCapabilities: position => view.declaredCapabilities(position),
     guest: (fact, topic, position, timeMs) => view.guest(fact, topic, spec.domain, position, timeMs),
     account: (principalHex, position) => view.account(principalHex, position),
+    approved: (entry, topic, position) => view.approved(entry, topic, position),
     // The domain's declared per-fact budget, as the session folds it
     fuelBudget: () => ({ mode: 'metered', max: factFuelOf(spec) }),
   }

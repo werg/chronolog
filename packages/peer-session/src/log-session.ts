@@ -1,5 +1,5 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { type SharedMap, TopicPageMiss, decodeAnyEntry, decodeKernelCbor } from '@chronolog/kernel'
+import { type SharedMap, TopicPageMiss, decodeAnyEntry, decodeKernelCbor, draftOf } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
 import { openSealedContent, sealContent } from './log-sealed-content.js'
@@ -66,6 +66,7 @@ interface BodyPeer {
   /** Ask the peer for public content nodes (`PeerFactLink.fetchNodes`): those it gives, each checked against its hash. */
   fetchNodes?(hashes: readonly string[], options?: { readonly signal?: AbortSignal }): Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>
 }
+import { alsoApproved, signsAlso, type Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { reportFault } from './report-fault.js'
@@ -79,7 +80,8 @@ import { bringsSource, commandIdOf, prewarmSignatures, DomainFoldEngine, FoldInt
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined, guestContentStanding, pageOpensTo, capable, enrolledIn, votersFrom } from './datalog-authority.js'
+import { AuthorityRegisters, assertionOf, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, epochsByNumber, sealsAt, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createApprovedAuthorityEntry, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, isJoined, guestContentStanding, pageOpensTo, capable, enrolledIn, votersFrom } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
@@ -216,7 +218,6 @@ import {
   type AuthoredWrite,
   authorCommand,
   commitAuthored,
-  draftOf,
   openOwn,
   sealForNow,
   signAgain,
@@ -662,6 +663,8 @@ export interface BindTopicParams {
   readonly config?: unknown
   /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
   readonly interpreter?: string
+  /** Who is asked about it and signs it, where the log guards the topic (docs/APPROVALS.md). */
+  readonly approved?: Approver
 }
 
 function assertBindConfig(params: { readonly config?: unknown }): void {
@@ -691,10 +694,14 @@ export interface SubmitAuthorityOptions {
   readonly insteadOf?: string
   /** Others whose keys this device holds and who sign it, too: a keyring it lets in. */
   readonly along?: readonly LogPrincipalIdentity[]
+  /** Who is asked about it and signs it, where the log lets it change only so (docs/APPROVALS.md). */
+  readonly approved?: Approver
 }
 
 /** What `params` binds, as a binding lists it. */
 const namesOf = (params: Pick<BindTopicParams, 'topic'>): readonly string[] => typeof params.topic === 'string' ? [params.topic] : [...new Set(params.topic)].sort()
+
+export const withApproval = ({ approved }: Pick<BindTopicParams, 'approved'>): SubmitAuthorityOptions | undefined => (approved === undefined ? undefined : { approved })
 
 type BindAssertion = Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>
 function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { readonly relation: 'bind' }> {
@@ -4603,7 +4610,7 @@ export class LogSession {
     if (problem !== null) return problem
     // The binding declares what it names: the service settles it only once it holds all of it
     await this.#contentAhead(bindContent(params))
-    return this.#submitAuthority([bindAssertion(params)])
+    return this.#submitAuthority([bindAssertion(params)], withApproval(params))
   }
 
   /**
@@ -4685,7 +4692,7 @@ export class LogSession {
     const problem = await this.#batchProblem(plan.assertion, bound.domain, bound)
     if (problem !== null) return problem
     await this.#contentAhead(plan.hashes)
-    const res = await this.#submitAuthority([plan.assertion])
+    const res = await this.#submitAuthority([plan.assertion], withApproval(params))
     return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
   }
 
@@ -4807,10 +4814,20 @@ export class LogSession {
     return gained
   }
 
-  /** Settle authority assertions signed by another principal whose keys this device holds (a keyring publishing its wrap key). */
-  async submitAuthorityAs(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
+  /** This device signs along where an approval takes two keys and nobody else was named. */
+  #withSecondKey(approver: Approver): Approver {
+    const regs = this.authority?.latest().registers
+    return (regs?.approval?.need ?? 1) === 1 || approver.also !== undefined || !(this.identity.id in regs!.signers.devices) ? approver : alsoApproved(approver, signsAlso(this.identity))
+  }
+
+  async #approvedChange(approver: Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthoredEntry> {
+    return createApprovedAuthorityEntry({ logId: this.logId, creator: (await this.#logGenesis()).creator, approver: this.#withSecondKey(approver), now: () => this.#authorNow(AUTHORITY_DOMAIN), assertions })
+  }
+
+  /** Settle authority assertions signed by another principal: one whose keys this device holds (a keyring publishing its wrap key), or an approver. */
+  async submitAuthorityAs(author: LogPrincipalIdentity | Approver, assertions: readonly AuthorityAssertion[]): Promise<AuthorityFactResult> {
     this.#assertOpen()
-    return this.#change(createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions }))
+    return this.#change('ask' in author ? await this.#approvedChange(author, assertions) : createAuthorityEntry({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions }))
   }
 
   /**
@@ -4945,7 +4962,8 @@ export class LogSession {
       if (!assertions.some(a => a.relation === 'group_epoch' && a.group === k.group && a.epoch === epoch)) throw new Error(`SESSION_EPOCH_KEY_UNASSERTED:${k.group}`)
       return { epoch, start: { group: k.group, key: Uint8Array.from(k.key), ...(k.pseudonymSeed !== undefined ? { pseudonymSeed: Uint8Array.from(k.pseudonymSeed) } : {}) } }
     })
-    const made = createAuthorityEntry({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions, ...(options?.along === undefined ? {} : { along: options.along }) })
+    const made = options?.approved !== undefined ? await this.#approvedChange(options.approved, assertions)
+      : createAuthorityEntry({ logId: this.logId, author: this.identity, authorTimeMs: options?.authorTimeMs ?? this.#authorNow(AUTHORITY_DOMAIN), assertions, ...(options?.along === undefined ? {} : { along: options.along }) })
     // Waiting from before the entry can fold
     for (const s of starting) this.#startingKeys.set(s.epoch, s.start)
     const res = await this.#change(made, options)
@@ -6122,6 +6140,7 @@ export class LogSession {
           return standing
         },
         account: (principalHex: string, position: number) => this.#authorityView!.account(principalHex, position),
+        approved: (entry: LogEntry, topic: string, position: number) => this.#authorityView!.approved(entry, topic, position),
       } : {}),
       // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
       fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#domainOfTopic(topic)) }),
@@ -12974,11 +12993,14 @@ export class LogSession {
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       identity: this.identity,
       logId: this.logId,
+      creator: () => this.#genesis!.creator,
+      withSecondKey: approver => this.#withSecondKey(approver),
       get service() { return session.#host },
       get online() { return session.#online },
       withDomainLock: (...args) => this.#withDomainLock(...args),
       writing: (domain, authorTime) => this.#startWriting(domain, authorTime),
       ownWrite: (domain, factId, origin) => this.#noteOwnWrite(domain, factId, origin),
+      learnKey: publicKey => { this.keys.add(publicKey) },
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),

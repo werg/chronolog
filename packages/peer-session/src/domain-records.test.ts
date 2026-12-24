@@ -10,7 +10,6 @@ import {
   applyAuthorityEntry,
   AuthorityRegisters,
   admitAs,
-  bindingProgramHash,
   capable,
   createAuthorityEntry,
   deviceSubjectOf,
@@ -21,6 +20,7 @@ import {
   type AuthorityApplyResult,
   type AuthoredEntry,
 } from './datalog-authority.js'
+import { bindingProgramHash } from './named-bytes.js'
 import { writeStatement } from './authority-relations.js'
 import { DEFAULT_DOMAIN_PRIVACY, GENESIS_POSITION, MAX_FACT_FUEL, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'

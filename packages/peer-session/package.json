@@ -13,6 +13,8 @@
     "./link-stream": "./src/link-stream.ts",
     "./passkey": "./src/passkey.ts",
     "./short-number": "./src/short-number.ts",
+    "./approval": "./src/approval.ts",
+    "./approval-window": "./src/approval-page.ts",
     "./webrtc-native": "./src/webrtc-native.ts",
     "./kernel": "./src/kernel.ts",
     "./mirror": "./src/mirror.ts",
