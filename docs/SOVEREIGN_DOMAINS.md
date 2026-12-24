@@ -617,7 +617,7 @@ interface DomainPrivacy {
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
   checkpoint's header is sealed; its claim shows the domain, `throughMs`, the state root and the names of the
-  programs and of the first parts of the state. Bindings name the programs in the open anyway.
+  programs and of the first parts of the state. Bindings name the programs in the open anyway, a private one by its sealed copies.
 - **Pseudonymous authors.** Voting rights, rate limits and admission checks that need the principal run
   over the pseudonym's registered epoch commitment.
 

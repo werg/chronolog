@@ -1,29 +1,13 @@
 /** What programs write in a private domain, on its way to the others who read the domain: when it is sent, how often, and what the service learns of it. */
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { hexToBytes, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, decodeCasNode, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import type { PutContentRequest } from './log-session-types.js'
-import type { LogService } from './log-session.js'
-import { caught, fills, KEYS, page, writes } from './runs.fixture.js'
+import { caught, fills, KEYS, page, watched, writes } from './runs.fixture.js'
 
 const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true } as const
 const KB = 1024
-
-/** `host`, and all that somebody tells it. */
-function watched(host: LogService) {
-  const said: string[] = []
-  const words = (value: unknown): void => {
-    if (value instanceof Uint8Array) said.push(Buffer.from(value).toString('latin1'), bytesToHex(value))
-    else if (typeof value === 'string') said.push(value)
-    else if (value !== null && typeof value === 'object') { for (const [key, item] of Object.entries(value)) { said.push(key); words(item) } }
-  }
-  const own = new Proxy(host, { get: (of, name) => {
-    const call = Reflect.get(of, name, of) as unknown
-    return typeof call !== 'function' ? call : (...args: unknown[]) => { words(args); return (call as (...args: unknown[]) => unknown).apply(of, args) }
-  } })
-  return { host: own, said }
-}
 
 /** The directory of the last commit. */
 const lastTree = async (app: LogApplicationSession): Promise<string> => {

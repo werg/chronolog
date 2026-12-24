@@ -4,7 +4,7 @@
  */
 import { throwHostFault } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor, TopicPageMiss } from '@chronolog/kernel'
-import { contentResourceHashes, decodeCasNode, hashCasNode, plainCasTransferBody, prepareCasNode, trustedCasNodeLinks, type CasNode, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { ContentAddressedStore, contentResourceHashes, decodeCasNode, hashCasNode, MemoryBytesStore, plainCasTransferBody, prepareCasNode, trustedCasNodeLinks, type CasNode, type CasPartition } from '@chronolog/records'
 import { lookUp } from './content-map.js'
 import type { StateKey, StateNode } from './domain-tree.js'
 import { walkContent } from './log-content-probe.js'
@@ -65,6 +65,9 @@ export function openSealed(keyOf: (epoch: string) => StateKey, sealed: CasNode):
   return { hash: hashCasNode(bytes), bytes, partition, below: links.map((link, i) => [link, places[i]!]) }
 }
 
+/** What one request asks for by name. */
+const MANY = 64
+
 export class PrivateContent {
   readonly #states: DomainStates
   readonly #at: ContentAccess
@@ -86,7 +89,7 @@ export class PrivateContent {
       if (at !== undefined) return at
       const next = places.unread(clear)
       if (next.length === 0) break
-      const nodes = clear ? await this.#own(next.map(([own]) => own), 'public') : await this.#states.parts(domain).read(next.map(([, lies]) => lies))
+      const nodes = clear ? await this.#own(next.map(([own]) => own), 'public') : await this.#states.here(domain, next.map(([, lies]) => lies))
       if (!clear) later.push(...await this.#readAgain(domain, next.filter((_, i) => nodes[i] === null)))
       for (const node of nodes) {
         // Only what is here, and names something
@@ -252,19 +255,67 @@ export class PrivateContent {
       const at = await this.#placeOf(domain, hash, !own, !own)
       // Whoever sealed what names it said where it lies. If nobody did, it stands in something open that a program read, and is open too
       if (!own) return at ?? (await cas.getRaw(hash, 'public') === null ? hash : undefined)
-      if (at === undefined) return undefined
-      // Somebody else says so of what is here: another copy is only of use if it is one
-      if (at === hash || (await this.#states.parts(domain).read([at]))[0] === null) return undefined
-      return this.openContent(domain, [[hash, at]]).then(() => at, (error: unknown) => { throwHostFault(error); return undefined })
+      return this.#copyOf(domain, hash, at)
     }, most)
   }
 
+  /** `at`, where somebody said that a copy lies of `hash`, which is here itself: another one is only of use if it is here too, and is one. */
+  async #copyOf(domain: string, hash: string, at: string | undefined): Promise<string | undefined> {
+    if (at === undefined || at === hash || (await this.#states.here(domain, [at]))[0] === null) return undefined
+    return this.openContent(domain, [[hash, at]]).then(() => at, (error: unknown) => { throwHostFault(error); return undefined })
+  }
+
   /**
-   * Opens into `cas` what lies sealed for the readers of private domains: `hashes`, and with `links` all that is below them, a level with one request. The answer is
+   * Where the readers of a private domain find what somebody on this device names. What it has as private is sealed, also where it has it as public too, and
+   * what it has as public only stays open. Nothing is asked for that isn't here: its name could be all it takes to know what it is.
+   */
+  async sealNamed(domain: string, key: StateKey, hashes: readonly string[]): Promise<Copies> {
+    const cas = this.#at.cas()!, places = this.#states.places(domain)
+    return sealContent(cas, key, hashes, async hash => {
+      const sure = places.sure(hash)
+      if (sure !== undefined) return sure
+      const own = await cas.getRaw(hash, 'private') !== null, open = !own && (await cas.getRaw(hash, 'public') !== null || this.#at.hostHolds(hash))
+      const at = await this.#placeOf(domain, hash, false, !own && !open)
+      if (own) return this.#copyOf(domain, hash, at)
+      if (at === undefined && !open) throw new Error(`CONTENT_MISSING:${hash}: this device doesn't have it, so it can't bring it to ${domain}`)
+      return at ?? hash
+    })
+  }
+
+  /** What lies at `ids`, each node alone: what it is in truth, if it is a copy for the readers of `domain`, and that is here in the clear then. Any other is its own. */
+  async openNamed(domain: string, ids: readonly string[]): Promise<readonly string[]> {
+    const cas = this.#at.cas()!, places = this.#states.places(domain), nodes = await this.#states.here(domain, ids), came: ReturnType<typeof openSealed>[] = []
+    const names = ids.map((id, i) => {
+      const epoch = sealedEpoch(nodes[i]?.bytes ?? new Uint8Array())
+      if (this.#states.numberOf(domain, epoch) === undefined) return id
+      const key = this.#states.keyNamed(domain, epoch)
+      try {
+        const open = openSealed(() => key, nodes[i]!)
+        places.tell([[open.hash, id]])
+        places.hear(open.below)
+        came.push(open)
+        return open.hash
+      } catch (error) { throwHostFault(error); return id }
+    })
+    await cas.putManyVerified(came)
+    return names
+  }
+
+  /** Brings these copies with all below them here, in as few requests as that takes. */
+  async #bring(domain: string, copies: readonly string[]): Promise<void> {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), all = Number.MAX_SAFE_INTEGER
+    await this.#at.fetchOpen(cas, copies, true)
+    this.#states.parts(domain).put((await cas.collectSubgraph(copies, { allowedPartition: 'public', maxNodes: all, maxBytes: all })).map(({ hash, bytes }) => ({ hash, ...decodeCasNode(bytes) })))
+  }
+
+  /**
+   * Opens into `cas` what lies sealed for the readers of private domains: `hashes`, and with `links` all that is below them, a level with one request, or at once
+   * what is below nodes that name many of which most are lacking (a new package), so that the requests don't grow with their number. The answer is
    * what lies in the clear: whoever sealed a node said so of what it names, and a node made here names nothing else that isn't here.
    */
   async open(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<readonly string[]> {
     const open = new Set<string>(), seen = new Set<string>(), came: { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[] = []
+    let above = new Map<string, readonly string[]>() // copies of the level before
     for (let level = hashes; level.length > 0;) {
       const wanted = level.filter(hash => !seen.has(hash) && seen.add(hash)), byDomain = new Map<string, [string, string][]>(), next: string[] = []
       for (const hash of wanted) {
@@ -274,9 +325,20 @@ export class PrivateContent {
         if (sealed === undefined) open.add(hash)
         else byDomain.set(sealed.domain, [...byDomain.get(sealed.domain) ?? [], [hash, sealed.at]])
       }
-      for (const [domain, asked] of byDomain) for (const node of await this.openContent(domain, asked)) {
-        came.push(node)
-        if (links) next.push(...node.below.map(([link]) => link))
+      const over = above
+      above = new Map()
+      for (const [domain, asked] of byDomain) {
+        const parents = over.get(domain)
+        if (parents !== undefined && asked.length > MANY) {
+          const copies = await this.#states.here(domain, asked.map(([, at]) => at)), lacking = copies.filter(copy => copy === null).length
+          // Where that fails they are asked for one by one
+          if (lacking > MANY && lacking * 2 > copies.length) await this.#bring(domain, parents).catch(() => undefined)
+        }
+        for (const node of await this.openContent(domain, asked)) {
+          came.push(node)
+          if (links) next.push(...node.below.map(([link]) => link))
+        }
+        above.set(domain, asked.map(([, at]) => at))
       }
       level = next
     }

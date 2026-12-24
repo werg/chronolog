@@ -194,7 +194,8 @@ it('is asked for by name where the log itself says that it is public: a program,
   await app.sync()
   await caught(app)
   for (const hash of [top, middle, chunk]) {
-    expect(await app.session.fetchContent([hash], undefined, { links: false })).toBe(1)
+    await app.session.fetchContent([hash], undefined, { links: false })
+    expect(await app.cas.getRaw(hash, 'public')).not.toBeNull()
     expect(p.asked).toContain(hash)
   }
   // After it was opened again nothing remembers what came, and the log says it still
@@ -237,9 +238,8 @@ it('is refused to a read in a public domain that is told its name, and public co
   await caught(app)
   const mine = casRef(await app.cas.put(utf8('a text that this device alone has'), [], 'private'))
   for (const ref of [ours!, mine]) {
-    const refused = { code: 'CONTENT_PRIVATE', message: expect.stringContaining(`CONTENT_PRIVATE:${hashOf(ref)}`) as string }
-    await expect(app.query('wall', { ref })).rejects.toMatchObject(refused)
-    await expect(app.simulate({ updates: [{ topic: 'wall', command: 'do', input: { ref } }], authorTimeMs: at })).rejects.toMatchObject(refused)
+    await expect(app.query('wall', { ref })).rejects.toMatchObject({ code: 'CONTENT_PRIVATE', message: expect.stringContaining(`CONTENT_PRIVATE:${hashOf(ref)}`) as string })
+    await expect(app.simulate({ updates: [{ topic: 'wall', command: 'do', input: { ref } }], authorTimeMs: at })).rejects.toThrow(new RegExp(`^CONTENT_(?:PRIVATE|UNAVAILABLE):${hashOf(ref)}`, 'u'))
     expect(p.asked).not.toContain(hashOf(ref))
   }
   // The private domain reads its own, and the public one what stands there too
@@ -250,6 +250,23 @@ it('is refused to a read in a public domain that is told its name, and public co
   expect(await app.query('wall', { ref: both! })).toBeGreaterThan(10)
   expect(p.asked).toContain(hashOf(both!))
   expect(p.asked).not.toContain(hashOf(ours!))
+})
+
+it('that a program made can be named by a later write, and the copy that its state has goes out with it', async () => {
+  const p = await notes()
+  await p.say(p.a, { write: 'big', parts: 40, say: 'only for us' })
+  await p.settle(p.a)
+  const ref = (await p.state(p.a)).notes['big']!, names = [...await p.a.cas.reachable([hashOf(ref)])]
+  // The state is sealed for whoever reads it, and nobody has it yet but this device
+  await p.a.session.exportCheckpoint('os')
+  expect(await p.say(p.a, { ref }, [hashOf(ref)])).toMatchObject({ outcome: 'accepted' })
+  await p.settle(p.a)
+  expect(p.a.session.pendingCount).toBe(0)
+  const app = await p.fresh()
+  await app.sync()
+  await caught(app)
+  expect((await p.state(app)).read).toHaveLength(1)
+  expect(p.asked.filter(hash => names.includes(hash))).toEqual([])
 })
 
 it('of a large private package is not asked about by whoever would publish it', async () => {

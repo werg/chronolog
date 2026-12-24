@@ -28,7 +28,7 @@ const SLACK_MS = 2_500
  * declares them in clear on its envelope. The service refuses unpublished declarations at
  * settlement; the bare hash is the program's deterministic `content:undeclared` refusal on every
  * replica, the writer holding the content as much as a reader that never saw it; a private node is
- * a declaration the service cannot hold on a public domain (refused) and never declared on a
+ * refused at once on a public domain, where it would go out openly, and never declared on a
  * private one (`content:undeclared`, its hash stays off the envelope); everything else is accepted.
  * A fresh reader and the writer then agree on every outcome and the state root, and neither waits.
  */
@@ -160,7 +160,15 @@ describe('page-log content reads: declared, held before settlement, never waited
           ...(read === 'again' ? { again: true } : {}),
         }))
         const ids: string[] = []
-        for (const payload of payloads) ids.push((await writer.write('doc', 'see', payload)).id)
+        // What a device keeps as private never goes out openly: such a write is refused at once, and nothing of it is recorded
+        const refusedAtOnce = (read: string) => visibility === 'public' && read === 'private-node'
+        for (const payload of payloads) {
+          const write = writer.write('doc', 'see', payload)
+          if (refusedAtOnce(reads[payload.n]!)) {
+            await expect(write).rejects.toThrow(`CONTENT_UNAVAILABLE:${privateNode}`)
+            ids.push('')
+          } else ids.push((await write).id)
+        }
         await writer.sync()
 
         const reader = await open()
@@ -173,7 +181,8 @@ describe('page-log content reads: declared, held before settlement, never waited
         let stateNamesPublished = false
         for (const [n, read] of reads.entries()) {
           const id = ids[n]!
-          if (read === 'unpublished' || (read === 'private-node' && visibility === 'public')) {
+          if (refusedAtOnce(read)) continue
+          if (read === 'unpublished') {
             expect(writer.session.refusalOf(id), `${visibility} ${read} #${n}`).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
             for (const s of [writer, reader]) expect(s.session.getEngine('app').getOutcome(id, 0)).toBeUndefined()
             continue

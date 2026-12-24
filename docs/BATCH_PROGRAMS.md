@@ -127,7 +127,7 @@ A session does all of this by itself. A program has to bring what `BatchTopic.ke
   one leads to which, their `level` and `near`, and when they are read. It sees no row, no key of one, and not which content a row names.
 - **Name a fact's content by its own hash** (`content` of `authorCommand`). The fact then declares a sealed copy, and so shows nobody which module or file it is. The
   program learns the content's own hash, once all of the copy was opened and is what it says. Anything else that is declared stands for itself. Content that
-  the service has in the clear already stays there.
+  the service has in the clear already stays there. For other programs it is the same, except that whatever this device has as public only is declared as it is.
 - **Whoever reads a row can fetch what it names** (`fetchContent`). Before that a device doesn't know where it lies.
 - **A device that lacks a key has no outcome** for what needs it. The fold stops there (`key-missing`) and goes on when the key is there.
 - **A witness for something that isn't there shows places of other rows**, and so does one for a row that comes or goes. From a place anyone can try out what the key is. So

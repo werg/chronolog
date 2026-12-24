@@ -25,7 +25,7 @@ import { opensWrites, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
+import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
@@ -44,7 +44,7 @@ import type {
 } from './log-session-types.js'
 import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
-import { openOwn } from './log-session-authoring.js'
+import { openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 import type { BlobAsked } from './process-prefetch.js'
@@ -65,6 +65,9 @@ export interface LogSessionBranchesAccess {
   readonly authorityView: LogAuthorityView | null
   readonly privateContentBridge: LogSession['privateContentBridge']
   readonly logId: LogSession['logId']
+  readonly hostHolds: Set<string>
+  /** What a write of a private domain declares that stays on this device and runs with `cas` (`OwnContent.tried`). */
+  triedContent(cas: ContentAddressedStore, domain: string, hashes: readonly string[]): Promise<readonly string[]>
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   /** Writes this device prepares that an abort may stop, by id. */
   readonly abortable: Map<string, AbortSignal>
@@ -139,7 +142,10 @@ async function foldIsolated(
 ) {
   const { signal } = options, { scratch } = policy
   signal?.throwIfAborted()
+  const isPublic = domainLabel(spec) === 'public', cas = scratch?.cas ?? session.modulePrograms?.options.cas
+  if (!isPublic && cas !== undefined && options.content !== undefined && options.content.length > 0) options = { ...options, content: await session.triedContent(cas, spec.domain, options.content) }
   const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
+  if (isPublic && scratch === undefined) await refusePrivate(session, declaredContent(entry, 'public'))
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++

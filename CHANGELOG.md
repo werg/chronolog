@@ -228,6 +228,13 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **What a program writes in a private domain is the same on every device and under every key.** Breaking. A run that wrote files to `/src` sealed them itself, with the key of the moment. So a
   run kept across a new key gave another state than one made again, a run tried first couldn't be claimed by the write after it, and a trial in a branch or a write that arrived late failed or ran
   once more. Runs now name plain files and lists, as for `/mnt`, and copies are sealed only for what a write or a state names. Whoever ran a step can claim it, in private domains too.
+- **What a device makes itself can go into a private domain.** Store it as private and name it in the write: `submit({ updates, content: [root] })`, where `root` may be a package, a tree, a
+  program or a long text. Until now such a write was refused for good at the next contact with the service. Now sealed copies of all that lies under `root` go out with it, and each member's programs
+  read it under its own hash, also those of a member who comes after a change of keys. `bindTopic`, `bindTopics` and `rebindTopic` take a program or a descriptor in the same way. The service sees the
+  names of the copies only. What a device has as public stays open, as before.
+  - *In a public domain* a write or a binding that names something the device keeps as private is refused at once with `CONTENT_UNAVAILABLE:<hash>`, and nothing is recorded. In a private one so is
+    a root that this device doesn't have, with `CONTENT_MISSING:<hash>`, and a first state (`initialState`) that names private content, since anybody may read it.
+  - *A large package comes in with a few requests*, however many files it has. A device that started from a checkpoint asked for 64 files at a time.
 - **A new key seals and sends nothing again.** Every new key of a group had all content of a private state sealed and uploaded once more.
 - **The service doesn't learn which files a private domain holds.** Until now a device asked it for some of them by the hash of their plain content, so the service could recognise a known file by it.
 - **A device asks the service for content by name only where it knows that the content is public.** In a log with private domains it still asked for a hash in the clear when it didn't know where that

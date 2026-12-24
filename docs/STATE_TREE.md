@@ -263,6 +263,25 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
 - **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
   states still named take up, what nobody names goes.
 
+### Content you bring into a private domain
+
+```js
+const pkg = await putPackageDag(app.cas, { runtime: 'wasi-proc-v3', files, wasm, tool }, 'private')
+await app.submit({ updates: [{ topic: 'os/dev', command: 'installPackage', input: { name, ref: pkg.ref } }], content: [pkg.hash] })
+await app.session.bindTopic({ domain, topic, module: casRef(await app.cas.put(source, [], 'private')) })
+```
+
+- **Name it by its own hash.** The programs of all members do too. In the clear part of the write, and in the binding, stands the name of its sealed copy.
+- **What is private on this device is sealed,** with all below it. What it has as public only stays open, under its own hash. If it has something as both, it is sealed.
+- **The copies go out with the write.** They are stored first. So a device that is closed before it sent them sends both when it is opened again, and until then nobody else sees anything of it.
+- **Each device that folds the write loads and opens all of the copy** before a program reads it. Then a copy that is broken somewhere says the same everywhere: it is content that the write didn't
+  declare. A device that starts from a checkpoint loads what it needs.
+- **What is refused at once:** private content in a write or a binding of a public domain (`CONTENT_UNAVAILABLE`), and in an `initialState`, which stands in the clear; a root that isn't on this
+  device, or lacks something below it (`CONTENT_MISSING`). Nothing is recorded then.
+- **The service sees** how many copies there are, how large each is and which one leads to which, that this write or binding brought them, and from the epoch's name which key sealed them.
+- **A checkpoint names a private program by its copies,** as the binding does. So a new device gets them with the service's first answer, like a program in the clear.
+- `session.bindings()` gives a program back under its own hash, once the device has opened it. Its `programHash` is made from the names that stand in the log.
+
 **A device starts from a state of its own fold.** It keeps one every 64 settled entries, at least 32 of them back, with what became of each entry before it. Opened again, it reads the
 entries that follow. What lies before stays in its store, and is read when somebody asks for the past. Opening costs the same with 20 and with 800 entries (docs/PERFORMANCE.md).
 
