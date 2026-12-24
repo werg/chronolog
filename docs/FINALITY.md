@@ -305,7 +305,8 @@ goes on from there, then votes again. Where the policy reckons with nobody who l
 - **It votes on the next one only if it knows how far the last one went.** Otherwise two closings could settle the same time.
 - **It needs the engine for that** (`engine` of `LogSession.open`, `loadCommitteeEngine` in Node). A device without it lists, closes and counts closings, and leaves
   the agreeing to the others. So does a service with a voting key.
-- **An offline certificate** counts closings from the same votes in the same way (`finality-certificate.ts`).
+- **Signers who were replaced close nothing past that,** also for somebody who starts with the genesis alone. But a quorum of them can hide that they were replaced, with a second chain of votes. Whoever
+  hears of nothing else can't tell, so a replaced quorum has to be trusted not to do that, or its keys destroyed.
 - **A new device whose checkpoint lies inside the span of a later closing** can't check that one, and is final only through its checkpoint until the next.
 
 ### Members who validate while present
@@ -809,7 +810,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   And every member's device keeps a list, in its store, of those it saw let in and whose admission isn't final. Where one is refused who may have
   the group's newest key, a device that hands out keys starts a new one, whether it was the one that let them in or not. A private log's members deliver
   keys among themselves, with no service.
-- **Expiries** (invites, proposals, delegation grants, join attestations) compare against author
+- **Expiries** (invites, proposals, grants, join attestations) compare against author
   time. A backdated redemption can stretch an expiry by at most the open window, `slackMs`. Not-before
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by
   `maxFutureSkewMs`.
@@ -828,7 +829,6 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
 | Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, and one of its votes |
 | Guest attestation clock | Author time in both. Expiry is bounded by the open window |
-| Exported views and foreign imports | Cut `(logId, domain, viewName, cutTimeMs, viewRoot)` signed by the source log's creator (the key its genesis names, so an importer checks it without the source's authority). The service computes the root (`draftExportedView`), the creator signs it, and the service stores the signed cut |
 | Notices | The service's unsigned `atMs`: a wake-up hint only |
 | Pruning | Behind a checkpoint at a final cut |
 | sql-dbsp, read views | Final view at the final cut. Provisional view as before |
@@ -1038,7 +1038,6 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Fold | Author time with votes. Use counts are order-only |
 | Proposals (expiry, lapse) | `datalog-authority.ts` | Fold | Author time with votes |
 | Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
-| Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Fold | Author time with votes. The source cut must be final (signed exported cut at `F`) |
 | Key epochs | `datalog-authority.ts` | Fold | Authored position with votes. `maxOpsPerEpoch` counts facts and needs no clock |
 | Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Fold | Author time with votes and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Fold | Author time |
@@ -1117,21 +1116,6 @@ A trusting reader and a replica of the whole history count the same final facts.
 A session opens without a service: `LogSession.open({ genesis, identity, store, … })` takes the
 genesis directly (`buildLogGenesis` makes one), and `host` is optional. Entries and votes come from `ingestPeerEntries`
 and `ingestPeerVotes`, which is what the peer fabric calls.
-
-## Observation coverage and votes
-
-Verifiable sharing (observations, outboxes, computation certificates) needs to say
-which facts it covers. Coverage is always the exact signed fact set: a list of fact ids, or
-a digest of the frontier those ids form under authored order `(authorTime, author, factId)`. It never
-needs a notary and never rests on a service's word.
-
-An observation may also cite a vote (by its id) to show the facts it covers were
-known to that signer by the vote's date. That citation adds evidence about time, bounded by
-the signer's trust as described above. It is optional, and leaving it out changes nothing about what
-the observation covers. What a vote lists is itself such a coverage, said
-by a signer of the domain's finality policy. A verifier that wants finality checks the domain's policy and the votes
-as `LogSession.finality` does. A verifier that only wants coverage checks the fact ids or the
-frontier digest.
 
 ## Verification
 

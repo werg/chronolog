@@ -74,8 +74,8 @@ export async function answerWith(desk: SignersDesk, ask: string, by: readonly Ow
   return came(desk, ask)
 }
 
-/** Whether a key is on any list, or one of the devices. */
-export const signsHere = (regs: AuthorityRegisters, id: string): boolean => id in regs.signers.devices || [...regs.signerLists.values()].some(l => id in l.signers)
+/** Whether a key is on any list, or one of the devices, or the one that it handed on its place to is. */
+export const signsHere = (regs: AuthorityRegisters, id: string): boolean => id in regs.signers.handed || id in regs.signers.devices || [...regs.signerLists.values()].some(l => id in l.signers)
 
 /** What lets `id` in where this log's devices sign. */
 export const letIn = (regs: AuthorityRegisters, id: string): SignerChange => letsIn(stateOf(regs), id, regs.keyringScopes.has(principalOf(id)))

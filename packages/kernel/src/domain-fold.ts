@@ -477,6 +477,8 @@ export interface ShownCheck {
   readonly take: (shown: ShownRows, record: unknown, atMs: number) => { readonly refused: string } | { readonly given: Given; readonly record: unknown; readonly takes: readonly OnceMark[]; readonly ended: boolean }
   /** What `["say/n", "source", value]` makes: a source with a new record. Null where it says none. */
   readonly source: (value: unknown) => { readonly name: string; readonly record: unknown } | null
+  /** Whether a seat's record, 64 bytes from another log's authority, has this device and this cohort until then, by the two slots shown. */
+  readonly seated: (record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array) => boolean
 }
 /** The record of the source `name` is this topic of the domain. Nothing binds such a name. */
 export const SOURCE_TOPICS = 'source/'
@@ -925,7 +927,7 @@ export class DomainFoldEngine {
   /** What the caller last brought the bindings to, as it noted it; a copy of this engine stands there too. */
   broughtTo: unknown = undefined
   /** By name, the last change of a batch program's binding that was tried here, and why that program couldn't take the topics over; null: it did. Whoever starts from a state says it anew. */
-  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null }> = new Map()
+  followed: ReadonlyMap<string, { readonly revision: number; readonly refused: string | null; readonly form?: string | null | undefined }> = new Map()
   #at = noRows()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${index}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)

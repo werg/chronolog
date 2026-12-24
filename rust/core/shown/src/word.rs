@@ -142,6 +142,7 @@ fn start_of(of: &Of, start: &Item, walks: bool) -> Result<State, Refused> {
         by: BTreeSet::new(),
         wait_ms: 0,
         need: None,
+        handed: BTreeMap::new(),
     };
     let mut state = State::first(now.err().unwrap_or(nobody), shown);
     state.signers.step = step;

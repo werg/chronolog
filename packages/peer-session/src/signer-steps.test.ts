@@ -156,6 +156,21 @@ describe('who signs for a page, with every other device away', () => {
     await p.close()
   }, 120_000)
 
+  it('a device that hands on its place waits for a yes that somebody gives: no other device says it by itself', async () => {
+    const p = await page({ code: true }), laptop = await p.open(p.laptop), phone = await p.signIn()
+    await phone.letSign(phone.id, { proofs: [p.passkey, p.code] })
+    const next = await p.signIn(), lists = Object.fromEntries([...phone.whoSigns().lists].flatMap(([purpose, l]) => (phone.id in l.signers ? [[purpose, l.signers[phone.id]!.weight]] : [])))
+    await phone.sync()
+    expect((await phone.changeSigners([{ remove: [phone.id] }, { admit: next.id, lists }])).step).toBe(null)
+    const asked = () => laptop.signersWaiting().filter(w => w.by === phone.id)
+    for (let i = 0; i < 3; i++) { await laptop.sync(); await p.pass(1000) }
+    expect([asked().map(w => w.yes), await p.devices(laptop)]).toEqual([[[phone.id]], [p.laptop.id, phone.id].sort()])
+    // Theirs is enough, at once
+    expect((await laptop.answerSigners(asked()[0]!.ask)).step?.number).toBe(2)
+    expect(await p.devices(laptop)).toEqual([p.laptop.id, next.id].sort())
+    await p.close()
+  }, 120_000)
+
   it('the owner takes the place of a step that a thief made with the laptop and the passkey', async () => {
     const p = await page({ code: true }), thief = await p.open(p.laptop), phone = await p.signIn()
     const { step } = await thief.changeSigners([{ proofs: { [thief.id]: 'passkey' }, helpers: null }], { with: [p.laptop, p.passkey] }).catch(() => ({ step: null }))

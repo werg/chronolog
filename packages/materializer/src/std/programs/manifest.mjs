@@ -41,9 +41,8 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/source', release: 6, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/builders', release: 5, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 2, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
-  { name: 'chronolog/release-channel', release: 3, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },
-  { name: 'chronolog/private-track', release: 1, file: 'private-track.mjs', builtins: [] },
-  { name: 'chronolog/upgrade-planner', release: 1, file: 'upgrade-planner.mjs', builtins: [] },
+  { name: 'chronolog/release-channel', release: 5, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },
+  { name: 'chronolog/upgrade-planner', release: 2, file: 'upgrade-planner.mjs', builtins: [] },
   { name: 'chronolog/quotas', release: 2, file: 'quotas.mjs', builtins: [] },
   { name: 'chronolog/effects', file: 'effects.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'], closed: true, ref: 'EFFECTS_PROGRAM_REF', standard: false },
 ]

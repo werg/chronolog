@@ -352,7 +352,7 @@ reads, output and observer reports are dropped with it. ML-DSA's module compiles
 and worker start (`preloadMLDSA65`). Authority hook bodies (inline in `authority_rules` facts, up to
 256 KiB) compile asynchronously before the authority fold takes the facts that bind them
 (`prepareAuthorityHooks`: a session's ingest and local authoring, the service's submit and stored
-facts, recovery, page observations); only a body that stands for its ref is compiled, since the
+facts, recovery); only a body that stands for its ref is compiled, since the
 cache is keyed by ref. A reducer call that reaches a large module it has not compiled (a machine
 emulator at `open`, a `chronolog:wasm` module or a pure-WASM reducer) throws
 `PendingWasmCompileError`. The program cannot catch it (it latches like a missing node). The

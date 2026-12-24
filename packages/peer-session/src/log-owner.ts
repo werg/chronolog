@@ -59,7 +59,8 @@ import type { DerivationEvidence, DomainReadEvidence } from './log-session-types
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { LogCircle, SealedCell } from './circles.js'
 import type { ApprovalObject } from './approval.js'
-import { receiveApprover, sendApprover, type Approver } from './log-approver.js'
+import type { Approver } from './log-approver.js'
+import { receiveApprover, sendApprover } from './approver-port.js'
 import type { OwnersKey, SignersAnswer, SignersWaiting, WhoSigns } from './signer-steps.js'
 import type { SignerChange } from '@chronolog/authority'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
@@ -362,7 +363,7 @@ export function serveLogApplication(
         stateRoot: view.stateRoot,
         authorityRoot: view.authorityRoot,
         bindingsRoot: view.bindingsRoot,
-        importedViewRoots: view.importedViewRoots,
+        viewRoots: view.viewRoots,
         topics: view.topics,
         states,
         reuse,
@@ -1233,7 +1234,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly stateRoot: string
       readonly authorityRoot: string | null
       readonly bindingsRoot: string
-      readonly importedViewRoots: Readonly<Record<string, string>>
+      readonly viewRoots: Readonly<Record<string, string>>
       readonly topics: readonly string[]
       readonly states: Readonly<Record<string, unknown>>
       readonly grants: Readonly<Record<string, readonly string[]>>
@@ -1248,7 +1249,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       stateRoot: opened.stateRoot,
       authorityRoot: opened.authorityRoot,
       bindingsRoot: opened.bindingsRoot,
-      importedViewRoots: opened.importedViewRoots,
+      viewRoots: opened.viewRoots,
       topics: capturedTopics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')

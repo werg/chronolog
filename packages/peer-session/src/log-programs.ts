@@ -160,7 +160,7 @@ function namedValues({ commands = [], says = [], notes = [] }: Says): unknown[] 
   return [
     ...commands.map(c => c.input),
     ...notes.flatMap(note => note.relation === 'claim' ? fields(note, 'outputRoot', 'context') : []),
-    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? fields(s, 'module', 'imports', 'config', 'state') : []),
+    ...says.flatMap(s => s.relation === 'bind' || s.relation === 'rebind' ? [...fields(s, 'module', 'imports', 'config', 'state'), ...fields({ value: fields(s, 'release')[0] ?? null }, 'converter')] : []),
   ]
 }
 
@@ -481,10 +481,8 @@ export class ModulePrograms {
   async missing(binding: BindRegister): Promise<readonly string[]> {
     const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])
     if (binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
-    for (const { program } of binding.migrations ?? []) {
-      refs.add(program.pkgRef)
-      if (program.testPkgRef) refs.add(program.testPkgRef)
-    }
+    const converter = binding.takes?.migrationProgram
+    for (const ref of [converter?.pkgRef, converter?.testPkgRef]) if (ref !== undefined) refs.add(ref)
     const absent: string[] = []
     for (const ref of refs) {
       const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(ref)

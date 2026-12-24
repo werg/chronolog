@@ -47,7 +47,6 @@ export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
 
 
-export * from './observation-projection.js'
 export * from './receipt-verifier-artifact.js'
 export { readProofBlob as readSharingBlob } from './proof-blobs.js'
 export { decodeStateNode, encodeStateNode, type StateNode, type StatePart } from './state-node.js'

@@ -21,7 +21,7 @@ import {
 export { memoryFrameLanePair } from './log-peer-facts.js'
 
 /** Somebody who approves in an approval window (docs/APPROVALS.md), without a browser. */
-export { approvedBy, testApprovalWindow, type TestApprovalWindow } from './approved-by.js'
+export { approvedBy, testApprovalWindow, testPasskey, type TestApprovalWindow } from './approved-by.js'
 
 /** Make a standard program of any release (0 is older than all that shipped), to test what a device does with a bound one. */
 export { releaseStandardProgram } from '@chronolog/materializer/std-modules'

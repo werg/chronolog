@@ -1,0 +1,307 @@
+/** Who is in here because another log has them in an audience (docs/SHOWN.md §4): both authorities as folds, and between them only signed roots and rows. */
+import { can, fromSubject, PAGE } from '@chronolog/authority'
+import type { ShownRow } from '@chronolog/kernel'
+import { sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
+import { describe, expect, it } from 'vitest'
+import { keyOf } from '../../state-tree/src/path-check.fixture.js'
+import { inDomain, RULE, show, src } from '../../state-tree/src/shown.fixture.js'
+import { expectReplay, grant, member, MIN, page, pid, revoke, START } from './authority-page.fixture.js'
+import type { SeatShown } from './authority-sources.js'
+import { AuthorityTree } from './authority-tree.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, isMember, type AuthorityAssertion } from './datalog-authority.js'
+import { authorityRegistersDigest } from './log-authority-view.js'
+import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { audiencesOf, ownSeat, seatNews, type SeatNews } from './seat-news.js'
+import { shownCheck } from './shown-check.js'
+
+const check = shownCheck(keyOf), FROM = fromSubject('home', 'writer'), HOME = inDomain(src, AUTHORITY_DOMAIN)
+const goesBy = (rule: Partial<SourceRule> = {}): AuthorityAssertion => {
+  const { name, ...said } = sourceValue('home', { ...RULE, of: [src.from.log, AUTHORITY_DOMAIN], at: [['seats'], ['audience']], old: null, ...rule })
+  return { relation: 'source', name: name as string, rule: said }
+}
+
+/** Somebody's Home: its authority, and what others are shown of it under a root that is signed at its present state. */
+function home() {
+  const p = page()
+  let tree = AuthorityTree.of(p.regs())
+  const there = () => { if (tree.registers !== p.regs()) tree = AuthorityTree.of(p.regs()); return tree }
+  const root = (rows: readonly ShownRow[], at = p.now(), of: 'home' | 'shop' = 'home') => {
+    const parts = [], over = there().tree
+    for (let i = 0; i === 0 || i < rows.length; i += 64) parts.push({ ...show(of, HOME, { over, rows: rows.slice(i, i + 64), vote: { through: at, authority: at } }), ...(i === 0 ? {} : { word: null }) })
+    return { rows: parts, keys: [] }
+  }
+  const people = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()] as const
+  for (const who of people) p.ok(p.owner, [{ relation: 'admit', principalHex: who.id }, grant(pid(who), 'writer')])
+  return { ...p, there, root, people }
+}
+type Home = ReturnType<typeof home>
+
+function here(from: Home, rule: Partial<SourceRule> = {}) {
+  const p = page({}, check)
+  p.ok(p.owner, [goesBy(rule), grant(FROM, 'writer')])
+  const say = (who: LogPrincipalIdentity, { says, rows }: SeatNews, rest: AuthorityAssertion[] = []) => p.submit(who, [...says, ...rest], undefined, from.root(rows))
+  const enter = (who: LogPrincipalIdentity) => {
+    const seat = ownSeat('home', audiencesOf(p.regs(), 'home'), from.there(), who.id, from.now())
+    return seat === null ? null : say(who, seat)
+  }
+  const news = (by = p.owner) => seatNews(p.regs(), 'home', from.there(), from.now()).map(n => say(by, n))
+  const writes = (who: LogPrincipalIdentity) => can(p.state(), pid(who), 'write', PAGE, p.now())
+  return { ...p, say, enter, news, writes }
+}
+const outcome = (res: { readonly ok: boolean; readonly code?: string } | null): string => res === null ? 'no seat' : res.ok ? 'ok' : (res as { code: string }).code
+const seatOf = (h: Home, who: LogPrincipalIdentity, device = who): SeatShown => ({ deviceHex: device.id, ...h.there().seat('writer', pid(who), pid(who), h.now())! })
+
+describe('somebody comes in by the seat they have in another log', () => {
+  it('and may do what is granted to that log\'s audience, with nobody else there', () => {
+    const h = home(), p = here(h), [ann, ben] = h.people, stranger = createLogIdentity()
+    expect([outcome(p.enter(ann)), p.writes(ann), isMember(p.genesis, p.regs(), ann.id)]).toEqual(['ok', true, true])
+    expect([outcome(p.enter(stranger)), p.writes(ben)]).toEqual(['no seat', false])
+    // Nothing new: nobody fills the log by it
+    expect(outcome(p.enter(ann))).toBe('AUTHORITY_MALFORMED')
+    // Nobody is put in by name, and nobody comes with another's seat or slots
+    expect(outcome(p.submit(p.owner, [member(FROM, pid(ben))]))).toBe('AUTHORITY_MALFORMED')
+    const rows = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ben.id, h.now())!.rows, theirs = seatOf(h, ben)
+    const tries: [string, Partial<SeatShown>][] = [['as a stranger', { deviceHex: stranger.id }], ['with a cohort more', { cohort: theirs.cohort + 1 }], ['for longer', { until: theirs.until - 1 }], ['with other slots', { slots: seatOf(h, ann).slots }]]
+    for (const [how, wrong] of tries) {
+      const res = p.submit(wrong.deviceHex === undefined ? ben : stranger, [{ relation: 'seated', source: 'home', audience: 'writer', people: [{ ...theirs, ...wrong }] }], undefined, h.root(rows))
+      expect([how, res.ok]).toEqual([how, false])
+    }
+    // What nobody was given lets nobody in
+    h.ok(h.owner, [{ relation: 'admit', principalHex: stranger.id }, grant(pid(stranger), 'reader')])
+    const reader = h.there().seat('reader', pid(stranger), pid(stranger), h.now())!
+    expect(outcome(p.submit(stranger, [{ relation: 'seated', source: 'home', audience: 'reader', people: [{ deviceHex: stranger.id, ...reader }] }], undefined,
+      h.root([['seats', reader.seat], ['audience', 'reader', 'cohorts', String(reader.cohort)]].map(path => ({ path, taker: null })))))).toBe('AUTHORITY_OPEN_ROLE_REJECTED')
+    expectReplay(p)
+  })
+
+  it('also while that log moves on: a newer root somebody else brought refuses nobody', () => {
+    const h = home(), p = here(h), [ann, ben, cem] = h.people
+    // Ben and Cem take their seats out, then the other log goes on and Ann comes in by its newest root
+    const early = [ben, cem].map(who => ({ who, seat: ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), who.id, h.now())!, root: h.root(ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), who.id, h.now())!.rows) }))
+    for (let i = 0; i < 5; i++) h.ok(h.owner, [{ relation: 'admit', principalHex: createLogIdentity().id }])
+    expect(outcome(p.enter(ann))).toBe('ok')
+    expect(early.map(({ who, seat, root }) => outcome(p.submit(who, [...seat.says], undefined, root)))).toEqual(['ok', 'ok'])
+  })
+})
+
+describe('somebody who lost the right there', () => {
+  it('is out as soon as anybody brings it, and nobody who has a part in it can be left out', () => {
+    const h = home(), p = here(h), [ann, ben, cem] = h.people
+    for (const who of [ann, ben, cem]) expect(outcome(p.enter(who))).toBe('ok')
+    const before = ownSeat('home', audiencesOf(p.regs(), 'home'), h.there(), ann.id, h.now())!, old = h.root(before.rows)
+    h.ok(h.owner, [revoke(pid(ann), 'writer')])
+    const [news, ...more] = seatNews(p.regs(), 'home', h.there(), h.now())
+    // Only the one whom it is about, whoever else is here
+    expect([more, news!.says, news!.rows.map(r => r.path[1])]).toEqual([[], [], [h.regs().seats.get(pid(ann))!.seat, 'writer', 'writer', 'writer']])
+    const lostOnly = { says: [], rows: news!.rows.filter(r => r.path[0] === 'audience' && r.path[2] !== 'cohorts') }
+    expect(outcome(p.say(ben, lostOnly))).toBe('AUTHORITY_SOURCE')
+    // Without the list of whom it was about everybody has to be looked at
+    expect(outcome(p.say(ben, { says: [], rows: news!.rows.filter(r => r.path[2] !== 'left') }))).toBe('AUTHORITY_SOURCE')
+    expect(p.news(ben).map(outcome)).toEqual(['ok'])
+    expect([ann, ben, cem].map(p.writes)).toEqual([false, true, true])
+    // The root from before shows them nothing any more
+    expect(outcome(p.submit(ann, [...before.says], undefined, old))).toBe('AUTHORITY_SOURCE')
+    expect(p.news()).toEqual([])
+    h.ok(h.owner, [grant(pid(ann), 'writer')])
+    expect([outcome(p.enter(ann)), p.writes(ann)]).toEqual(['ok', true])
+    expectReplay(p)
+  })
+
+  it('and a removed device is out although its person stays', () => {
+    const h = home(), p = here(h), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
+    h.ok(h.owner, [grant('acct:dora', 'writer')])
+    for (const d of [phone, laptop]) expect(outcome(h.join(d, 'dora'))).toBe('ok')
+    for (const d of [phone, laptop]) expect(outcome(p.enter(d))).toBe('ok')
+    h.ok(h.owner, [{ relation: 'revoke_device', principalHex: phone.id }])
+    expect([...p.regs().sources.get('home')!.out]).toEqual([])
+    expect(p.news().map(outcome)).toEqual(['ok'])
+    // Whoever brings it shows the seat for the laptop too, which is away
+    expect([phone, laptop].map(p.writes)).toEqual([false, true])
+  })
+
+  it('the same when more lost it than a row names: then everybody is looked at', () => {
+    const h = home(), p = here(h), [ann, ben] = h.people, many = Array.from({ length: 40 }, () => createLogIdentity())
+    h.ok(h.owner, many.flatMap((d): AuthorityAssertion[] => [{ relation: 'admit', principalHex: d.id }, grant(pid(d), 'writer')]))
+    for (const who of [ann, ben]) p.enter(who)
+    for (const d of many) h.ok(h.owner, [revoke(pid(d), 'writer')])
+    const row = h.regs().audiences.get('writer')!
+    expect([row.left.seats.length, row.left.since < row.lost]).toEqual([32, true])
+    expect(p.news().map(outcome)).toEqual(['ok'])
+    expect([ann, ben].map(p.writes)).toEqual([true, true])
+    h.ok(h.owner, [{ relation: 'role', name: 'writer', label: 'Writer', caps: ['read'] }])
+    expect(h.regs().audiences.get('writer')!.left.seats).toEqual([])
+  })
+
+  it('stays out here once somebody here removed them, until somebody who lets people in brings them back', () => {
+    const h = home(), p = here(h), [ann, ben] = h.people
+    for (const who of [ann, ben]) p.enter(who)
+    const seat = h.regs().seats.get(pid(ann))!.seat
+    p.ok(p.owner, [{ relation: 'remove_person', seat: ['home', seat] }])
+    expect(p.regs().sources.get('home')!.out).toEqual([seat])
+    expect([outcome(p.enter(ann)), p.writes(ann), p.writes(ben)]).toEqual(['AUTHORITY_SELF_ADMISSION_REJECTED', false, true])
+  })
+})
+
+it('where the other log\'s word ages, whoever nobody shows again is out when it has', () => {
+  const HOUR = 60 * MIN, h = home(), p = here(h, { age: 10 * HOUR }), [ann, ben] = h.people
+  for (const who of [ann, ben]) expect(outcome(p.enter(who))).toBe('ok')
+  const came = h.now(), at = (who: LogPrincipalIdentity, when: number) => can(p.state(), pid(who), 'write', PAGE, when)
+  expect([at(ann, came + 10 * HOUR - 1), at(ann, came + 10 * HOUR + 1)]).toEqual([true, false])
+  const later = (ms: number) => { h.ok(h.owner, [{ relation: 'admit', principalHex: createLogIdentity().id }], came + ms); p.ok(p.owner, [{ relation: 'admit', principalHex: createLogIdentity().id }], came + ms) }
+  // Said again once half the time is gone, and not with each root
+  later(4 * HOUR)
+  expect(p.news()).toEqual([])
+  later(6 * HOUR)
+  expect(p.news().map(outcome)).toEqual(['ok'])
+  expect([ann, ben].map(who => [at(who, came + 15 * HOUR), at(who, came + 17 * HOUR)])).toEqual([[true, false], [true, false]])
+  // Whoever was out for a while is in again by the next word, and needn't come
+  later(20 * HOUR)
+  expect(p.writes(ann)).toBe(false)
+  expect([p.news().map(outcome), p.writes(ann), p.writes(ben)]).toEqual([['ok'], true, true])
+  expectReplay(p)
+})
+
+it('a source that is taken back, or that is another log now, leaves nobody in', () => {
+  const h = home(), p = here(h), [ann] = h.people
+  p.enter(ann)
+  // Another rule for the same log keeps everybody
+  p.ok(p.owner, [goesBy({ stronger: 'stop' })])
+  expect(p.writes(ann)).toBe(true)
+  p.ok(p.owner, [goesBy({ of: ['e'.repeat(64), 'authority'] })])
+  expect([p.writes(ann), p.regs().sources.get('home')!.lost]).toEqual([false, {}])
+  p.ok(p.owner, [goesBy()])
+  expect([outcome(p.enter(ann)), p.writes(ann)]).toEqual(['ok', true])
+  p.ok(p.owner, [{ relation: 'source', name: 'home', rule: null }])
+  expect([p.writes(ann), p.regs().sources.size, outcome(p.enter(ann))]).toEqual([false, 0, 'AUTHORITY_SOURCE'])
+  // Only who governs says it, and whoever may not give what stands there can't point it elsewhere
+  p.ok(p.owner, [goesBy()])
+  expect(outcome(p.submit(ann, [goesBy()]))).not.toBe('ok')
+  expect(outcome(p.submit(p.owner, [{ relation: 'source', name: 'home', rule: { of: 3 } }]))).toBe('AUTHORITY_MALFORMED')
+})
+
+describe('on a page that approves who comes in', () => {
+  /** A person with two devices there, on a page here that approves. */
+  const approving = (scope: 'every' | 'unnamed', unconfirmed = false) => {
+    const h = home(), p = here(h), [phone, laptop] = [createLogIdentity(), createLogIdentity()]
+    h.ok(h.owner, [grant('acct:dora', 'writer')])
+    for (const d of [phone, laptop]) {
+      h.join(d, 'dora')
+      expect(h.regs().settledJoins.get(d.id)).toBe(false)
+      if (!unconfirmed) h.ok(h.owner, [{ relation: 'admit', principalHex: d.id, accountId: 'dora' }])
+    }
+    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope }])
+    const enters = (d: LogPrincipalIdentity) => [outcome(p.enter(d)), p.regs().joinRequests.has(d.id), p.writes(d)]
+    const approve = (d: LogPrincipalIdentity) => { p.ok(p.owner, [{ relation: 'admit', principalHex: d.id }]); expect(p.writes(d)).toBe(false); expect(enters(d)).toEqual(['ok', false, true]) }
+    return { h, p, phone, laptop, enters, approve }
+  }
+  const IN = ['ok', false, true], WAITS = ['ok', true, false]
+
+  it('whoever a source with a right here names is in at once, with each of their devices', () => {
+    const { enters, phone, laptop } = approving('unnamed')
+    expect([phone, laptop].map(enters)).toEqual([IN, IN])
+  })
+  it('each device waits where every one is approved', () => {
+    const { enters, approve, phone, laptop } = approving('every')
+    expect(enters(phone)).toEqual(WAITS)
+    approve(phone)
+    expect(enters(laptop)).toEqual(WAITS)
+  })
+  it('on a sign-in\'s word alone they wait once, and their next device doesn\'t', () => {
+    const { enters, approve, phone, laptop } = approving('unnamed', true)
+    expect(enters(phone)).toEqual(WAITS)
+    approve(phone)
+    expect(enters(laptop)).toEqual(IN)
+  })
+  it('whoever waits is in by the seat they showed, unless they lost the right there meanwhile', () => {
+    const { h, p, enters, phone } = approving('every'), [ann, ben] = h.people, approve = (d: LogPrincipalIdentity) => outcome(p.submit(p.owner, [{ relation: 'approve_join', principalHex: d.id }]))
+    for (const d of [phone, ann, ben]) expect(enters(d)).toEqual(WAITS)
+    // Nobody is in here by that log yet: whoever waits is reason enough to say what is new
+    h.ok(h.owner, [revoke('acct:dora', 'writer')])
+    expect(p.news().map(outcome)).toEqual(['ok'])
+    expect(p.regs().joinRequests.has(phone.id)).toBe(false)
+    expect([approve(phone), p.writes(phone)]).toEqual(['AUTHORITY_MALFORMED', false])
+    // It was not about Ann, who is away and need not ask again
+    expect([approve(ann), p.writes(ann)]).toEqual(['ok', true])
+    // The other log goes on while Ben waits, and more lose the right than a row names
+    const many = Array.from({ length: 40 }, () => createLogIdentity())
+    h.ok(h.owner, many.flatMap((d): AuthorityAssertion[] => [{ relation: 'admit', principalHex: d.id }, grant(pid(d), 'writer')]))
+    for (const d of many) h.ok(h.owner, [revoke(pid(d), 'writer')])
+    expect(p.news().map(outcome)).toEqual(['ok'])
+    expect([approve(ben), p.writes(ben), p.writes(ann)]).toEqual(['ok', true, true])
+    // The source goes, and with it whoever waited by it
+    const late = createLogIdentity()
+    h.ok(h.owner, [{ relation: 'admit', principalHex: late.id }, grant(pid(late), 'writer')])
+    expect(enters(late)).toEqual(WAITS)
+    p.ok(p.owner, [{ relation: 'source', name: 'home', rule: null }])
+    expect(approve(late)).toBe('AUTHORITY_MALFORMED')
+    expectReplay(p)
+  })
+  it('somebody who was removed here stays out in either case', () => {
+    for (const scope of ['unnamed', 'every'] as const) {
+      const { h, p, enters, approve, phone, laptop } = approving(scope)
+      if (scope === 'unnamed') expect(enters(phone)).toEqual(IN)
+      else { enters(phone); approve(phone) }
+      p.ok(p.owner, [{ relation: 'remove_person', seat: ['home', h.regs().seats.get('acct:dora')!.seat] }])
+      expect([phone, laptop].map(enters)).toEqual([['AUTHORITY_SELF_ADMISSION_REJECTED', false, false], ['AUTHORITY_SELF_ADMISSION_REJECTED', false, false]])
+    }
+  })
+})
+
+it('a device that is there on a sign-in\'s word is so here, until somebody confirmed it there', () => {
+  const h = home(), p = here(h), [phone, laptop, tablet] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+  h.ok(h.owner, [grant('acct:dora', 'writer')])
+  for (const d of [phone, laptop, tablet]) h.join(d, 'dora')
+  h.ok(h.owner, [{ relation: 'admit', principalHex: tablet.id, accountId: 'dora' }])
+  const words = () => [phone, laptop, tablet].map(d => p.regs().settledJoins.get(d.id))
+  for (const d of [phone, laptop, tablet]) expect(outcome(p.enter(d))).toBe('ok')
+  expect(words()).toEqual([false, false, undefined])
+  // Nobody says it of themselves: the slot is another
+  const seat = ownSeat('home', ['writer'], h.there(), phone.id, h.now())!
+  expect(p.news()).toEqual([])
+  const before = h.regs().audiences.get('writer')!.lost
+  h.ok(h.owner, [{ relation: 'admit', principalHex: phone.id, accountId: 'dora' }])
+  expect(h.regs().audiences.get('writer')!.lost).toBe(before)
+  // Whoever has both logs says it for the phone, which is away
+  expect(p.news().map(outcome)).toEqual(['ok'])
+  expect([words(), phone, p.news()].flat()).toEqual([undefined, false, undefined, phone])
+  expect(ownSeat('home', ['writer'], h.there(), phone.id, h.now())!.says[0]!.people[0]!.slots).not.toEqual(seat.says[0]!.people[0]!.slots)
+  expectReplay(p)
+})
+
+/** A page follows a log through anything that happens there and here; after each time somebody brought what is new, exactly those are in whom the other log has in then. */
+it.each(Array.from({ length: 24 }, (_, i) => i))('a page and the log it goes by, at random (%i)', seed => {
+  let x = seed * 7919 + 1
+  const roll = (n: number) => { x = (x * 1103515245 + 12345) & 0x7fffffff; return (x >> 8) % n }
+  const h = home(), p = here(h, seed % 2 === 0 ? {} : { age: 9 * MIN }), group = 'grp:band'
+  h.ok(h.owner, [grant(group, 'writer')])
+  const accounts = ['x', 'y'], devices: LogPrincipalIdentity[] = [...h.people]
+  h.ok(h.owner, accounts.map(a => grant(`acct:${a}`, 'reader')))
+  for (const a of accounts) for (let i = 0; i < 2; i++) { const d = createLogIdentity(); h.join(d, a); devices.push(d) }
+  const who = () => { const n = roll(devices.length + accounts.length); return n < devices.length ? pid(devices[n]!) : `acct:${accounts[n - devices.length]}` }
+  const removedHere = new Set<number>()
+  for (let step = 0; step < 24; step++) {
+    const d = devices[roll(devices.length)]!, kind = roll(9)
+    if (kind < 2) h.submit(h.owner, [grant(who(), 'writer', PAGE, roll(2) === 0 ? undefined : h.now() + (2 + roll(12)) * MIN)])
+    else if (kind === 2) h.submit(h.owner, [revoke(who(), 'writer')])
+    else if (kind === 3) h.submit(h.owner, [member(group, who(), roll(2) === 0 ? undefined : h.now() + (2 + roll(12)) * MIN)])
+    else if (kind === 4) h.submit(h.owner, [{ relation: 'group_member', group, member: who(), remove: true }])
+    else if (kind === 5 && roll(3) === 0) h.submit(h.owner, [{ relation: 'revoke_device', principalHex: d.id }])
+    else if (kind === 6 && roll(4) === 0) { if (p.submit(p.owner, [{ relation: 'revoke_device', principalHex: d.id }]).ok) removedHere.add(devices.indexOf(d)) }
+    else p.enter(d)
+    if (roll(3) !== 0) continue
+    expect(p.news().map(res => (res.ok ? 'ok' : `${res.code}: ${res.reason}`)).filter(r => r !== 'ok')).toEqual([])
+    expect(seatNews(p.regs(), 'home', h.there(), h.now())).toEqual([])
+    const at = Math.max(h.now(), p.now())
+    for (const [i, device] of devices.entries()) {
+      const stands = can(h.state(), pid(device), 'write', PAGE, at), in_ = p.regs().devices.has(device.id) && can(p.state(), pid(device), 'write', PAGE, at)
+      // Whoever is in here has it there. Whoever came in and still has it there without a break stays (they may have been out in between, and not have come again)
+      if (in_) expect([i, stands]).toEqual([i, true])
+      if (removedHere.has(i)) expect(in_).toBe(false)
+    }
+  }
+  expectReplay(p)
+  // From a checkpoint the page is the same
+  const again = AuthorityRegisters.fromRecord(p.regs().toRecord())
+  expect(authorityRegistersDigest(again)).toBe(authorityRegistersDigest(p.regs()))
+  expect(p.now()).toBeGreaterThan(START)
+})

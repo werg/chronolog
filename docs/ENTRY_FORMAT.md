@@ -655,11 +655,11 @@ enters it in the authority first.
 | `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
 | `ban` | `who`, `banned` |
-| `remove_person` | `account` |
+| `remove_person` | `account`, or `seat` [source, number]: somebody who came in by their seat in another log |
 | `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |
 | `signers_ask` | `changes`, `step` { `number`, `hash` } |
 | `signers_say` | `ask`, `word`, `step` |
-| `refresh` | `people` |
+| `refresh` | `people`. The first one also says that other logs go by this one |
 | `present` | `from`, `came`, `gone` (two sets of key ids) |
 | `opens` | `from`, `number` (32 bytes) |
 | `seat_secret` | `changing`, `lasting?` |
@@ -671,13 +671,11 @@ enters it in the authority first.
 | `group_epoch` | `group`, `epoch` (a hash), `pseudonyms`, `left?` (a hash), `pending?` (key ids), `number?` (at least 2) |
 | `group_pseudonyms` | `group`, `epoch` (a hash), `pseudonyms` |
 | `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
-| `import` | `alias`, `log`, `view`, `cut`, `genesis?`, `grants?`, `proofs?` |
-| `track` | `id`, `rule?` (*none*: it goes) |
-| `track_activate` | `id`, `key`, `seq`, `finality?` |
-| `delegate` | `alias`, `delegation?` (*none*: it goes) |
-| `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
-| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` } |
-| `source` | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md)). In the domain itself and not in the authority |
+| `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?`, `follows?` { `source`, `path`, `seq`, `form` } |
+| `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` }. `release` { `seq`, `withdrawn`, `builtins`, `interpreter`, `form`, `takes`, `converter` } puts in what the binding's release line has out ([SHOWN](SHOWN.md) §9) |
+| `source` in the authority | `name`, `rule?` (*none*: it goes). The rule is all the fields of the next row but `name` ([Going by another log](SHOWN.md) §8) |
+| `source` in a domain | `name`, `of`, `at`, `need`, `who`, `sample`, `old`, `age`, `stronger`, `from`: all of them, always ([Going by another log](SHOWN.md) §3) |
+| `seated` | `source`, `audience`, `people` [{ `device`, `seat`, `cohort`, `until`, `slots` }]. The rows stand in the entry's `shown` parts |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
 | `release` | `branch`, `tree`, `entry`, `files`, `replaces?` |

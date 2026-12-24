@@ -16,13 +16,13 @@ await app.setApproval({
 
 | Guarded | What then takes an approval |
 |---|---|
-| `topic:<name>` | another program for the topic, withdrawing an entry of its domain, and what its program says takes one |
+| `topic:<name>` | another program for the topic, another release line for it, withdrawing an entry of its domain, and what its program says takes one |
 | `branch:<name>` | publishing on it or taking its release back, and who gets which branch |
-| any | the rule itself, and which release lines are followed |
+| any | the rule itself |
 
 - `source` asks for an approval for every change of the default branch, and `publications` for publishing on it. A program of your own reads `tx.approved`: true or false where its topic is guarded, absent where it isn't.
 - **Setting the rule** takes a device of the owner, and a passkey of theirs that signs here. `setApproval` lets that key in, so it can do what it approves. An administrator who isn't the owner can't set it. Changing or ending it takes an approval.
-- **Upgrades still arrive.** What a release line brings that the log follows already (`track`) needs no approval. Following another line does.
+- **Upgrades still arrive.** What the release line of a topic brings (`follows`, [releases](SHOWN.md)) needs no approval. Following another line does, and so does putting another log behind its name (`setReleaseLine`).
 - **In a log that a group has**, `by` names whose approval counts, a key of each. The group sets the rule by a proposal that its `signers` agree to, never one of them alone. What they agree to in this way needs no window, so they can put
   another approver in the place of one who is gone.
 
@@ -31,7 +31,7 @@ await app.setApproval({
 
 ## What counts as an approval
 
-An entry whose part `approved` names its commands and statements and the page that asked ([format](ENTRY_FORMAT.md)), and whose author is an approver: a passkey among the owner's proofs, or a key in `by`. The page has to be the rule's `origin`.
+An entry whose part `approved` names its commands and statements and the page that asked ([format](ENTRY_FORMAT.md)), and whose author is an approver: a passkey among the owner's proofs, or a key in `by`. The page has to be the rule's `origin`. A key that only a sign-in service let in doesn't count until somebody confirmed it.
 The window writes that origin as the browser told it, so a page can't pass for another.
 
 It counts for what it names, once. A merge names the commit that is there, the one that comes, and the entry that put the first one there. So an approval from before main went away and came back is refused (`source:review_changed`). A release names the
@@ -71,7 +71,7 @@ button.onclick = async () => {
 }
 ```
 
-`submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
+`submit`, `publishRelease`, `unpublishRelease`, `setRoute`, `bindTopic`, `rebindTopic`, `setReleaseLine` and `setApproval` take `approved`. It works from a page whose session runs in a Worker too.
 
 - `object` hands over bytes the window wants to look at. `app.approvalObject` has what the log has. Git objects and published files are the page's to find.
 - `writes: 2` asks for two writes in one window with one yes, such as a merge and the release made from it.
@@ -102,6 +102,7 @@ Give it an **origin of its own**, with nothing else on it that others can change
 - The button works after a moment in front, so a double click on the page agrees to nothing.
 
 A host adds other requests as `kinds`, and what its own programs do as `readers`, a function for each kind of write. It gets the entry and returns what to show, null for a write that isn't its own, or throws `NotShown`.
+What the page says stands in a log is only its word. `checkedRows(shown, log, domain)` takes what `app.show(domain, rows)` gave the page and returns the rows, if the signers of that log vouch for them ([rows of a log](SHOWN.md)).
 
 ## What this doesn't protect from
 

@@ -3,7 +3,7 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { BindRegister, ReleaseRegister } from './datalog-authority.js'
 
-export type BoundProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef' | 'migrations'>
+export type BoundProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef'>
 export type ReleasedFiles = Pick<ReleaseRegister, 'treeRoot' | 'entry' | 'files'>
 
 const PROGRAM = 'chronolog/bind/v3', RELEASE = 'chronolog/release/v1', PROPOSAL = 'chronolog/proposal/v1'
@@ -11,7 +11,7 @@ const digest = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
 
 export function programBytes(b: BoundProgram): Uint8Array {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
-  return encodeKernelCbor([PROGRAM, b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, b.config ?? null, b.migrations ?? []])
+  return encodeKernelCbor([PROGRAM, b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, b.config ?? null])
 }
 /**
  * The program hash a binding names: equal bindings run the same program, under the same interpreter
@@ -28,8 +28,8 @@ export const releaseDigest = (release: ReleasedFiles | undefined): string => dig
 
 /** What `programBytes` wrote. The caller checked them by their hash. */
 export function readProgram(bytes: Uint8Array): BoundProgram | null {
-  const [name, module, exportName, imports, builtins, interpreterRef, config, migrations] = decodeKernelCbor(bytes) as [string, string, string, [string, string][], [string, string][], string, unknown, BoundProgram['migrations']]
-  return name !== PROGRAM ? null : { module, exportName, imports: Object.fromEntries(imports), builtins: Object.fromEntries(builtins), interpreterRef, config, ...(migrations === undefined || migrations.length === 0 ? {} : { migrations }) }
+  const [name, module, exportName, imports, builtins, interpreterRef, config] = decodeKernelCbor(bytes) as [string, string, string, [string, string][], [string, string][], string, unknown]
+  return name !== PROGRAM ? null : { module, exportName, imports: Object.fromEntries(imports), builtins: Object.fromEntries(builtins), interpreterRef, config }
 }
 
 /** What `releaseBytes` wrote: `files` is null where there was no release. Null: something else. */

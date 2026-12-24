@@ -15,7 +15,7 @@ import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
-import { sealApproved, type ApprovedSigner, type Approver } from './log-approver.js'
+import type { ApprovedSigner, Approver } from './log-approver.js'
 import type { ActUntil, AttestedFold, OwnDraft, PreparedFold } from './log-session-derivations.js'
 import { claimNote } from '@chronolog/derivations'
 import { claimContext, commandTopics } from './log-session-derivations.js'
@@ -49,7 +49,7 @@ export interface LogSessionAuthoringAccess {
   /** Who began the log. */
   readonly creator: () => PrincipalId
   /** An approver, with this device's key beside it where the log takes two (`ApprovalRule.need`). */
-  readonly withSecondKey: (approver: Approver) => Approver
+  readonly withSecondKey: (approver: Approver) => Promise<Approver>
   /** Keep the whole key of somebody whose entry goes out from here. */
   learnKey(publicKey: Uint8Array): void
   readonly service: LogServiceApi | null
@@ -234,7 +234,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
 
 /** Ask `approver` for an entry that says `said`. `draft`: what to write now, just as it was asked. */
 export async function askApprover(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' | 'logId' | 'creator' | 'learnKey' | 'withSecondKey'>, asked: Approver, domain: string, said: EntryDraft): Promise<{ readonly draft: EntryDraft; readonly signer: ApprovedSigner }> {
-  const approver = session.withSecondKey(asked)
+  const approver = await session.withSecondKey(asked)
   const label = domainLabel(session.domainSpecs.get(domain)) ?? 'public'
   const draft = { ...said, request: said.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) }, content: declarations(label, said, [...said.content ?? []]) }
   const signer = await approver.ask({ log: session.logId, creator: session.creator(), domain, draft })
@@ -331,7 +331,7 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
   const { signer } = own[0]!
   /** By the author: this device, or whoever signs for it. */
   const byAuthor = async (copies: readonly Uint8Array[], sealing?: Uint8Array): Promise<EntrySeal[]> =>
-    signer === undefined ? sealAll(copies, signingSeed) : copies.length === 0 ? [] : [await sealApproved(signer, own[0]!.open, sealing && { copy: copies[0]!, sealing })]
+    signer === undefined ? sealAll(copies, signingSeed) : copies.length === 0 ? [] : [await (await import(/*! @chronolog-lazy */ './log-approver.js')).sealApproved(signer, own[0]!.open, sealing && { copy: copies[0]!, sealing })]
   const inClear = async (which: readonly number[], field: 'entry' | 'unsealed'): Promise<Map<number, KeptEntry>> => {
     const seals = await byAuthor(which.map(i => ids[i]!))
     return new Map(which.map((i, n) => [i, { ...row(i, ids[i]!, ids[i]!, own[i]!.open.head.at!), [field]: encodeEntry({ ...own[i]!.open, seal: seals[n]! }) }]))

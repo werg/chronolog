@@ -4,9 +4,8 @@
  * whoever has it, hashed against the id that was asked for (`takeAnswer`).
  */
 import { KEY_SCHEME, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, idOfKey, type KeyOf, type WholeKey } from '@chronolog/kernel'
+import { idOfKey, type KeyOf, type WholeKey } from '@chronolog/kernel'
 import { MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
-import type { ContentAddressedStore } from '@chronolog/records'
 
 export { idOfKey, keysBeside, wholeKeys, type KeyOf, type WholeKey } from '@chronolog/kernel'
 
@@ -69,14 +68,4 @@ export class LogKeys {
     }
     return came
   }
-}
-
-/** Store keys as content, one node each: what is made to be shown to others names them once, however often they signed in it. Returns their hashes, sorted. */
-export const putKeys = async (cas: ContentAddressedStore, keys: readonly WholeKey[]): Promise<string[]> =>
-  [...new Set(await Promise.all(keys.map(key => cas.put(encodeKernelCbor(key), [], 'public'))))].sort()
-
-/** A key from such a node, or null where it holds something else. */
-export function keyInNode(bytes: Uint8Array): WholeKey | null {
-  const key: unknown = decodeKernelCbor(bytes)
-  return idOfKey(key) === null ? null : key as WholeKey
 }

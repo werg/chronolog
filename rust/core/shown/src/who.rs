@@ -87,8 +87,9 @@ fn counting(item: &Item) -> Option<BTreeSet<Id>> {
 }
 
 pub fn now(item: &Item) -> Option<Now> {
-    let [devices, sure, people, by, wait_ms, need] =
-        item.fields(["devices", "proofs", "helpers", "by", "waitMs", "need"])?;
+    let [devices, sure, people, by, wait_ms, need, handed] = item.fields([
+        "devices", "proofs", "helpers", "by", "waitMs", "need", "handed",
+    ])?;
     Some(Now {
         devices: by_id(devices, MAX_SIGNERS, |n| n.count())?,
         proofs: proofs(sure)?,
@@ -96,6 +97,7 @@ pub fn now(item: &Item) -> Option<Now> {
         by: counting(by)?,
         wait_ms: wait(wait_ms)?,
         need: need.or_null(|n| least(n, 1))?,
+        handed: by_id(handed, MAX_SIGNERS, |id| id.hex())?,
     })
 }
 

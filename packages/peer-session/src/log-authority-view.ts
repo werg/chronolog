@@ -6,7 +6,7 @@ import { presentSegment } from './member-presence.js'
 import { staticSignerSegments, withStops, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import type { GuestStanding, LogEntry } from '@chronolog/kernel'
+import type { GuestStanding, LogEntry, ShownCheck } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
@@ -121,10 +121,13 @@ export class LogAuthorityView {
   readonly programs = new ProgramBodies()
 
   readonly #onEntry: ((id: string) => void) | undefined
+  /** What checks an entry that shows another log. */
+  readonly #check: () => ShownCheck | undefined
 
   /** `onEntry` hears the id of each entry as it is first taken. */
-  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void) {
+  constructor(genesis: DomainLogGenesis, onEntry?: (id: string) => void, check: () => ShownCheck | undefined = () => undefined) {
     this.#genesis = genesis
+    this.#check = check
     this.#onEntry = onEntry
     this.#initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
   }
@@ -191,7 +194,7 @@ export class LogAuthorityView {
   completeHistory(entries = this.pastEntries()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
     if (base === null || this.#pastSnapshots !== null) return 'complete'
-    const history = foldLogAuthority(this.#genesis, entries)
+    const history = foldLogAuthority(this.#genesis, entries, undefined, undefined, this.#check())
     if (history.registers.history !== base.registers.history) return 'other'
     if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
@@ -239,7 +242,7 @@ export class LogAuthorityView {
     const snapshots = new Map(timeline.snapshots)
     for (const { entry, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold)
+      const result = applyAuthorityEntry(rules, registers, evaluation, entry, t, fold, this.#check())
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation
@@ -324,6 +327,7 @@ export class LogAuthorityView {
       [...this.#entries.values()].filter(e => !this.#excluded.has(e.id)),
       undefined,
       this.#base ?? undefined,
+      this.#check(),
     ))
     this.#timeline = folded
     this.#fold = folded.fold
@@ -339,14 +343,14 @@ export class LogAuthorityView {
   stillSaid(entry: LogEntry): LogEntry['says'] {
     if (this.#base !== null && entry.head.at! <= this.#base.throughMs) return entry.says
     const others = [...this.#entries.values()].filter(e => e.id !== entry.id && !this.#excluded.has(e.id))
-    const stateWith = (says: LogEntry['says']): string => whatItSays(foldLogAuthority(this.#genesis, says.length === 0 ? others : [...others, { ...entry, says }], undefined, this.#base ?? undefined).registers)
+    const stateWith = (says: LogEntry['says']): string => whatItSays(foldLogAuthority(this.#genesis, says.length === 0 ? others : [...others, { ...entry, says }], undefined, this.#base ?? undefined, this.#check()).registers)
     const today = stateWith(entry.says)
     return entry.says.filter(one => stateWith(entry.says.filter(s => s !== one)) !== today)
   }
 
   /** Whether `entry` would change what the authority says if somebody said it at `atMs`, after all there is. */
   wouldChange(entry: LogEntry, atMs: number): boolean {
-    const { registers, evaluation, timeMs } = this.latest(), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), registers, evaluation, entry, Math.max(atMs, timeMs + 1))
+    const { registers, evaluation, timeMs } = this.latest(), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), registers, evaluation, entry, Math.max(atMs, timeMs + 1), undefined, this.#check())
     return applied.ok && whatItSays(applied.registers) !== whatItSays(registers)
   }
 
@@ -354,7 +358,7 @@ export class LogAuthorityView {
   whyWithout(entry: LogEntry): { readonly code: string; readonly reason: string } | null {
     const t = entry.head.at!
     if (t - 1 < this.startsAtMs) return null
-    const before = this.atTime(t - 1), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), before.registers, before.evaluation, entry, t)
+    const before = this.atTime(t - 1), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), before.registers, before.evaluation, entry, t, undefined, this.#check())
     return applied.ok ? null : { code: applied.code, reason: applied.reason }
   }
 

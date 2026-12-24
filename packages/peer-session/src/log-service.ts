@@ -39,6 +39,7 @@ import {
   type SharedContentSource,
 } from './log-session.js'
 
+export type { ShownWithKeys } from './log-session-types.js'
 export {
   OBJECT_STORE_INLINE_BYTES,
   OBJECT_STORE_STAGE_WRITE_PARALLEL,
@@ -80,14 +81,12 @@ export {
   composeSharedContentSources,
   parentLogSharedContentSource,
   createLogAuthorityCache,
-  activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
   createLog,
   createLogIdentity,
   deriveLogPrincipal,
   familyRootOf,
-  publishExportedView,
   buildLogGenesis,
   // Checkpoints: a domain's settled state, so readers start from it instead of the genesis
   encodeCheckpointBundle,
@@ -134,12 +133,6 @@ export {
   isMember,
   deviceSubjectOf,
   opensWrites,
-  // Delegated grants: a Home's delegation view, and what it gives on a log
-  delegationViewEntries,
-  delegationViewRoot,
-  parseDelegationViewEntries,
-  delegatedGrants,
-  type DelegationGrant,
   groupAdmits,
   parseBranchPolicy,
   type BranchPolicy,
@@ -1403,7 +1396,6 @@ export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_
 export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
-export { type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
+export { evaluateLogAuthority } from './log-entries.js'
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
-export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'

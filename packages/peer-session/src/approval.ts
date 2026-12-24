@@ -6,6 +6,8 @@ import { bytesToHex, principalIdSync, type PrincipalId } from '@chronolog/canoni
 import { draftParts, encodeKernelCbor, type EntrySeal } from '@chronolog/kernel'
 import type { AlsoSigns, ApprovalAsk, ApprovedSigner, Approver } from './log-approver.js'
 
+export { alsoApproved } from './log-approver.js'
+
 /** What page and window say to each other. A window that speaks another version says nothing. */
 export const APPROVAL_PROTOCOL = 1
 /** The seed of the parts a page asks with: the entry gets one of its own once somebody agreed. */

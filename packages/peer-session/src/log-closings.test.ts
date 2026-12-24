@@ -1,16 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { MemoryBytesStore } from '@chronolog/records'
+import { admitAs } from './datalog-authority.js'
 import { give } from './entries.fixture.js'
-import { certifyDomain, readFinalityCertificate, verifyFinalityCertificate } from './finality-certificate.js'
 import { committeePolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { loadCommitteeEngine } from './native.js'
-import { votesFor } from './votes.fixture.js'
 
 /**
  * Closings in sessions (docs/FINALITY.md): four voters, one of whom may lie. Then an entry is in with four
@@ -84,7 +82,7 @@ async function until(clock: { t: number }, sessions: readonly LogSession[], done
 
 describe('closings in sessions', () => {
   it('settles what four voters left open with one of them away, on every device to the same', async () => {
-    const { clock, genesis, a, voters } = await world(), three = voters.slice(0, 3), here = [a, ...three]
+    const { clock, a, voters } = await world(), three = voters.slice(0, 3), here = [a, ...three]
     await gossip(...here)
     clock.t += 10
     const id = await write(a, 'a')
@@ -95,12 +93,6 @@ describe('closings in sessions', () => {
     await until(clock, here, () => here.every(s => s.factStatus('notes', next) === 'final'))
     expect(here.map(s => s.factStatus('notes', late))).toEqual(['refused', 'refused', 'refused', 'refused'])
     await expect.poll(() => here.map(state)).toEqual([['a', 'b'], ['a', 'b'], ['a', 'b'], ['a', 'b']])
-    // An outsider who gets the votes finds the same, though nothing here was settled by votes alone
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { ref } = await certifyDomain(cas, { genesis, domain: 'notes', authorityFacts: a.heldEntries(AUTHORITY_DOMAIN)!, facts: a.heldEntries('notes')!, ...await votesFor(a, 'notes') })
-    const { cut, decided } = await verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
-    expect(cut).toEqual({ lane: 'authored-order', finalThroughMs: a.finality('notes').finalThroughMs })
-    expect([[...decided.accepted].sort(), decided.refused]).toEqual([[id, next].sort(), [late]])
     // The fourth comes back, and holds the same
     await gossip(...here, voters[3]!)
     await until(clock, [...here, voters[3]!], () => voters[3]!.factStatus('notes', next) === 'final')

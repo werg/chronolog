@@ -448,12 +448,6 @@ declare module 'chronolog/release-channel' {
   export default releaseChannel
 }
 
-declare module 'chronolog/private-track' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  const privateTrack: BuiltReducer
-  export default privateTrack
-}
-
 declare module 'chronolog/upgrade-planner' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export function planUpgrade(input: Record<string, unknown>): Record<string, unknown>

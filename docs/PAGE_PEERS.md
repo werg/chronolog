@@ -38,7 +38,6 @@ A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoin
 | `settled()` | Resolves once every link's fact exchange is idle |
 | `diagnostics()` | `{ dials, answered, failed }`: dials this device started, dials in answer to a peer's hello, dials that failed |
 | `setIce(ice)` | Replace the ICE input for the dials from now on (renewed TURN credentials) |
-| `gossipCuts(pool, { alias? })` | Exchange a `ChannelFollowerPool`'s verified public release-channel cuts (`import-cut`, [SOVEREIGN_UPDATES.md §5.5](SOVEREIGN_UPDATES.md)) over every link, open and later: each link is sent the newest cut of each followed channel once, and a cut a peer sends goes to the pool, which verifies it before taking it. Returns the detach |
 
 **Who is linked.** Discovery comes from presence. Each device links its ring neighbourhood among the online readers, ordered by key (`wantedNeighbours`). It takes ring neighbours at geometric distances in both directions, at most `maxNeighbours`. While there are at most `maxNeighbours + 1` online readers, every pair is linked. For each topic the device joined it adds the same neighbourhood among that topic's members (at most `maxGroupNeighbours`), then the peers asked for with `connect`. At most `maxLinks` links are held. The relation is symmetric for a shared view of presence, so both ends dial each other.
 

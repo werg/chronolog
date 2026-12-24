@@ -54,6 +54,7 @@ const treeOf = (entries: readonly (readonly [string, string])[]): [Uint8Array, r
 
 /** Another program for topics, or their first. */
 async function program(a: Said<'bind'> | Said<'rebind'>, object: ObjectReader): Promise<Write> {
+  if ('release' in a && a.release !== undefined) throw new NotShown('A release of a line that is followed comes in without an approval.')
   let was: BoundProgram | null = null
   if (a.relation === 'rebind') {
     was = readProgram(await object({ program: a.from.programHash }))
@@ -62,8 +63,9 @@ async function program(a: Said<'bind'> | Said<'rebind'>, object: ObjectReader): 
   const source = (module: string) => object({ module }), topics = a.topics.join(', ')
   return {
     title: `${was === null ? 'Start' : 'Change'} the program of ${topics}?`, yes: was === null ? 'Start it' : 'Change it',
-    facts: [['For', topics], ...(a.relation === 'bind' ? [['In', a.domain] as const] : []), ['Runs under', a.interpreter ?? 'the usual interpreter'], ['Is now', a.relation === 'rebind' ? a.from.programHash : 'nothing']],
-    warnings: ['A program decides alone what may be written there, and by whom.'],
+    facts: [['For', topics], ...(a.relation === 'bind' ? [['In', a.domain] as const] : []), ['Runs under', a.interpreter ?? 'the usual interpreter'], ['Is now', a.relation === 'rebind' ? a.from.programHash : 'nothing'],
+      ['Takes releases from', a.follows === undefined ? 'nowhere' : `${a.follows.source}, at ${a.follows.path.join(' / ')}, after number ${a.follows.seq}`]],
+    warnings: ['A program decides alone what may be written there, and by whom.', ...(a.follows === undefined ? [] : ['Each later release from there runs without asking you.'])],
     changes: [
       ...await bytesChange('Program', was?.module, a.module, source),
       ...(await Promise.all(eachName(was?.imports ?? {}, a.imports).map(name => bytesChange(name, was?.imports[name], a.imports[name], source, '(it imports this)')))).flat(),
@@ -81,6 +83,16 @@ function approval({ approval: rule }: Said<'approval'>): Write {
     facts: [['Page that may ask', rule.origin], ['Programs guarded', names('topic')], ['Published branches guarded', names('branch')], ...(rule.by === undefined ? [] : [['Who may approve', rule.by.join('\n')] as const]),
       ['It takes', rule.need === undefined ? 'one key: your passkey here' : 'two keys: your passkey, and a device or a second passkey of yours']],
     warnings: ['What isn\'t named here is changed without asking you.'],
+  }
+}
+
+/** What stands behind the name of another log, which bindings here can follow. */
+function source({ name, rule }: Said<'source'>): Write {
+  if (rule === null) return { title: `No longer go by ${name}?`, yes: 'Go by it no longer', facts: [['Name here', name]] }
+  const { of, ...rest } = rule as { readonly of: readonly [Uint8Array, string] }
+  return {
+    title: `Change which log ${name} is?`, yes: 'Change it', facts: [['Name here', name], ['Log', bytesToHex(of[0])], ['In', of[1]], ['Whose word counts', inWords(rest)]],
+    warnings: ['Programs here that follow this name run each release from there without asking you.'],
   }
 }
 
@@ -144,6 +156,7 @@ async function change(a: AuthorityAssertion, object: ObjectReader, log: string):
     }
     case 'bind': case 'rebind': return program(a, object)
     case 'approval': return approval(a)
+    case 'source': return source(a)
     case 'signers_ask': case 'signers_say': return signers(a, object, log)
     default: return null
   }

@@ -64,9 +64,6 @@
       "@chronolog/materializer/quickjs-sandbox": [
         "./packages/materializer/src/quickjs-sandbox.ts"
       ],
-      "@chronolog/materializer/observation-projection": [
-        "./packages/materializer/src/observation-projection.ts"
-      ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],

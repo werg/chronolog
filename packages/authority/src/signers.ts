@@ -112,6 +112,8 @@ export interface Signers {
    * than two thirds of them, so two steps after the same list have keys that signed both, and one who is silent holds nobody up.
    */
   readonly need: number | null
+  /** Keys that handed on their place (`handsOn`), each with the one that stands there now. Whoever removes the former removes that one: a stolen key handed it on. */
+  readonly handed: Readonly<Record<string, string>>
 }
 
 export type SignerChange =
@@ -375,9 +377,9 @@ export function signersProblem({ devices, proofs, helpers, by, need }: SignersNo
  */
 export type KeyKind = (key: string, beside?: readonly string[]) => 'device' | 'again' | 'keyring' | 'held' | 'orders' | null
 
-/** The lists after `changes`, or why there are none. */
-function changed(state: SignersState, changes: readonly SignerChange[], kindOf: KeyKind): { readonly signers: SignersNow; readonly lists: Map<string, SignerList>; readonly gone: ReadonlySet<string> } | string {
-  let { devices, proofs, helpers, by, waitMs, need } = state.signers
+/** The lists after `changes` that `author` asked for, or why there are none. */
+function changed(state: SignersState, author: string, changes: readonly SignerChange[], kindOf: KeyKind): { readonly signers: SignersNow; readonly lists: Map<string, SignerList>; readonly gone: ReadonlySet<string> } | string {
+  let { devices, proofs, helpers, by, waitMs, need, handed } = state.signers
   const since = state.signers.step.number + 1
   const drafts = new Map([...state.lists].map(([purpose, l]) => [purpose, { settings: l.settings, signers: { ...l.signers } }]))
   const gone = new Set<string>()
@@ -386,13 +388,17 @@ function changed(state: SignersState, changes: readonly SignerChange[], kindOf: 
     devices = Object.fromEntries(Object.entries(devices).filter(([k]) => k !== key))
     for (const d of drafts.values()) if (key in d.signers) { was = true; delete d.signers[key] }
     if (was) gone.add(key)
+    handed = Object.fromEntries(Object.entries(handed).filter(([, now]) => now !== key))
     return was
   }
+  /** Who stands where this key once stood. */
+  const stands = (key: string): string => handed[key] ?? key
   for (const c of changes) {
     if ('remove' in c) {
-      for (const key of c.remove) if (!leaves(key)) return 'only a signer is removed'
+      for (const key of c.remove) if (!leaves(stands(key))) return 'only a signer is removed'
     } else if ('admit' in c) {
       if (c.admit in devices) return 'this device stands already'
+      if (c.admit in handed) return HANDED
       const kind = kindOf(c.admit), keyring = kind === 'keyring' || kind === 'held'
       if (kind !== 'device' && !keyring) return 'only a device of this log is let in'
       if (keyring && Object.keys(c.lists).some(purpose => purpose !== 'list')) return 'a keyring signs nothing but the list of keys'
@@ -407,16 +413,15 @@ function changed(state: SignersState, changes: readonly SignerChange[], kindOf: 
       if (Object.keys(c.proofs).some(key => kindOf(key) === 'held')) return 'the service has this key too, so it proves nothing'
       ;({ proofs, helpers } = c)
     } else if ('service' in c) {
-      if (c.service in devices || (c.with !== null && kindOf(c.with) !== null)) return 'a service is no device, and orders nothing'
-      if (!by.includes(c.service) && ![...drafts.values()].some(d => c.service in d.signers)) return 'this service does nothing here'
-      for (const d of drafts.values()) {
-        const had = d.signers[c.service]
-        if (had === undefined) continue
-        delete d.signers[c.service]
-        if (c.with !== null) d.signers[c.with] = { ...had, since }
-      }
-      gone.add(c.service)
-      by = counting(by.flatMap(key => (key !== c.service ? [key] : c.with === null ? [] : [c.with])))
+      const key = stands(c.service), had = [...drafts.values()].flatMap(d => { const s = d.signers[key]; return s === undefined ? [] : [[d, s] as const] })
+      if (key in devices || (c.with !== null && kindOf(c.with) !== null)) return 'a service is no device, and orders nothing'
+      if (!by.includes(key) && had.length === 0) return 'this service does nothing here'
+      if (c.with === key) return 'it stands there already'
+      if (c.with !== null && c.with in handed) return HANDED
+      leaves(key)
+      gone.add(key)
+      if (c.with !== null) for (const [d, s] of had) d.signers[c.with] = { ...s, since }
+      by = counting(by.flatMap(k => (k !== key ? [k] : c.with === null ? [] : [c.with])))
     } else if ('waitMs' in c) {
       waitMs = c.waitMs
       by = counting(c.by)
@@ -442,9 +447,15 @@ function changed(state: SignersState, changes: readonly SignerChange[], kindOf: 
   }
   const all = Object.keys(devices)
   if (need !== null && all.some((key, i) => kindOf(key, all.slice(0, i)) === 'again')) return 'each of a group is there with one device'
-  const signers = { devices, proofs, helpers, by, waitMs, need }
+  if (handsOn(author, changes, state)) {
+    const [out, comes] = changes as readonly [SignerChange, SignerChange?], next = 'service' in out ? out.with! : (comes as { readonly admit: string }).admit
+    handed = { ...Object.fromEntries(Object.entries(state.signers.handed).map(([key, now]) => [key, now === author ? next : now])), [author]: next }
+  }
+  const signers = { devices, proofs, helpers, by, waitMs, need, handed }
   return signersProblem(signers, lists) ?? { signers, lists, gone }
 }
+
+const HANDED = 'this key handed on its place, and stands nowhere again'
 
 export interface SignersRefusal { readonly code: 'SIGNERS_UNAUTHORIZED' | 'SIGNERS_ASK_UNKNOWN' | 'SIGNERS_STEP_TAKEN' | 'SIGNERS_WAITS' | 'SIGNERS_FULL' | 'SIGNERS_INVALID'; readonly reason: string }
 /**
@@ -460,15 +471,16 @@ const NO_WORD = refuse('SIGNERS_UNAUTHORIZED', "only the owner's proofs, their h
 export const asksForItself = (changes: readonly SignerChange[], author: string): boolean => changes.length === 1 && 'admit' in changes[0]! && changes[0].admit === author
 
 /**
- * Whether these changes only put another key in the place of `author`'s own, with just what that one has. Then one yes of any other
- * device or proof makes the step at once: `author` hands on what it has, and gains nothing. So a service that lost its votes goes on
- * under a new key without waiting for days that it would have to count itself.
+ * Whether these changes only put another key in the place of `author`'s own, with just what that one has. Then one yes of any other of the
+ * owner's devices or proofs makes the step at once: `author` hands on what it has, and gains nothing. So a service that lost its votes goes on
+ * under a new key without waiting for days that it would have to count itself. In a group only a service can: a place of one
+ * person there would be another's with the yes of that other alone.
  */
-export function handsOn(author: string, changes: readonly SignerChange[], { signers: { devices }, lists }: Pick<SignersState, 'signers' | 'lists'>): boolean {
+export function handsOn(author: string, changes: readonly SignerChange[], { signers: { devices, need, handed }, lists }: Pick<SignersState, 'signers' | 'lists'>): boolean {
   const [out, comes, ...more] = changes
-  if (out === undefined || more.length > 0) return false
+  if (out === undefined || more.length > 0 || Object.keys(handed).length >= MAX_SIGNERS) return false
   if ('service' in out) return comes === undefined && out.service === author && out.with !== null
-  if (!('remove' in out) || comes === undefined || !('admit' in comes) || !(author in devices) || out.remove.length !== 1 || out.remove[0] !== author) return false
+  if (!('remove' in out) || comes === undefined || !('admit' in comes) || !(author in devices) || need !== null || out.remove.length !== 1 || out.remove[0] !== author) return false
   const had = [...lists].flatMap(([purpose, l]) => { const s = l.signers[author]; return s === undefined ? [] : [[purpose, s] as const] })
   return Object.keys(comes.lists).length === had.length && had.every(([purpose, s]) => comes.lists[purpose] === s.weight && s.until === (comes.until ?? NO_END))
 }
@@ -493,7 +505,7 @@ export function letsIn({ signers, lists }: Pick<SignersState, 'signers' | 'lists
 export function askSigners(log: string, state: SignersState, id: string, author: string, changes: readonly SignerChange[], named: StepName, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
   return under(state, author, named, at, s => {
     if (!hasWord(author, s.signers) && !(asksForItself(changes, author) && kindOf(author) === 'device') && !handsOn(author, changes, s)) return NO_WORD
-    const problem = changed(s, changes, kindOf), after = s.signers.step.number
+    const problem = changed(s, author, changes, kindOf), after = s.signers.step.number
     if (typeof problem === 'string') return refuse('SIGNERS_INVALID', problem)
     // Of each author one proposal
     for (const [old, a] of s.asks) if (a.author === author && a.since === null) s.asks.delete(old)
@@ -592,7 +604,7 @@ function say(log: string, state: SignersState, id: string, fact: string, author:
   const final = bothProofs(keys) || signers.need !== null
   if (!final && former.length >= MAX_FORMER) return refuse('SIGNERS_FULL', `after ${MAX_FORMER} steps the next takes passkey and code, until the first cannot be gone back over`)
   if (former.length > 0 && number - former[0]!.number >= MAX_BEFORE) return refuse('SIGNERS_FULL', `at most ${MAX_BEFORE} steps while the first of them can be gone back over`)
-  const after = changed(state, ask.changes, kindOf)
+  const after = changed(state, ask.author, ask.changes, kindOf)
   if (typeof after === 'string') return refuse('SIGNERS_INVALID', after)
   if (after.signers.waitMs < signers.waitMs && !mayWeaken(keys, counts, former.length, signers)) {
     return refuse('SIGNERS_INVALID', 'a shorter wait takes passkey and code, or a change that waited, and no former step that can be gone back over')
@@ -660,8 +672,8 @@ export function isSignerList(v: unknown): v is SignerList {
   return typeof made !== 'string' && made.need === v['need'] && made.least === v['least'] && made.liars === v['liars'] && made.total === v['total']
 }
 /** The same for who signs beside the lists. */
-export const isSignersNow = (v: unknown): v is SignersNow => isRecord(v) && has(v, 'devices', 'proofs', 'helpers', 'by', 'waitMs', 'need') && every(v['devices'], isSignerKey, isCount0, MAX_SIGNERS)
-  && isSignerChange({ proofs: v['proofs'], helpers: v['helpers'] }) && isSignerChange({ by: v['by'], waitMs: v['waitMs'] }) && isSignerChange({ need: v['need'] })
+export const isSignersNow = (v: unknown): v is SignersNow => isRecord(v) && has(v, 'devices', 'proofs', 'helpers', 'by', 'waitMs', 'need', 'handed') && every(v['devices'], isSignerKey, isCount0, MAX_SIGNERS)
+  && every(v['handed'], isSignerKey, isSignerKey, MAX_SIGNERS)  && isSignerChange({ proofs: v['proofs'], helpers: v['helpers'] }) && isSignerChange({ by: v['by'], waitMs: v['waitMs'] }) && isSignerChange({ need: v['need'] })
 
 const isHelpers = (v: unknown): boolean => isRecord(v) && has(v, 'weights', 'threshold') && every(v['weights'], isSignerKey, w => isCount(w, 1) && w <= 0xffff, MAX_HELPERS) && isCount(v['threshold'], 1)
 

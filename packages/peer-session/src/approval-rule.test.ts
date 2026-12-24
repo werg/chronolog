@@ -3,14 +3,18 @@ import { principalIdSync, utf8 } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { sealChecks } from '@chronolog/kernel'
 import { PAGE } from '@chronolog/authority'
-import { admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createApprovedAuthorityEntry, createAuthorityEntry, evaluationOf, type AuthorityAssertion } from './datalog-authority.js'
+import { admitAs, admitKeyringAs, applyAuthorityEntry, approvedHere, AuthorityRegisters, createApprovedAuthorityEntry, createAuthorityEntry, evaluationOf, type AuthorityAssertion } from './datalog-authority.js'
 import { approvedBy } from './approved-by.js'
-import { alsoApproved, receiveApprover, sendApprover, signsAlso, type Approver } from './log-approver.js'
+import { alsoApproved, signsAlso, type Approver } from './log-approver.js'
+import { receiveApprover, sendApprover } from './approver-port.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import { programRef } from './program-bodies.js'
 import { outerEntry } from './entry-log.js'
-import { defaultTrackRule } from './release-track.js'
+import { shownCheck } from './shown-check.js'
+import { sourceValue } from '@chronolog/state-tree/shown'
+import { grant, page } from './authority-page.fixture.js'
+import { genesisSigners } from './authority-signers.js'
 
 const T0 = 1_000_000, HOME = 'https://home.example'
 const id = (n: number): string => n.toString(16).padStart(64, '0')
@@ -41,7 +45,7 @@ class Log {
     const logId = this.genesis.logId
     const entry = 'ask' in who ? await createApprovedAuthorityEntry({ logId, creator: this.owner.id, approver: who, now: () => this.time, assertions })
       : createAuthorityEntry({ logId, author: who, authorTimeMs: this.time, assertions })
-    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), entry.said, this.time)
+    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), entry.said, this.time, undefined, shownCheck(() => null))
     if (!result.ok) return result.code
     this.regs = result.registers
     return 'ok'
@@ -102,13 +106,26 @@ describe('what a log lets change only with an approval', () => {
     await onlyApproved(p, { relation: 'route', key: 'default', branch: 'draft' })
   })
 
-  it('is which releases it follows', async () => {
+  it('is which line its releases come from, and which log stands behind that name', async () => {
     const p = await owned(['topic:source'])
-    const track = (delayMs: number): AuthorityAssertion => ({ relation: 'track', id: 'main', rule: defaultTrackRule({ sourceLogId: id(9), scopes: ['std'], delayMs }) })
-    expect(await p.log.say(p.owner, track(5))).toBe('ok')
+    const goesBy = (log: number, name = 'desk'): AuthorityAssertion => {
+      const { name: _, ...rule } = sourceValue(name, { of: [id(log), 'release'], at: [['topic', 'releases']], need: null, who: null, sample: null, old: null, age: null, stronger: 'follow', from: null })
+      return { relation: 'source', name, rule }
+    }
+    const follow = (source: string): AuthorityAssertion => ({
+      relation: 'rebind', topics: ['source'], ...program('one'), follows: { source, path: ['topic', 'releases', 'source'], seq: 0, stateSchemaVersion: null },
+      from: { programHash: p.log.regs.bindingOf('source')!.programHash, revision: p.log.regs.bindingOf('source')!.revision },
+    })
+    for (const [log, name] of [[7, 'desk'], [8, 'other']] as const) expect(await p.log.say(p.owner, goesBy(log, name))).toBe('ok')
     expect(await p.log.say(p.owner, p.rule)).toBe('ok')
-    await onlyApproved(p, track(6))
-    await onlyApproved(p, { relation: 'track', id: 'main', rule: null })
+    // Nothing guarded follows either yet
+    expect(await p.log.say(p.admin, goesBy(9))).toBe('ok')
+    await onlyApproved(p, follow('desk'))
+    await onlyApproved(p, goesBy(6))
+    expect(await p.log.say(p.admin, goesBy(5, 'other'))).toBe('ok')
+    await onlyApproved(p, follow('other'))
+    expect(await p.log.say(p.admin, goesBy(4))).toBe('ok')
+    await onlyApproved(p, { relation: 'source', name: 'other', rule: null })
   })
 
   it('takes two of the owner\'s keys where they want it so, the passkey and one that no window has', async () => {
@@ -202,6 +219,25 @@ describe('what a log lets change only with an approval', () => {
     expect(await together(rule(passkey), byOne)).toEqual(ALL)
     for (const change of [rule(ann), { relation: 'approval', approval: null } as const, rebind('two')]) expect(await log.say(ann, propose(change))).toBe('APPROVAL_REQUIRED')
     expect(log.regs.approval).toMatchObject({ by: [passkey.id] })
+  })
+
+  it('nobody approves whom only a sign-in service let in', () => {
+    const [owner, ben, phone, laptop] = keys(4) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+    const p = page({ creator: owner.id, signers: genesisSigners(owner.publicKeyHex, undefined, { devices: [owner.id, ben.id], need: 2 }) })
+    p.ok(owner, [...admitAs(ben.publicKeyHex, null, 'ben'), grant('acct:ben', 'owner'), grant('acct:dora', 'owner')])
+    for (const d of [phone, laptop]) expect(p.join(d, 'dora').ok).toBe(true)
+    p.ok(owner, [bySigners])
+    const setRule = (...by: LogPrincipalIdentity[]) => {
+      p.ok(owner, [{ relation: 'propose', nonce: by.length.toString(16).padStart(32, '0'), expiresAtMs: p.now() + 10_000_000, assertions: [{ relation: 'approval', approval: { origin: HOME, on: ['topic:source'], by: by.map(k => k.id).sort() } }] }])
+      const res = p.submit(ben, [{ relation: 'endorse', proposalId: [...p.regs().proposals.keys()].at(-1)! }])
+      return res.ok ? 'ok' : res.code
+    }
+    expect(setRule(phone)).toBe('APPROVAL_NOBODY')
+    // One of the owners confirms one of the two devices
+    p.ok(owner, admitAs(phone.publicKeyHex, null, 'dora'))
+    expect(setRule(phone, laptop)).toBe('ok')
+    const counts = (by: LogPrincipalIdentity) => approvedHere(p.regs(), { id: id(1), by: by.id, says: [], along: [], shown: [], approved: true, askedFrom: HOME })
+    expect([phone, laptop].map(counts)).toEqual([true, false])
   })
 
   it('a group counts by people, so its rule names no number of keys', async () => {

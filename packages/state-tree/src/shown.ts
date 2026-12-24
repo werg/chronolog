@@ -237,7 +237,7 @@ function startOf([log, domain]: SourceOf, v: unknown, walks: boolean): LogSigner
   const all: SignersNow = isSignerKey(now) ? NOBODY : now as SignersNow
   return { log: bytesToHex(log), signers: { step: { ...step, keys: { passkey: false, code: false, half: false } }, former: [], ...all }, lists: shown, before: new Map() }
 }
-const NOBODY: SignersNow = { devices: {}, proofs: {}, helpers: null, by: [], waitMs: 0, need: null }
+const NOBODY: SignersNow = { devices: {}, proofs: {}, helpers: null, by: [], waitMs: 0, need: null, handed: {} }
 
 /** Whose word `root` is, from the entry alone: what a device found out about these bytes once, holds for good. */
 export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknown, keyOf: KeyOf): Word {

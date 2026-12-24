@@ -2,16 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, encodeGitCommitPayload, MemoryBytesStore, sha1Hex } from '@chronolog/records'
 import {
-  signQuorumRotationCert,
   admitPrincipal,
   createLog,
   createLogIdentity,
-  defaultTrackRule,
   LogApplicationSession,
   LogService,
   notaryPolicy,
 } from '@chronolog/peer-session'
-import { ChannelFollowerPool } from '@chronolog/peer-session/proofs'
 import {
   chunkCommitsForPush,
   createReleaseChannelLog,
@@ -27,31 +24,39 @@ import {
 const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString('base64')
 
 describe('Chronolog-as-Git release channels', () => {
-  it('changes an enrolled release roster only with a contiguous outgoing quorum certificate', async () => {
+  it('changes who decides about releases only when as many maintainers as a release takes ask for the same', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const devices = Array.from({ length: 4 }, () => createLogIdentity())
     const keys = devices.map(device => device.id)
     const creator = devices[0]!
     const genesis = await createReleaseChannelLog(host, { creator })
     for (const principalHex of keys.slice(1)) await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex, role: 'admin' })
-    const session = await LogApplicationSession.open({ genesis, identity: creator, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const open = (identity: typeof creator) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 }), session = await open(creator)
     try {
       const client = await ReleaseChannelClient.bind(session)
       await client.configure({ maintainers: keys.slice(0, 3), quorumThreshold: 2 })
-      await expect(client.configure({ quorumThreshold: 1 })).rejects.toThrow('rotation_required')
-      const body = { logId: genesis.logId, authoritySeq: 1, nextSigners: [0, 1, 3].map(i => devices[i]!.id).sort(), nextThreshold: 2, effectiveAtMs: Date.now() }
-      const cert = signQuorumRotationCert(devices.slice(0, 2), body)
-      const signatures = cert.signatures.map(s => ({ key: bytesToHex(s.key), signature: bytesToHex(s.signature) }))
-      const rotate = async (input: unknown) => (await (await session.submit({ updates: [{ topic: 'releases', command: 'rotate', input }] })).materialized()).outcome
-      expect(await rotate({ ...body, signatures: [signatures[0], signatures[0]] })).toBe('rejected')
-      expect(await rotate({ ...body, signatures, effectiveAtMs: body.effectiveAtMs - 1 })).toBe('rejected')
-      expect(await rotate({ ...body, signatures })).toBe('accepted')
-      expect(await rotate({ ...body, signatures })).toBe('rejected')
-      expect(await session.query('releases', { kind: 'config' })).toMatchObject({ config: { maintainers: body.nextSigners, authoritySeq: 1 }, rotationChain: [{ ...body, signatures }] })
+      const next = [0, 1, 3].map(i => keys[i]!).sort(), other = await open(devices[1]!), outsider = await open(devices[3]!)
+      const roster = async () => (await session.query<{ config: { maintainers: string[] } }>('releases', { kind: 'config' })).config.maintainers
+      // One alone, also twice, only asks; and two who ask for different things agree on nothing
+      for (const change of [{ maintainers: next }, { maintainers: next }, { quorumThreshold: 1 }]) await client.configure(change)
+      await other.sync()
+      await new ReleaseChannelClient(other).configure({ minBuilders: 3 })
+      await outsider.sync()
+      await expect(new ReleaseChannelClient(outsider).configure({ maintainers: next })).rejects.toThrow('release:not_a_maintainer')
+      await session.sync()
+      expect(await roster()).toEqual(keys.slice(0, 3).sort())
+      await new ReleaseChannelClient(other).configure({ maintainers: next })
+      await session.sync()
+      expect([await roster(), await session.query('releases', { kind: 'config' })]).toMatchObject([next, { config: { quorumThreshold: 2, minBuilders: 2 }, asked: {} }])
+      // What was asked of the maintainers before is gone, also what still lacked one
+      await other.sync()
+      await new ReleaseChannelClient(other).configure({ quorumThreshold: 1 })
+      expect(await other.query('releases', { kind: 'config' })).toMatchObject({ config: { quorumThreshold: 2 } })
+      await Promise.all([other.close(), outsider.close()])
     } finally { await session.close() }
   }, 30000)
 
-  it('runs the full dev -> staging -> production pipeline on one co-located domain, publishes quorum cuts, plans upgrades, and performs schema-safe emergency roll-forward yank', async () => {
+  it('runs the full dev -> staging -> production pipeline on one co-located domain, plans upgrades, and performs schema-safe emergency roll-forward yank', async () => {
     const svcId = createLogIdentity()
     const host = new LogService({ identity: svcId, store: new MemoryBytesStore() })
     const finality = notaryPolicy(svcId.publicKeyHex, { slackMs: 500, intervalMs: 0 })
@@ -193,21 +198,13 @@ describe('Chronolog-as-Git release channels', () => {
         action: 'tendril upgrade',
       })
 
-      // 6. Publish quorum-signed `ExportedViewCut` for `channel/production`
-      const { published } = await cM1.publishStreamCutQuorum(host, {
-        stream: RELEASE_STREAMS.production,
-        publisher: m1,
-        approvers: [m1, m2],
-      })
-      expect(published.cut.v).toBe(2)
-
-      // 7. Outer-shell binary verification against the quorum-settled `shell/tendril-cli/linux-x64` entry
+      // 6. Outer-shell binary verification against the quorum-settled `shell/tendril-cli/linux-x64` entry
       const prodEntries = Object.fromEntries(await cM1.streamEntries(RELEASE_STREAMS.production))
       expect(Object.keys(prodEntries)).toContain('shell/tendril-cli/linux-x64')
       expect(verifyOuterShellArtifact(binaryBytes, prodEntries['shell/tendril-cli/linux-x64']!).ok).toBe(true)
       expect(verifyOuterShellArtifact(utf8('tampered'), prodEntries['shell/tendril-cli/linux-x64']!).ok).toBe(false)
 
-      // 8. Run `chronolog/upgrade-planner` on a downstream page log to produce canonical `UpgradePlan`
+      // 7. Run `chronolog/upgrade-planner` on a downstream page log to produce canonical `UpgradePlan`
       const dstOwner = createLogIdentity()
       const dstGenesis = await createLog(host, {
         creator: dstOwner,
@@ -225,16 +222,6 @@ describe('Chronolog-as-Git release channels', () => {
           exportName: 'upgradePlanner',
           imports,
         })
-        const pool = new ChannelFollowerPool()
-        const handle = pool.followTrack(defaultTrackRule({ sourceLogId: channelGenesis.logId, keys: ['std/*', 'shell/*', 'advisory/*'] }), {
-          host,
-          sourceGenesis: channelGenesis,
-        })
-        const snap = await handle.checkNow()
-        const importedObj: Record<string, unknown> = {}
-        for (const [, m] of snap.ranges) {
-          for (const [k, v] of m) importedObj[k] = JSON.parse(new TextDecoder().decode(v))
-        }
         const plan = await dstApp.query<{
           hasUpdates: boolean
           autoApply: { key: string }[]
@@ -242,7 +229,7 @@ describe('Chronolog-as-Git release channels', () => {
           shellUpdate: { to: string; sha256: string } | null
         }>('planner', {
           channel: RELEASE_STREAMS.production,
-          importedEntries: importedObj,
+          importedEntries: prodEntries,
           schemaVersions: { 'std/notes': '1' },
           shellPlatform: 'linux-x64',
           installedShellVersion: '0.9.0',
@@ -252,12 +239,11 @@ describe('Chronolog-as-Git release channels', () => {
         expect(plan.advisories.map(a => a.id)).toContain('sec-2026-01')
         expect(plan.shellUpdate?.to).toBe('1.0.0')
         expect(plan.shellUpdate?.sha256).toBe(binarySha256)
-        await pool.close()
       } finally {
         await dstApp.close()
       }
 
-      // 9. Stage v1.1.0, promote, then yank back to v1.0.0 monotonically (seq increases!)
+      // 8. Stage v1.1.0, promote, then yank back to v1.0.0 monotonically (seq increases!)
       await cM1.stage(RELEASE_STREAMS.staging, [
         { key: 'std/notes', version: '1.1.0', commitSha, pkgRef: `cas:sha256-${pkg2Hash}`, stateSchemaVersion: '1', compatibleSchemaVersions: ['1'] },
       ])

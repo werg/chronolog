@@ -1,11 +1,12 @@
 /** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
 import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { encodeKernelCbor, shownPart, type ShownRow, type WholeKey } from '@chronolog/kernel'
+import { encodeKernelCbor, shownPart, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { checkedRows } from './approval-shown.js'
 import { sealed, written } from './entries.fixture.js'
-import { notaryPolicy } from './log-anchors.js'
+import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
@@ -19,11 +20,11 @@ const PROGRAM = `export default {
 const open: LogApplicationSession[] = []
 afterEach(async () => { for (const app of open.splice(0)) await app.close() })
 
-/** A page with one owner. Its service says what is final. */
-async function page(topic: string, sealed: boolean) {
+/** A page with one owner. Its service says what is final, or with `both` the service and the owner, neither without the other. */
+async function page(topic: string, sealed: boolean, both = false) {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), [owner, key] = [createLogIdentity(), generateEpochKey()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
+    finality: both ? committeePolicy([owner.publicKeyHex, service.publicKeyHex], 2, { slackMs: 300, intervalMs: 0 }) : notaryPolicy(host.info().voterId, { slackMs: 300, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
     domains: [{ domain: 'app', ...(sealed ? { privacy: { content: { group: TEAM } } } : {}), isDefaultDomain: true, topics: [topic] }], ...(sealed ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
   })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
@@ -44,8 +45,7 @@ type Page = Awaited<ReturnType<typeof page>>
 
 /** Rows of `page` as somebody else gets them. */
 async function shows({ app }: Page, rows: readonly ShownRow[], as?: string, neighbours = false): Promise<ShownWithKeys> {
-  const { base } = (await app.session.exportCheckpoint('app'))!, checkpoint = (await app.session.signCheckpoint(base))!
-  return app.session.showRows(checkpoint, base, rows, { ...(as === undefined ? {} : { as }), neighbours })
+  return (await app.show('app', rows, { ...(as === undefined ? {} : { as }), neighbours }))!
 }
 const rule = (log: string, more: Partial<SourceRule> = {}): SourceRule =>
   ({ of: [log, 'app'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
@@ -86,11 +86,14 @@ describe.each([[false, false], [true, false], [false, true]])('a page goes by an
   }, 60_000)
 })
 
-it('an entry whose sealed keys are not exactly those it needs is none, for everybody alike, and nobody waits for it', async () => {
-  const shop = await page('prices', false), here = await page('payments', true), other = createLogIdentity()
+it.each([['the service, which can\'t read', false], ['the service and the owner, who can', true]])('an entry whose sealed keys are not exactly those it needs is none, for everybody alike, and nobody waits for it (votes: %s)', async (_, both) => {
+  const shop = await page('prices', false), here = await page('payments', true, both), other = createLogIdentity()
   await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
   await shop.final(1)
-  const shown = await shows(shop, [PRICE]), second = await here.device(here.owner)
+  // They read and have no vote: a key that votes from two devices stops voting
+  const reader = createLogIdentity()
+  await here.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  const shown = await shows(shop, [PRICE]), second = await here.device(reader)
   const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
     const entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
     const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
@@ -106,14 +109,38 @@ it('an entry whose sealed keys are not exactly those it needs is none, for every
   expect(await after.materialized()).toMatchObject({ outcome: 'accepted' })
   await second.sync()
   // Also a device that comes later, whom nobody told which ones the others left out
-  const third = await here.device(here.owner)
+  const third = await here.device(reader)
   for (const app of [here.app, second, third]) {
     await expect.poll(async () => { await app.sync(); return Object.keys(await app.query<object>('payments', null)).sort() }, { timeout: 20_000 }).toEqual(['after', 'good'])
     expect(app.session.invalidEntries().map(e => e.reason.split(':')[0])).toEqual(Object.keys(bent).map(() => 'ENTRY_BROKEN'))
   }
-  // And the domain closes over them
-  await expect.poll(async () => { await here.app.sync(); return here.app.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(2)
-  expect(await second.query('payments', null)).toEqual(await here.app.query('payments', null))
+  // The service lists them in good faith and the owner leaves them out. The domain closes over them, for whoever opened them and whoever begins with a state in which they are over, at the same root
+  const apps = [here.app, second, third], cut = (app: LogApplicationSession): number => app.session.finality('app').finalThroughMs ?? 0, last = Number((await after.inspect()).authorTimestampMs)
+  await expect.poll(async () => { for (const app of apps) await app.sync(); return Math.min(...apps.map(cut)) }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(last)
+  const roots = await Promise.all(apps.map(async app => (await app.session.exportCheckpoint('app', { throughMs: last }))!.base.stateRoot))
+  expect(new Set(roots).size).toBe(1)
+}, 90_000)
+
+it('a page shows its poll to another one by one call, whoever is there: who signs its states, or who only reads what they published', async () => {
+  const poll = await page('votes', false), here = await page('board', false), reader = createLogIdentity(), TALLY: ShownRow[] = ['no', 'yes'].map(vote => ({ path: ['topic', 'votes', 'tally', vote], taker: null }))
+  await poll.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+  await poll.app.write('votes', 'set', { key: 'tally', value: { yes: 3, no: 1 } })
+  await poll.final(1)
+  // Nothing is signed yet, and a reader's own word counts for nobody
+  const guest = await poll.device(reader)
+  expect(await guest.show('app', TALLY)).toBeNull()
+
+  const votes = vi.spyOn(poll.app.session, 'signCheckpoint'), mine = (await poll.app.show('app', TALLY))!
+  expect((await poll.app.show('app', TALLY))!.rows).toEqual(mine.rows)
+  expect(votes).toHaveBeenCalledTimes(1)
+  await poll.app.publishCheckpoint('app')
+  const theirs = (await guest.show('app', TALLY))!, roles = (await poll.app.show('authority', [{ path: ['audience'], taker: null }]))!
+  for (const [key, shown] of Object.entries({ mine, theirs, roles })) {
+    expect(await (await here.app.submit({ updates: [{ topic: 'board', command: 'pin', input: { key } }], shown })).materialized()).toMatchObject({ outcome: 'accepted' })
+  }
+  const board = await here.app.query<Record<string, unknown[]>>('board', null)
+  for (const key of ['mine', 'theirs']) expect(board[key]![0]).toMatchObject({ of: [poll.log, 'app'], rows: [{ found: 'value', value: 1 }, { found: 'value', value: 3 }] })
+  expect(board['roles']![0]).toMatchObject({ of: [poll.log, 'authority'], rows: [{ path: ['audience'], found: 'map' }] })
 }, 60_000)
 
 it('the rule of a source is said by whoever may bind, and its record stands in the state', async () => {
@@ -138,4 +165,39 @@ it.each([false, true])('a row that is taken shows until when it can be, and noth
   const { given, takes } = checkShown(encodeKernelCbor([shownPart(0, rows[0]!), keys]), null)
   expect([given.rows.map(r => r.found === false), takes.map(t => t.ends)]).toEqual([[false, false], [5, null]])
   if (sealed) await expect(shows(shop, [take('one'), take('three')])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
+}, 60_000)
+
+it.each([[false, false], [true, true]])('a row is taken once, whoever takes it and under whichever root, also for a device that starts with the state (that one sealed: %s, this one: %s)', async (from, to) => {
+  const shop = await page('prices', from), here = await page('payments', to), taker = ['topic', 'payments']
+  const take = (key: string): ShownRow => ({ path: ['topic', 'prices', key], taker })
+  await shop.app.write('prices', 'set', { key: 'one', value: { to: 'ann' } })
+  await shop.app.write('prices', 'set', { key: 'two', value: { to: 'ben' } })
+  await shop.final(2)
+  const pays = async (app: LogApplicationSession, key: string, rows: readonly ShownRow[]) => {
+    const { outcome, rejectionCode } = await (await app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown: await shows(shop, rows) })).materialized()
+    return rejectionCode ?? outcome
+  }
+  // Only to look at it takes nothing
+  expect([await pays(here.app, 'looked', [{ ...take('one'), taker: null }]), await pays(here.app, 'first', [take('one')]), await pays(here.app, 'again', [take('one')])]).toEqual(['accepted', 'accepted', 'shown:taken'])
+  // The other log has gone on, so the row stands under another root
+  await shop.app.write('prices', 'set', { key: 'three', value: 3 })
+  await shop.final(3)
+  await here.final(3)
+  await here.app.publishCheckpoint('app')
+  const late = await here.device(here.owner)
+  expect([await pays(late, 'later', [take('one')]), await pays(late, 'both', [take('one'), take('two')]), await pays(late, 'other', [take('two')])]).toEqual(['shown:taken', 'shown:taken', 'accepted'])
+  await expect.poll(async () => { await here.app.sync(); return Object.keys(await here.app.query<object>('payments', null)).sort() }).toEqual(['first', 'looked', 'other'])
+}, 60_000)
+
+it('the approval window believes what the signers of that very log say of it, and no page', async () => {
+  const shop = await page('prices', false), other = await page('prices', false)
+  await shop.app.write('prices', 'set', { key: 'one', value: 5 })
+  await shop.final(1)
+  const row: ShownRow = { path: ['topic', 'prices', 'one'], taker: null }, shown = (await shows(shop, [row])), [part] = shown.rows as [ShownRows]
+  expect(checkedRows(shown, shop.log, 'app').rows).toMatchObject([{ path: row.path, found: 'value', value: 5 }])
+  const wrong = { 'another log': [shown, other.log, 'app'], 'another domain': [shown, shop.log, 'more'], 
+    'nobody\'s word': [{ ...shown, rows: [{ ...part, word: null }] }, shop.log, 'app'], 'no signer\'s key': [{ ...shown, keys: [] }, shop.log, 'app'], 'something else': [null, shop.log, 'app'] } as const
+  // Asked of another row, the same proof says what stands there, which is nothing
+  expect(checkedRows({ ...shown, rows: [{ ...part, rows: [{ ...row, path: ['topic', 'prices', 'two'] }] }] }, shop.log, 'app').rows).toMatchObject([{ found: false, value: null }])
+  for (const [name, [given, log, domain]] of Object.entries(wrong)) expect(() => checkedRows(given, log, domain), name).toThrow('its signers don\'t vouch for')
 }, 60_000)

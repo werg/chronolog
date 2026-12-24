@@ -3,13 +3,14 @@ import { expect } from 'vitest'
 import { PAGE, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, signMLDSA65Sync } from '@chronolog/authority'
 import { bytesToHex } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
-import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
+import { encodeKernelCbor, type LogEntry, type ShownCheck } from '@chronolog/kernel'
 import {
   AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, replayAuthority, signJoinAttestation,
   type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import type { ShownWithKeys } from './log-session-types.js'
 
 export const MIN = 60_000, HOUR = 60 * MIN, START = 1_000_000 * MIN
 export const LOG = 'd'.repeat(64)
@@ -32,7 +33,8 @@ export const accept = (key: LogPrincipalIdentity, job: string, person: string): 
 export const responsible = (job: string, person?: string): AuthorityAssertion => ({ relation: 'responsible', job, ...(person !== undefined ? { person } : {}) })
 export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 
-export function page(overrides?: Partial<AuthorityGenesis>) {
+/** `check`: for a page that goes by another log. */
+export function page(overrides?: Partial<AuthorityGenesis>, check?: ShownCheck) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
     logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
@@ -41,10 +43,10 @@ export function page(overrides?: Partial<AuthorityGenesis>) {
   let regs = AuthorityRegisters.initial(genesis)
   let now = START
   const history: { entry: LogEntry; timeMs: number }[] = []
-  const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at = (now += MIN)) => {
+  const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at = (now += MIN), shown?: ShownWithKeys) => {
     now = Math.max(now, at)
-    const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions }).said
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, at)
+    const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions, ...(shown === undefined ? {} : { shown }) }).said
+    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, at, undefined, check)
     if (res.ok) { regs = res.registers; history.push({ entry, timeMs: at }) }
     return res
   }
@@ -73,13 +75,13 @@ export function page(overrides?: Partial<AuthorityGenesis>) {
       },
     }
   }
-  return { genesis, owner, issuer, submit, ok, join, history, state, seat, fork, regs: () => regs, now: () => now }
+  return { genesis, owner, issuer, check, submit, ok, join, history, state, seat, fork, regs: () => regs, now: () => now }
 }
 export type Page = ReturnType<typeof page>
 
 /** Replaying the facts, by the engine that is kept from one to the next, gives the same registers. */
-export function expectReplay(p: Pick<Page, 'genesis' | 'history' | 'regs'>): void {
-  const replayed = replayAuthority(p.genesis, p.history)
+export function expectReplay(p: Pick<Page, 'genesis' | 'history' | 'regs'> & Partial<Pick<Page, 'check'>>): void {
+  const replayed = replayAuthority(p.genesis, p.history, p.check)
   expect(replayed.rejected).toBe(0)
   expect(encodeKernelCbor(replayed.registers.toRecord())).toEqual(encodeKernelCbor(p.regs().toRecord()))
 }

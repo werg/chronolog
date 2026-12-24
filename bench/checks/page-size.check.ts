@@ -17,7 +17,7 @@ const PAGE: Readonly<Record<'tab' | 'worker', Readonly<Record<string, readonly s
   },
   worker: {
     'log-service': ['ContentAddressedStore', 'DEFAULT_RECOVERY_DELAY_MS', 'DEFAULT_SETTLEMENT', 'LogApplicationSession', 'MemoryBytesStore', 'connectLogService', 'createLog', 'createLogIdentity', 'decodeLogWire',
-      'delegationViewRoot', 'deviceSubjectOf', 'encodeLogWire', 'generateEpochKey', 'groupEpoch', 'notaryPolicy', 'parseDelegationViewEntries', 'perfCounters', 'sealGroupLockbox', 'seedStandardModules'],
+      'deviceSubjectOf', 'encodeLogWire', 'generateEpochKey', 'groupEpoch', 'notaryPolicy', 'perfCounters', 'sealGroupLockbox', 'seedStandardModules'],
     index: ['bytesToHex', 'createWrapKeyPair', 'deriveLogPrincipal', 'hexToBytes', 'pageRoleOf'],
     worker: ['isReducerWorkerScope', 'serveTabWorkerOwner'],
   },

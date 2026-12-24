@@ -7,6 +7,7 @@ import { startApprovalWindow, type ApprovalKind, type ApprovalWindowConfig } fro
 export { alsoKind, approvalPurpose, entryKind, keyKind, MAX_APPROVAL_SKEW_MS, objectHolds, type EntryAsked, type EntryReader } from './approval-entry.js'
 export { NotShown, type Agreed, type ApprovalKind, type AskedFor, type ObjectReader } from './approval-window.js'
 export { visible, type Shown, type ShownChange, type ShownWrite } from './approval-view.js'
+export { checkedRows } from './approval-shown.js'
 export { readAuthority } from './approval-authority.js'
 export { readMerge } from './approval-merge.js'
 
