@@ -14,10 +14,11 @@ const people = (n: number): LogPrincipalIdentity[] => Array.from({ length: n }, 
 /** `group` linked as the mesh links them. Whatever is sent arrives, in order, once `settle` runs. */
 function mesh(group: readonly LogPrincipalIdentity[], fanout: number, stores = group.map(() => new MemoryBytesStore())) {
   const ids = new Set(group.map(p => p.id)), wrap = new Map(group.map(p => [p.id, bytesToHex(p.wrapPublicKey)])), clock = { t: 1_000 }
-  const got = group.map(() => [] as string[]), queue: (() => void | Promise<void>)[] = [], cost = { votes: 0, voteBytes: 0, halves: 0, halfBytes: 0 }
-  const links = group.map((): TagLink[] => [])
+  const got = group.map(() => [] as string[]), queue: (() => void | Promise<void>)[] = [], cost = { votes: 0, voteBytes: 0, halves: 0, halfBytes: 0, lasts: 0 }
+  const links = group.map((): TagLink[] => []), everybody = { voters: { from: 0, signers: [...ids] }, enough: group.length - 1 }, lasts = new Map<string, string>(), named = group.map(() => [] as string[]), wants: string[] = []
   const all = group.map((identity, i) => new SessionTags({
-    logId: LOG, identity, store: stores[i]!, now: () => clock.t, wrapKeyOf: id => wrap.get(id), companions: domain => (domain === PAY ? [...ids].filter(id => id !== identity.id) : []), voters: () => ids,
+    logId: LOG, identity, store: stores[i]!, now: () => clock.t, wrapKeyOf: id => wrap.get(id), groups: domain => (domain === PAY ? { open: [everybody], all: [everybody] } : null), tagsFrom: 4, voters: () => ids, last: () => lasts.get(identity.id) ?? null, show: async () => undefined,
+    named: async (_domain, copy, by) => { named[i]!.push(`${by.slice(0, 8)}/${copy.slice(0, 8)}`); return false },
     take: async (domain, votes) => { got[i]!.push(...votes.map(entry => `${domain}/${bytesToHex(entry).slice(-16)}`)) }, domains: () => [PAY], vote: () => undefined, bytes: () => undefined, links: () => links[i]!, relay: () => null,
   }))
   const ends = new Map<string, ReturnType<typeof link>>()
@@ -26,11 +27,13 @@ function mesh(group: readonly LogPrincipalIdentity[], fanout: number, stores = g
     peer: group[b]!.id,
     sendTagged: vote => { cost.votes++; cost.voteBytes += vote.entry.length + vote.tags.length; queue.push(() => { all[b]!.receive(ends.get(`${b}/${a}`)!, vote) }) },
     sendPair: half => { cost.halves++; cost.halfBytes += half.box.length + 80; queue.push(() => all[b]!.receiveHalf(ends.get(`${b}/${a}`)!, half)) },
+    sendLast: last => { cost.lasts++; queue.push(() => all[b]!.receiveLast(ends.get(`${b}/${a}`)!, last)) },
+    want: (_domain, copies) => { wants.push(...copies.map(copy => `${a}>${b}/${copy.slice(0, 8)}`)) },
   })
   for (const [a, p] of group.entries()) for (const id of wantedNeighbours(p.id, ids, fanout)) { const b = group.findIndex(q => q.id === id), one = link(a, b); ends.set(`${a}/${b}`, one); links[a]!.push(one) }
   const settle = async (): Promise<void> => { while (queue.length > 0) await queue.shift()!() }
   const prepare = async (): Promise<void> => { for (const tags of all) await tags.prepare(ids); await settle() }
-  return { all, ends, got, queue, clock, cost, settle, prepare, stores }
+  return { all, ends, got, queue, clock, cost, settle, prepare, stores, lasts, named, wants }
 }
 async function vote(by: LogPrincipalIdentity, at = 1_000, signed = false): Promise<{ readonly copy: Uint8Array; readonly entry: Uint8Array }> {
   const head = { log: hexToBytes(LOG), domain: `votes/${PAY}`, by: principalIdSync(by.publicKey), at }
@@ -109,6 +112,31 @@ describe('votes by tag between devices', () => {
     for (let i = 0; i < 2_000; i++) end.sendPair(half)
     await net.settle()
     expect(net.cost.halves - before - 2_000).toBeLessThan(5 * 12 * 24)
+  })
+
+  it('one who was away hears from everybody what they said last, over any way, and asks for it', async () => {
+    const group = people(24), net = mesh(group, 8), [me, ada, ben] = [group[4]!, group[0]!, group[9]!]
+    await net.prepare()
+    net.lasts.set(ada.id, 'a1'.repeat(32))
+    net.lasts.set(ben.id, 'b2'.repeat(32))
+    net.all[4]!.look()
+    await expect.poll(async () => { await net.settle(); return net.named[4] }).toEqual(expect.arrayContaining([`${ada.id.slice(0, 8)}/a1a1a1a1`, `${ben.id.slice(0, 8)}/b2b2b2b2`]))
+    // Those who said nothing that needs a tag don't answer, and nobody else heard any of it
+    expect(net.named.map(n => n.length)).toEqual(group.map((_, i) => (i === 4 ? 2 : 0)))
+    expect(net.wants.map(w => w.split('/')[1]).sort()).toEqual(['a1a1a1a1', 'b2b2b2b2'])
+    // Once is enough while links are there
+    const { lasts } = net.cost
+    net.clock.t += 60_000
+    net.all[4]!.look()
+    await new Promise(r => setTimeout(r, 20))
+    await net.settle()
+    expect(net.cost.lasts).toBe(lasts)
+    // Somebody who passes it on can't put another vote in its place
+    const [name, end] = [...net.ends].find(([n]) => n.endsWith('/4'))!
+    expect(name).not.toBe('4/4')
+    end.sendLast({ domain: PAY, from: ada.id, to: me.id, last: { copy: new Uint8Array(32).fill(3), tag: new Uint8Array(16) }, waits: false })
+    await net.settle()
+    expect(net.named[4]!.length).toBe(2)
   })
 
   it('a device that starts anew has its keys from its store, and one whose store is gone makes new ones', async () => {

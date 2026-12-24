@@ -79,7 +79,7 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
     throw new Error(`not in ${turns} turns: ${JSON.stringify(devices.map(({ session: s }) => [s.finality('authority').finalThroughMs, s.finality('notes').finalThroughMs, s.votingError]))}`)
   }
   const cost = (t: PeerFactMessage['t']) => sent.filter(m => m.message.t === t)
-  return { clock, devices, open, link, quiet, until, sent, cost }
+  return { clock, owner, entries, devices, open, link, quiet, until, sent, cost }
 }
 export const write = async (d: Device, topic: string, text: string): Promise<string> => (await d.session.authorCommand({ domain: 'notes', topic, command: 'add', input: text })).factId
 /** Whether `ids` came so far with all of them; what is final was accepted. */

@@ -440,12 +440,14 @@ own signature. Everybody who reads the authority sees by this how many other dom
 Nearly all of a vote is its signature. Where at least 16 vote together, a tag of 16 bytes for each recipient stands in its place, made
 with a key that only the two share. A tag proves nothing to a third, so a signature follows wherever something has to be shown. All of it is in public domains that settle each topic by itself.
 
-- **Only votes that do nothing but name what comes next** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. Everything else a voter says
-  is signed at once: closings, steps on a settlement, roots, presence.
-- **One signature stands for all before it**, as in every chain of votes. So the next closing makes a whole minute of them good for anybody. A voter signs its last vote earlier where a settlement
-  begins, since a proposal names only votes that everybody can check, and where somebody waits for an entry (`askClosing`) who isn't in the group.
+- **Votes that name what comes next, and closings,** go out so (`own-votes.ts`), and only while enough of the group to settle it are reached with tags. The same goes for a vote on the authority that only moves its time on.
+  Signed at once are the steps on a settlement, roots, what a vote on the authority lists, the answer to the call, and the first closing at or after the end of a period.
+- **One signature stands for all before it**, as in every chain of votes. So once an hour a signature makes the whole hour good for anybody. A voter signs its last vote earlier where a settlement
+  begins, since a proposal names only votes that everybody can check, when its tab is hidden or closes, and for two seconds where somebody asks (`askClosing`) who isn't in the group: a payer who doesn't vote, or a device that
+  starts from a checkpoint. Nobody else needs those signatures in between: a device that only reads learns what is final within the hour, and at once when it asks.
 - **Nobody is offered a vote that no signature stands for** (`KeptEntry.tagged`), neither the service nor a device outside the group. Those in the group aren't sent it a second time when it is signed for, and ask for one
-  that they miss.
+  that they miss. When two voters link they tell each other their last votes by tag, so whoever was away for a while finds what it missed (`TagLink.sendLast`). Whom no link leads to hears it through the relay.
+- **A voter that comes back, or starts from its store,** says its last vote again to those who were away, by tag.
 
 - **The key of a pair** (`pair-keys.ts`) comes out of two boxes: each of the two makes one for the other's wrap key, which the authority names (ML-KEM-768). Only the holder of a wrap key learns what is
   in a box for it, so nothing here is signed. A box that somebody else sends in another's name leads to a key that neither uses, since both show each other that they have the same one. A device keeps the key,

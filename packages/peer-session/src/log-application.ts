@@ -6118,10 +6118,14 @@ export class LogApplicationSession {
 
   readonly #visibilityChanged = (): void => {
     if (this.#visibilityDocument?.visibilityState === 'visible') { this.#moved(); this.#signalRetryNow?.() }
-    else if (!this.#pushed && !this.#waiting() && this.#timer !== null) {
-      clearTimeout(this.#timer)
-      this.#timer = null
-      this.#kick(this.#fallbackDelay())
+    else {
+      // A hidden page may be ended at any moment
+      void this.session.showVotes().catch(() => undefined)
+      if (!this.#pushed && !this.#waiting() && this.#timer !== null) {
+        clearTimeout(this.#timer)
+        this.#timer = null
+        this.#kick(this.#fallbackDelay())
+      }
     }
   }
 
@@ -7596,6 +7600,7 @@ export class LogApplicationSession {
     this.#closed = true
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#hints?.close()
+    await this.session.showVotes().catch(() => undefined)
     // Tell the others this device left (bounded: a closing page does not wait on the network)
     const leaving = this.#signalEngine?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])

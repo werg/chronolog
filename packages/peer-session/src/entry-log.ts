@@ -440,6 +440,8 @@ export class EntryLogs {
   readonly #unread = new Map<string, { readonly domain: string; head?: SealedCopy }>()
   /** By domain, the votes that a signature held here stands for through a later one (`votesBehind`): read once one without a signature comes. */
   readonly #stoodFor = new Map<string, Set<string>>()
+  /** By domain, the votes not here that a tag for this device showed whose they are, by themselves (`named`) or through a later one (`votesBehind`). */
+  readonly #tagFor = new Map<string, Set<string>>()
   /** The vote on the authority that each of these on another domain is signed by (`Vote.signs`): both by their copies. */
   readonly #signedBy = new Map<string, string>()
   #sending: Promise<unknown> = Promise.resolve()
@@ -460,6 +462,11 @@ export class EntryLogs {
     const known = within(this.#known, domain), isNew = entry !== null && !known.has(entry.id)
     this.#of(domain).set(row.copy, { row, entry })
     if (entry !== null && row.tagged !== true) this.#standsFor(domain, entry)
+    if (entry !== null && row.tagged === true) {
+      const names = setIn(this.#tagFor, domain), before = idBefore(entry)
+      names.delete(voteName(entry.head.by, hexToBytes(entry.id)))
+      if (before !== null && !this.#of(domain).has(bytesToHex(before))) names.add(voteName(entry.head.by, before))
+    }
     if (entry === null) { this.#host.held(domain, row, null, false); return false }
     const copies = within(this.#copies, domain), of = copies.get(entry.id)
     if (of === undefined) copies.set(entry.id, [row.copy])
@@ -589,6 +596,27 @@ export class EntryLogs {
     return () => this.#listeners.delete(listener)
   }
 
+  /** The vote `copy` is by `by`, as a tag for this device showed. Whether it is here; if it waited, it is from now on. */
+  async named(domain: string, copy: string, by: string): Promise<boolean> {
+    if (this.row(domain, copy) !== undefined) return true
+    setIn(this.#tagFor, domain).add(voteName(hexToBytes(by), hexToBytes(copy)))
+    if (this.#waiting.has(copy)) await this.takeWaiting(domain)
+    return this.row(domain, copy) !== undefined
+  }
+  /** `copies` for somebody who gets this domain's votes by tag: also those that only tags show, each with the ones right before it, up to `most`. The tag on a later one shows them whose they are. */
+  withThoseBehind(domain: string, copies: readonly string[], most = 32): Uint8Array[] {
+    const held = this.#of(domain), out = new Map<string, Uint8Array>()
+    for (const copy of copies) for (let next: string | null = copy, left = most; next !== null && left-- > 0 && !out.has(next);) {
+      const one: Held | undefined = held.get(next)
+      // One that anybody can check comes with the others, or by name
+      if (one?.row.entry === undefined || (next !== copy && one.row.tagged !== true)) break
+      out.set(next, one.row.entry)
+      const before = one.row.tagged === true && one.entry !== null ? idBefore(one.entry) : null
+      next = before === null ? null : bytesToHex(before)
+    }
+    return [...out.values()]
+  }
+
   /** What this device can give to others. */
   items(domain: string): { readonly timestamp: number; readonly id: string }[] {
     return [...this.#held.get(domain) ?? []].flatMap(([id, { row }]) => (row.tagged === true ? [] : [{ timestamp: row.at, id }]))
@@ -635,10 +663,13 @@ export class EntryLogs {
     // Votes stand for those before them, also for some that came earlier and wait
     const votes = votedOn(domain) === null || coming.length === 0 ? null : coming.filter(({ checks }) => checks !== 'stored').map(({ outer }) => outer)
     const standing = votes === null ? null : votesStanding(votes, keyOf, votes.every(({ entry }) => entry.seal !== null) ? undefined : name => this.#stoodForIn(domain).has(name) || this.#stoodForIn(VOTES_ON_AUTHORITY).has(name))
+    // The same of those that a tag shows: only this device can tell
+    const direct = new Set(coming.flatMap(({ one, outer }) => (one.tagged === true ? votesNames(outer) : []))), names = this.#tagFor.get(domain)
+    const byTag = votes === null || (direct.size === 0 && (names?.size ?? 0) === 0) ? null : votesStanding(votes.filter(vote => vote.entry.seal === null && !standing!.has(vote)), keyOf, name => direct.has(name) || names?.has(name) === true)
     try {
       for (const { one, row, outer, checks } of coming) {
         const { copy } = row, stored = checks === 'stored', waited = this.#waiting.has(copy) || one.unchecked === true
-        const tagged = one.tagged === true && outer.entry.seal === null && standing?.has(outer) !== true
+        const tagged = (one.tagged === true || byTag?.has(outer) === true) && outer.entry.seal === null && standing?.has(outer) !== true
         const unsent = { ...one.unsent === true ? { unsent: true as const } : {}, ...tagged ? { tagged } : {}, ...one.mine === undefined ? {} : { mine: one.mine } }, refuse = () => { rejected++; if (source === 'store' || waited) this.#leave(row) }
         if (!stored) {
           const keyMissing = checks !== null && 'missing' in checks
@@ -962,6 +993,11 @@ const sizeOf = ({ entry, contents }: KeptEntry): number => (entry?.length ?? 0) 
 /** Entries one call to a service carries. */
 const SENT_TOGETHER = 64
 
+function setIn(of: Map<string, Set<string>>, domain: string): Set<string> {
+  let set = of.get(domain)
+  if (set === undefined) of.set(domain, set = new Set())
+  return set
+}
 function within<V>(of: Map<string, Map<string, V>>, domain: string): Map<string, V> {
   let map = of.get(domain)
   if (map === undefined) of.set(domain, map = new Map<string, V>())

@@ -11,7 +11,7 @@ import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
-import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf, votesStanding } from './entry-log.js'
+import { checksOf, EntryLogs, idBefore, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf, votesStanding } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -33,10 +33,10 @@ import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import type { HeldNow } from './log-session-closings.js'
 import { SessionMembers, withSettled, type Settled } from './log-session-members.js'
 import type { UsedEntry } from './log-session-places.js'
-import type { SessionTags, TagLink, TagRelay } from './log-session-tags.js'
+import type { SessionTags, TagGroups, TagLink, TagRelay } from './log-session-tags.js'
 import type { SessionPresence } from './log-session-presence.js'
-import { holdsFromMs, settlingTimes, votersFixedMs, VOTING_PERIODS } from './periods.js'
-import type { OwnVote } from './own-votes.js'
+import { endsPeriod, holdsFromMs, settlingTimes, votersFixedMs, VOTING_PERIODS } from './periods.js'
+import type { Bare, OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDecision, type NamedEnd, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, settlementOf, stretchesOf, voteWeight } from './log-anchors.js'
 import { voteWeights } from './vote-decision.js'
@@ -1653,11 +1653,16 @@ export class LogSession {
     }
     this.#members = new SessionMembers({
       closings: voting,
-      places: { ...voting, tags: domain => (domainLabel(this.#domainSpecs.get(domain)) === 'public' ? this.#members.on?.tags ?? null : null), tagsFrom: options.tagsFrom },
+      places: { ...voting, tags: () => this.#members.on?.tags ?? null },
       tags: {
-        logId: this.logId, identity: this.identity, store: options.store ?? null, now: () => this.#now(), links: () => this.tagLinks, relay: () => this.tagRelay, domains: () => this.#domainSpecs.keys(),
+        logId: this.logId, identity: this.identity, store: options.store ?? null, now: () => this.#now(), links: () => this.tagLinks, relay: () => this.tagRelay, domains: () => [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()], tagsFrom: options.tagsFrom,
         wrapKeyOf: id => this.#authorityView?.latest().registers.wrapKeys.get(id),
-        companions: domain => this.#members.on?.places.companions(domain) ?? [], voters: () => this.#members.on?.places.voters() ?? new Set(),
+        // Whoever can't open a domain couldn't check whose a vote is
+        groups: domain => (domain === AUTHORITY_DOMAIN ? this.#authorityTagGroups() : domainLabel(this.#domainSpecs.get(domain)) === 'public' ? this.#members.on?.places.tagGroups(domain) ?? null : null),
+        voters: () => this.#tagVoters(),
+        last: domain => { const tip = this.#votes.isBare(domain) ? this.#votes.held(domain)?.tip(this.identity.id) : undefined; return tip === undefined ? null : bytesToHex(entryCopy(hexToBytes(tip.id), null)) },
+        show: async domain => { await this.#votes.show(domain); voting.given() },
+        named: (domain, copy, by) => this.#withPeerVotes(domain, () => this.#entries.named(votesDomain(domain), copy, by)),
         take: (domain, votes) => this.#takePeerVotes(domain, votes.map(entry => ({ entry, tagged: true as const }))),
         vote: (domain, copy) => this.#entries.entry(votesDomain(domain), copy), bytes: (domain, copy) => this.#entries.row(votesDomain(domain), copy)?.entry,
       },
@@ -10177,7 +10182,7 @@ export class LogSession {
       const from = Math.max(order === null ? closed : closed + order.windowMs / 2, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
       // Those of a calendar everybody has known for long
       const byTopic = this.#byTopic(d)
-      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
+      for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, ...byTopic ? { byTag: true } : {}, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
       for (const { throughMs: t, heardMs } of asks(d)) if (t > from) open.push({ t, knownMs: Math.max(heardMs, t), unlisted: false, asked: true, ...pause(d) })
       if (!byTopic && order === null) open.push(...this.#deadlineDates(d, from))
     }
@@ -10249,6 +10254,7 @@ export class LogSession {
     if (this.#futureCertificates.length > 0) await this.ingestCertificates(this.#futureCertificates.splice(0))
     await this.#lookAgain()
     const given: (OwnVote & { readonly domain: string })[] = []
+    if (this.#votesRead && this.#votes.votes) this.#members.on?.tags.look()
     try {
       const duties = this.#votesRead ? this.#duties() : [], due: VotingDuty[] = []
       for (const duty of duties) {
@@ -10261,7 +10267,7 @@ export class LogSession {
       // One signature for all of them: the vote on the authority names the others (`Vote.signs`)
       const others = due.filter(({ domain }) => domain !== AUTHORITY_DOMAIN), together = due.length > 1 && duties[0]?.domain === AUTHORITY_DOMAIN
       const say = (duty: VotingDuty) => (atMs: number) => this.#say(duty.domain, duty, closesThrough(duty.policy, this.#openDates(duty), atMs), atMs)
-      const all = async (domain: string, say: (atMs: number) => Partial<Vote> | null, bare: boolean) => {
+      const all = async (domain: string, say: (atMs: number) => Partial<Vote> | null, bare: Bare = () => false) => {
         for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
           const vote = await this.#votes.vote(domain, say, bare)
           if (vote === null) break
@@ -10269,7 +10275,7 @@ export class LogSession {
           last = vote.atMs
         }
       }
-      for (const duty of others) await all(duty.domain, say(duty), together)
+      for (const duty of others) await all(duty.domain, say(duty), () => together)
       if (together) {
         const { copies, signed } = await this.#votes.unsigned(others.map(({ domain }) => domain)), first = due[0]!.domain === AUTHORITY_DOMAIN ? say(due[0]!) : () => null
         if (copies.length > 0) {
@@ -10277,9 +10283,9 @@ export class LogSession {
           if (vote !== null) { given.push({ ...vote, domain: AUTHORITY_DOMAIN }); signed() }
         }
       }
-      if (due[0]?.domain === AUTHORITY_DOMAIN) await all(AUTHORITY_DOMAIN, say(due[0]), false)
+      if (due[0]?.domain === AUTHORITY_DOMAIN) { const duty = due[0]; await all(AUTHORITY_DOMAIN, say(duty), said => this.#authorityByTag(duty, said)) }
       // Where that came to nothing, now or before this device stopped, each has its own
-      for (const { domain } of duties) if (this.#votes.isBare(domain)) await this.#votes.show(domain)
+      for (const { domain } of duties) if (domain !== AUTHORITY_DOMAIN && this.#votes.isBare(domain)) await this.#votes.show(domain)
     } finally {
       // Those of all domains in one request
       if (given.length > 0) this.#votesGoOut()
@@ -10290,6 +10296,47 @@ export class LogSession {
     // Not waited for: with a service it is on its way there and back
     void this.#whileOpen(async () => { await this.#presence()?.look() }).catch(() => undefined)
     return given
+  }
+
+  /**
+   * Those who vote on the authority, for votes by tag; null where they sign each. They do where no domain settles its topics by itself: then the authority is closed only
+   * when something is written.
+   */
+  #authorityTagGroups(): TagGroups | null {
+    const view = this.#authorityView, policy = this.#settlement(AUTHORITY_DOMAIN)
+    if (view === null || policy === null || ![...this.#domainSpecs.keys()].some(d => this.#byTopic(d))) return null
+    const now = this.#now(), hour = Math.floor(now / VOTING_PERIODS.periodMs), known = this.#authorityTags, at = view.latest().registers
+    if (known?.at === at && known.policy === policy && known.hour === hour) return known.groups
+    const segments = view.signerSegments(policy, Math.max(now, view.startsAtMs + 1)), first = segments.findLastIndex(s => s.from <= now)
+    const all = segments.slice(Math.max(first, 0)).map(voters => { const { accept, refuse } = voteWeights(policy, voters); return { voters, enough: Math.max(accept, refuse) } })
+    const own = all.filter(({ voters }) => voters.signers.includes(this.identity.id)), groups = { open: own.filter(({ voters }) => voters.from <= now), all: own }
+    this.#authorityTags = { at, policy, hour, groups, voters: new Set(all.flatMap(({ voters }) => voters.signers)) }
+    return groups
+  }
+  #authorityTags: { readonly at: AuthorityRegisters; readonly policy: ResolvedSettlement; readonly hour: number; readonly groups: TagGroups; readonly voters: ReadonlySet<PrincipalId> } | null = null
+
+  /** Everybody whose votes may go by tag. */
+  #tagVoters(): ReadonlySet<PrincipalId> {
+    const places = this.#members.on?.places.voters() ?? new Set<PrincipalId>(), authority = this.#authorityTagGroups() === null ? null : this.#authorityTags!.voters, known = this.#allTagVoters
+    if (authority === null) return places
+    if (known?.places === places && known.authority === authority) return known.all
+    const all = new Set([...places, ...authority])
+    this.#allTagVoters = { places, authority, all }
+    return all
+  }
+  #allTagVoters: { readonly places: ReadonlySet<PrincipalId>; readonly authority: ReadonlySet<PrincipalId>; readonly all: ReadonlySet<PrincipalId> } | null = null
+
+  /** Whether a vote on the authority may go without its signature: one that only moves its time on for closings of topics, within a period. Whatever is written there, and who is there, everybody has to hear. */
+  #authorityByTag(duty: VotingDuty, { list = [], closed = null }: Partial<Vote>): boolean {
+    const closedMs = this.#closedHere(AUTHORITY_DOMAIN)
+    return duty.here !== true && list.length === 0 && closed !== null && !endsPeriod(VOTING_PERIODS, closedMs, closed) &&
+      this.#openDates(duty).every(({ t, byTag }) => byTag === true || t > closed || t <= closedMs) && this.#members.on?.tags.byTag(AUTHORITY_DOMAIN) === true
+  }
+
+  /** Have a signature stand for all that this device said by tag so far, before it leaves: nobody else could show it to others. */
+  async showVotes(): Promise<void> {
+    if (!this.#votesRead) return
+    for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) if (this.#votes.isBare(domain)) { await this.#votes.show(domain); this.#votesGoOut() }
   }
 
   /** The dates of what is held of `domain`, to close past, each with its copy. One that is hidden here has two: when it was listed, and the latest it can be. */
@@ -10474,7 +10521,7 @@ export class LogSession {
     if (asks.length >= MAX_ASKED) asks.shift()
     asks.push({ throughMs, heardMs: now, own })
     this.#rushes.set(domain, rushed(this.#rushes.get(domain), now, policy))
-    void this.#members.on?.places.asked(domain, by).catch(() => undefined)
+    void this.#members.on?.tags.asked(domain, by).catch(() => undefined)
     for (const listener of this.#askListeners) listener(domain, throughMs, own)
     return true
   }
@@ -10838,7 +10885,6 @@ export class LogSession {
         const copy = entryCopy(hexToBytes(id), null)
         if (this.#entries.row(votesDomain(domain), bytesToHex(copy))?.tagged === true) this.#members.on?.tags.send(domain, copy, entry)
       },
-      byTag: domain => this.#members.on?.places.byTag(domain) === true,
       onlyTagged: (domain, copy) => this.#entries.row(votesDomain(domain), copy)?.tagged === true,
       seal: async (domain, contents, id) => domainLabel(this.#specOf(domain)) === 'public' ? null : this.sealVote(domain, contents, id),
       under: () => { const step = this.#authorityView?.latest().registers.signers.step; return step === undefined ? NO_STEP : { number: step.number, hash: step.hash } },
@@ -13009,18 +13055,28 @@ export class LogSession {
     const held = new Set(this.votesOn(domain).map(v => v.copy))
     return (this.#checkpointBases.get(domain)?.before ?? []).flatMap(([, copy]) => (held.has(copy) ? [] : [copy]))
   }
+  /** The votes that these on `domain` follow. */
+  votesAfter(domain: string, copies: readonly string[]): string[] {
+    return copies.flatMap(copy => { const vote = this.#entries.entry(votesDomain(domain), copy), before = vote === undefined ? null : idBefore(vote); return before === null ? [] : [bytesToHex(before)] })
+  }
   /** The votes on the authority that somebody needs to go by these on `domain` (`Vote.signs`). */
   peerVotesSigning(domain: string, copies: readonly string[]): string[] { return domain === AUTHORITY_DOMAIN ? [] : this.#entries.signing(votesDomain(domain), copies) }
-  peerVotes(domain: string, copies: readonly string[]): Uint8Array[] { return this.#entries.bytes(votesDomain(domain), copies) }
+  /** Those votes. `asks`: a device that asks for them by name. One that decides the domain with this one also gets those that only tags show, and the ones right before each. */
+  peerVotes(domain: string, copies: readonly string[], asks?: PrincipalId): Uint8Array[] {
+    const together = asks !== undefined && this.#members.on?.tags.companions(domain).includes(asks) === true
+    return together ? this.#entries.withThoseBehind(votesDomain(domain), copies) : this.#entries.bytes(votesDomain(domain), copies)
+  }
 
   /** Take votes a peer sent, each checked as from anybody. */
   ingestPeerVotes(domain: string, votes: readonly Uint8Array[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.#takePeerVotes(domain, votes.map(entry => ({ entry })), options) }
-  #takePeerVotes(domain: string, votes: readonly IncomingEntry[], options: TakeOptions = {}): Promise<PeerIngestResult> {
+  #takePeerVotes(domain: string, votes: readonly IncomingEntry[], options: TakeOptions = {}): Promise<PeerIngestResult> { return this.#withPeerVotes(domain, () => this.#takeVotes(domain, votes, 'peer', options), options.from) }
+  /** Run `take`, and decide `domain` anew if votes counted by it that didn't before. */
+  #withPeerVotes<T>(domain: string, take: () => Promise<T>, from?: TakeOptions['from']): Promise<T> {
     return this.#whileOpen(() => this.#whileRunning(async () => {
       if (this.#specOf(domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-      const result = await this.#takeVotes(domain, votes, 'peer', options)
+      const result = await take()
       if (this.#votesMoved.delete(domain)) {
-        this.#emitEvidence([domain], options.from)
+        this.#emitEvidence([domain], from)
         await this.#refold([domain])
         this.#linkNewsAt = Date.now()
       }

@@ -7,7 +7,7 @@
  */
 import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, isPrincipalId, type CborValue, type PrincipalId } from '@chronolog/canonical'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
-import type { PairHalf, TaggedVote } from './log-session-tags.js'
+import type { LastVote, PairHalf, TaggedVote } from './log-session-tags.js'
 import { createSignalChain, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, MAX_CHAIN_STEPS, signLogSignalFrame } from './log-signal-frame.js'
 import { LOG_VOTES_TOPIC } from './log-signals.js'
 
@@ -19,14 +19,15 @@ export const PLACE_BYTES = 8
 export const placeOf = (id: string): string => id.slice(0, 2 * PLACE_BYTES)
 /** One recipient's part of a vote: its place, and the tag. */
 export const ONE_TAG = PLACE_BYTES + TAG_BYTES
-export type TagMail = TaggedVote | PairHalf
+export type TagMail = TaggedVote | PairHalf | LastVote
 const DOMAIN = 'chronolog/log-tag-mail/v1'
 const LIMITS = { maxBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxDepth: 4, maxArrayItems: 1024, maxMapItems: 0, maxTextBytes: 1024, maxBlobBytes: LOG_SIGNAL_MAX_FRAME_BYTES }
 /** What one piece takes besides its bytes, at most. */
 const PIECE_BYTES = 256
 
 const pieceOf = (mail: TagMail): CborValue => 'tags' in mail ? [0n, mail.domain, mail.entry, mail.tags]
-  : [1n, hexToBytes(mail.from), hexToBytes(mail.to), mail.box, mail.confirms, mail.waits]
+  : 'box' in mail ? [1n, hexToBytes(mail.from), hexToBytes(mail.to), mail.box, mail.confirms, mail.waits]
+  : [2n, hexToBytes(mail.from), hexToBytes(mail.to), mail.domain, mail.last === null ? null : [mail.last.copy, mail.last.tag], mail.waits]
 function mailOf(piece: CborValue): TagMail {
   const bytes = (x: CborValue | undefined): Uint8Array => { if (!(x instanceof Uint8Array)) throw new Error('TAG_MAIL_INVALID'); return x }
   const id = (x: CborValue | undefined): PrincipalId => { const hex = bytesToHex(bytes(x)); if (!isPrincipalId(hex)) throw new Error('TAG_MAIL_INVALID'); return hex }
@@ -34,6 +35,9 @@ function mailOf(piece: CborValue): TagMail {
     const [kind, a, b, c, d, e] = piece as readonly CborValue[]
     if (kind === 0n && piece.length === 4 && typeof a === 'string' && bytes(c).length % ONE_TAG === 0) return { domain: a, entry: bytes(b), tags: bytes(c) }
     if (kind === 1n && piece.length === 6 && typeof e === 'boolean') return { from: id(a), to: id(b), box: bytes(c), confirms: d === null ? null : bytes(d), waits: e }
+    if (kind === 2n && piece.length === 6 && typeof c === 'string' && (d === null || (Array.isArray(d) && d.length === 2)) && typeof e === 'boolean') {
+      return { from: id(a), to: id(b), domain: c, last: d === null ? null : { copy: bytes((d as readonly CborValue[])[0]), tag: bytes((d as readonly CborValue[])[1]) }, waits: e }
+    }
   }
   throw new Error('TAG_MAIL_INVALID')
 }
@@ -60,7 +64,7 @@ export function decodeTagMail(logId: string, bytes: Uint8Array): TagMailFrame {
   return { author: bytesToHex(author) as PrincipalId, session: bytesToHex(session), step: Number(step), value, mail: (mail as readonly CborValue[]).map(mailOf) }
 }
 
-/** By recipient: who has a tag gets the vote with that one, and whoever a half of a key is for gets it. By the place of its id (`placeOf`). */
+/** By recipient: who has a tag gets the vote with that one, and all else goes to whom it is for. By the place of its id (`placeOf`). */
 export function sortTagMail(mail: readonly TagMail[]): ReadonlyMap<string, readonly TagMail[]> {
   const out = new Map<string, TagMail[]>(), add = (place: string, one: TagMail) => { const theirs = out.get(place); if (theirs === undefined) out.set(place, [one]); else theirs.push(one) }
   for (const one of mail) {
@@ -104,7 +108,7 @@ export class TagMailer {
       let bytes = PIECE_BYTES, n = 0
       for (; n < this.#waiting.length && n < LIMITS.maxArrayItems; n++) {
         const one = this.#waiting[n]!
-        bytes += PIECE_BYTES + ('tags' in one ? one.entry.length + one.tags.length : one.box.length)
+        bytes += PIECE_BYTES + ('tags' in one ? one.entry.length + one.tags.length : 'box' in one ? one.box.length : 0)
         if (n > 0 && bytes > LOG_SIGNAL_MAX_FRAME_BYTES) break
       }
       const mail = this.#waiting.splice(0, n)

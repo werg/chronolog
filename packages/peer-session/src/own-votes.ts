@@ -41,8 +41,6 @@ export interface OwnVotesHost {
   seal?(contents: Uint8Array, head: EntryHead, root: Uint8Array): Promise<EntrySealing | null>
   /** The log's last step as this device knows it, `NO_STEP` before the first. */
   under(): StepName
-  /** Whether a vote that only names what comes next may go out with tags alone, to be signed later (`OwnVotes.show`). Everything else somebody may have to show to others. */
-  tags?(): boolean
   /** Resolves when nothing here can be old: once the others were heard after a start or a sleep. Asked before every vote. */
   ready?(): Promise<void>
 }
@@ -64,7 +62,10 @@ export interface OwnVotesOptions {
  */
 export type SayVote = (atMs: number) => Partial<Vote> | null
 
-interface Asked { readonly say: SayVote; readonly bare: boolean; readonly done: (vote: OwnVote | null) => void; readonly failed: (err: unknown) => void }
+/** Whether what was said may go without a signature for now, since the caller sees to one (`OwnVotes.unsigned`, `OwnVotes.show`). */
+export type Bare = (said: Partial<Vote>) => boolean
+
+interface Asked { readonly say: SayVote; readonly bare: Bare; readonly done: (vote: OwnVote | null) => void; readonly failed: (err: unknown) => void }
 
 /** Codes after which this key signs nothing here any more: its journal can't answer for it. */
 const OVER = /^CONSENSUS_(FENCED|JOURNAL|SAFETY|SIGNED_ELSEWHERE)/u
@@ -113,9 +114,9 @@ export class OwnVotes {
 
   /**
    * One vote with what `say` gives; the answer is that vote once it is stored and on its way, or null if there was nothing to say, or the clock is behind the last one.
-   * `bare`: it may go without a signature for now, since the caller sees to one (`unsigned`, `show`).
+   * Without `bare` it is signed. So it is where one that shares it needs that.
    */
-  vote(say: SayVote, bare = false): Promise<OwnVote | null> {
+  vote(say: SayVote, bare: Bare = () => false): Promise<OwnVote | null> {
     return new Promise((done, failed) => {
       if (this.#closed || this.#error !== null) { failed(new Error(this.#error ?? 'OWN_VOTES_CLOSED')); return }
       this.#asked.push({ say, bare, done, failed })
@@ -228,7 +229,7 @@ export class OwnVotes {
   #take(at: number): { readonly asked: readonly Asked[]; readonly parts: readonly EntryPart[] | null; readonly signed: boolean } {
     const asked: Asked[] = []
     const under = this.#options.host.under()
-    let vote: Partial<Vote> = {}, parts: readonly EntryPart[] | null = null
+    let vote: Partial<Vote> = {}, parts: readonly EntryPart[] | null = null, signed = false
     const partsOf = (one: Partial<Vote>): readonly EntryPart[] | null => {
       const all: EntryPart[] = [['after', this.#last === null ? null : hexToBytes(this.#last.id)], ...voteParts({ ...one, under: stepOf(one) ?? under })]
       return all.length <= MAX_ENTRY_PARTS && readVote({ domain: this.#votes, at }, all) !== null ? all : null
@@ -249,11 +250,12 @@ export class OwnVotes {
         if (all === null) break
         vote = both!
         parts = all
+        signed ||= !next.bare(said)
       }
       this.#asked.shift()
       asked.push(next)
     }
-    return { asked, parts, signed: !asked.every(one => one.bare) && (!namesOnly(vote) || this.#options.host.tags?.() !== true) }
+    return { asked, parts, signed }
   }
 
   async #sign(at: number, parts: readonly EntryPart[], signed: boolean): Promise<OwnVote> {
@@ -276,10 +278,6 @@ export class OwnVotes {
     return vote
   }
 }
-
-/** Whether a vote does nothing but name what comes next in some topics. */
-const namesOnly = ({ places = [], list = [], also = [], agreements = [], closed = null, root = null, came = null, signs = [], seen = [] }: Partial<Vote>): boolean =>
-  places.length > 0 && signs.length + list.length + also.length + agreements.length + seen.length === 0 && closed === null && root === null && came === null
 
 /** A vote that went out without its signature. `open`: anybody can read which vote it names by `after`. */
 export interface BareVote extends OwnVote { readonly entry: Uint8Array; readonly copy: Uint8Array; readonly open: boolean }

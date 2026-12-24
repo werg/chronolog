@@ -58,7 +58,7 @@ for (const n of process.argv.slice(2).map(Number)) {
   sent.length = 0
   from = cpu()
   await last()
-  console.log(JSON.stringify({ n, what: 'the closing that settles all of them for good, signed: once in each minute that has a payment', ...counted(from), rssMB: Math.round(process.memoryUsage().rss / 2 ** 20) }))
+  console.log(JSON.stringify({ n, what: 'the closing that settles all of them for good: once in each closing interval that has a payment', ...counted(from), rssMB: Math.round(process.memoryUsage().rss / 2 ** 20) }))
   for (const d of devices) await d.session.close()
 }
 clearInterval(awake)

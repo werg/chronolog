@@ -35,3 +35,9 @@ export const settlingTimes = ({ closingEveryMs, oneLiarIn }: Pick<ResolvedSettle
   const fixedMs = votersFixedMs(VOTING_PERIODS, genesisMs, ms)
   return [fixedMs, ...oneLiarIn === null ? [] : [fixedMs + DRAW_MS], closingFrom({ everyMs: closingEveryMs! }, ms)]
 }
+
+/**
+ * Whether a voter that had closed `fromMs` and now closes `toMs` comes past the end of a period. Such a vote is signed, for all who don't vote there: one signature
+ * stands for all that it said before (docs/FINALITY.md, "Votes by tag").
+ */
+export const endsPeriod = ({ periodMs }: PeriodTimes, fromMs: number, toMs: number): boolean => Math.floor((toMs + 1) / periodMs) > Math.floor((fromMs + 1) / periodMs)
