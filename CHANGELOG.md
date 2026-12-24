@@ -229,6 +229,14 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
   once more. Runs now name plain files and lists, as for `/mnt`, and copies are sealed only for what a write or a state names. Whoever ran a step can claim it, in private domains too.
 - **A new key seals and sends nothing again.** Every new key of a group had all content of a private state sealed and uploaded once more.
 - **The service doesn't learn which files a private domain holds.** Until now a device asked it for some of them by the hash of their plain content, so the service could recognise a known file by it.
+- **A device asks the service for content by name only where it knows that the content is public.** In a log with private domains it still asked for a hash in the clear when it didn't know where that
+  content lies: when an app asked for it before the state was there, for a range or within limits, ahead of time, or when a program was told a reference. `publishContent` also asked about what
+  lies under a large private root. Now a name goes to the service only if the log says it in the clear anyway: what an entry declares, what a topic runs, what a state says lies open, and all
+  that such content names. For anything else the device looks for the sealed copy, then asks linked devices that read all private domains, and then ends with `CONTENT_MISSING`.
+  - `content.get` and `content.has` on a new device wait for the first sync, and then find what the state names.
+  - *What to change:* an app that loads a public package before the log names it says so: `fetchContent([hash], undefined, { isPublic: true })`. A `BlobReference` says it by itself.
+    `getContent`, `holdsContent` and `fetchBlob` of a `LogServiceApi` take a `PublicName`: `publicNames([hash])` where you know that the content is public, or
+    `await session.askable(hashes)`.
 - **A state leads to all content that rows name.** `chronolog/source`, `chronolog/registry` and `chronolog/sql` kept references in tables alone, where neither a device that starts from a
   checkpoint nor a service that drops old content could see them. See docs/STATE_TREE.md, and docs/CRDT_CONTRACT.md for tables of your own.
 - **A write claims what its runs came to only where that saves the others something,** and larger results go out after the write instead of before it. See docs/DERIVATIONS.md, `claimAnySize`.

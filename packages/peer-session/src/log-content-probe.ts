@@ -42,8 +42,8 @@ interface Walk {
   readonly capped: boolean
 }
 
-/** Breadth first under `roots`, never into `except`, up to `cap` nodes and `most` bytes that are here. */
-export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity, partition: CasPartition | 'any' = 'any', most = Infinity): Promise<Walk> {
+/** The public content under `roots`, breadth first, never into `except`, up to `cap` nodes and `most` bytes that are here. */
+export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readonly string[], except: ReadonlySet<string>, cap = Infinity, most = Infinity): Promise<Walk> {
   const todo: string[] = [], here: string[] = [], elsewhere: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>()
@@ -53,7 +53,7 @@ export async function walkContent(cas: Pick<ContentToSend, 'get'>, roots: readon
     // Read a known frontier together. Append links in traversal order even when reads
     // finish out of order, and drain the batch before propagating the first failure.
     const frontier = todo.slice(at, at + PUBLICATION_READS)
-    const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, partition, { cache: false })))
+    const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'public', { cache: false })))
     for (const result of results) {
       if (result.status === 'rejected') throw result.reason
       const hash = todo[at++]!
@@ -106,7 +106,7 @@ export async function contentToPublish(
   probe: HeldContentProbe | null,
 ): Promise<Pick<Walk, 'here' | 'elsewhere'>> {
   if (probe === null) return walkContent(cas, roots, held)
-  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, 'any', CONTENT_PROBE_MIN_BYTES)
+  const top = await walkContent(cas, roots, held, CONTENT_PROBE_MIN_NODES, CONTENT_PROBE_MIN_BYTES)
   if (!top.capped) return top
   // The nodes read that link others, or are large: the frontier is unknown, small leaves never pay
   const first = top.here.filter(hash => !top.leaves.has(hash))

@@ -6,9 +6,13 @@ import type { LogServiceApi } from './log-service-runtime.js'
 
 const CAS_REF_HEX = /^cas:sha256-([0-9a-f]{64})$/u
 
+/** What a blob is asked for with, but for the log. */
+export type BlobAsked = [hash: string, options?: Parameters<NonNullable<LogServiceApi['fetchBlob']>>[2]]
+
 export interface ProcessPrefetchAccess {
-  readonly logId: string
   readonly host: LogServiceApi | null
+  /** `host.fetchBlob`, for what may be asked for by name (`LogSession.#blobOf`). */
+  blob(host: LogServiceApi, ...asked: BlobAsked): Promise<Response | null>
   readonly closed: boolean
   readonly sandbox: unknown
   readonly hostHolds: (hashes: readonly string[]) => void
@@ -44,7 +48,7 @@ export class ProcessPrefetch {
                 warmWasiContinuationProgramFromStream(
                   cas,
                   desc.program,
-                  (rootHash, opts) => host.fetchBlob!(this.#at.logId, rootHash, opts),
+                  (rootHash, opts) => this.#at.blob(host, rootHash, opts),
                   'public',
                 ),
                 entriesFetch,
@@ -145,7 +149,7 @@ export class ProcessPrefetch {
         cas,
         rootHash,
         expectedBytes,
-        (hash, opts) => host.fetchBlob!(this.#at.logId, hash, opts),
+        (hash, opts) => this.#at.blob(host, hash, opts),
         'public',
         { onHostHolds: this.#at.hostHolds },
       )

@@ -1,3 +1,4 @@
+import type { PublicName } from './public-name.js'
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
@@ -4688,12 +4689,17 @@ export const SIGNAL_TTL_MS = 120_000
 
 type AnyFunction = (...args: never[]) => unknown
 
+/** What a service gives of the content it was asked for. */
+export type ContentAnswer = Awaited<ReturnType<LogService['getContent']>>
+
 /** A log service in process (`LogService`) or across a network (`connectLogService`). */
 export type LogServiceApi = {
-  readonly [K in LogServiceMethod]: LogService[K] extends AnyFunction
+  readonly [K in Exclude<LogServiceMethod, 'getContent' | 'holdsContent'>]: LogService[K] extends AnyFunction
     ? (...args: Parameters<LogService[K]>) => ReturnType<LogService[K]> | Promise<Awaited<ReturnType<LogService[K]>>>
     : never
 } & {
+  readonly getContent: (logId: string | null, hashes: readonly PublicName[], options?: Parameters<LogService['getContent']>[2]) => ReturnType<LogService['getContent']>
+  readonly holdsContent: (logId: string | null, hashes: readonly PublicName[]) => ReturnType<LogService['holdsContent']>
   /** Whom requests over this connection are made out to (`SignedHostRequest.to`): the web origin it goes to, or in process the short name of the service's key. */
   readonly address: string
   /** Where it goes, as a log's list of hosts names it (`hosts`). None in process. */
@@ -4725,7 +4731,7 @@ export type LogServiceApi = {
    */
   readonly fetchBlob?: (
     logId: string | null,
-    rootHash: string,
+    rootHash: PublicName,
     options?: {
       readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'
       readonly encoding?: 'gzip'

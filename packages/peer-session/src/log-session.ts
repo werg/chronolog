@@ -63,6 +63,8 @@ interface BodyPeer {
    * (checked against their hashes), or null. Nothing in it is trusted: `installCheckpoints` checks it.
    */
   fetchCheckpoint?(domain: string, options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }): Promise<LogCheckpoint | null>
+  /** Whether whoever is there reads every private domain that this device knows of. */
+  readsAll?(): boolean
   /** Resolves once the link has nothing being reconciled or sent (the authority it carries is in). */
   settled?(): Promise<void>
   /** Ask the peer for public content nodes (`PeerFactLink.fetchNodes`): those it gives, each checked against its hash. */
@@ -188,7 +190,8 @@ import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-optio
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
 import type { NamedContent } from './named-content.js'
-import type { ProcessPrefetch } from './process-prefetch.js'
+import type { BlobAsked, ProcessPrefetch } from './process-prefetch.js'
+import { publicNames, type PublicName } from './public-name.js'
 import { contentToPublish, type ContentToSend, namedMissing, PUBLICATION_READS, walkContent } from './log-content-probe.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
@@ -310,7 +313,7 @@ import {
   noticeTag,
 } from './log-session-wire-limits.js'
 import { type EarlierVotes, type LogCheckpointBundle, baseOf, checkpointBaseRecord, unsigned, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
-import type { LogReader, LogServiceApi } from './log-service-runtime.js'
+import type { ContentAnswer, LogReader, LogServiceApi } from './log-service-runtime.js'
 import type { LogHost } from './log-hosts.js'
 import { UnnamedContent } from './content-unnamed.js'
 import type { LogEntrance, LogJoin } from './log-entrance.js'
@@ -618,8 +621,6 @@ const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|
 /** What goes between logs: loaded with the first. */
 const family = () => import('./log-session-family.js')
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
-/** The log's answer to a content request (`LogServiceApi.getContent`). */
-type ContentAnswer = Awaited<ReturnType<LogServiceApi['getContent']>>
 /** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
 /** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
@@ -990,15 +991,16 @@ export class LogSession {
   /** `sealed`: of a private `domain`, where claimers say that copies lie. */
   async #fetchClaimNodes(domain: string, hashes: readonly string[], sealed: readonly (readonly [string, string])[] = []): Promise<void> {
     if (sealed.length > 0) return this.#states.openClaimed(domain, sealed)
+    const isPublic = domainLabel(this.#domainSpecs.get(domain)) === 'public'
     const group = hashes.length > 0 && hashes.length < 24 ? this.#claimGroups.get(hashes[0]!) : undefined
     if (group && hashes.every(h => group.includes(h))) {
       const batch = [...new Set([...hashes, ...group])].slice(0, 24)
       if (batch.length > hashes.length) {
-        try { await this.fetchContent(batch, undefined, { links: false }); return }
+        try { await this.fetchContent(batch, undefined, { links: false, isPublic }); return }
         catch { /* An absent sibling must not block a required node. */ }
       }
     }
-    await this.fetchContent(hashes, undefined, { links: false })
+    await this.fetchContent(hashes, undefined, { links: false, isPublic })
   }
 
   /** Index an entry's execution claims (kept until the derivation module loads). */
@@ -1748,10 +1750,10 @@ export class LogSession {
           // A run's program, package roots, checkpoint metadata/adaptive memory, and earlier drive files
           // (DerivationTable restricts private domains to public program/image/package hashes only)
           prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
-            request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
+            { isPublic: !isPrivate, ...(request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : {}) }),
           ...(this.host?.fetchBlob !== undefined ? {
             fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
-              this.host!.fetchBlob!(this.logId, rootHash, opts),
+              this.#blobOf(this.host!, rootHash, opts),
           } : {}),
           onHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
           earlierAnswer: fn => this.#latestAnswer(fn),
@@ -2915,7 +2917,7 @@ export class LogSession {
     if (pending.length > 1) {
       const missing = new Set<string>()
       for (const binding of pending) for (const hash of await programs.missing(binding)) missing.add(hash)
-      if (missing.size > 0) await this.fetchContent([...missing]).catch(() => undefined)
+      if (missing.size > 0) await this.fetchContent([...missing], undefined, { isPublic: true }).catch(() => undefined)
     }
     for (const b of pending) {
       const program = await this.#programFor(b, programs)
@@ -3011,7 +3013,7 @@ export class LogSession {
     if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
     if (missing.length > 0) {
-      try { await this.fetchContent(missing) }
+      try { await this.fetchContent(missing, undefined, { isPublic: true }) }
       catch (cause) {
         if (b.takes === undefined) throw cause
         throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'BIND_CONTENT_MISSING:' + b.topics[0]!, cause })
@@ -3057,6 +3059,7 @@ export class LogSession {
   /** The domains' states as trees, and where their parts are. */
   readonly #states = new DomainStates({
     logId: () => this.logId,
+    domains: () => this.#domainSpecs.keys(),
     keptParts: domain => this.#store?.keptParts(domain),
     epochAt: (domain, atMs) => this.#epochAt(domain, atMs),
     epochs: domain => {
@@ -3070,11 +3073,14 @@ export class LogSession {
     cas: () => this.#modulePrograms?.options.cas,
     hostHolds: hash => this.#at.holds.has(hash),
     fetchContent: hashes => this.fetchContent(hashes),
+    entries: () => this.#entries.known,
+    labelOf: domain => domain === AUTHORITY_DOMAIN ? 'public' : domainLabel(this.#domainSpecs.get(domain)),
+    bindings: () => this.bindings(),
     fetchNodes: async hashes => {
       // Into a store of its own: the parts are kept with the domain's others
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
       let cause: unknown
-      if (this.host !== null || this.#hasContentFallback()) await this.#fetchNodesInto(cas, this.host, hashes, null, { links: false }).catch((error: unknown) => { cause = error })
+      if (this.host !== null || this.#hasContentFallback()) await this.#fetchNodesInto(cas, this.host, publicNames(hashes), null, { links: false }).catch((error: unknown) => { cause = error })
       return Promise.all(hashes.map(async hash => {
         const node = await cas.get(hash, 'public')
         // Also where the connection failed: a fold that needs it waits for this node
@@ -3083,6 +3089,11 @@ export class LogSession {
       }))
     },
   })
+
+  /** Asks the service for those of `hashes` whose names it knows. The others count as absent. */
+  #askNamed(hashes: readonly string[]): Promise<ContentAnswer> {
+    return this.#states.askNamed(hashes, names => this.#getContentOnce(names))
+  }
 
   readonly #bindingsRoots = new Map<string, { readonly programs: SharedMap<string>; readonly root: string }>()
 
@@ -3533,7 +3544,8 @@ export class LogSession {
       fetch: async (hashes, request) => {
         const host = this.host
         if (host === null || this.#closing !== null) return
-        await this.#fetchNodesInto(cas, host, hashes, null, { ...request, idle: true, idlePriority: request.priority })
+        const known = await this.#states.askable(hashes)
+        if (known.length > 0) await this.#fetchNodesInto(cas, host, known, null, { ...request, idle: true, idlePriority: request.priority })
       },
       busy: priority => ((priority === 'active' || priority === 'explicit') ? this.#demandReads > 0 : this.foregroundBusy) || !visible(),
       saveData: () => this.#savesData(),
@@ -3627,8 +3639,8 @@ export class LogSession {
   #processPrefetch(): Promise<ProcessPrefetch> {
     const session = this
     this.#processPrefetchLoaded ??= import('./process-prefetch.js').then(({ ProcessPrefetch }) => new ProcessPrefetch({
-      logId: this.logId,
       get host() { return session.host },
+      blob: (...asked) => this.#blobOf(...asked),
       get closed() { return session.#closing !== null },
       get sandbox() { return session.#modulePrograms?.options.sandbox },
       hostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
@@ -3747,13 +3759,15 @@ export class LogSession {
     readonly closure?: false | 'adaptive'
     /** The data bytes of the one root, when its reference declares them (`ContentProgress.total`). */
     readonly total?: number
+    /** Somebody says that this content is public. Without that, in a log with private domains, only what the log itself says so of is asked for by name. */
+    readonly isPublic?: boolean
   }): Promise<number> {
     this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
       const host = this.host
-      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#getContentOnce(requested))
+      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#askNamed(requested))
     }
     return cas === undefined ? 0 : this.#fetchContentInto(cas, hashes, progress)
   }
@@ -3764,9 +3778,21 @@ export class LogSession {
     readonly links?: false
     readonly closure?: false | 'adaptive'
     readonly total?: number
+    readonly isPublic?: boolean
   }): Promise<number> {
-    hashes = await this.#states.openInto(cas, hashes, progress?.links !== false)
-    if (hashes.length === 0) return 0
+    const alone = progress?.links === false
+    let names: readonly PublicName[]
+    if (progress?.isPublic === true) names = publicNames(hashes)
+    else {
+      hashes = await this.#states.openInto(cas, hashes, !alone)
+      if (this.host === null && !this.#hasContentFallback()) return 0
+      names = await this.#states.askable(hashes)
+      if (names.length < hashes.length) {
+        await this.#states.fetchUnknown(cas, hashes, names, !alone, unknown => this.#contentFromPeers(cas, unknown, progress?.signal, true), more => this.#fetchContentInto(cas, more, progress))
+        return hashes.length
+      }
+    }
+    if (names.length === 0) return 0
     const host = this.host
     if (host === null && !this.#hasContentFallback()) return 0
     // A whole read (what the roots link too) reports its progress; a node read alone does not
@@ -3774,8 +3800,9 @@ export class LogSession {
       ? new ContentReadProgress(this.#contentProgress, [...new Set(hashes)], progress?.total) : null
     let completed = false
     try {
-      const fetched = await this.#fetchNodesInto(cas, host, hashes, shown, progress)
+      const fetched = await this.#fetchNodesInto(cas, host, names, shown, progress)
       completed = true
+      if (alone && this.privateDomains().length > 0) await this.#states.heard((await cas.getMany(hashes, 'public')).flatMap(node => node?.links ?? []))
       return fetched
     } finally {
       shown?.flush(true, completed)
@@ -3791,7 +3818,7 @@ export class LogSession {
   async #tryFetchPackInto(
     cas: ContentAddressedStore,
     host: LogServiceApi,
-    rootHash: string,
+    rootHash: PublicName,
     shown: ContentReadProgress | null,
     progress?: {
       readonly onBytes?: (bytes: number) => void
@@ -3862,7 +3889,7 @@ export class LogSession {
     }
   }
 
-  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
+  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress?: {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     /** Once it aborts, the requests in flight end and no other is sent (`IdlePrefetcher.preempt`). */
@@ -3877,7 +3904,8 @@ export class LogSession {
     readonly bestEffort?: true
   }): Promise<number> {
     const goOn = (): void => { progress?.signal?.throwIfAborted(); progress?.yielded?.throwIfAborted() }
-    const initialRoots = new Set(hashes)
+    const initialRoots = new Set<string>(hashes)
+    // What public content names is public too, so all that is found from here on may be asked for
     const want = [...initialRoots]
     const seen = new Set<string>()
     const trackComplete = progress?.links !== false && progress?.bestEffort !== true
@@ -3905,7 +3933,7 @@ export class LogSession {
         if (packAttempted.has(rootHash)) continue
         goOn()
         packAttempted.add(rootHash)
-        const packed = await this.#tryFetchPackInto(cas, host, rootHash, shown, progress)
+        const packed = await this.#tryFetchPackInto(cas, host, rootHash as PublicName, shown, progress)
         if (packed === null) continue
         fetched += packed.fetchedCount
         for (const h of packed.allHashes) {
@@ -4165,7 +4193,7 @@ export class LogSession {
           const index = cursor++
           let got: Awaited<ReturnType<LogServiceApi['getContent']>>
           try {
-            got = await this.#getContentOnce(slices[index]!, closure, isIdle, progress?.signal)
+            got = await this.#getContentOnce(publicNames(slices[index]!), closure, isIdle, progress?.signal)
           } catch (error) {
             if (!fallback || progress?.signal?.aborted === true) throw error
             hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
@@ -4191,7 +4219,7 @@ export class LogSession {
         // The host lacks them, is down, or sent other bytes: ask the peers and other sources.
         // Even if peers were queried first, re-asking peers after a host round trip catches nodes
         // that finished flushing on a peer while the host query was in flight.
-        const taken = fallback ? await this.#contentFromSources(cas, [...missing].sort(), progress?.signal, false) : []
+        const taken = fallback ? await this.#contentFromSources(cas, publicNames([...missing].sort()), progress?.signal, false) : []
         if (!askedPeersFirst && hostError === null && state.refused === null && taken.length > 0 && this.#hasPeerNodes()) {
           // Host reported absent while a peer held the nodes (e.g. peer's R2 upload still in flight):
           // prefer direct peer transfer for the next few seconds so subsequent rounds skip host-absent RTTs.
@@ -4218,7 +4246,7 @@ export class LogSession {
               progress?.signal?.addEventListener('abort', onAbort, { once: true })
             })
             const retryHashes = [...missing].sort()
-            const peerRetry = await this.#contentFromSources(cas, retryHashes, progress?.signal, false)
+            const peerRetry = await this.#contentFromSources(cas, publicNames(retryHashes), progress?.signal, false)
             for (const n of peerRetry) {
               if (answered.has(n.hash)) continue
               answered.add(n.hash)
@@ -4227,7 +4255,7 @@ export class LogSession {
               nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
             }
             if (missing.size > 0 && host !== null) {
-              const hostRetry = await this.#getContentOnce([...missing].sort(), false, false, progress?.signal).catch(() => null)
+              const hostRetry = await this.#getContentOnce(publicNames([...missing].sort()), false, false, progress?.signal).catch(() => null)
               if (hostRetry !== null && hostRetry.nodes.length > 0) {
                 const inflate = { inflated: 0 }
                 const plain = await plainCasTransferBodies(hostRetry.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)
@@ -4348,15 +4376,15 @@ export class LogSession {
   }
 
   /** `host`'s answer to a request for content. What belongs to no log is asked for without naming one, from whoever gives that, and by the log only where nobody has it. */
-  async #askContent(host: LogServiceApi, hashes: readonly string[], options: NonNullable<Parameters<LogServiceApi['getContent']>[2]>): Promise<ContentAnswer> {
+  async #askContent(host: LogServiceApi, hashes: readonly PublicName[], options: NonNullable<Parameters<LogServiceApi['getContent']>[2]>): Promise<ContentAnswer> {
     const nodes: ContentAnswer['nodes'][number][] = []
-    let left = this.#unnamed.size === 0 ? [] : hashes.filter(hash => this.#unnamed.has(hash))
+    let left: readonly PublicName[] = this.#unnamed.size === 0 ? [] : hashes.filter(hash => this.#unnamed.has(hash))
     const own = left.length === 0 ? hashes : hashes.filter(hash => !this.#unnamed.has(hash))
     if (left.length > 0) for (const api of [...this.#at.givesContent ? [host] : [], ...this.#otherHosts().flatMap(h => (h.keeps === 'content' ? [h.api] : []))]) {
       const answer = await this.#atOtherHost(api, null, left, options)
       if (answer === null) continue
       nodes.push(...answer.nodes)
-      left = [...answer.absent]
+      left = publicNames(answer.absent)
       if (left.length === 0) break
     }
     if (left.length === 0 && own.length === 0) return { nodes, absent: [] }
@@ -4365,8 +4393,8 @@ export class LogSession {
   }
 
   /** Fetch public content nodes from linked peers using bounded parallel `node-want` slices. */
-  async #contentFromPeers(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal): Promise<{ hash: string; bytes: Uint8Array }[]> {
-    const peers = [...this.#bodyPeers].filter(peer => peer.fetchNodes !== undefined)
+  async #contentFromPeers(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal, readers = false): Promise<{ hash: string; bytes: Uint8Array }[]> {
+    const peers = [...this.#bodyPeers].filter(peer => peer.fetchNodes !== undefined && (!readers || peer.readsAll?.() === true))
     if (peers.length === 0 || hashes.length === 0) return []
     const left = new Set(hashes)
     const out: { hash: string; bytes: Uint8Array }[] = []
@@ -4404,8 +4432,8 @@ export class LogSession {
    * hosts that the log lists, in their order, for what is still missing. A node is taken only when its bytes hash to its
    * name; the rest of a source's answer is dropped and the next source asked.
    */
-  async #contentFromSources(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal, skipPeers = false): Promise<{ hash: string; bytes: Uint8Array }[]> {
-    const left = new Set(hashes)
+  async #contentFromSources(cas: ContentAddressedStore, hashes: readonly PublicName[], signal?: AbortSignal, skipPeers = false): Promise<{ hash: string; bytes: Uint8Array }[]> {
+    const left = new Set<string>(hashes)
     const out: { hash: string; bytes: Uint8Array }[] = []
     const opts = signal === undefined ? {} : { signal }
     const take = (answer: readonly { readonly hash: string; readonly encoded: Uint8Array }[]) => {
@@ -4419,7 +4447,7 @@ export class LogSession {
         out.push({ hash: n.hash, bytes })
       }
     }
-    const ask = async (get: (hashes: readonly string[]) => Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>) => {
+    const ask = async (get: (hashes: readonly PublicName[]) => Promise<readonly { readonly hash: string; readonly encoded: Uint8Array }[]>) => {
       for (let i = 0; i < hashes.length && left.size > 0; i += CONTENT_SOURCE_HASHES) {
         signal?.throwIfAborted()
         const slice = hashes.slice(i, i + CONTENT_SOURCE_HASHES).filter(h => left.has(h))
@@ -4460,7 +4488,7 @@ export class LogSession {
    * 16 MiB file costs its root, one branch per level and one chunk. Past the end it returns fewer
    * bytes. Throws `CONTENT_MISSING:<hash>` when the log does not hold a node it needs.
    */
-  async readContentRange(ref: string, offset: number, length: number, localOnly = false): Promise<Uint8Array> {
+  async readContentRange(ref: string, offset: number, length: number, localOnly = false, isPublic = false): Promise<Uint8Array> {
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) throw new Error('CONTENT_RANGE_INVALID')
     const root = ref.startsWith('cas:sha256-') ? ref.slice('cas:sha256-'.length) : ref
     if (!/^[0-9a-f]{64}$/u.test(root)) throw new Error('CONTENT_REF_INVALID')
@@ -4483,7 +4511,7 @@ export class LogSession {
       tried.add(hash)
       if (localOnly) {
         if (!await cas.ensureLoaded(hash, 'public', { prefetch: false })) throw new Error(`CONTENT_MISSING:${hash}`)
-      } else await this.fetchContent([hash], undefined, { links: false })
+      } else await this.fetchContent([hash], undefined, { links: false, isPublic })
     }
   }
 
@@ -4493,7 +4521,16 @@ export class LogSession {
    * content store), so each node is asked for once.
    */
   requestContent(hashes: readonly string[]): Promise<ContentAnswer> {
-    return this.#getContentOnce(hashes)
+    return this.#askNamed(hashes)
+  }
+
+  /** Those of `hashes` that a service may be asked for: in a log with private domains, those whose names it knows anyway. */
+  askable(hashes: readonly string[]): Promise<readonly PublicName[]> { return this.#states.askable(hashes) }
+
+  /** A blob in one answer, if the service knows its name. */
+  async #blobOf(host: LogServiceApi, ...[hash, options]: BlobAsked): Promise<Response | null> {
+    const [name] = await this.#states.askable([hash])
+    return name === undefined ? null : host.fetchBlob!(this.logId, name, options)
   }
 
   readonly #contentAbsent = new Set<string>()
@@ -4515,12 +4552,12 @@ export class LogSession {
    * and, from requests it joined, only the nodes it asked for: a reader admits a node only when it
    * asked for it or a node before it links it, and what a joined answer linked is fetched next.
    */
-  #getContentOnce(hashes: readonly string[], closure = false, idle = false, signal?: AbortSignal): Promise<ContentAnswer> {
+  #getContentOnce(hashes: readonly PublicName[], closure = false, idle = false, signal?: AbortSignal): Promise<ContentAnswer> {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     const joined = new Set<Promise<ContentAnswer>>()
-    const fresh: string[] = []
+    const fresh: PublicName[] = []
     for (const h of hashes) {
       const inFlight = this.#contentInFlight.get(h)
       if (inFlight !== undefined) joined.add(inFlight)
@@ -4550,7 +4587,7 @@ export class LogSession {
     }
     if (joined.size === 0) return own!
     return Promise.all([own ?? Promise.resolve(null), ...joined]).then(([mine, ...others]) => {
-      const wanted = new Set(hashes)
+      const wanted = new Set<string>(hashes)
       const seen = new Set<string>()
       const keep = (n: ContentAnswer['nodes'][number]) => !seen.has(n.hash) && seen.add(n.hash) !== undefined
       // Joined nodes first, each one asked for; then this request's own answer, in its order
@@ -4572,6 +4609,7 @@ export class LogSession {
     const cas = this.#modulePrograms?.options.cas
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.host) throw new Error('SESSION_NO_HOST')
+    for (const hash of roots) if (await cas.getRaw(hash, 'public') === null && await cas.getRaw(hash, 'private') !== null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
     // Coalesce concurrent uploads of the exact same root (e.g. background content.put + entry push)
     // so neither waits for a duplicate putContent round trip. Preempt idle prefetch so uploads
     // never fight background downloads for WAN bandwidth.
@@ -4652,13 +4690,14 @@ export class LogSession {
     }
   }
 
-  readonly #contentProbe = (host: LogServiceApi) => async (asked: readonly string[]): Promise<readonly string[]> => (await host.holdsContent(this.logId, asked)).held
+  /** For what is being published, so that the service hears of it now in any case. */
+  readonly #contentProbe = (host: LogServiceApi) => async (asked: readonly string[]): Promise<readonly string[]> => (await host.holdsContent(this.logId, publicNames(asked))).held
 
   /** What a host names of what lies under `roots`. A node that isn't here is fetched by itself from whoever within reach has it. */
   async #named(cas: ContentToSend, roots: readonly string[]): Promise<NamedContent> {
     return new (await import('./named-content.js')).NamedContent(cas, roots, async hashes => {
       const own = this.#modulePrograms?.options.cas
-      if (own !== undefined) await this.#fetchNodesInto(own, this.host, hashes, null, { links: false, bestEffort: true })
+      if (own !== undefined) await this.#fetchNodesInto(own, this.host, publicNames(hashes), null, { links: false, bestEffort: true })
     })
   }
 
@@ -4757,7 +4796,7 @@ export class LogSession {
     const MAX_INLINE_NODES = 512
     const MAX_INLINE_BYTES = results.length > 0 ? 64 * 1024 : 512 * 1024
     let walked: Awaited<ReturnType<typeof walkContent>>
-    try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, MAX_INLINE_NODES, 'public') } catch { return { kind: 'separate' } }
+    try { walked = await walkContent(cas, [...roots, ...results.flatMap(([, , named]) => named)], this.#at.holds, MAX_INLINE_NODES) } catch { return { kind: 'separate' } }
     if (walked.capped) return { kind: 'separate' }
     const order = walked.here
     const nodes: TransferredCasNode[] = []
@@ -5629,10 +5668,13 @@ export class LogSession {
     if (this.#interrupted.has(domain)) await this.#whileRunning(() => this.#refold([domain]))
   }
 
+  /** The private domains of this log whose content this device may have. */
+  privateDomains(): readonly string[] { return this.#states.privateDomains() }
+
   /** Fetches a window of nodes without what they link. In a private domain they lie sealed, and those that came before say where. */
   #fetchBeside({ label }: Pick<ReadSource, 'label'>, cas: ContentAddressedStore, host: LogServiceApi, hashes: readonly string[], signal?: AbortSignal): Promise<number> {
     const stop = signal === undefined ? {} : { signal }
-    return label === 'public' ? this.#fetchNodesInto(cas, host, hashes, null, { links: false, bestEffort: true, ...stop }) : this.#fetchContentInto(cas, hashes, { links: false, ...stop }).then(() => hashes.length)
+    return label === 'public' ? this.#fetchNodesInto(cas, host, publicNames(hashes), null, { links: false, bestEffort: true, ...stop }) : this.#fetchContentInto(cas, hashes, { links: false, ...stop }).then(() => hashes.length)
   }
 
   // Read only a window around the fault. The enclosing tree can span a
@@ -5700,9 +5742,8 @@ export class LogSession {
     // A scratchpad reads its parent's content, but every fill (read-ahead included) goes into its
     // own disposable overlay; closing it cancels the requests still out.
     const cas = scratch?.cas ?? this.#modulePrograms?.options.cas
-    const fetch = (hashes: readonly string[], adaptive: boolean) => scratch
-      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, ...(adaptive ? { closure: 'adaptive' as const } : {}) })
-      : cas ? this.#fetchContentInto(cas, hashes, adaptive ? { closure: 'adaptive' as const } : undefined) : Promise.resolve(0)
+    const isPublic = engine.label === 'public', into = { isPublic, ...(scratch ? { signal: scratch.signal } : {}) }
+    const fetch = (hashes: readonly string[], adaptive: boolean) => cas ? this.#fetchContentInto(cas, hashes, { ...into, ...(adaptive ? { closure: 'adaptive' as const } : {}) }) : Promise.resolve(0)
     let windows = READ_AHEAD_WINDOWS
     const facts = new Map(rows.map(r => [r.entry.id, r.entry]))
     let aborted: unknown, named = false
@@ -5711,7 +5752,7 @@ export class LogSession {
       named = true
       const states = engine.topicStates()
       void import('./content-map.js').then(({ readyToName }) => readyToName(to, states, rows.map(r => r.entry), engine.label === 'public' ? 'public' : 'private', nodes =>
-        this.#fetchContentInto(to, nodes, { links: false, ...(scratch ? { signal: scratch.signal } : {}) }))).catch(() => { /* Whoever needs it asks again */ })
+        this.#fetchContentInto(to, nodes, { links: false, ...into }))).catch(() => { /* Whoever needs it asks again */ })
     }
     /** Whether what `err` lacked is here now. */
     const recover = async (err: FoldInterruptedError): Promise<boolean> => {
@@ -5727,8 +5768,8 @@ export class LogSession {
         for (const h of alone) tried.add(`alone:${h}`)
         scratch?.signal.throwIfAborted()
         const loaded = await (scratch
-          ? this.#fetchContentInto(scratch.cas, alone, { signal: scratch.signal, links: false })
-          : this.fetchContent(alone, undefined, { links: false })).then(() => true, () => false)
+          ? this.#fetchContentInto(scratch.cas, alone, { ...into, links: false })
+          : this.fetchContent(alone, undefined, { links: false, isPublic })).then(() => true, () => false)
         if (loaded) return true
       }
       // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
@@ -5741,7 +5782,8 @@ export class LogSession {
         const open = await this.#states.openInto(cas, trees, true).catch(() => null)
         scratch?.signal.throwIfAborted()
         if (open?.length === 0) return true
-        trees = open ?? []
+        // Whatever nobody says is public is left to those that follow, which ask only who may hear of it
+        trees = open === null ? [] : await this.#states.askable(open)
       }
       if (trees.length > 0) {
         const host = this.host
@@ -5751,7 +5793,7 @@ export class LogSession {
         const remainingTrees: string[] = []
         if (cas && host && host.fetchBlob !== undefined && trees.length <= 4) {
           for (const treeRoot of trees) {
-            const packed = await this.#tryFetchPackInto(cas, host, treeRoot, shown, scratch ? { signal: scratch.signal } : undefined)
+            const packed = await this.#tryFetchPackInto(cas, host, treeRoot as PublicName, shown, scratch ? { signal: scratch.signal } : undefined)
             if (packed !== null && packed.complete) {
               const completeTrees = this.#completeTreesFor(cas)
               completeTrees.delete(treeRoot)
@@ -5769,7 +5811,7 @@ export class LogSession {
         if (!loaded && cas && host && remainingTrees.length > 0) {
           loaded = await fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
             scratch?.signal.throwIfAborted()
-            const answer = await this.#askContent(host, hashes, { encodings: ['deflate-raw'], closure: true })
+            const answer = await this.#askContent(host, publicNames(hashes), { encodings: ['deflate-raw'], closure: true })
             this.#contentHeard(answer)
             scratch?.signal.throwIfAborted()
             return answer
@@ -5784,7 +5826,7 @@ export class LogSession {
           }).then(() => true, () => false)
         }
         if (!loaded && cas && host && this.#hasContentFallback()) {
-          loaded = await this.#fetchNodesInto(cas, host, remainingTrees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
+          loaded = await this.#fetchNodesInto(cas, host, publicNames(remainingTrees), shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
         }
         shown?.flush(true, loaded)
         scratch?.signal.throwIfAborted()
@@ -5799,8 +5841,8 @@ export class LogSession {
         const named = new Set(err.nodes)
         if (fresh.every(h => named.has(h))) {
           if (await (scratch
-            ? this.#fetchContentInto(scratch.cas, fresh, { signal: scratch.signal, links: false })
-            : this.fetchContent(fresh, undefined, { links: false })).then(() => true, () => false)) return true
+            ? this.#fetchContentInto(scratch.cas, fresh, { ...into, links: false })
+            : this.fetchContent(fresh, undefined, { links: false, isPublic })).then(() => true, () => false)) return true
           fresh.length = 0
         }
       }
@@ -6514,7 +6556,7 @@ export class LogSession {
         if (Array.isArray(rec.nodes) && rec.nodes.length > 1) {
           const alone = (rec.nodes as readonly string[]).filter(h => h === hash || !tried.has(`alone:${h}`))
           for (const h of alone) tried.add(`alone:${h}`)
-          if (await this.fetchContent(alone, undefined, { links: false }).then(() => true, () => false)) continue
+          if (await this.fetchContent(alone, undefined, { links: false, isPublic: source.label === 'public' }).then(() => true, () => false)) continue
         }
         // One that goes on and on goes through a whole table, whose pages lie in any order: it gets twice as many each time
         const window = Math.min(READ_AHEAD_REQUEST_NODES * 2 ** Math.max(0, ++windows - READ_AHEAD_LOOKUPS), READ_AHEAD_SCAN_NODES)
@@ -6523,7 +6565,7 @@ export class LogSession {
           await this.#fetchBeside(source, cas, host, batch).catch(() => 0)
           if (await cas.getRaw(hash, partitionOf(source)) !== null) continue
         }
-        await this.fetchContent([hash], undefined, { links: false })
+        await this.fetchContent([hash], undefined, { links: false, isPublic: source.label === 'public' })
       }
     }
   }
@@ -7042,7 +7084,7 @@ export class LogSession {
     const cancel = new AbortController()
     const sources: Promise<Uint8Array | null>[] = [...this.#bodyPeers].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))
     if (cas !== undefined) {
-      sources.push(this.#fetchContentInto(cas, [hash]).then(() => readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })).catch(() => null))
+      sources.push(this.#fetchContentInto(cas, [hash], { isPublic: true }).then(() => readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })).catch(() => null))
     }
     const bytes = await new Promise<Uint8Array | null>(resolve => {
       let open = sources.length
@@ -9483,7 +9525,7 @@ export class LogSession {
       const { host } = this
       if (host === null || !this.#online) return null
       const parts = Array.from({ length: Math.ceil(hashes.length / LOG_SERVICE_HOLDS_CONTENT_HASHES) }, (_, i) => hashes.slice(i * LOG_SERVICE_HOLDS_CONTENT_HASHES, (i + 1) * LOG_SERVICE_HOLDS_CONTENT_HASHES))
-      return new Set((await Promise.all(parts.map(part => host.holdsContent(this.logId, part)))).flatMap(answer => answer.held))
+      return new Set((await Promise.all(parts.map(part => host.holdsContent(this.logId, publicNames(part))))).flatMap(answer => answer.held))
     },
     put: roots => this.publishContent(roots),
   }
@@ -9496,7 +9538,7 @@ export class LogSession {
     fetch: async (roots, signal) => {
       // On a page once it is open, and then behind everything else it loads
       if (this.host !== null && this.#idle !== null) await new Promise<void>(resolve => { const idle = this.prefetch(roots, { priority: 'idle' }); if (idle.onRelease === undefined) resolve(); else idle.onRelease(resolve) })
-      await this.fetchContent(roots, undefined, { signal })
+      await this.fetchContent(roots, undefined, { signal, isPublic: true })
     },
     places: () => this.#contentPlaces,
     turn: (domain, id) => {
@@ -11950,7 +11992,7 @@ export class LogSession {
         const cas = this.#modulePrograms!.options.cas
         if (domainLabel(this.#domainSpecs.get(domain)) === 'public') {
           const claimRoots = resultRoots(items.map(r => r.entry), 1024)
-          if (claimRoots.length > 0) await this.fetchContent(claimRoots, undefined, { links: false }).catch(() => undefined)
+          if (claimRoots.length > 0) await this.fetchContent(claimRoots, undefined, { links: false, isPublic: true }).catch(() => undefined)
           return
         }
         const sealed: (readonly [string, string])[] = []
@@ -13151,6 +13193,7 @@ export class LogSession {
       deriveOptions: this.#deriveOptions,
       get derivations() { return session.#derivations },
       fetchContentInto: (...args) => this.#fetchContentInto(...args),
+      blobOf: (...args) => this.#blobOf(...args),
       latestAnswer: fn => this.#latestAnswer(fn),
       buildsFor: (domain, names) => this.#buildsFor(domain, names),
       programs: this.#programs,

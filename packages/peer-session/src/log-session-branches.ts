@@ -45,7 +45,9 @@ import type {
 import { defaultDomainOf, type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
 import { openOwn } from './log-session-authoring.js'
+import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
+import type { BlobAsked } from './process-prefetch.js'
 
 export interface LogSessionBranchesAccess {
   readonly domainSpecs: Map<string, DomainRecord>
@@ -78,7 +80,9 @@ export interface LogSessionBranchesAccess {
     readonly signal?: AbortSignal
     readonly links?: false
     readonly closure?: false | 'adaptive'
+    readonly isPublic?: boolean
   }): Promise<number>
+  blobOf(host: LogServiceApi, ...asked: BlobAsked): Promise<Response | null>
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
   latestAnswer(fn: string): DerivationAnswer | undefined
   /** The program builds a run for `topic` of `domain` takes instead of compiling (`LogSession.programBuilds`). */
@@ -283,13 +287,13 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             // Into the branch overlay, as its faults are: a run's program, package roots and (on public
             // domains) the drive files the session's latest answer read, before its first attempt.
             prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, {
-              signal: abort.signal,
+              signal: abort.signal, isPublic: !isPrivate,
               ...(request?.links === false ? { links: false as const } : {}),
               ...(request?.closure !== undefined ? { closure: request.closure } : {}),
             }),
             ...(session.host?.fetchBlob !== undefined ? {
               fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
-                session.host!.fetchBlob!(session.logId, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
+                session.blobOf(session.host!, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
             } : {}),
             onHostHolds: hashes => session.noteHostHolds(hashes),
             earlierAnswer: fn => session.latestAnswer(fn),
@@ -301,7 +305,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   const fetchOverlay = async (hashes: readonly string[]): Promise<number> => {
     abort.signal.throwIfAborted()
-    return session.fetchContentInto(overlayPrograms!.options.cas, hashes, { signal: abort.signal })
+    return session.fetchContentInto(overlayPrograms!.options.cas, hashes, { signal: abort.signal, isPublic: domainLabel(spec) === 'public' })
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()

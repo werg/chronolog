@@ -16,6 +16,7 @@ import {
 import { LogApplicationSession } from './log-application.js'
 import { computeCasHash, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { notaryPolicy } from './log-anchors.js'
+import { publicNames } from './public-name.js'
 
 /** One request of a process that shares nothing between requests. */
 const transact = <T>(bucket: ObjectStorageBucket, prefix: string, fn: (snapshot: ObjectLogSnapshot) => Promise<T>, options?: ObjectLogOptions) => new ObjectLog(bucket, prefix, options).transact(fn)
@@ -381,7 +382,7 @@ describe('object-bytes-store', () => {
     expect(deleted).toMatchObject({ deletedLogId: a, deletedNodes: 0, sharedNodes: 2 })
     await put(b, [parent], [parent.hash])
     clearObjectStoreCaches()
-    const read = await open().getContent(b, [parent.hash, ...leaves.map(l => l.hash)])
+    const read = await open().getContent(b, publicNames([parent.hash, ...leaves.map(l => l.hash)]))
     expect(read.absent).toEqual([])
     for (const n of [parent, ...leaves]) expect(read.nodes.find(got => got.hash === n.hash)!.encoded).toEqual(n.encoded)
     expect(await drop(b)).toMatchObject({ deletedNodes: 7, sharedNodes: 0 })

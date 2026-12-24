@@ -5,6 +5,7 @@
 import { ContentAddressedStore, decodeCasNode, plainCasTransferBody, type BytesStore, type CasCompression, type TransferBody, type TransferOutcome } from '@chronolog/records'
 import { casNodeNamed } from './content-fetch.js'
 import type { LogServiceApi } from './log-service-runtime.js'
+import { publicNames } from './public-name.js'
 import { errorMessage, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 
 export interface ContentHost {
@@ -61,7 +62,7 @@ export function contentAt(host: Pick<LogServiceApi, 'getContent' | 'holdsContent
     const out = new Map<string, TransferBody>()
     for (let left = hashes; left.length > 0;) {
       resting()
-      const { nodes, absent } = await answer(host.getContent(null, left, compression === 'none' ? {} : { encodings: [compression] })), none = new Set(absent), inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
+      const { nodes, absent } = await answer(host.getContent(null, publicNames(left), compression === 'none' ? {} : { encodings: [compression] })), none = new Set(absent), inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
       for (const { hash, encoded } of nodes) {
         const plain = plainCasTransferBody(hash, encoded, LOG_SERVICE_CONTENT_BATCH_BYTES * 2, inflate)
         if (!casNodeNamed(hash, plain)) throw new Error(`CAS_NODE_HASH_MISMATCH:${hash}`)
@@ -85,7 +86,7 @@ export function contentAt(host: Pick<LogServiceApi, 'getContent' | 'holdsContent
       const left = hashes.filter(hash => !known.has(hash))
       for (let i = 0; i < left.length; i += LOG_SERVICE_HOLDS_CONTENT_HASHES) {
         resting()
-        for (const hash of (await answer(host.holdsContent(null, left.slice(i, i + LOG_SERVICE_HOLDS_CONTENT_HASHES)))).held) {
+        for (const hash of (await answer(host.holdsContent(null, publicNames(left.slice(i, i + LOG_SERVICE_HOLDS_CONTENT_HASHES))))).held) {
           if (known.size >= MAX_KNOWN_WHOLE) known.delete(known.values().next().value!)
           known.add(hash)
         }

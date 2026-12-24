@@ -10,6 +10,7 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { admitAs } from './datalog-authority.js'
 import { encodeLogValue } from './log-wire.js'
+import { publicNames } from './public-name.js'
 import {
   LogService,
   LogSession,
@@ -60,7 +61,7 @@ function watched(host: LogServiceApi, traffic: Traffic): LogServiceApi {
       }
       if (prop === 'holdsContent') return async (logId: string, hashes: readonly string[]) => {
         traffic.probes.push([...hashes])
-        return target.holdsContent(logId, hashes)
+        return target.holdsContent(logId, publicNames(hashes))
       }
       if (prop === 'getContent') return async (...args: Parameters<LogServiceApi['getContent']>) => {
         const got = await target.getContent(...args)
