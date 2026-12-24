@@ -112,6 +112,9 @@
       "@chronolog/materializer/pinned-wasm": [
         "./packages/materializer/src/pinned-wasm.ts"
       ],
+      "@chronolog/materializer/pinned-wasm-compile": [
+        "./packages/materializer/src/pinned-wasm-compile.ts"
+      ],
       "@chronolog/materializer/batch-program": [
         "./packages/materializer/src/batch-program.ts"
       ],

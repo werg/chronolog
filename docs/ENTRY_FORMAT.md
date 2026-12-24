@@ -668,6 +668,7 @@ enters it in the authority first.
 | `open_join` | |
 | `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `issuers` | `issuers` (up to 8 whole keys), `outFrom?` (a time) |
 | `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account`, or `seat` [source, number]: somebody who came in by their seat in another log |
@@ -700,8 +701,10 @@ enters it in the authority first.
 | `branch_policy` | `branch`, `policy?` (*none*: it goes) |
 | `admission_mode`, `approval_scope`, `default_role` | one field each: `mode`, `scope`, `role?` (*none*: unset) |
 | `approve_join` | `key`, `role?` |
-| `propose` | `nonce`, `until`, `statements` |
-| `endorse`, `withdraw_proposal` | `proposal` |
+| `propose` | `nonce`, `until`, `statements`, `fallback?` (`true`) |
+| `voice` | `proposal`, `says`: `"yes"`, `"no"`, `"abstain"` or { `for`: a voter's name } |
+| `carry_out`, `withdraw_proposal` | `proposal` |
+| `outcome` | `proposal`. The entry shows the row `outcome` of `decision/<vote>` in the domain of the votes |
 | `recovery_request` | `wrapKey`, `commitments` (16), `label?`, `attestation?` |
 | `recovery_number` | `device`, `guardian`, `value` |
 | `recovery_share` | `key`, `share` |

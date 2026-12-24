@@ -123,6 +123,10 @@ A log of an earlier version isn't opened. Make it anew. Each line: what is gone,
 | `chronolog/accounts` and `chronolog/workflow`: a hold, an allowance or a step still counted in the very millisecond of its end | Not any more. A step's time limit is the one that held when the item came into its state; a later definition leaves it |
 | A program gave its runs the time by `timeMs: tx.authorTimestampMs` | `timeMs: tx.clockMs`, and `config: { clockBehindMs: 86_400_000 }` in the binding of each topic that runs programs (`chronolog/proc-tree`, your own ones) and of the drives they write to ([a run that takes long](docs/WASI_PROCESSES.md#a-run-that-takes-long)). A topic without it is given the date as its clock. Rules go by the date, as before: a limit that passes during the run refuses the write with the program's own reason |
 | `submit` right after a matching `simulate` took over its id and time. `authorTimeStillNext` | `submit({ ...asked, from: trial })` with what `simulate` gave you. `authorTimeStillNext` is gone |
+| `threshold` of a `quorum`; the assertion `endorse`; `endorsers` of a proposal | `need`, a number or a part (`[2, 3]`); `{ relation: 'voice', proposalId, says: 'yes' }`; `voices`. `app.propose` and `app.endorse` stay, and `app.voice` also says no, abstain or whose voice counts for one's own |
+| `endorse` and `propose` of an app that applied a change as soon as enough agreed | The same without `noticeMs`. With it the result has `dueMs`, and `app.carryOut(id)` brings the change about from then on |
+| `trustedIssuers` in the genesis for good | `app.issuers`, `app.setIssuers(keys)`, and `changeSigners([{ distrust: [id] }])` where an issuer's key was stolen |
+| `compilePinnedWasm` from `@chronolog/materializer/pinned-wasm` | The same from `@chronolog/materializer/pinned-wasm-compile` |
 
 #### Programs from a release line, step by step
 

@@ -134,7 +134,7 @@ export class LogEntrance {
 
   /**
    * Let this waiting device in with a keyring its person enrolled (a recovery code, `enrollKeyring`), which
-   * signs the approval. Under a quorum it signs a proposal, or endorses the one there is, as its
+   * signs the approval. Under a quorum it signs a proposal, or says yes to the one there is, as its
    * person's vote: not `applied` while other approvers have to confirm (`LogStanding.approval`).
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean; readonly standing: LogStanding }> {
@@ -149,7 +149,7 @@ export class LogEntrance {
   async #endorse(keyring: LogPrincipalIdentity, approve: AuthorityAssertion): Promise<void> {
     const proposalId = (await this.standing()).approval?.proposalId ?? null
     await this.#settle(keyring, atMs => [proposalId !== null
-      ? { relation: 'endorse', proposalId }
+      ? { relation: 'voice', proposalId, says: 'yes' }
       : { relation: 'propose', nonce: bytesToHex(crypto.getRandomValues(new Uint8Array(16))), expiresAtMs: atMs + PROPOSAL_TTL_MS, assertions: [approve] }])
   }
 

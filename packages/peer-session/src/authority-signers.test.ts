@@ -277,7 +277,7 @@ describe('who signs for a log', () => {
       const made = await p.submit(who, [{ relation: 'propose', nonce: (++nonce).toString(16).padStart(32, '0'), expiresAtMs: p.now() + DAY, assertions }])
       if (made !== 'ok') return made
       const proposalId = [...(await p.regs()).proposals.keys()].at(-1)!
-      for (const other of others) { const out = await p.submit(other, [{ relation: 'endorse', proposalId }]); if (out !== 'ok') return out }
+      for (const other of others) { const out = await p.submit(other, [{ relation: 'voice', proposalId, says: 'yes' }]); if (out !== 'ok') return out }
       return (await p.regs()).proposals.has(proposalId) ? 'waits' : 'applied'
     }
     // Two of four pass nothing, three do; a second device of one of them is no further vote

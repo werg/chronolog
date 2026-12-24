@@ -351,6 +351,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           ...(ctx.account !== undefined ? { account: ctx.account } : {}),
           // Present where the log lets something of this topic change only with an approval: whether this entry has one
           ...(ctx.approved !== undefined ? { approved: ctx.approved } : {}),
+          // Which vote on a proposal of the log this is of, and who speaks
+          ...(ctx.ballot !== undefined ? { ballot: ctx.ballot } : {}),
         },
         named: [...new Set([...ctx.updates.map(u => u.topic), ...ctx.expects])],
         readOnly: false,

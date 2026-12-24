@@ -52,7 +52,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   if (options.ordinary !== true && options.keysOnly !== true) await must([{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }])
   const people = [ADA, ...(options.ben === true ? [BEN] : []), ...(options.cem === true ? [CEM] : [])]
   if (options.approvers === GROUP) await must(people.map(p => ({ relation: 'group_member', group: GROUP, member: `acct:${p}` })))
-  if (options.approvers !== 'none') await must([{ relation: 'quorum', quorum: { gated: ['govern'], threshold: people.length, approvers: options.approvers } }])
+  if (options.approvers !== 'none') await must([{ relation: 'quorum', quorum: { gated: ['govern'], need: people.length, approvers: options.approvers } }])
   await b.sync(); await c.sync()
   const attest = (d: LogPrincipalIdentity, accountId: string) => host.issueJoinAttestation(genesis.logId, { deviceHex: d.publicKeyHex, accountId, issuedAtMs: Date.now() })
   /** A new device that signed in as `accountId` and waits. */
@@ -155,7 +155,7 @@ describe('a recovery code belongs to one person', () => {
     expect(await as(p.adaCode, propose(approve, 'a1'))).toBe('AUTHORITY_UNAUTHORIZED')
     const { proposalId } = await p.a.propose([approve])
     await n.sync()
-    expect(await as(p.adaCode, { relation: 'endorse', proposalId })).toBe('AUTHORITY_UNAUTHORIZED')
+    expect(await as(p.adaCode, { relation: 'voice', proposalId, says: 'yes' })).toBe('AUTHORITY_UNAUTHORIZED')
     // For anything but its person's own device it votes for nobody
     expect(await as(p.adaCode, propose(change, 'a2'))).toBe('AUTHORITY_UNAUTHORIZED')
     const mine = await p.waiting(ADA)
@@ -186,7 +186,7 @@ describe('a recovery code belongs to one person', () => {
     const a = await open(ada)
     await a.sync()
     await a.setApprovalScope('every'); await a.setAdmissionMode('approval')
-    await a.setQuorum({ gated: ['govern'], threshold: 1, approvers: 'holders:govern' })
+    await a.setQuorum({ gated: ['govern'], need: 1, approvers: 'holders:govern' })
     const laptop = createLogIdentity()
     const n = await open(laptop)
     await n.join({ accountId: ADA, attestation: attest(laptop) })
@@ -200,7 +200,7 @@ describe('a recovery code belongs to one person', () => {
 
   it('a quorum of two is refused to one person and their code', async () => {
     const p = await page({ approvers: 'none' })
-    const refused = await p.a.setQuorum({ gated: ['govern'], threshold: 2, approvers: 'holders:govern' }).catch((e: Error) => e)
+    const refused = await p.a.setQuorum({ gated: ['govern'], need: 2, approvers: 'holders:govern' }).catch((e: Error) => e)
     expect(refused).toMatchObject({ code: 'AUTHORITY_QUORUM_LOCKOUT', message: expect.stringContaining('a person counts once') })
     await p.close()
   }, 180_000)

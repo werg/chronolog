@@ -593,7 +593,7 @@ export interface LateChange {
  * What `LogSession.bindTopic` did: the `bind` fact it submitted, or for an upgrade of a bound topic
  * what `rebindTopic` did (`submitted: false` when the topic already ran that program).
  */
-export type BindTopicResult = AuthorityFactResult | RebindTopicResult
+export type BindTopicResult = Exclude<AuthorityFactResult, { readonly ok: false }> | RebindTopicResult
 
 /** What a command of a batch program may do, by its bytes alone (`LogSession.boundOf`). */
 export interface BatchPayloadBound {
@@ -622,7 +622,8 @@ export type RebindTopicResult =
   | { readonly ok: true; readonly submitted: false; readonly programHash: string }
   | { readonly ok: true; readonly submitted: true; readonly programHash: string; readonly factId: string }
   | BatchBindRefused
-  | Extract<AuthorityFactResult, { readonly ok: false }>
+  /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
+  | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
 export interface LogSessionSnapshot {
   readonly pinId: number

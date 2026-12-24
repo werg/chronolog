@@ -108,6 +108,7 @@ function signerChange(change: SignerChange): (readonly [string, string])[] {
   if ('by' in change) return [['Who counts the days', change.by.length < 2 ? change.by[0] ?? 'nobody' : `at least half of these:\n${list(change.by)}`], ['How long', `${change.waitMs / 86_400_000} days`]]
   if ('need' in change) return [['How many devices decide', change.need === null ? 'one owner has it' : String(change.need)]]
   if ('settings' in change) return [['List', change.list], ['Its rules', inWords(change.settings)]]
+  if ('distrust' in change) return [['Confirms no more accounts', list(change.distrust)]]
   if ('orders' in change) return [['Who orders', inWords(change.orders)]]
   throw new NotShown('This changes who signs in a way this window doesn\'t know.')
 }
@@ -137,14 +138,17 @@ export const readAuthority: EntryReader = async ({ log, domain, entry, object })
     return said === null ? null : source({ name: said.name, rule: said.rule === null ? null : rule }, domain)
   }
   const a = statementOf(entry.says[0]!)
-  if (a?.relation === 'propose' || a?.relation === 'endorse') {
+  if (a?.relation === 'propose' || a?.relation === 'voice') {
     let of = a.relation === 'propose' ? a.assertions : null
-    if (a.relation === 'endorse') {
+    if (a.relation === 'voice') {
       const read = readProposal(await object({ sha256: a.proposalId }))
       if (read?.log === log) of = read.says.flatMap(([relation, value]) => readStatement(relation, value) ?? [])
       if (of === null || of.length !== read!.says.length) throw new NotShown('What was proposed can\'t be read.')
     }
     const shown = of?.length === 1 ? await change(of[0]!, object, log) : null
+    // Whose word counts for one's own is nothing this window could name
+    if (a.relation === 'voice' && typeof a.says === 'object') return null
+    if (shown !== null && a.relation === 'voice' && a.says !== 'yes') return { ...shown, title: a.says === 'no' ? 'Say no to this change?' : 'Abstain on this change?', yes: a.says === 'no' ? 'Say no' : 'Abstain', warnings: ['What is shown here is what somebody proposed.'] }
     return shown && { ...shown, warnings: [...shown.warnings ?? [], 'More than one has to agree to this. It happens with the last yes that it takes, which may be yours.'] }
   }
   return a === null ? null : change(a, object, log)

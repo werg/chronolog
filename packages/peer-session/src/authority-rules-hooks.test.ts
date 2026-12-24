@@ -1,11 +1,11 @@
 import binaryen from 'binaryen'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { resetWasmCompileCounters, setSyncWasmCompiles, utf8, wasmCompileCounters } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { clearPinnedWasmCache, pinnedWasmCounters, resetPinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
+import { clearPinnedWasmCache, loadPinnedCompiler, pinnedWasmCounters, resetPinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import {
   admitAs,
   applyAuthorityEntry,
@@ -28,6 +28,9 @@ import { programRef } from './program-bodies.js'
  * the rule set in force at a fact's position only narrow what the rules allowed, every replica
  * gets the same answer, and a rotation applies to facts after its own position.
  */
+
+// These fold directly: a session has loaded what compiles before (`prepareAuthorityHooks`)
+beforeAll(async () => { await loadPinnedCompiler() })
 
 const T0 = 1_000_000
 const owner = createLogIdentity()

@@ -151,7 +151,7 @@ describe('page-log authority: its root and its stored rows change by what a fact
                                     : step.kind === 'default_role'
                                       ? [{ relation: 'default_role', role: step.role }]
                                       : step.kind === 'quorum'
-                                        ? [{ relation: 'quorum', quorum: step.on ? { gated: ['govern'], threshold: 2, approvers: 'holders:admit' } : null }]
+                                        ? [{ relation: 'quorum', quorum: step.on ? { gated: ['govern'], need: 2, approvers: 'holders:admit' } : null }]
                                         : [{ relation: 'propose', nonce: sha(`nonce:${t}`), expiresAtMs: 900_000, assertions: admitAs(device, 'admin') }]
           t += 1
           const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })

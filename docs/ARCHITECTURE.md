@@ -283,6 +283,7 @@ Chronolog pins 20 ES modules into public CAS at genesis. They are defaults, not 
 | **Relational SQL** | `chronolog/sql` | SQLite-CAS topic reducer with migrations, pre/postconditions, write RLS and user-owned DDL. |
 | | `chronolog/rls` | `applyRls`, `stampRowOp`, `enableAuditLog`, `getOwnedTables`, `recordTableOwners`. |
 | | `chronolog/sqlite-helpers` | `defineSqlReducer`, `withDb`, `rowsToObjects` for custom SQLite reducers. |
+| | `chronolog/votes` | Counts the voices on a log's proposals where more than 64 people decide ([How a proposal is decided](AUTHORITY_MODEL.md#how-a-proposal-is-decided)). |
 | **Patterns** | `chronolog/quotas` | Deterministic per-author token buckets driven by `tx.authorTimestampMs`. |
 | | `chronolog/schema` | JSON schema validation (`validate`) and versioned `migrateState`. |
 | **Data structures** | `chronolog/crdt` | Out-of-order-safe LWW maps, OR-sets, PN-counters and ordered lists. |

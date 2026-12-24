@@ -70,7 +70,7 @@ export interface LogSessionPersistenceAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[]): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -161,6 +161,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       try {
         if (d === AUTHORITY_DOMAIN) {
           const { registers, entryCount, inlineBodies, programBindings } = b.authority!
+          await session.readyFor([], registers)
           session.ensureAuthorityView(genesis).installBase({
             throughMs: b.throughMs, entryCount, registers: AuthorityRegisters.fromRecord(registers),
             ...(inlineBodies !== undefined ? { inlineBodies } : {}),

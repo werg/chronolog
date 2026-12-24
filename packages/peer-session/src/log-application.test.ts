@@ -2247,7 +2247,7 @@ describe('approval mode and the owner account', () => {
     await a.admitMember({ principalHex: second.id, role: 'admin', accountId: 'acct:b' })
     expect(a.quorum).toBe(null)
     // Governing needs a proposal two accounts that hold admit endorse
-    const quorum = { gated: ['govern'], threshold: 2, approvers: 'holders:admit' }
+    const quorum = { gated: ['govern'], need: 2, approvers: 'holders:admit' }
     expect(await a.setQuorum(quorum)).toBe(null)
     expect(a.quorum).toEqual(quorum)
     expect(a.quorumApprovers()).toEqual(['acct:acct:b', 'acct:acct:owner'])

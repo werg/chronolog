@@ -20,7 +20,7 @@
  * nothing, so it compiles nothing either.
  */
 import { assertWasmEngineLimits } from './wasm-engine-limits.js'
-import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
+import { WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 
 /** The most locals × control constructs (block, loop, if, try, try_table) one function may have. */
 export const WASM_COMPILE_BUDGET = 1 << 24

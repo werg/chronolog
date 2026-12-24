@@ -26,6 +26,8 @@ import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
+  /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
+  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
@@ -290,10 +292,12 @@ export async function signedRoot(session: LogSessionCheckpointsAccess, { domain,
 }
 
 /** Start the authority from the root that enough of the log's signers signed. The registers are whole beside it, and come to that root or are not taken. */
-function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, { checkpoint: { steps, votes, throughMs, before }, bundle }: CheckpointCandidate): void {
+async function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, { checkpoint: { steps, votes, throughMs, before }, bundle }: CheckpointCandidate): Promise<void> {
   const named = rootNamed(votes), { authority, state, first } = decodeCheckpointBundle(bundle)
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   if (authority === undefined || state !== undefined || first.length > 0 || !Number.isSafeInteger(authority.entryCount) || authority.entryCount < 0) throw new Error('CHECKPOINT_STATE_INVALID')
+  // What judges the entries after it, before anything of it is looked at: from here on nothing comes in between
+  await session.readyFor([], authority.registers)
   if (throughMs > named.cut.throughMs || named.cut.authorityMs !== named.cut.throughMs) throw new Error('CHECKPOINT_CUT_INVALID')
   takeSteps(session, genesis, steps)
   const signedBy = keepSigners(session, checkRoot(session.signers(), AUTHORITY_DOMAIN, votes, session.keyOf))
@@ -335,7 +339,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
     const domain = candidate.checkpoint?.domain ?? '?'
     try {
       if (domain === AUTHORITY_DOMAIN) {
-        installAuthority(session, genesis, candidate)
+        await installAuthority(session, genesis, candidate)
         installed.push(domain)
         continue
       }

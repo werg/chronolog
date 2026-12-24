@@ -7,15 +7,18 @@ import { presentSegment } from './member-presence.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority in authored order (time, id); index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import { SOURCE_TOPICS, type GuestStanding, type LogEntry } from '@chronolog/kernel'
-import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { type Ballot, SOURCE_TOPICS, type GuestStanding, type LogEntry } from '@chronolog/kernel'
+import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, holdsWithin, NOT_HELD, PAGE, targetKind, topicTarget, withinUntil, type AuthorityState } from '@chronolog/authority'
-import { domainFactKey, factsNamedIn, signedInAs,
+import { domainFactKey, factsNamedIn, signedInAs, trusting,
   AuthorityRegisters,
   applyAuthorityEntry,
   approvedHere,
+  approverKey,
+  mayVoice,
+  voterName,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
@@ -599,8 +602,21 @@ export class LogAuthorityView {
     return guarded ? approvedHere(registers, entry) : undefined
   }
 
+  /** Which open vote on a proposal of this log `topic` is of (its second part names it), where the voices stand in `domain`, and who `author` is there (`ReducerTx.ballot`). */
+  ballot(author: string, topic: string, cutTimeMs: number, domain: string, placeMs?: number): Ballot | undefined {
+    const { registers } = this.atTime(cutTimeMs, placeMs)
+    if (registers.quorum?.votes !== domain) return undefined
+    const vote = topic.split('/')[1], p = [...registers.proposals.values()].find(p => p.vote !== undefined && p.vote === vote)
+    if (p === undefined || p.passed !== undefined || cutTimeMs > p.expiresAtMs) return undefined
+    const by = principalOf(author), speaks = mayVoice(authorityGenesisOf(this.#genesis), registers, p, by)
+    return {
+      vote: p.vote!, kinds: [...new Set(p.assertions.map(a => a.relation))].sort(), openedMs: p.proposedAtMs, expiresMs: p.expiresAtMs, people: p.people!,
+      voter: speaks ? voterName(this.#genesis.logId, approverKey(registers, by)) : null,
+    }
+  }
+
   /** The account that the author of `entry` signed in as with the entry itself, or null. */
-  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(authorityGenesisOf(this.#genesis), entry, timeMs) }
+  signedIn(entry: GuestEntry, timeMs: number): string | null { return signedInAs(trusting(authorityGenesisOf(this.#genesis), this.atTime(timeMs).registers), entry, timeMs) }
 
   /** The account member device `deviceHex` signed in as at `cutTimeMs`, if any. */
   account(deviceHex: string, cutTimeMs: number, placeMs?: number): string | undefined {

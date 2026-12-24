@@ -19,6 +19,7 @@ import type { ShownCheck } from '@chronolog/kernel'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import { personOf } from './authority-members.js'
 import type * as SourceRules from './source-rules.js'
+import type * as Decides from './authority-decides.js'
 
 /** How a member of a followed audience was seen there last. */
 export interface SeenSeat {
@@ -75,7 +76,11 @@ export interface SeatShown {
 }
 
 /** What checks an entry of the authority that shows other logs. It loads with the first such entry: until then the fold waits. */
-export interface AuthorityCheck extends ShownCheck { readonly rules: Pick<typeof SourceRules, 'readSources' | 'settleSources'> }
+export interface AuthorityCheck extends ShownCheck {
+  readonly rules: Pick<typeof SourceRules, 'readSources' | 'settleSources'>
+  /** How a log decides where that is more than a number of voices (`decidesMore`): it loads with the first such rule. */
+  readonly decides?: typeof Decides
+}
 /** What was shown of a topic's state, by path (`JSON.stringify`): the value there, null for nothing. A map or a list is no value. */
 export type ShownValues = ReadonlyMap<string, unknown>
 /** How old the newest root of a source may be. Whoever is in by it is out so long after the last one that showed them. */

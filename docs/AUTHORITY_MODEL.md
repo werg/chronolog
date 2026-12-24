@@ -328,7 +328,7 @@ These stop naming roles in their own fields and become grants:
 | `branch_policy` read lists | Stay, evaluated by the host at delivery (§2.2). `read` grants on `branch:<b>` in a private domain are the way to also hide the content. `hidden` stays a branch display flag. |
 | `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. How much guests may write is a setting of each domain (`domain_guest_limits`: per key, account and all together), counted by the fold ([FINALITY.md](FINALITY.md#guest-limits)). Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
-| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
+| `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], need, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group, a list of accounts, or `holders:<cap>`. Each account counts once ([How a proposal is decided](#how-a-proposal-is-decided)). The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
 | keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
@@ -411,7 +411,7 @@ longer time, and whatever gives an open one's role more. Taking something away n
 
 - Whoever signs in with an organization is signed in: what `@signed-in` gets, the organization gets.
 - While a page has a quorum, only a proposal changes or lifts it, whatever it gates. The proposal is
-  judged as its proposer's, so that person holds `govern` or the quorum gates it.
+  judged as its proposer's, so that person holds `govern`, or the quorum gates it or has a notice.
 - A proposal that only lets people in (`approve_join`) needs one among the approvers who agreed who may do
   all of it, at the moment it takes effect. That need not be the proposer. If several may, the one with the lowest id
   is recorded as who let them in, so that every device records the same.
@@ -448,6 +448,7 @@ with an earlier date would otherwise turn a payment round that somebody already 
 - **Who decides about the rules is itself a rule, and waits.** Otherwise two thirds could first make themselves one and then do as they
   like. *A stolen key is the exception that needs none:* its own person removes it at once, and so does the governors' quorum. Its
   account keeps its place, and the number of voices needed is counted from all governors, so nobody gains by removing others.
+- **A step of the signers holds at once** too, for the same reason. How many it takes and how long, only whoever decides changes.
 
 The table says what becomes of each relation. It is the one in the code, where a relation without a row does not compile, and the test
 goes through every row with an act of each kind.
@@ -460,9 +461,10 @@ goes through every row with an act of each kind.
 | `domain_uses` | waits | which interpreters and ways of finality the domain may use |
 | `domain_finality` | waits | who makes the domain final |
 | `signers_ask` | at once | it only asks: it takes another key, or days, to make a step of it |
-| `signers_say` | waits if | it makes the step that changes who closes the domain; otherwise it is one word of several, or the step changes who signs for something else |
+| `signers_say` | at once | a stolen key has to go quickly; how many it takes and how long, only whoever decides about the rules changes |
 | `domain_privacy` | waits | who can read the domain |
 | `approval` | waits if | it guards a topic of the domain, or did; otherwise it guards nothing of the domain |
+| `issuers` | waits | who says which person a device belongs to |
 | `history_retention` | waits | how long anybody can check the past |
 | `authority_rules` | waits | the rules by which rights are derived, and their hooks |
 | `seal` | waits if | it freezes a rule; otherwise it freezes a page |
@@ -487,7 +489,9 @@ goes through every row with an act of each kind.
 | `opens` | at once | carries out the way the finality names: the numbers of those drawn say who votes on what |
 | `redeem` | at once | carries out the invitation, which waited if it had to |
 | `propose` | at once | carries out nothing by itself: what it proposes has rows of its own |
-| `endorse` | at once | carries out nothing by itself: what was proposed has rows of its own |
+| `voice` | at once | carries out nothing by itself: what was proposed has rows of its own |
+| `carry_out` | at once | carries out what was decided, once its notice is over |
+| `outcome` | at once | carries out nothing by itself: it says what came of a vote, and the change waits from then on |
 | `withdraw_proposal` | at once | the rules stay as they are |
 | `admit` | at once | it gives no say: that takes a grant, and a device speaks for an account only once its person let it in |
 | `responsible` | at once | a job has no say over the rules, whoever answers for it |
@@ -521,6 +525,72 @@ goes through every row with an act of each kind.
 | `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
 | `group_pseudonyms` | at once | it decides how authors are shown |
 | `circle` | at once | it decides who can open a cell, and gives no say |
+
+#### How a proposal is decided
+
+A log's `quorum` says who decides and by what rule. Most pages need one line, and nothing more loads for it:
+
+```ts
+await app.setQuorum({ gated: ['govern'], need: 2, approvers: ['acct:ann', 'acct:ben', 'acct:cem'] })
+```
+
+**The rule** is one, wherever the voices stand (`packages/authority/src/deciding.ts`):
+
+- **`need`:** how many say yes. A number, or more than a part: `[2, 3]`. That part is of all who could vote when the proposal was made, or with
+  `of: 'voices'` of those who said yes or no.
+- **`least`:** so many, or this part of all, have to say something, if only `abstain`.
+- **`voteMs`:** how long voices come in, at most 21 days. It is decided then and not before. Without it a proposal has passed once enough say yes.
+- **`kinds`:** other rules for some kinds of change, by the relation: `{ domain_finality: { need: [3, 4] } }`. A proposal has to meet the rule of each kind in it.
+
+A person has one voice, however many devices they have. Only those have one who were here when the proposal was made: a part is taken of them.
+The last word of each counts. `{ for: voter }` gives one's voice to somebody else for this proposal (`app.voterOf(account)` is their name). A
+rule sees voters by a name made of a hash. It says nothing about the person, and no rule may ask.
+
+**`noticeMs`: whoever goes by the rules sees a change before it holds.** A change of the log's rules that has passed waits that long. Then any member carries it out
+(`carryOut`). Up to that moment, also after the notice, another proposal can withdraw it. If something it changes is different by then, it is judged anew against what is
+in force: of two that contradict each other the first one carried out holds. With a notice, nothing but a decision changes the rules, whatever `gated` names, and the decision
+has the `bind` and `govern` that this takes. So a member who holds neither can propose it.
+
+**`votes`: the voices stand in a domain of their own.** At most 64 people decide in the authority itself, since every device loads that at the start. For more, name a domain and bind the
+program that counts there. The rule is then the program's setting:
+
+```ts
+const modules = await seedStandardModules(app.cas)
+await app.bindTopic({ domain: 'votes', module: modules['chronolog/votes'], ...votesBinding({ need: [1, 2], of: 'voices', least: [1, 10], voteMs: 7 * DAY }) })
+await app.setQuorum({ gated: ['govern'], approvers: '@signed-in', votes: 'votes', noticeMs: 14 * DAY, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] })
+```
+
+`propose`, `endorse`, `voice` and `carryOut` are the same for both. Here `carryOut` first has the voices counted, then shows the authority the outcome. An outcome counts only under a root
+that the votes' domain has made final by its own finality, and the authority keeps which root that was. If another final root shows the opposite during the notice, neither holds, and the program
+in force decides again. Such a quorum needs a notice.
+
+**A program of one's own** takes the place of `chronolog/votes` in that domain, for any way to decide. It is bound to `decision/*`, and its config lists the commands that make a vote's topic
+(`instanceCommands`). The host tells it in `tx.ballot` which proposal this is about, of what kinds, since when, how many may vote, and by what name the author votes (`voter`, null for whoever has no voice).
+It writes `outcome` into the state of `decision/<vote>`, once: `passed` or `refused`. It is a program like any other: rebound, or following a release line, under the same checks and laws. In the authority itself only the
+standard rule counts, which is a part of the protocol.
+
+**A way to decide is replaced by the one in force,** with its notice, and never by the word of the new one. That goes for the quorum, its program and the program's settings, the rule for the
+signers' steps (`signers`), and who confirms accounts. So a log can begin with named governors, go on to the votes of all its members, and from there to a rule that they
+write themselves, on one genesis (`log-governance.test.ts`).
+
+**It can't lock itself out by accident.** A quorum is refused (`AUTHORITY_QUORUM_LOCKOUT`) if fewer people than it needs could decide, if its domain has no program or one that can't make the topics, or if those people may
+not write there. The same goes for any change that would leave too few. What remains is that nobody comes, or that the program is wrong. For that there is `fallback`:
+
+- *Who holds it:* the accounts the log lists there, and only the program in force changes the list.
+- *What it can do:* more than two thirds of them can put themselves in the place of the approvers, with the standard rule, and nothing else (`propose(…, { fallback: true })`).
+- *How long it takes:* the notice and 30 days more, and until somebody carries it out the program in force can withdraw it.
+
+**Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does.
+
+#### Who confirms accounts
+
+`trustedIssuers` in the genesis is only the beginning. `setIssuers(keys)` names them all anew, and is a rule like the others: with a quorum it takes a decision, and it waits for the notice.
+
+- One that is taken off confirms nobody from then on, and requests that wait on its word go. Whom it confirmed before stays.
+- The decision can say otherwise: `setIssuers(keys, { outFromMs })` puts out the devices that rest on that issuer's word alone, of people who came since that time (to the minute). Whoever is real among them signs in
+  again with another issuer. Somebody a member vouched for stays, and so does whoever another log let in.
+- **A stolen issuer key lets in people who don't exist, so taking one off is quick:** `changeSigners([{ distrust: [principalOf(key)] }])`, a step of the log's signers. With two of the
+  owner's keys it holds at once, with one alone after the signers' waiting time. It never adds anybody.
 
 *Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
 Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
@@ -797,7 +867,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
-| `role`, `capability`, `target_policy`, `quorum`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `role`, `capability`, `target_policy`, `quorum`, `issuers`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | `approval` | `govern` (page), and in a log of one owner a device of theirs. Once it is set, an approval ([approvals](APPROVALS.md)) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
@@ -807,7 +877,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
 | `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
-| `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
+| `join`, `redeem`, `recovery_*`, `propose`/`voice`/`carry_out`/`outcome`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
 **One encoding per state.** Each relation is written in one form, `[relation, { field: value }]`
 (ENTRY_FORMAT.md §12), and any other is refused (`AUTHORITY_MALFORMED`): an `admit` with two of

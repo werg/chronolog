@@ -45,16 +45,22 @@ import {
   asksForItself,
   topicTarget,
   undominated,
+  decide,
+  fewest,
+  MAX_VOICES,
   type AuthorityInputData,
   type AuthorityRuleSet,
   type AuthorityState,
+  type DecidingRules,
   type RoleDefinition,
+  type Says,
   type SignerList,
   type Signers,
   type SignersAsk, type SignersBefore,
   type SignersRefusal,
   type StepRecord,
   namedIn,
+  startMinute,
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
@@ -93,7 +99,7 @@ import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { afterOpening, type Draws } from './member-draw.js'
 import { afterChange, ANSWER_MS, presentSegment, type Enrolled, type PresenceChange, type PresentVoters } from './member-presence.js'
 import { nextCall, VOTING_PERIODS } from './periods.js'
-import { EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
+import { decidedCaps, EVERY_ORG, gatedCaps, INVITED, isGatedSubject } from './authority-values.js'
 export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_TOPICS, canonicalOrgGroups, deviceSubjectOf, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, parseGuestLimits, parseHistoryRetention, parseQuorum, principalOfSubject, validDisplayName, validOrgGroups, validSeal } from './authority-values.js'
 
 /**
@@ -359,6 +365,9 @@ const guestNameOf = (entry: Pick<LogEntry, 'notes'>): string | null => guestName
 /** The credential an entry carries (`credentialNote`), unverified; null when it carries none (or two). */
 export const credentialOf = (entry: Pick<LogEntry, 'notes'>): ({ readonly accountId: string } & JoinAttestation) | null => credential.read(noteOf(entry, 'credential')) ?? null
 
+/** `genesis` with those who confirm accounts now: whom the log's rules name, or else whom its genesis does. */
+export const trusting = <G extends Pick<AuthorityGenesis, 'trustedIssuers'>>(genesis: G, { issuers }: Pick<AuthorityRegistersRecord, 'issuers'>): G => (issuers === null ? genesis : { ...genesis, trustedIssuers: issuers })
+
 /** The whole key of an issuer the log trusts: a statement names it by its id. */
 const issuerKey = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, issuer: string): string | undefined => genesis.trustedIssuers.find(key => principalOf(key) === principalOf(issuer))
 
@@ -497,8 +506,8 @@ const trustsSignIn = (regs: Pick<AuthorityRegisters, 'admissionMode' | 'approval
  * account waits, or the page has no sign-in service), a device that came back with a keyring stands above
  * the ones before it (`ReturnRegister.atMs`): nothing else would keep an old one from shutting it out.
  */
-const signsInAgain = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, regs: Pick<AuthorityRegisters, 'admissionMode' | 'approvalScope'>): boolean =>
-  genesis.trustedIssuers.length > 0 && trustsSignIn(regs)
+const signsInAgain = (genesis: Pick<AuthorityGenesis, 'trustedIssuers'>, regs: Pick<AuthorityRegisters, 'admissionMode' | 'approvalScope' | 'issuers'>): boolean =>
+  trusting(genesis, regs).trustedIssuers.length > 0 && trustsSignIn(regs)
 
 /** Whether a join of `device` waits for an admitter's approval, in the state `signedIn` it would have as its account. */
 const joinWaits = (regs: AuthorityRegisters, signedIn: AuthorityState, device: string, at: number): boolean =>
@@ -553,7 +562,7 @@ export function guestStanding(
   const authorHex = entry.by
   // A joined device writes as itself, never as a guest
   if (isJoined(regs, authorHex)) return undefined
-  const account = guestCredential(genesis, authorHex, credentialOf(entry), timeMs)
+  const account = guestCredential(trusting(genesis, regs), authorHex, credentialOf(entry), timeMs)
   const device = deviceSubjectOf(authorHex)
   const state = visitorState(regs, authorityStateOf(genesis, regs), device, account, timeMs)
   if (!canOn(state, device, 'write', `topic:${topic}`, timeMs)) return undefined
@@ -577,7 +586,7 @@ export function guestContentStanding(
   timeMs: number,
 ): { readonly account: string | null } | undefined {
   const c = isWritten(credential, rawCredential) ? rawCredential : null
-  const account = guestCredential(genesis, authorHex, c, timeMs)
+  const account = guestCredential(trusting(genesis, regs), authorHex, c, timeMs)
   const device = deviceSubjectOf(authorHex)
   const state = visitorState(regs, authorityStateOf(genesis, regs), device, account, timeMs)
   return holdsAnywhere(state, device, 'write', timeMs) ? { account } : undefined
@@ -724,6 +733,13 @@ export type AuthorityAssertion =
   | { readonly relation: 'approval'; readonly approval: ApprovalRule | null }
   | { readonly relation: 'history_retention'; readonly retention: HistoryRetention | null }
   /** Which hosts keep the log, in order of preference (needs `govern`; null: only the one it was opened at). */
+  /**
+   * Who confirms from now on which person a device belongs to (needs `govern`; with a quorum only a proposal does it): whole keys, in place of all there
+   * were (the genesis's `trustedIssuers` at first). One that is taken off confirms nobody new, and what waits on its word goes. Whom it confirmed before
+   * stays, unless `outFromMs` says otherwise: then those devices are out that rest on its word alone and whose person was not here before that time. A person
+   * among them comes in again by the word of another. A step of the log's signers takes one off at once (`SignerChange.distrust`).
+   */
+  | { readonly relation: 'issuers'; readonly issuers: readonly string[]; readonly outFromMs?: number }
   | { readonly relation: 'hosts'; readonly hosts: readonly LogHost[] | null }
   /**
    * Stop a key (`pid:<key id>`) or an account (`acct:<id>`) from acting on the page at all (needs `moderate` on the
@@ -955,13 +971,18 @@ export type AuthorityAssertion =
   | { readonly relation: 'quorum'; readonly quorum: QuorumConfig | null }
   /**
    * Propose governance assertions (an approver, while a quorum is set). The proposal's id is
-   * `proposalIdOf(logId, nonce, assertions)`; the proposer endorses it. It lapses at `expiresAtMs`
-   * (authority time, at most `MAX_PROPOSAL_TTL_MS` ahead). See `QuorumConfig`.
+   * `proposalIdOf(logId, nonce, assertions)`; its maker says yes to it. It lapses at `expiresAtMs`
+   * (authority time, at most `MAX_PROPOSAL_TTL_MS` ahead). `fallback`: one of the people that stand
+   * by proposes to decide in place of approvers who can't any more (`QuorumConfig.fallback`).
    */
-  | { readonly relation: 'propose'; readonly nonce: string; readonly expiresAtMs: number; readonly assertions: readonly AuthorityAssertion[] }
-  /** Endorse a pending proposal (an approver); endorsing again retries a proposal that reached its threshold. */
-  | { readonly relation: 'endorse'; readonly proposalId: string }
-  /** Withdraw a pending proposal (a device of the proposer's account). */
+  | { readonly relation: 'propose'; readonly nonce: string; readonly expiresAtMs: number; readonly assertions: readonly AuthorityAssertion[]; readonly fallback?: true }
+  /** An approver's word on a proposal, where the authority itself is the place of the voices. A person's last one counts. */
+  | { readonly relation: 'voice'; readonly proposalId: string; readonly says: Says }
+  /** Go on with a proposal whose voting time or notice is over (any member). */
+  | { readonly relation: 'carry_out'; readonly proposalId: string }
+  /** What came of the voices in their own domain: the entry shows the row under that domain's signed root (any member; `authority-decides.ts`). */
+  | { readonly relation: 'outcome'; readonly proposalId: string }
+  /** Withdraw a proposal: a device of its maker's account while voices come in, and at any time until it is carried out another proposal that passed. */
   | { readonly relation: 'withdraw_proposal'; readonly proposalId: string }
   /**
    * Name the page's recovery guardians for the setter's own identity, replace them, or (`null`) clear
@@ -1099,25 +1120,27 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
   accountId !== undefined ? accountSubject(accountId) : deviceSubjectOf(principalHex)
 
 /**
- * M-of-N governance (`quorum`), off by default: then a holder of a capability acts alone, as ever.
+ * Governance by several (`quorum`), off by default: then a holder of a capability acts alone, as ever.
  *
  * While a quorum is set, an assertion whose required capability is in `gated` (by default `govern`)
- * is a proposal's to make, never one device's. `approvers` names who endorses: a subject (a group, an
- * account, a device: its members, devices and itself) or `holders:<cap>` (whoever holds that
+ * is a proposal's to make, never one device's. `approvers` names who decides: a subject or a list of them (accounts,
+ * devices, groups: their members, devices and themselves), `holders:<cap>` (whoever holds that
  * capability on the page), or `signers`: in a log of a group (`Signers.need`) the devices that make its steps, and
  * as many of them as a step takes. Then there is one list of who governs, and only a step changes it.
- * A `propose` by an approver records the assertions; approvers `endorse` it.
- * At the endorsement (or proposal) that brings the distinct accounts among its currently eligible
- * endorsers to `threshold` (a device without an account counts as itself, so several devices of one
- * person count once), its assertions apply atomically in that fact, each checked as if every gated
+ *
+ * An approver proposes the assertions (`propose`), and approvers give their voices (`voice`), one for each account, whichever
+ * of its devices speaks (a device without an account counts as itself). How many it takes, of whom and by when say `need`,
+ * `of`, `least`, `voteMs` and `kinds`: the standard rule (`decide` in `@chronolog/authority`) counts by them. Once it says that the
+ * proposal has passed, the assertions apply atomically in that fact, each checked as if every gated
  * capability were held: the approvers together act as one holder. Dominance and the runtime's
- * structural checks still apply. A fact that would leave fewer eligible approver accounts than
- * `threshold` is refused (`AUTHORITY_QUORUM_LOCKOUT`).
+ * structural checks still apply. A fact that would leave too few approvers for any decision is refused (`AUTHORITY_QUORUM_LOCKOUT`).
+ *
+ * With `noticeMs`, `votes` or `fallback`, or a rule that is more than a number, `authority-decides.ts` has the rest.
  *
  * `gated` may also name whom nobody lists: `@anyone`, `@signed-in`, an organization (`org:<kind>:<id>`), all of them
  * (`org:*`), and `@invite`, whoever redeems an invitation. Then no fact but a proposal's gives them more than they hold
  * (`widened`), in whatever way: a grant, a role, a group put into another, inheritance let through. Taking something away is
- * never the quorum's. While there is a quorum, only a proposal changes it.
+ * never the quorum's. While there is a quorum, only a proposal changes it, the authority's rules, and the rule by which signers make their steps.
  *
  * Making a device an approver is governance too. An ordinary fact (one that applies no proposal) is
  * refused (`AUTHORITY_QUORUM_REQUIRED`) if a device becomes an approver, or counts for another
@@ -1131,14 +1154,39 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
  * once). A page that trusts no host for its votes holds every account back (`approval_scope`), or
  * names a group of device keys as approvers.
  */
-export interface QuorumConfig {
+export interface QuorumConfig extends Partial<DecidingRules> {
   /** Capabilities whose exercise needs a proposal, and subjects who get more only by one (`isGatedSubject`); sorted, distinct. */
   readonly gated: readonly string[]
-  /** How many approve; left out with `signers`, who say it themselves (`quorumThreshold`). */
-  readonly threshold?: number
-  /** A subject, `holders:<cap>`, or `signers`. */
-  readonly approvers: string
+  /** A subject, a list of them, `holders:<cap>`, or `signers`. */
+  readonly approvers: string | readonly string[]
+  /**
+   * Whoever decides sees a change of the log's rules this long before it holds (docs/AUTHORITY_MODEL.md §2.9). Until somebody carries it
+   * out, a proposal that passed can withdraw it.
+   */
+  readonly noticeMs?: number
+  /**
+   * The domain where the voices stand, for more people than `MAX_VOICES`: they are entries there, and the program bound to `decision/*` counts
+   * them. Nothing said: they stand in the authority, and the standard rule counts them by the fields above.
+   */
+  readonly votes?: string
+  /**
+   * Accounts that stand by for when the approvers can't decide any more. More than two thirds of them can do one thing: put the standard rule
+   * with themselves as the approvers in the place of this one. That waits for the notice and 30 days more, and until then the approvers can withdraw it.
+   */
+  readonly fallback?: readonly string[]
+  /** The rule by which signers make their steps, if it is to be another than now: a step changes these three to this and to nothing else. */
+  readonly signers?: Pick<Signers, 'need' | 'by' | 'waitMs'>
 }
+/** Whether it takes more than the voices of so many: then `authority-decides.ts` is needed, and is loaded with the first entry that says so. */
+export const decidesMore = (q: QuorumConfig | null): boolean =>
+  q !== null && (q.noticeMs !== undefined || q.votes !== undefined || q.fallback !== undefined || q.kinds !== undefined || q.voteMs !== undefined || Array.isArray(q.need))
+
+/** Whether an entry of the authority sets such a quorum, or proposes one. */
+export const setsMore = ({ says }: Pick<LogEntry, 'says'>): boolean => says.some(statement => {
+  if (statement.relation !== 'quorum' && statement.relation !== 'propose') return false
+  const a = assertionOf(statement)
+  return (a?.relation === 'propose' ? a.assertions : [a]).some(b => b?.relation === 'quorum' && decidesMore(b.quorum))
+})
 
 /** A pending governance proposal (`propose`), by id. */
 export interface ProposalRegister {
@@ -1149,17 +1197,36 @@ export interface ProposalRegister {
   readonly proposerKey: string
   readonly proposedAtMs: number
   readonly expiresAtMs: number
-  /** Devices that endorsed it, the proposer first. Only those still eligible count. */
-  readonly endorsers: readonly PrincipalId[]
+  /** How many could vote when it was made, where a part of them decides. */
+  readonly people?: number
+  /** How many seats there were then: a time in minutes doesn't tell who came just before it from who came just after. */
+  readonly seats?: number
+  /** What each account said last, and the devices that said so. It counts while one of them does. */
+  readonly voices: Readonly<Record<string, { readonly by: readonly PrincipalId[]; readonly says: Says }>>
+  /** Where the voices stand elsewhere: the name of this vote there, the id of the entry that proposed it. */
+  readonly vote?: string
+  readonly fallback?: true
+  /** It has passed, and waits. */
+  readonly passed?: PassedChange
+}
+export interface PassedChange {
+  readonly atMs: number
+  /** When anybody may carry it out. */
+  readonly dueMs: number
+  /** What stood where it changes something, by a digest: if that is different by then, it is judged anew. */
+  readonly basis: string
+  /** The root of the votes' domain under which the outcome stood, and up to when that has everything. */
+  readonly root?: string
+  readonly throughMs?: number
 }
 
 /** Pending proposals a log keeps at most, and one account at most (its oldest give way). */
 const MAX_PROPOSALS = 64
 export const MAX_PROPOSALS_PER_ACCOUNT = 8
-/** How far ahead (authority time) a proposal may lapse. */
 /** How long a proposal stands where its maker says nothing else. */
 export const PROPOSAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
-const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
+/** How far ahead (authority time) a proposal may lapse, and how long one that is due waits for somebody to carry it out. */
+export const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** A proposal's id: the hash of the log, its nonce and its canonical assertions. */
 export function proposalIdOf(logId: string, nonce: string, assertions: readonly AuthorityAssertion[]): string {
@@ -1266,7 +1333,7 @@ export function canDecideDerivation(
   let account: string | null = null
   if (opts?.entry !== undefined) {
     if (opts.entry.by !== key || opts.entry.family !== null || bytesToHex(opts.entry.head.log) !== genesis.logId) return false
-    if (state.accountOf(device) === undefined) account = guestCredential(genesis, key, credentialOf(opts.entry), timeMs)
+    if (state.accountOf(device) === undefined) account = guestCredential(trusting(genesis, regs), key, credentialOf(opts.entry), timeMs)
   }
   if (!isJoined(regs, key)) state = visitorState(regs, state, device, account, timeMs)
   else if (account !== null) {
@@ -1325,6 +1392,8 @@ export interface JoinRequest {
   readonly seats?: readonly GroupMemberRegister[]
   /** It comes in to work for the account, with this and nothing more. */
   readonly limit?: KeyLimit
+  /** Who confirmed the account, as in `confirmedBy`. */
+  readonly issuer?: PrincipalId
   /** The digests its join carried (`seat_secret`), which count once it is let in. */
   readonly secret?: SeatDigests
   /** The name its join carried (`display_name`): approvers see it, and it is the member's once let in. */
@@ -1398,7 +1467,7 @@ export const said = (a: AuthorityAssertion): EntryStatement => {
 /** What only lets somebody in, or says something about them: nothing that was written before means anything else through it. */
 const LETS_IN: ReadonlySet<string> = new Set<AuthorityAssertion['relation']>([
   'admit', 'accept', 'grant', 'capability', 'join', 'open_join', 'invite', 'redeem', 'approve_join', 'decline_join', 'group_epoch', 'group_pseudonyms', 'wrap_key', 'member_wrap_key',
-  'seat_secret', 'new_seat', 'refresh', 'display_name', 'guardians', 'recovery_request', 'recovery_share', 'cancel_recovery', 'propose', 'endorse', 'withdraw_proposal', 'audience',
+  'seat_secret', 'new_seat', 'refresh', 'display_name', 'guardians', 'recovery_request', 'recovery_share', 'cancel_recovery', 'propose', 'voice', 'carry_out', 'outcome', 'withdraw_proposal', 'audience',
 ])
 /**
  * Whether every domain is to be closed past this entry: what was written before it can come out differently after it (a right was taken, a program
@@ -1601,6 +1670,10 @@ export interface AuthorityRegistersRecord {
    * holds what the account holds let the device in), or it rests on the service's word alone.
    */
   readonly settledJoins: ReadonlyMap<PrincipalId, boolean>
+  /** Who confirms accounts (`issuers`), where that is no longer as the genesis has it. */
+  readonly issuers: readonly string[] | null
+  /** Who confirmed the account of a device, where it wasn't the first that the genesis names. */
+  readonly confirmedBy: ReadonlyMap<PrincipalId, PrincipalId>
   /** Each admitted keyring's scope (`admit` with `keyringScope`). */
   readonly keyringScopes: ReadonlyMap<PrincipalId, string>
   /** Whose each keyring is (`KeyringOwner`). */
@@ -2074,7 +2147,7 @@ export function groupAdmits(genesis: AuthorityGenesis, regs: AuthorityRegisters,
 }
 
 /** The account a key counts for under a quorum: `acct:<id>` (a keyring its person's), or `pid:<key id>` for a key without one. */
-function approverKey(regs: AuthorityRegistersRecord, principalHex: PrincipalId): string {
+export function approverKey(regs: Pick<AuthorityRegistersRecord, 'accounts' | 'keyringOwners'>, principalHex: PrincipalId): string {
   const account = regs.accounts.get(principalHex) ?? regs.keyringOwners.get(principalHex)?.accountId
   return account !== undefined ? accountSubject(account) : deviceSubjectOf(principalHex)
 }
@@ -2088,17 +2161,33 @@ const approvedAccount = (regs: Pick<AuthorityRegistersRecord, 'accounts' | 'sett
 }
 
 /** Whether `subject` is, or stands behind, one of the approvers `approvers` names. */
-const isApprover = (state: AuthorityState, regs: Pick<AuthorityRegisters, 'signers' | 'accounts' | 'timeMs'>, subject: string, approvers: string): boolean => {
+const isApprover = (state: AuthorityState, regs: Pick<AuthorityRegisters, 'signers' | 'accounts' | 'timeMs'>, subject: string, approvers: QuorumConfig['approvers']): boolean => {
   const at = regs.timeMs
   // What works for somebody never decides beside them, or in their place
   if (state.worksFor(actsAs(state, subject) ?? subject) !== undefined) return false
   if (approvers === 'signers') return Object.keys(regs.signers.devices).map(principalOf).some(d => subject === deviceSubjectOf(d) || (regs.accounts.has(d) && subject === accountSubject(regs.accounts.get(d)!)))
-  return approvers.startsWith('holders:') ? canOn(state, subject, approvers.slice(8), PAGE, at)
-    : (approvers === subject && actsAs(state, subject) !== null) || subjectsOf(state, subject, at).includes(approvers)
+  return (typeof approvers === 'string' ? [approvers] : approvers).some(name => name.startsWith('holders:') ? canOn(state, subject, name.slice(8), PAGE, at)
+    : (name === subject && actsAs(state, subject) !== null) || subjectsOf(state, subject, at).includes(name))
 }
 
-/** How many approvers a proposal takes. */
-export const quorumThreshold = (regs: Pick<AuthorityRegisters, 'signers'>, quorum: QuorumConfig): number => quorum.threshold ?? regs.signers.need ?? 1
+/** The standard rule's settings: a group's signers have a number of their own. */
+const rulesFor = (regs: Pick<AuthorityRegisters, 'signers'>, { need = regs.signers.need ?? 1, of, least, voteMs, kinds }: QuorumConfig): DecidingRules =>
+  ({ need, ...(of === undefined ? {} : { of }), ...(least === undefined ? {} : { least }), ...(voteMs === undefined ? {} : { voteMs }), ...(kinds === undefined ? {} : { kinds }) })
+
+/** The accounts that count when it takes a part of all: approvers whether or not they have a device here now, so nobody gains by removing somebody's. */
+export function electorate(genesis: AuthorityGenesis, regs: AuthorityRegisters, approvers = regs.quorum!.approvers): Set<string> {
+  const state = authorityStateOf(genesis, regs), out = quorumApproverAccounts(genesis, regs, approvers)
+  for (const account of regs.accounts.values()) if (!regs.removedPeople.has(account) && !out.has(accountSubject(account)) && isApprover(state, regs, accountSubject(account), approvers)) out.add(accountSubject(account))
+  if (typeof approvers !== 'string') for (const name of approvers) if (['account', 'device'].includes(subjectKind(name) ?? '')) out.add(name)
+  return out
+}
+
+/** How many approvers' voices a proposal takes at least, or null: they stand in another domain, whose program counts them. */
+export const quorumThreshold = (genesis: AuthorityGenesis, regs: AuthorityRegisters, quorum: QuorumConfig): number | null =>
+  quorum.votes !== undefined ? null : fewest(rulesFor(regs, quorum), Array.isArray(quorum.need) || quorum.kinds !== undefined || Array.isArray(quorum.least) ? electorate(genesis, regs, quorum.approvers).size : 0)
+
+/** What a voter is called where voices are counted. It says nothing about them: whoever can show that they are one voter could have such a name. */
+export const voterName = (logId: string, key: string): string => bytesToHex(sha256Sync(utf8(`chronolog/voter/v1\0${logId}\0${key}`)))
 
 /**
  * Whether a keyring votes for `assertions` in its person's place: only for letting in a device that
@@ -2119,18 +2208,16 @@ function keyringVotes(genesis: AuthorityGenesis, regs: AuthorityRegisters, princ
  * Whether a key is a current member the page's quorum names as an approver (false without a quorum). A keyring is none (`keyringVotes`),
  * but for the passkey that approves here: it says yes for its person, with whose devices it counts as one.
  */
-export function quorumApproves(genesis: AuthorityGenesis, regs: AuthorityRegisters, keyOrId: string): boolean {
+export function quorumApproves(genesis: AuthorityGenesis, regs: AuthorityRegisters, keyOrId: string, approvers = regs.quorum?.approvers): boolean {
   const principalHex = principalOf(keyOrId)
-  const approvers = regs.quorum?.approvers
   if (approvers === undefined || (regs.keyringScopes.has(principalHex) && !canApprove(regs, principalHex)) || !regs.devices.has(principalHex) || !isMember(genesis, regs, principalHex)) return false
   return isApprover(authorityStateOf(genesis, regs), regs, deviceSubjectOf(principalHex), approvers)
 }
 
-/** The accounts (`approverKey`) of the page's current approvers: a quorum's threshold is at most their number. */
-export function quorumApproverAccounts(genesis: AuthorityGenesis, regs: AuthorityRegisters): Set<string> {
+/** The accounts (`approverKey`) of the page's current approvers: those of them who can say something here. */
+export function quorumApproverAccounts(genesis: AuthorityGenesis, regs: AuthorityRegisters, approvers = regs.quorum?.approvers): Set<string> {
   const out = new Set<string>()
-  if (regs.quorum === null) return out
-  for (const p of membersOf(genesis, regs)) if (quorumApproves(genesis, regs, p)) out.add(approverKey(regs, p))
+  if (approvers !== undefined) for (const p of authorityPrincipals(regs)) if (!out.has(approverKey(regs, p)) && quorumApproves(genesis, regs, p, approvers)) out.add(approverKey(regs, p))
   return out
 }
 
@@ -2145,14 +2232,27 @@ export function mayRemove(genesis: AuthorityGenesis, regs: AuthorityRegisters, a
   return applyStatements(genesis, regs, evaluationOf(genesis, regs), asked, [assertion as Said], Math.max(at, regs.timeMs)).ok
 }
 
-/** The distinct accounts among a proposal's endorsers that are approvers now: it applies once they reach the threshold. */
-export function proposalEndorsements(genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal: Pick<ProposalRegister, 'endorsers' | 'assertions'>): number {
-  return new Set(proposal.endorsers.filter(d => endorses(genesis, regs, proposal, d)).map(d => approverKey(regs, d))).size
+/** The voices for a proposal that count, by account. */
+function countedVoices(genesis: AuthorityGenesis, regs: AuthorityRegisters, p: ProposalRegister): readonly (readonly [account: string, by: readonly PrincipalId[], says: Says])[] {
+  return Object.entries(p.voices).flatMap(([account, { by, says }]) => {
+    const live = by.filter(d => approverKey(regs, d) === account && mayVoice(genesis, regs, p, d))
+    return live.length > 0 ? [[account, live, says] as const] : []
+  })
 }
 
-/** Whether the word of a proposal's endorser `d` counts now. */
-const endorses = (genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal: Pick<ProposalRegister, 'assertions'>, d: PrincipalId): boolean =>
-  quorumApproves(genesis, regs, d) || keyringVotes(genesis, regs, d, proposal.assertions)
+/** How many accounts say yes to a proposal here. */
+export const proposalEndorsements = (genesis: AuthorityGenesis, regs: AuthorityRegisters, proposal: ProposalRegister): number =>
+  countedVoices(genesis, regs, proposal).filter(([, , says]) => says === 'yes').length
+
+/** Whether the word of the key `d` on a proposal counts now. Where a part of all decides, only of those who were here when it was made: they are who the part is taken of. */
+export function mayVoice(genesis: AuthorityGenesis, regs: AuthorityRegisters, p: Pick<ProposalRegister, 'assertions' | 'fallback' | 'seats' | 'proposedAtMs'>, d: PrincipalId): boolean {
+  if (p.fallback === true) return quorumApproves(genesis, regs, d, regs.quorum?.fallback)
+  if (p.seats !== undefined) {
+    const own = regs.seats.get(approverKey(regs, d))
+    if (own === undefined || own.seat >= p.seats || own.since > startMinute(p.proposedAtMs)) return false
+  }
+  return quorumApproves(genesis, regs, d) || keyringVotes(genesis, regs, d, p.assertions)
+}
 
 /** What a device waiting for approval needs, where only the page's quorum can let it in (`approvalByProposal`). */
 export interface ApprovalByProposal {
@@ -2164,8 +2264,9 @@ export interface ApprovalByProposal {
   readonly proposalId: string | null
   /** Approvers' accounts that confirmed it, that have to, and that are missing. */
   readonly endorsements: number
-  readonly threshold: number
-  readonly missing: number
+  /** Null: the voices stand in a domain of their own. */
+  readonly threshold: number | null
+  readonly missing: number | null
 }
 
 /**
@@ -2177,7 +2278,7 @@ export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityReg
   const principalHex = principalOf(keyOrId)
   const request = regs.joinRequests.get(principalHex)
   if (regs.quorum === null || request?.accountId === undefined) return null
-  const { approvers } = regs.quorum, gated = gatedCaps(regs.quorum), threshold = quorumThreshold(regs, regs.quorum)
+  const { approvers } = regs.quorum, gated = gatedCaps(regs.quorum), threshold = quorumThreshold(genesis, regs, regs.quorum)
   const state = authorityStateOf(genesis, regs)
   const subject = `acct:${request.accountId}`
   const role = request.role ?? regs.defaultRole
@@ -2188,27 +2289,28 @@ export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityReg
   const endorsements = pending?.[1] ?? 0
   return {
     code: 'APPROVAL_BY_PROPOSAL', principalHex, accountId: request.accountId, proposalId: pending?.[0] ?? null,
-    endorsements, threshold, missing: Math.max(0, threshold - endorsements),
+    endorsements, threshold, missing: threshold === null ? null : Math.max(0, threshold - endorsements),
   }
 }
 
 /** Drop lapsed proposals, then queue `proposal`, within the per-account and per-log bounds (as join requests). */
 function queueProposal(proposals: Map<string, ProposalRegister>, id: string, proposal: ProposalRegister, nowMs: number): void {
-  for (const [k, p] of proposals) if (p.expiresAtMs < nowMs) proposals.delete(k)
+  for (const [k, p] of proposals) if (lapsesMs(p) < nowMs) proposals.delete(k)
   proposals.set(id, proposal)
-  const inOrder = () => latest(id, oldestFirst(proposals, p => p.proposedAtMs))
+  // What has passed is the group's, and gives way to nothing
+  const inOrder = () => latest(id, oldestFirst(proposals, p => p.proposedAtMs)).filter(([, p]) => p.passed === undefined)
   const mine = inOrder().filter(([, p]) => p.proposerKey === proposal.proposerKey)
   for (const [k] of mine.slice(0, Math.max(0, mine.length - MAX_PROPOSALS_PER_ACCOUNT))) proposals.delete(k)
-  while (proposals.size > MAX_PROPOSALS) {
+  while (inOrder().length > MAX_PROPOSALS) {
     // The oldest proposal of those who hold the most
-    const counts = new Map<string, number>()
-    for (const p of proposals.values()) counts.set(p.proposerKey, (counts.get(p.proposerKey) ?? 0) + 1)
+    const open = inOrder(), counts = new Map<string, number>()
+    for (const [, p] of open) counts.set(p.proposerKey, (counts.get(p.proposerKey) ?? 0) + 1)
     const top = Math.max(...counts.values())
-    for (const [k, p] of inOrder()) {
-      if (counts.get(p.proposerKey) === top) { proposals.delete(k); break }
-    }
+    proposals.delete(open.find(([, p]) => counts.get(p.proposerKey) === top)![0])
   }
 }
+/** After this nobody can go on with a proposal. */
+const lapsesMs = (p: ProposalRegister): number => (p.passed === undefined ? p.expiresAtMs : p.passed.dueMs + MAX_PROPOSAL_TTL_MS)
 
 export interface InviteRegister {
   readonly publicKeyHex: string
@@ -2252,6 +2354,8 @@ export class AuthorityRegisters {
   readonly keyringOwners: Map<PrincipalId, KeyringOwner>
   readonly removedKeyrings: Map<PrincipalId, RemovedKeyring>
   readonly settledJoins: Map<PrincipalId, boolean>
+  issuers: readonly string[] | null = null
+  readonly confirmedBy: Map<PrincipalId, PrincipalId>
   readonly returned: Map<PrincipalId, ReturnRegister>
   readonly revoked: Map<PrincipalId, RemovedKey>
   /** Grants by `grantKey` (the genesis's, then `grant`/`revoke_grant`). */
@@ -2375,6 +2479,7 @@ export class AuthorityRegisters {
       this.keyringOwners = new LayeredMap()
       this.removedKeyrings = new LayeredMap()
       this.settledJoins = new LayeredMap()
+      this.confirmedBy = new LayeredMap()
       this.returned = new LayeredMap()
       this.revoked = new LayeredMap()
       this.grants = new LayeredMap()
@@ -2432,6 +2537,8 @@ export class AuthorityRegisters {
     this.keyringOwners = cloneMap(src.keyringOwners)
     this.removedKeyrings = cloneMap(src.removedKeyrings)
     this.settledJoins = cloneMap(src.settledJoins)
+    this.issuers = src.issuers
+    this.confirmedBy = cloneMap(src.confirmedBy)
     this.returned = cloneMap(src.returned)
     this.revoked = cloneMap(src.revoked)
     this.grants = cloneMap(src.grants)
@@ -2579,6 +2686,8 @@ export class AuthorityRegisters {
       keyringOwners: this.keyringOwners,
       removedKeyrings: this.removedKeyrings,
       settledJoins: this.settledJoins,
+      issuers: this.issuers,
+      confirmedBy: this.confirmedBy,
       returned: this.returned,
       revoked: this.revoked,
       grants: this.grants,
@@ -2650,6 +2759,8 @@ export class AuthorityRegisters {
     for (const [k, v] of record.keyringOwners) r.keyringOwners.set(k, v)
     for (const [k, v] of record.removedKeyrings) r.removedKeyrings.set(k, v)
     for (const [k, v] of record.settledJoins) r.settledJoins.set(k, v)
+    r.issuers = record.issuers
+    for (const [k, v] of record.confirmedBy) r.confirmedBy.set(k, v)
     for (const [k, v] of record.returned) r.returned.set(k, v)
     for (const [k, v] of record.revoked) r.revoked.set(k, v)
     for (const [k, v] of record.grants) r.grants.set(k, v)
@@ -3002,6 +3113,7 @@ export type AuthorityRejection =
   | 'AUTHORITY_DEVICE_RETURNED'
   | 'AUTHORITY_WORKS_FOR'
   | 'AUTHORITY_PROPOSAL_UNKNOWN'
+  | 'AUTHORITY_PROPOSAL_WAITS'
   | 'AUTHORITY_PROPOSAL_EXPIRED'
   /** No guardians are set (`guardians`). */
   | 'AUTHORITY_RECOVERY_NOT_SET'
@@ -3041,7 +3153,7 @@ export type AuthorityApplyResult =
   | { readonly ok: true; readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult }
   | { readonly ok: false; readonly code: AuthorityRejection; readonly reason: string }
 
-type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
+export type AuthorityRejected = Extract<AuthorityApplyResult, { readonly ok: false }>
 const reject = (code: AuthorityRejection, reason: string): AuthorityRejected => ({ ok: false, code, reason })
 
 /** Why `name` cannot be used as a `kind` program at `position` (`REGISTRY_NAME_UNKNOWN`), or null. */
@@ -3153,6 +3265,27 @@ function leadsElsewhere(genesis: AuthorityGenesis, before: AuthorityRegisters, n
     some(keysChanged(before.bindings, next.bindings), key => [before, next].some(regs => regs.bindings.get(key)?.topics.some(t => was(t) !== is(t)) === true)) ||
     some(next.domainPrivacy.keys(), d => isPrivate(before, d) !== isPrivate(next, d))
 }
+
+/**
+ * The keys of the people that a fact is about: only they may count for the quorum in `next` as they did not in `regs`, or the other way round. Null: it
+ * may be anybody, since a rule changed that says who decides. So whoever comes in costs the same in a page of ten and of ten thousand.
+ */
+function touchedKeys(genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters): Set<PrincipalId> | null {
+  const { changes: { people, ways }, devices } = memberIndex(next)
+  if (ways || regs.quorum !== next.quorum || next.quorum?.approvers === 'signers' || authorityRulesOf(next).ref !== STANDARD_AUTHORITY_RULES_REF || leadsElsewhere(genesis, regs, next)) return null
+  const out = new Set<PrincipalId>(), before = memberIndex(regs).devices
+  for (const who of people) {
+    const keys = [who, ...devices.get(who)?.keys() ?? [], ...before.get(who)?.keys() ?? []].filter(key => key.startsWith('pid:'))
+    // Somebody without a device here is one of all who decide, too (`electorate`)
+    if (keys.length === 0 && [...regs.accounts.values()].some(account => accountSubject(account) === who)) return null
+    for (const key of keys) out.add(principalOfSubject(key))
+  }
+  return out
+}
+/** Whether whoever decides may be others in `next` than in `regs`, as far as `touchedKeys` tells. */
+const decidedByOthers = (genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters, touched: ReadonlySet<PrincipalId> | null): boolean =>
+  touched === null || [...touched].some(d => [regs.quorum?.approvers, regs.quorum?.fallback].some(by => by !== undefined && (quorumApproves(genesis, regs, d, by) !== quorumApproves(genesis, next, d, by) ||
+    (quorumApproves(genesis, next, d, by) && approverKey(regs, d) !== approverKey(next, d)))))
 
 /** Whether adding `member` to `group` would close a cycle or nest groups deeper than `MAX_GROUP_DEPTH`. */
 function groupNestingProblem(members: ReadonlyMap<string, GroupMemberRegister>, group: string, member: string): string | null {
@@ -3268,7 +3401,7 @@ function expiryPassed(expiries: readonly number[], from: number, to: number): bo
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
   'admit', 'revoke_device', 'revoke_keyring', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban',
-  'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'endorse', 'remove_person', 'responsible', 'accept', 'source',
+  'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'voice', 'carry_out', 'outcome', 'remove_person', 'responsible', 'accept', 'source',
 ])
 
 /** Whether some device of `account` is in already. */
@@ -3319,7 +3452,7 @@ function orderingKeyRefusal(genesis: AuthorityGenesis, regs: AuthorityRegisters)
   const { memberOf } = memberIndex(regs)
   const holds = (subject: string): boolean => (memberOf.get(subject) ?? []).some(([set]) => directGrant(set) !== null || !isOwnCohort(set))
   const problem = orderingKeyProblem(policies, key => regs.devices.has(principalOf(key)) ? 'is or was a device of this log'
-    : genesis.trustedIssuers.includes(key) ? 'signs guests in' : holds(deviceSubjectOf(key)) ? 'holds a role or a group' : null)
+    : trusting(genesis, regs).trustedIssuers.includes(key) ? 'signs guests in' : holds(deviceSubjectOf(key)) ? 'holds a role or a group' : null)
   return problem === null ? null : reject('ORDERING_KEY_IN_USE', problem.slice('ORDERING_KEY_IN_USE: '.length))
 }
 
@@ -3412,7 +3545,17 @@ export function applyAuthorityEntry(
   return applyStatements(genesis, regs, current, entry, assertions, nowMs, fold, check)
 }
 
-function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, current: ReferenceResult, entry: Stated, assertions: readonly Said[], nowMs: number, fold?: AuthorityFoldSession, check?: AuthorityCheck): AuthorityApplyResult {
+const stepRule = ({ need, by, waitMs }: Pick<Signers, 'need' | 'by' | 'waitMs'>): string => JSON.stringify([need, by, waitMs])
+export const TOO_MANY = `more than ${MAX_VOICES} people decide with their voices in a domain of its own (\`votes\`)`
+
+/** What is said of a proposal: each stands alone. */
+const PROPOSING: ReadonlySet<string> = new Set(['propose', 'voice', 'carry_out', 'outcome', 'withdraw_proposal'])
+
+/** What a proposal would make of `regs` if it were carried out now. A question only. */
+export const tryProposal = (genesis: AuthorityGenesis, regs: AuthorityRegisters, id: string, { by, along }: Pick<LogEntry, 'by' | 'along'>, nowMs: number, check: AuthorityCheck): AuthorityApplyResult =>
+  applyStatements(genesis, regs, evaluationOf(genesis, regs), { id: '0'.repeat(64), by, along, says: [], shown: [] }, [{ relation: 'carry_out', proposalId: id }], nowMs, undefined, check, true)
+
+function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, current: ReferenceResult, entry: Stated, assertions: readonly Said[], nowMs: number, fold?: AuthorityFoldSession, check?: AuthorityCheck, trying = false): AuthorityApplyResult {
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
   // A join stands alone, except an attested join followed by the redemption of an invite bound to its
   // account, then the joining device's wrap key (so it is sealed keys without coming back), then the
@@ -3434,8 +3577,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   const joinSecret = (selfAdmission || boundRedemption) && secret?.relation === 'seat_secret' ? secret : undefined
   if (joinSecret !== undefined && joinParts.some(a => a.relation === 'join' && a.limit !== undefined)) return reject('AUTHORITY_MALFORMED', 'a key that works for somebody has no seat, and no secret for one')
   const ruled = joinSecret !== undefined ? secretless : joinName === undefined ? assertions : named
-  if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
-    return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its entry')
+  if (assertions.length > 1 && assertions.some(a => PROPOSING.has(a.relation))) {
+    return reject('AUTHORITY_MALFORMED', 'a proposal, and a word on one, stands alone in its entry')
   }
   // What a device that holds nothing yet (a recovering device, a guardian) signs stands alone
   if (assertions.length > 1 && assertions.some(a => a.relation === 'signers_ask' || a.relation === 'signers_say')) {
@@ -3563,6 +3706,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     next.keyringScopes.delete(device)
     next.keyringOwners.delete(device)
     next.settledJoins.delete(device)
+    next.confirmedBy.delete(device)
     // What came in through a removed keyring counts from then on as come in through the one that let the keyring in
     const via = next.returned.get(device)
     next.returned.delete(device)
@@ -3572,6 +3716,31 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     next.displayNames.delete(displayNameKey(device, undefined))
     // A removed key keeps no grant and no membership: re-admitting it starts from nothing
     takeAll(subject)
+  }
+  /** The key that `issuer` is in the registers: nothing for the first one of the genesis, so a log that never has another says nothing of it. */
+  const confirmer = (issuer: string): { readonly issuer?: PrincipalId } => {
+    const id = principalOf(issuer), [first] = genesis.trustedIssuers
+    return first !== undefined && principalOf(first) === id ? {} : { issuer: id }
+  }
+  /** These confirm nobody any more, and `outFromMs`: nobody whom only they confirmed and who came since then is in. */
+  const distrust = (gone: ReadonlySet<string>, outFromMs?: number): void => {
+    const by = (issuer: PrincipalId | undefined): boolean => gone.has(issuer ?? principalOf(genesis.trustedIssuers[0] ?? ''))
+    for (const [device, q] of [...next.joinRequests]) if (q.accountId !== undefined && by(q.issuer)) next.joinRequests.delete(device)
+    if (outFromMs === undefined) return
+    const { memberOf } = memberIndex(next)
+    const out = [...next.settledJoins].filter(([device, sure]) => {
+      const account = next.accounts.get(device)
+      if (sure || account === undefined || account === genesis.creatorAccountId || device === creatorKey || !by(next.confirmedBy.get(device))) return false
+      const who = accountSubject(account)
+      // Whoever is in by another log isn't here on an issuer's word
+      return (regs.seats.get(who)?.since ?? Infinity) * 60_000 >= outFromMs && !(memberOf.get(who) ?? []).some(([set]) => fromOf(set) !== null)
+    }).map(([device]) => device).sort()
+    for (const device of out) {
+      removeDevice(device)
+      // Nor does it stand for that person any more
+      next.accounts.delete(device)
+    }
+    if (out.length > 0) narrowed = true
   }
   /** Nobody is in by this source any more. */
   const leaveSource = (name: string): void => {
@@ -3864,6 +4033,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (removed || request !== undefined || !next.devices.has(a.principalHex)) letIn(a.principalHex, author, a.keyringScope !== undefined || scope !== undefined)
           enrol(a.principalHex)
           next.revoked.delete(a.principalHex)
+          if (request?.issuer !== undefined) next.confirmedBy.set(a.principalHex, request.issuer)
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) {
             // Approved by somebody who holds what the account holds; else it still rests on the sign-in's word
@@ -4108,6 +4278,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             next.removedPeople.delete(request.accountId)
             bind(a.principalHex, request.accountId)
             next.settledJoins.set(a.principalHex, true)
+            if (request.issuer !== undefined) next.confirmedBy.set(a.principalHex, request.issuer)
             setOrganizations(request.accountId, request.groups ?? [])
           }
           if (role !== undefined && request.inviteId !== undefined) giveInvited(request.inviteId, subject, role)
@@ -4153,7 +4324,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (a.inviteId !== undefined && !(second?.relation === 'redeem' && second.inviteId === a.inviteId)) {
             return reject('AUTHORITY_INVITE_INVALID', 'this account was attested for an invitation: the same fact redeems it')
           }
-          const issuer = issuerKey(genesis, a.issuerHex)
+          const issuer = issuerKey(trusting(genesis, next), a.issuerHex)
           if (issuer === undefined || a.issuedAtMs - genesis.maxAttestationSkewMs > nowMs || nowMs > a.expiresAtMs) {
             return reject('AUTHORITY_SELF_ADMISSION_REJECTED', 'the attestation is not from a trusted issuer, or is not fresh at the authority clock')
           }
@@ -4459,6 +4630,17 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           else next.guestLimits.set(a.domain, a.limits)
           break
         }
+        case 'issuers': {
+          if (regs.quorum !== null && !byQuorum) return reject('AUTHORITY_QUORUM_REQUIRED', "only the page's quorum says who confirms accounts: propose it (its signers take one off by a step)")
+          const refused = governs('saying who confirms accounts')
+          if (refused !== null) return refused
+          const { trustedIssuers } = trusting(genesis, next), ids = new Set<string>(a.issuers.map(principalOf)), gone = new Set(trustedIssuers.map(principalOf).filter(id => !ids.has(id)))
+          if (a.outFromMs !== undefined && gone.size === 0) return reject('AUTHORITY_MALFORMED', 'nobody is out by the word of one who stays')
+          distrust(gone, a.outFromMs)
+          next.issuers = a.issuers
+          refinalized = true
+          break
+        }
         case 'hosts': {
           const refused = governs('saying which hosts keep the page')
           if (refused !== null) return refused
@@ -4541,41 +4723,85 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (refused !== null) return refused
           if (regs.quorum !== null && !byQuorum) return reject('AUTHORITY_QUORUM_REQUIRED', 'only the quorum itself changes the quorum: propose it')
           if (a.quorum?.approvers === 'signers' && next.signers.need === null) return reject('AUTHORITY_MALFORMED', 'this log has one owner: only the signers of a group are its quorum')
+          // Whoever else decides from now on, or elsewhere, is asked anew
+          if (a.quorum === null || next.quorum === null || a.quorum.votes !== next.quorum.votes || String(a.quorum.approvers) !== String(next.quorum.approvers)) next.proposals.clear()
           next.quorum = a.quorum
-          if (a.quorum === null) next.proposals.clear()
           break
         }
         case 'propose': {
           if (next.quorum === null) return reject('AUTHORITY_MALFORMED', 'this page has no quorum: its holders act directly')
-          if (!endorses(genesis, regs, a, author)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum proposes")
+          const by = a.fallback === true ? next.quorum.fallback : next.quorum.approvers, parts = a.fallback === true || Array.isArray(next.quorum.need) || next.quorum.votes !== undefined || next.quorum.kinds !== undefined || next.quorum.least !== undefined
+          const p: ProposalRegister = {
+            assertions: a.assertions, nonce: a.nonce, proposer: author, proposerKey: approverKey(regs, author), proposedAtMs: nowMs, expiresAtMs: a.expiresAtMs,
+            ...(parts && by !== undefined ? { people: electorate(genesis, regs, by).size, seats: regs.seats.size } : {}),
+            ...(a.fallback === true ? { fallback: true } : next.quorum.votes !== undefined ? { vote: entry.id } : {}), voices: {},
+          }
+          if (!mayVoice(genesis, regs, p, author)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum proposes")
+          if (a.fallback === true && !decides().isFallback(next.quorum, a.assertions)) return reject('AUTHORITY_MALFORMED', 'those who stand by can only put themselves in the place of the approvers')
           if (a.expiresAtMs <= nowMs || a.expiresAtMs > nowMs + MAX_PROPOSAL_TTL_MS) {
             return reject('AUTHORITY_MALFORMED', `a proposal lapses after now and within ${MAX_PROPOSAL_TTL_MS} ms`)
           }
           const id = proposalIdOf(genesis.logId, a.nonce, a.assertions)
           if (next.proposals.has(id)) return reject('AUTHORITY_MALFORMED', 'this proposal is already pending')
-          queueProposal(next.proposals, id, {
-            assertions: a.assertions, nonce: a.nonce, proposer: author, proposerKey: approverKey(regs, author),
-            proposedAtMs: nowMs, expiresAtMs: a.expiresAtMs, endorsers: [author],
-          }, nowMs)
+          queueProposal(next.proposals, id, p.vote !== undefined ? p : { ...p, voices: { [p.proposerKey]: { by: [author], says: 'yes' } } }, nowMs)
           const failed = settle(id)
           if (failed !== null) return failed
           break
         }
-        case 'endorse': {
+        case 'voice': {
           const p = next.proposals.get(a.proposalId)
           if (p === undefined) return reject('AUTHORITY_PROPOSAL_UNKNOWN', 'no such pending proposal')
-          if (nowMs > p.expiresAtMs) return reject('AUTHORITY_PROPOSAL_EXPIRED', 'the proposal lapsed')
-          if (!endorses(genesis, regs, p, author)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum endorses")
-          if (!p.endorsers.includes(author)) next.proposals.set(a.proposalId, { ...p, endorsers: [...p.endorsers, author] })
+          if (p.vote !== undefined) return reject('AUTHORITY_MALFORMED', `the voices on it stand in the domain ${next.quorum!.votes!}`)
+          if (p.passed !== undefined) return reject('AUTHORITY_PROPOSAL_WAITS', 'it has passed: only a proposal withdraws it')
+          if (nowMs > p.expiresAtMs || (decidesMore(next.quorum) && decides().closed(rulesFor(next, next.quorum!), p, nowMs))) return reject('AUTHORITY_PROPOSAL_EXPIRED', 'no voice on it counts any more')
+          if (!mayVoice(genesis, regs, p, author)) return reject('AUTHORITY_UNAUTHORIZED', "only an approver of the page's quorum has a voice")
+          const key = approverKey(regs, author)
+          if (!Object.hasOwn(p.voices, key) && Object.keys(p.voices).length >= MAX_VOICES) return reject('AUTHORITY_MALFORMED', `at most ${MAX_VOICES} voices stand in the authority`)
+          const said = p.voices[key], also = said !== undefined && JSON.stringify(said.says) === JSON.stringify(a.says) ? said.by.filter(d => d !== author).slice(-7) : []
+          next.proposals.set(a.proposalId, { ...p, voices: { ...p.voices, [key]: { by: [...also, author], says: a.says } } })
           const failed = settle(a.proposalId)
+          if (failed !== null) return failed
+          break
+        }
+        case 'carry_out':
+        case 'outcome': {
+          const p = next.proposals.get(a.proposalId)
+          if (p === undefined) return reject('AUTHORITY_PROPOSAL_UNKNOWN', 'no such pending proposal')
+          if (trying) return carry(a.proposalId)
+          if (!isMember(genesis, regs, author, at)) return reject('AUTHORITY_UNAUTHORIZED', 'only a member goes on with a proposal')
+          if (nowMs > lapsesMs(p)) return reject('AUTHORITY_PROPOSAL_EXPIRED', 'the proposal lapsed')
+          if (a.relation === 'outcome') {
+            // What the entry shows says what comes of it (`decides().readOutcome`, below)
+            outcomeOf = a.proposalId
+            break
+          }
+          if (p.passed === undefined) {
+            if (p.vote !== undefined) return reject('AUTHORITY_PROPOSAL_WAITS', 'its voices stand in another domain: say their outcome')
+            const failed = settle(a.proposalId)
+            if (failed !== null) return failed
+            if (next.proposals.get(a.proposalId) === p) return reject('AUTHORITY_PROPOSAL_WAITS', 'it is not decided yet')
+            break
+          }
+          if (nowMs < p.passed.dueMs) return reject('AUTHORITY_PROPOSAL_WAITS', `it can be carried out from ${p.passed.dueMs} on`)
+          const now = decides().basisNow(genesis, regs, a.proposalId, entry, nowMs, check!)
+          if (typeof now !== 'string') return now
+          let failed: AuthorityRejected | null = null
+          if (now === p.passed.basis) failed = carry(a.proposalId)
+          // Another change came first where this one changes something: it is judged anew, by what is in force now
+          else if (p.vote !== undefined) next.proposals.delete(a.proposalId)
+          else {
+            const { passed: _, ...open } = p
+            next.proposals.set(a.proposalId, open)
+            failed = settle(a.proposalId)
+          }
           if (failed !== null) return failed
           break
         }
         case 'withdraw_proposal': {
           const p = next.proposals.get(a.proposalId)
           if (p === undefined) return reject('AUTHORITY_PROPOSAL_UNKNOWN', 'no such pending proposal')
-          if (!isMember(genesis, regs, author, at) || approverKey(regs, author) !== p.proposerKey) {
-            return reject('AUTHORITY_UNAUTHORIZED', 'only its proposer withdraws a proposal')
+          if (!byQuorum && (p.passed !== undefined || !isMember(genesis, regs, author, at) || approverKey(regs, author) !== p.proposerKey)) {
+            return reject('AUTHORITY_UNAUTHORIZED', p.passed !== undefined ? 'it has passed: only a proposal withdraws it' : 'only its proposer withdraws a proposal')
           }
           next.proposals.delete(a.proposalId)
           break
@@ -4614,7 +4840,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (account !== undefined) {
             const known = next.accounts.get(author) ?? next.joinRequests.get(author)?.accountId
             const t = a.attestation
-            const issuer = t === undefined ? undefined : issuerKey(genesis, t.issuerHex)
+            const issuer = t === undefined ? undefined : issuerKey(trusting(genesis, next), t.issuerHex)
             const attested = t !== undefined && issuer !== undefined &&
               t.issuedAtMs - genesis.maxAttestationSkewMs <= nowMs && nowMs <= t.expiresAtMs &&
               verifyJoinAttestation(issuer, { logId: genesis.logId, deviceHex: author, accountId: account, issuedAtMs: t.issuedAtMs, expiresAtMs: t.expiresAtMs, groups: t.groups ?? [] }, t.signatureHex)
@@ -4774,6 +5000,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const out = applySigners(genesis.logId, next, entry.id, me.slice(4), a, nowMs)
           if (typeof out === 'string') {
             // What can never be done waits for nobody
+            if (a.relation === 'signers_ask' && namedIn(a.changes).distrust.some(id => !trusting(genesis, next).trustedIssuers.some(key => principalOf(key) === id))) return reject('SIGNERS_INVALID', 'this one confirms nobody here')
             const ends = a.relation === 'signers_ask' && sameStep(a.step, next.signers.step) ? endsAfter(next, namedIn(a.changes), a.step, nowMs) : null
             if (ends !== null && 'code' in ends) return reject(ends.code, ends.reason)
             break
@@ -4794,6 +5021,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             next.domainFinality.set(domain, segments)
           }
           if (Object.keys(out.orders).length > 0 || ends.size > 0 || out.gone.length > 0) refinalized = true
+          // It stays off where another step takes the place of this one: only whoever decides about the rules puts one on
+          if (out.distrust.length > 0) {
+            const gone = new Set(out.distrust)
+            distrust(gone)
+            next.issuers = trusting(genesis, next).trustedIssuers.filter(key => !gone.has(principalOf(key)))
+          }
           break
         }
         case 'refresh': {
@@ -4961,27 +5194,56 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     }
     return null
   }
-  // A proposal whose endorsing approver accounts reached the threshold applies now, atomically with
-  // the fact, judged with every gated capability held
+  const decides = (): NonNullable<AuthorityCheck['decides']> => {
+    if (check?.decides === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'DECIDES_NOT_LOADED' })
+    return check.decides
+  }
+  let outcomeOf: string | undefined
+  /** Count the voices on a proposal: whether it passes, is refused, or stays as it is. */
   const settle = (id: string): AuthorityRejected | null => {
     const p = next.proposals.get(id)!
-    if (next.quorum === null) return null
-    const gated = gatedCaps(next.quorum), voting = p.endorsers.filter(d => endorses(genesis, regs, p, d)), accounts = new Set(voting.map(d => approverKey(regs, d)))
-    if (accounts.size < quorumThreshold(next, next.quorum)) return null
+    if (next.quorum === null || p.vote !== undefined) return null
+    const rules = p.fallback === true ? decides().FALLBACK_RULE : rulesFor(next, next.quorum)
+    const says = decide(rules, {
+      kinds: p.assertions.map(a => a.relation), people: p.people ?? 0, openedMs: p.proposedAtMs, nowMs,
+      voices: new Map(countedVoices(genesis, regs, p).map(([account, , says]) => [voterName(genesis.logId, account), says])),
+    })
+    if (says === 'refused') next.proposals.delete(id)
+    return says === 'passed' ? pass(id) : null
+  }
+  /** A proposal passed: it applies now, or waits where the log says so. */
+  const pass = (id: string, under?: Pick<PassedChange, 'root' | 'throughMs'>): AuthorityRejected | null => {
+    if (decidesMore(next.quorum)) {
+      // In registers of its own: `next` is still being made, and nothing may be worked out of it before it is whole
+      const asked = regs.clone()
+      asked.timeMs = next.timeMs
+      for (const k of regs.proposals.keys()) if (!next.proposals.has(k)) asked.proposals.delete(k)
+      for (const [k, p] of next.proposals) asked.proposals.set(k, p)
+      const waits = decides().waits(genesis, asked, id, entry, nowMs, check!)
+      if (waits !== null && 'code' in waits) return reject(waits.code, `proposal ${id}: ${waits.reason}`)
+      if (waits !== null) { next.proposals.set(id, { ...next.proposals.get(id)!, passed: { ...waits, ...under } }); return null }
+    }
+    return carry(id)
+  }
+  // The assertions of a proposal, atomically with the fact, judged with every gated capability held
+  const carry = (id: string): AuthorityRejected | null => {
+    const p = next.proposals.get(id)!, quorum = next.quorum!, gated = p.fallback === true ? [...decidedCaps(quorum), 'govern'] : decidedCaps(quorum)
+    const voting = countedVoices(genesis, regs, p).filter(([, , says]) => says === 'yes'), devices = voting.flatMap(([, by]) => by).sort()
     const as = (actor: PrincipalId, asks?: true): AuthorityRejected | null => {
       const me = deviceSubjectOf(actor), state = withQuorumCaps(before, me, gated)
       return run(p.assertions, actor, { state, holds: (cap, target = PAGE) => canOn(state, me, cap, target, at), byQuorum: true, ...(asks ? { asks } : {}) })
     }
     // Letting somebody in is the same act whoever does it: it takes one among those who agreed who may do all of it, whether or not they proposed it.
     // Of several it is the one with the lowest id. All else may say something about whoever says it, so it stays the proposer's; for one who has
-    // left since, it is the approver's whose endorsement reached the threshold
-    const lets = p.assertions.every(a => a.relation === 'approve_join') ? [...voting].sort().find(d => as(d, true) === null) : undefined
-    const actor = lets ?? (isJoined(regs, p.proposer) ? p.proposer : author)
+    // left since, it is the approver's whose voice made it pass, or of all who said yes the one with the lowest id
+    const lets = p.assertions.every(a => a.relation === 'approve_join') ? devices.find(d => as(d, true) === null) : undefined
+    const actor = lets ?? (isJoined(regs, p.proposer) ? p.proposer : devices.includes(author) ? author : devices[0])
+    if (actor === undefined) return reject('AUTHORITY_UNAUTHORIZED', 'whoever proposed this has left: propose it anew')
     next.proposals.delete(id)
-    votedKeyring = p.endorsers.find(d => keyringVotes(genesis, regs, d, p.assertions))
-    agreed = [...accounts].some(k => k !== approverKey(regs, actor))
+    votedKeyring = devices.find(d => keyringVotes(genesis, regs, d, p.assertions))
+    agreed = p.vote !== undefined || voting.some(([account]) => account !== approverKey(regs, actor))
     // Any other quorum is set by whoever governs, and may be one device
-    asGroup = regs.quorum?.approvers === 'signers' && next.quorum.approvers === 'signers' && (regs.signers.need ?? 1) > 1
+    asGroup = regs.quorum?.approvers === 'signers' && quorum.approvers === 'signers' && (regs.signers.need ?? 1) > 1
     const failed = as(actor)
     votedKeyring = undefined
     agreed = false
@@ -4996,7 +5258,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   let quorumRequired = false
   const direct = (cap: string, target: string = PAGE): boolean => {
     const allowed = canOn(before, me, cap, target, at)
-    if (regs.quorum === null || !regs.quorum.gated.includes(cap) || !(allowed || quorumApproves(genesis, regs, author))) return allowed
+    if (regs.quorum === null || !(allowed ? gatedCaps(regs.quorum) : decidedCaps(regs.quorum)).includes(cap) || !(allowed || quorumApproves(genesis, regs, author))) return allowed
     quorumRequired = true
     return false
   }
@@ -5007,7 +5269,13 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
 
   // What the entry shows of other logs, and whose seats there
   let taken: TakenSources | undefined, shows: readonly SeatHere[] = []
-  if (entry.shown.length > 0 || ruled.some(a => a.relation === 'seated')) {
+  if (outcomeOf !== undefined) {
+    const says = decides().readOutcome(genesis.logId, next, outcomeOf, entry.shown, nowMs, check!)
+    if ('code' in says) return reject(says.code, says.reason)
+    const failed = says.passed ? pass(outcomeOf, says) : null
+    if (failed !== null) return failed
+    if (!says.passed) next.proposals.delete(outcomeOf)
+  } else if (entry.shown.length > 0 || ruled.some(a => a.relation === 'seated')) {
     if (entry.shown.length === 0) return reject('AUTHORITY_MALFORMED', 'the rows of these seats are not shown')
     if (check === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
     const read = check.rules.readSources(next.sources, entry.shown, at, ruled.filter(a => a.relation === 'seated'), check)
@@ -5073,6 +5341,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         ...(redeemed !== undefined ? { inviteId: redeemed.inviteId, role: redeemed.role } : {}),
         ...(join.groups.length > 0 ? { groups: join.groups } : {}),
         ...(join.limit !== undefined ? { limit: join.limit } : {}),
+        ...confirmer(join.issuer),
       })
     } else if (join.limit !== undefined) {
       const refused = letLimited(author, join.account, join.limit, signedIn)
@@ -5080,7 +5349,12 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       setOrganizations(join.account, join.groups)
     } else {
       enrol(author)
-      if (!settled) next.settledJoins.set(author, false)
+      if (!settled) {
+        next.settledJoins.set(author, false)
+        const { issuer } = confirmer(join.issuer)
+        if (issuer === undefined) next.confirmedBy.delete(author)
+        else next.confirmedBy.set(author, issuer)
+      }
       next.removedPeople.delete(join.account)
       bind(author, join.account)
       setOrganizations(join.account, join.groups)
@@ -5092,7 +5366,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   if (taken !== undefined && !(pendingJoin !== undefined && next.joinRequests.has(author))) {
     const refused = check!.rules.settleSources({
       regs, next, author, nowMs, given, bySource, saysMore: assertions.some(a => a.relation !== 'seated'), seatReads, holderOf, welcome, enrol, narrows: () => { narrowed = true },
-      tells: () => (isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) || issuerKey(genesis, author) !== undefined,
+      tells: () => (isJoined(regs, author) && canOn(before, me, 'read', PAGE, at)) || issuerKey(trusting(genesis, regs), author) !== undefined,
       keysOf: member => (subjectKind(member) === 'device' ? [principalOfSubject(member)] : devicesOf(member)),
       letsIn: group => direct('admit') && undominated(before, me, group, at) === null,
       queue: (device, request) => { queueJoinRequest(next.joinRequests, device, request) },
@@ -5127,6 +5401,13 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // A passkey or recovery code that counts for who signs goes by a step only: else a stolen device would take both from the owner at once
   const gone = (r: AuthorityRegisters, key: string): boolean => r.revoked.has(principalOf(key)) || r.banned.has(`pid:${key}`)
   if (Object.keys(next.signers.proofs).some(key => gone(next, key) && !gone(regs, key))) return reject('SIGNERS_BY_STEP', "one of the owner's proofs goes by a step of who signs, and by nothing else")
+
+  // Two rules stand above who decides: by the one rights are worked out, and by the other signers make steps, which need nobody's word but theirs.
+  // Whoever could change them would decide about all else
+  if (regs.quorum !== null && !appliedProposal && (regs.authorityRules !== next.authorityRules || (regs.quorum.approvers !== 'signers' && stepRule(next.signers) !== stepRule(regs.signers) &&
+    (regs.quorum.signers === undefined || stepRule(next.signers) !== stepRule(regs.quorum.signers))))) {
+    return reject('AUTHORITY_QUORUM_REQUIRED', "only the page's quorum changes the authority's rules, and how signers make their steps (`signers` of the quorum)")
+  }
 
   // What nobody lists gets more only by the quorum (see QuorumConfig). Most facts change nothing a right comes by
   const guarded = regs.quorum !== null && next.quorum !== null && !appliedProposal && regs.quorum.gated.some(isGatedSubject) && !sameWays(regs, next)
@@ -5243,11 +5524,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // A quorum its approvers cannot reach would lock governance for good. What other logs decide
   // (whom their rows bring in or put out, grants that expired) is never this fact's to refuse: it is
   // refused only for approvers its own assertions take away.
-  if (next.quorum !== null) {
-    const approvers = quorumApproverAccounts(genesis, next).size, threshold = quorumThreshold(next, next.quorum)
+  const touched = regs.quorum === null && next.quorum === null ? null : touchedKeys(genesis, regs, next)
+  if (decidesMore(regs.quorum) || decidesMore(next.quorum)) {
+    const refused = decides().settled(genesis, regs, next, { author, assertions, applied: appliedProposal, others: () => decidedByOthers(genesis, regs, next, touched), relayed: () => withSourced(regs, next, bySource) })
+    if (refused !== null) return refuseAfter(refused.code, refused.reason)
+  } else if (next.quorum !== null && decidedByOthers(genesis, regs, next, touched)) {
+    const approvers = quorumApproverAccounts(genesis, next).size, threshold = quorumThreshold(genesis, next, next.quorum)!
     if (approvers < threshold && (regs.quorum !== next.quorum || approvers < sourcedApprovers(genesis, regs, next, bySource))) {
       return refuseAfter('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${threshold} approvers' accounts and this would leave ${approvers}: a person counts once, with all their devices and keyrings`)
     }
+    if (approvers > MAX_VOICES && regs.quorum !== next.quorum) return refuseAfter('AUTHORITY_MALFORMED', TOO_MANY)
   }
   if (guarded !== null) {
     const held = heldBySubjects(after, guarded), invites = guarded.invited ? openInvites(next, at) : []
@@ -5261,8 +5547,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   if (regs.quorum !== null && next.quorum !== null && !appliedProposal) {
     const relayed = withSourced(regs, next, bySource)
     const counts = (r: AuthorityRegisters, d: PrincipalId, key: string): boolean => quorumApproves(genesis, r, d) && approverKey(r, d) === key
-    for (const d of membersOf(genesis, next)) {
-      if (!quorumApproves(genesis, next, d)) continue
+    for (const d of touched ?? membersOf(genesis, next)) {
+      if (!quorumApproves(genesis, next, d) || !isMember(genesis, next, d)) continue
       // Whom a step let in: its signers decided it
       if (next.quorum.approvers === 'signers' && !(d in regs.signers.devices)) continue
       const key = approverKey(next, d)
@@ -5298,7 +5584,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // The pinned hooks of the rule set in force at the fact's position narrow what the rules allowed:
   // each answers 1 or the fact is refused, the same way on every replica. Only a page that binds
   // hooks pays for them (compiled once per body, on first use).
-  const hooks = segmentAt(regs.authorityRules, nowMs)?.hooks
+  const hooks = trying ? undefined : segmentAt(regs.authorityRules, nowMs)?.hooks
   if (hooks !== undefined) {
     if (hooks.authorize !== undefined) {
       if (!hookAuthorizes(authorityHook('authorize', hooks.authorize), genesis.logId, regs, entry, nowMs)) {
@@ -5321,7 +5607,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
  * ref); one the fold would refuse is left to it, since the fold decides every outcome.
  */
 export async function prepareAuthorityHooks(source: {
-  readonly entries?: readonly LogEntry[]
+  readonly entries?: readonly Pick<LogEntry, 'says'>[]
   readonly registers?: Pick<AuthorityRegistersRecord, 'authorityRules'>
 }): Promise<void> {
   const bodies: [AuthorityHookKind, AuthorityHookBody][] = []
