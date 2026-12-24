@@ -169,7 +169,7 @@ export interface FactAttestation {
 
 /** How long a simulation's author time stays reusable by its submit (`authorTimeStillNext`). */
 const SIMULATION_REUSE_MS = 10_000
-import { PREVIEW_RELATION, previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
+import { previewsOf, readPreview, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { forkBaseTailDigest, forkStateDigest, type SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
@@ -192,7 +192,7 @@ import {
   policyFor,
   strictest,
   sampled,
-  type DerivationModule, type OwnDraft, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
+  type DerivationModule, requestHash, commandsOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'

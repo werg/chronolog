@@ -1,6 +1,6 @@
 /** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
 import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { shownPart, type ShownRow, type WholeKey } from '@chronolog/kernel'
+import { encodeKernelCbor, shownPart, type ShownRow, type WholeKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { afterEach, describe, expect, it } from 'vitest'

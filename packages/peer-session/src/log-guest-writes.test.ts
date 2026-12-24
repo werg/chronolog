@@ -1,6 +1,6 @@
 import type { WholeKey } from './log-keys.js'
 import { give, given, said, written } from './entries.fixture.js'
-import { MemoryBytesStore, ContentAddressedStore, parseCasRef } from '@chronolog/records'
+import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { describe, expect, it } from 'vitest'
@@ -9,10 +9,9 @@ import { LogApplicationSession, type LogMaterialized, type LogOperation } from '
 import { LogService, LogSession, createLog, createLogIdentity, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { restoreLog } from './log-restore.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { createAuthorityEntry, credentialNote, domainFactKey, guestNameNote, guestStanding, type AuthoredEntry } from './datalog-authority.js'
+import { credentialNote, domainFactKey, guestNameNote, guestStanding, type AuthoredEntry } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { EntryCommand, EntryDraft, EntryStatement, GuestLimits } from '@chronolog/kernel'
 import { claimNote } from '@chronolog/derivations'
 
@@ -708,7 +707,7 @@ describe('guest limits in the fold', () => {
   }, 60_000)
 
   it('a write past the limit waits here for the next window, also while the page is closed, and goes then by itself', async () => {
-    const { clock, host, owned, genesis, open } = await limitedPage('service')
+    const { clock, host, owned, genesis } = await limitedPage('service')
     const visitor = createLogIdentity(), store = new MemoryBytesStore(), now = () => clock.t
     const reopen = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: visitor, host, store, now, syncIntervalMs: 0 })
