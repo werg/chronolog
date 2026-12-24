@@ -12406,6 +12406,8 @@ export class LogSession {
     const held = new Set(this.votesOn(domain).map(v => v.copy))
     return (this.#checkpointBases.get(domain)?.before ?? []).flatMap(([, copy]) => (held.has(copy) ? [] : [copy]))
   }
+  /** The votes on the authority that somebody needs to go by these on `domain` (`Vote.signs`). */
+  peerVotesSigning(domain: string, copies: readonly string[]): string[] { return domain === AUTHORITY_DOMAIN ? [] : this.#entries.signing(votesDomain(domain), copies) }
   peerVotes(domain: string, copies: readonly string[]): Uint8Array[] { return this.#entries.bytes(votesDomain(domain), copies) }
 
   /** Take votes a peer sent, each checked as from anybody. */

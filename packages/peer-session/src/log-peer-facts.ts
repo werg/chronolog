@@ -1154,6 +1154,9 @@ export class PeerFactLink {
         const votes = [...ids.flatMap(id => earlier?.get(id)?.entry ?? []), ...session.peerVotes(domain, ids)]
           .filter(vote => !live || this.#o.peer === undefined || bytesToHex(decodeAnyEntry(vote).head.by) !== this.#o.peer)
         for (const copy of ids) this.#peerHas.add(`v:${copy}`)
+        // Those that are signed by one on the authority need that one
+        const signing = session.peerVotesSigning(domain, ids).filter(copy => !this.#peerHas.has(`v:${copy}`))
+        if (signing.length > 0) await this.#sendItems(AUTHORITY_DOMAIN, 'v', signing, live)
         if (live && this.#byName(domain, votes)) return this.#tellHaves(domain, 'v', votes.map(vote => bytesToHex(outerEntry(vote).copy)))
         this.#votesSent += votes.length
         for (const batch of batches(votes)) this.#send({ t: 'votes', d: domain, votes: batch, ...live ? { live } : {}, ...this.#keysBeside(batch) })

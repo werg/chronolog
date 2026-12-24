@@ -440,6 +440,8 @@ export class EntryLogs {
   readonly #unread = new Map<string, { readonly domain: string; head?: SealedCopy }>()
   /** By domain, the votes that a signature held here stands for through a later one (`votesBehind`): read once one without a signature comes. */
   readonly #stoodFor = new Map<string, Set<string>>()
+  /** The vote on the authority that each of these on another domain is signed by (`Vote.signs`): both by their copies. */
+  readonly #signedBy = new Map<string, string>()
   #sending: Promise<unknown> = Promise.resolve()
   readonly #listeners = new Set<(domain: string, entries: readonly LogEntry[]) => void>()
 
@@ -468,6 +470,7 @@ export class EntryLogs {
   }
 
   #standsFor(domain: string, vote: LogEntry): void {
+    for (const copy of signsOf(vote)) this.#signedBy.set(bytesToHex(copy), vote.copy)
     const of = this.#stoodFor.get(domain)
     if (of !== undefined) for (const name of votesBehind(vote)) of.add(name)
   }
@@ -589,6 +592,13 @@ export class EntryLogs {
   /** What this device can give to others. */
   items(domain: string): { readonly timestamp: number; readonly id: string }[] {
     return [...this.#held.get(domain) ?? []].flatMap(([id, { row }]) => (row.tagged === true ? [] : [{ timestamp: row.at, id }]))
+  }
+  /** The votes on the authority that those of `copies` are signed by which have no signature of their own: whoever gets these needs those too. */
+  signing(domain: string, copies: readonly string[]): string[] {
+    return [...new Set(copies.flatMap(copy => {
+      const entry = this.row(domain, copy)?.entry, by = entry === undefined || decodeAnyEntry(entry).seal !== null ? undefined : this.#signedBy.get(copy)
+      return by !== undefined && this.row(VOTES_ON_AUTHORITY, by) !== undefined ? [by] : []
+    }))]
   }
   bytes(domain: string, copies: readonly string[]): Uint8Array[] {
     return copies.flatMap(copy => { const row = this.#held.get(domain)?.get(copy)?.row; return row?.entry === undefined || row.tagged === true ? [] : [row.entry] })
