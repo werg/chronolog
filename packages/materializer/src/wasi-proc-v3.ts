@@ -1827,6 +1827,28 @@ export function isInlineWasiProcV3Output(output: JsonValue): boolean {
 
 export type ProcTopicQueryFn = (topic: string, query: JsonValue) => Promise<{ readonly value?: JsonValue; readonly error?: string }>
 
+/**
+ * `read()`, started again for each node it misses once that is loaded, for as long as each is one
+ * this read has not had yet. Null when a node comes round again: the cache cannot hold what the
+ * read needs at once. `absent` is what to throw for a node this device does not have.
+ */
+async function readLoading<T>(
+  cas: ContentAddressedStore, partition: CasPartition | 'any', hydrated: Set<string>, read: () => T,
+  absent: (err: MissingDependencyError) => Error,
+): Promise<{ readonly value: T } | null> {
+  const had = new Set<string>()
+  for (;;) {
+    try {
+      return { value: read() }
+    } catch (err) {
+      if (!(err instanceof MissingDependencyError)) throw err
+      if (had.has(err.hash)) return null
+      had.add(err.hash)
+      if (!await loadWasiFault(cas, err, partition, hydrated)) throw absent(err)
+    }
+  }
+}
+
 export async function validateWasiProcV3Reads(
   cas: ContentAddressedStore,
   partition: CasPartition | 'any',
@@ -1857,31 +1879,20 @@ export async function validateWasiProcV3Reads(
   const need = Object.entries(r.entries ?? {})
   const dirs = Object.entries(r.dirs ?? {})
   if ((need.length > 0 || dirs.length > 0) && treeRoot !== null) {
-    // Ensure required CAS nodes are loaded into sync cache if store supports ensureLoaded
-    const checkSync = (): boolean => {
-      const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
-      for (const [vfsPath, expected] of need) {
-        if (readDigest(() => getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing), vfsEntryDigest) !== expected) return false
-      }
-      for (const [vfsDir, expected] of dirs) {
-        if (readDigest(() => getCommittedVfsChildren(cas, treeRoot, vfsDir, partition, onMissing), listingDigest) !== expected) return false
-      }
-      return true
+    const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
+    const checks = function* (): Generator<() => boolean> {
+      for (const [vfsPath, expected] of need) yield () => readDigest(() => getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing), vfsEntryDigest) === expected
+      for (const [vfsDir, expected] of dirs) yield () => readDigest(() => getCommittedVfsChildren(cas, treeRoot, vfsDir, partition, onMissing), listingDigest) === expected
     }
     const hydrated = new Set<string>()
-    for (let attempt = 0; attempt < 256; attempt++) {
-      try {
-        if (!checkSync()) return false
-        break
-      } catch (err) {
-        if (err instanceof MissingDependencyError) {
-          // Checking reads against another drive reads its entries along those paths, nothing
-          // else: a fold fetches the node alone, never what it links (another drive's closure)
-          if (!await loadWasiFault(cas, err, partition, hydrated)) throw err instanceof MissingContentNodesError ? err : new MissingContentNodesError(err.hash)
-          continue
-        }
-        throw err
-      }
+    // A load goes on with the read it stopped: the drive's root does not change, so a read that
+    // held still holds, also when the cache has let go of its nodes since
+    for (const holds of checks()) {
+      // Reads entries along those paths, nothing else: a fold fetches the node alone, never what
+      // it links (another drive's closure)
+      const held = await readLoading(cas, partition, hydrated, holds, err => err instanceof MissingContentNodesError ? err : new MissingContentNodesError(err.hash))
+      // Unchecked is not valid: the step runs instead
+      if (held === null || !held.value) return false
     }
   } else if (treeRoot === null) {
     for (const [vfsPath, expected] of need) {
@@ -1928,25 +1939,20 @@ export async function describeWasiProcV3Reads(
   const paths = Object.keys(r.entries).sort()
   if (paths.length > MAX_DERIVE_READ_ENTRIES) return null
   const treeRoot = wasiDriveRoot(context)
-  const describe = (): Record<string, DeriveReadEntry | null> => {
-    const out: Record<string, DeriveReadEntry | null> = {}
-    const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
-    for (const vfsPath of paths) {
-      out[vfsPath] = treeRoot === null
-        ? (vfsPath === '/' ? { kind: 'dir', contentRef: null, size: 0 } : null)
-        : r.entries![vfsPath] === INVALID_READ ? null : deriveReadEntry(getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing))
+  const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
+  const entries: Record<string, DeriveReadEntry | null> = {}, hydrated = new Set<string>()
+  for (const vfsPath of paths) {
+    if (treeRoot === null) {
+      entries[vfsPath] = vfsPath === '/' ? { kind: 'dir', contentRef: null, size: 0 } : null
+      continue
     }
-    return out
+    const entry = r.entries[vfsPath] === INVALID_READ ? { value: null }
+      : await readLoading(cas, partition, hydrated, () => deriveReadEntry(getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing)), err => err)
+    // The asking program sees this, so it never depends on what this device's cache holds
+    if (entry === null) throw new HostFaultError('WASI_PROC_V3_READS_UNDESCRIBED')
+    entries[vfsPath] = entry.value
   }
-  const hydrated = new Set<string>()
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return { entries: describe(), pure: r.pure }
-    } catch (err) {
-      if (attempt < 256 && err instanceof MissingDependencyError && await loadWasiFault(cas, err, partition, hydrated)) continue
-      throw err
-    }
-  }
+  return { entries, pure: r.pure }
 }
 
 // --- Core execution engine -----------------------------------------------------------------------

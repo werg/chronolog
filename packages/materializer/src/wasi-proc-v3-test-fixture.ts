@@ -21,7 +21,7 @@ export function wat(text: string): Uint8Array {
 export const linksIn = (text: string): string[] => [...new Set([...text.matchAll(/cas:sha256-([0-9a-f]{64})/gu)].map(match => match[1]!))].sort()
 
 export async function device() {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const bytes = new MemoryBytesStore(), cas = new ContentAddressedStore({ store: bytes })
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   const describeProgram = async (root: Uint8Array, child: Uint8Array = root, queriesLog = false) => putWasiProcV3Descriptor(cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await put(root), packages: { child: await put(child) },
@@ -56,5 +56,5 @@ export async function device() {
       return { outcome: answer.output.rejected ?? answer.output.exitCode, ran: runs > before, described: answer.reads, known: t.known(request)! }
     }
   }
-  return { cas, describeProgram, drive, claim, table }
+  return { bytes, cas, describeProgram, drive, claim, table }
 }
