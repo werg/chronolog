@@ -101,6 +101,7 @@ import {
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRowsOptions, SignedState } from './show-rows.js'
+import type { RemovalStands } from './early-word.js'
 import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import type { FollowedLine } from './release-lines.js'
@@ -1308,6 +1309,13 @@ const NO_ONE: ReadonlySet<PrincipalId> = new Set()
 export interface RemovalOptions {
   /** A passkey, a recovery code, or both: they say yes to the step that takes the removed keys off the lists. */
   readonly proofs?: readonly LogPrincipalIdentity[]
+}
+
+export interface Removed {
+  /** From when on every reader refuses what the removed keys sign (`removeDevice`). */
+  readonly refusedFromMs: number | null
+  /** Whether the pages that go by this log hear of it now, or only once one of the devices that it names is open again. */
+  readonly stands: RemovalStands
 }
 
 /** Whether something else stood in the way of a step that only comes along with another act: that act is done, and the step can be asked for again. */
@@ -3827,7 +3835,7 @@ export class LogApplicationSession {
     if (source !== null) {
       const { logId, domain = AUTHORITY_DOMAIN, topics, ...rule } = source, people = domain === AUTHORITY_DOMAIN
       said = (await import('@chronolog/state-tree/shown')).sourceValue(name, {
-        of: [logId, domain], at: people ? [['seats'], ['audience']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
+        of: [logId, domain], at: people ? [['seats'], ['audience'], ['registers']] : topics?.map(topic => ['topic', topic]) ?? [['topic']],
         need: null, who: null, sample: null, old: null, age: people && this.approvalScope === 'every' ? STRICT_AGE_MS : null, stronger: 'follow', from: null, ...rule,
       })
     }
@@ -4612,10 +4620,10 @@ export class LogApplicationSession {
    * and with one of them after the days, by itself. Null: these keys are not enough, and somebody else has to say yes (`signersWaiting`).
    * Asked again for a device that is gone already, it does what is left.
    */
-  async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
+  async removeDevice(principalHex: string, options: RemovalOptions = {}): Promise<Removed> {
     const id = principalOf(principalHex)
     if (this.session.authority?.latest().registers.revoked.has(id) !== true) await this.#removeDevice(id)
-    return this.#signsNoMore([id], options.proofs)
+    return this.#removed([id], options.proofs)
   }
 
   /**
@@ -4625,7 +4633,7 @@ export class LogApplicationSession {
    * brings them back, only a new grant to the account or a new invitation. An administrator does it who
    * holds everything they hold, or they do it themselves from a device the page approved. `proofs` and the answer as there.
    */
-  async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<{ readonly refusedFromMs: number | null }> {
+  async removePerson(person: string | SeatOfPerson, options: RemovalOptions = {}): Promise<Removed> {
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) throw new Error('SESSION_NOT_SYNCED')
     const by = typeof person === 'string' ? [accountSubject(person)] : this.#whoHas(person)
@@ -4641,13 +4649,24 @@ export class LogApplicationSession {
     // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
     if (keys.has(this.id)) await this.#authority([removal])
     else if (keys.size > 0 || typeof person !== 'string' || !regs.removedPeople.has(person)) await this.#remove(removal)
-    return this.#signsNoMore([...all], options.proofs)
+    return this.#removed([...all], options.proofs)
   }
 
   /** Who is here by this seat: accounts, and keys without one. */
   #whoHas([source, seat]: SeatOfPerson): readonly string[] {
     return [...new Set([...this.session.authority!.latest().registers.groupMembers.values()].flatMap(m => (m.seen?.seat === seat && fromOf(m.group)!.source === source ? [m.member] : [])))]
   }
+
+  async #removed(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<Removed> {
+    // First: the step may have to wait for days, and whoever goes by this log hears of it now
+    const proof = proofs.find(p => p.id in this.#signersDesk.regs().signers.proofs)
+    if (proof === undefined) await this.#signRights()
+    else await this.session.signEarly(proof)
+    return { stands: await this.session.removalStands(ids), ...await this.#signsNoMore(ids, proofs) }
+  }
+
+  /** How far the removal of a device that was removed goes by now (`Removed.stands`): it changes once somebody signs who does that for this log. */
+  removalStands(principalHex: string): Promise<RemovalStands> { return this.session.removalStands([principalOf(principalHex)]) }
 
   /** The step that takes keys off the lists, and from when on every reader has it. This device takes their place where it signs nothing yet. */
   async #signsNoMore(ids: readonly PrincipalId[], proofs: readonly LogPrincipalIdentity[] = []): Promise<{ readonly refusedFromMs: number | null }> {
@@ -6385,7 +6404,11 @@ export class LogApplicationSession {
   #rightsTimer: ReturnType<typeof setTimeout> | null = null
   /** Whatever goes by this log's rights hears of a change as soon as it is final: enough of its signers sign that state (`LogSession.signRights`), and the others only if those don't. */
   async #signRights(): Promise<void> {
-    if (!this.#signsStates()) return
+    // What it took from somebody it says early. The word of one who signs counts so by itself, where it takes more
+    if (!this.#signsStates()) {
+      await this.session.signEarly().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed') })
+      return
+    }
     const { need } = this.session.authority!.latest().registers.signerLists.get('roots')!, turn = Math.max(0, this.#stateSigners().indexOf(this.id) + 1 - need)
     const left = await this.session.signRights(Math.min(turn, MAX_RIGHTS_TURNS) * RIGHTS_TURN_MS).catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed'); return null })
     if (left === null || this.#rightsTimer !== null) return

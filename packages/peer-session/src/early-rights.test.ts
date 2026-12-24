@@ -1,0 +1,114 @@
+/** Whoever takes somebody's right away takes it everywhere, also where nobody who signs for their log is there (docs/SHOWN.md §1). */
+import { PAGE } from '@chronolog/authority'
+import { afterEach, expect, it } from 'vitest'
+import type { LogApplicationSession } from './log-application.js'
+import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { both, closeAll, grant, says, service, until } from './seats-between-logs.fixture.js'
+import { votesDomain } from './entry-log.js'
+import { signedVote } from './votes.fixture.js'
+
+afterEach(closeAll)
+
+const [passkey, code] = [createLogIdentity(), createLogIdentity()]
+/** Olga's Home, for which her phone signs, with a second and a third device of hers that don't, on somebody else's page. */
+async function olgas(there = service(), here = there) {
+  const phone = createLogIdentity(), all = await both(there, here, { owner: phone, pageOwner: createLogIdentity(), begins: { creatorAccountId: 'olga', signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } } } })
+  const [laptop, tablet, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], { home, page, ann, ben, joins, writes } = all
+  for (const who of [laptop, tablet]) await says(home.owner, { relation: 'admit', principalHex: who.id, accountId: 'olga' })
+  await says(home.owner, { relation: 'admit', principalHex: cem.id }, grant(`pid:${cem.id}`, 'writer'))
+  const own = new Map<LogPrincipalIdentity, LogApplicationSession>()
+  for (const who of [ann, ben, cem, phone, laptop, tablet]) own.set(who, (await joins(who)).own)
+  const b = await page.device(ben), stands = (...who: LogPrincipalIdentity[]) => who.map(({ id }) => b.session.authority!.can(id, 'write', PAGE, Date.now()))
+  expect(await writes(b)).toBe(true)
+  expect(stands(ann, ben, phone, laptop, tablet)).toEqual([true, true, true, true, true])
+  /** Only this one is open from now on, and those who read the page. */
+  const alone = async (who: LogPrincipalIdentity) => { await home.owner.close(); await page.owner.close(); for (const [one, app] of own) if (one !== who) await app.close(); return own.get(who)! }
+  const hears = (who: readonly LogPrincipalIdentity[], is: readonly boolean[]) => until(async () => { await b.sync(); return stands(...who) }, is, 10_000)
+  return { ...all, own, b, cem, phone, laptop, tablet, alone, stands, hears }
+}
+
+it('of three devices only the third is there, which signs nothing: whom it removes is out on another page within seconds', async () => {
+  const { page, ann, ben, cem, tablet, alone, hears, writes, b } = await olgas(), t = await alone(tablet), a = await page.device(ann)
+  const { stands } = await t.removeDevice(ann.id), from = Date.now()
+  expect(stands).toEqual({ in: 'everywhere', waitsFor: [] })
+  await hears([ann, ben], [false, true])
+  expect(Date.now() - from).toBeLessThan(5_000)
+  // The same for a right alone
+  await says(t, { relation: 'revoke_grant', subject: `pid:${cem.id}`, role: 'writer', target: PAGE })
+  await hears([cem, tablet, ben], [false, true, true])
+  expect(await writes(a)).toBe(false)
+  const late = await a.write('notes', 'add', { text: 'still here' }).catch(() => null)
+  await a.sync().catch(() => undefined)
+  await b.sync()
+  expect(late === null ? undefined : b.session.knownFact('app', late.id)).toBeUndefined()
+}, 60_000)
+
+it('the same between two services, by a device that has both logs open', async () => {
+  const { page, ann, ben, tablet, alone, stands, b } = await olgas(service(), service()), t = await alone(tablet), there = await page.device(tablet)
+  await t.removeDevice(ann.id)
+  there.hearFrom(t)
+  await until(async () => { await t.sync(); await there.sync(); await b.sync(); return stands(ann, ben) }, [false, true])
+}, 60_000)
+
+it('a phone that signs is lost, and a new one with nothing but the passkey locks it out everywhere at once', async () => {
+  const { home, ann, ben, phone, laptop, tablet, alone, hears, stands } = await olgas(), t = await alone(tablet)
+  // By itself this device can't: the phone could say the same of it
+  const mine = await t.removeDevice(phone.id)
+  expect(mine.stands).toEqual({ in: 'here', waitsFor: [] })
+  await new Promise(r => setTimeout(r, 1_500))
+  await hears([phone, ben], [true, true])
+  const { stands: now } = await t.removeDevice(phone.id, { proofs: [passkey] })
+  expect(now).toEqual({ in: 'everywhere', waitsFor: [] })
+  await hears([phone, laptop, tablet, ben], [false, true, true, true])
+  // Whoever has the phone goes on signing, and says that Ann is gone
+  const thief = await home.device(phone).catch(() => null)
+  await thief?.session.signRights().catch(() => null)
+  await new Promise(r => setTimeout(r, 1_500))
+  await hears([ann, phone, tablet], [true, false, true])
+  expect(stands(laptop)).toEqual([true])
+}, 90_000)
+
+it('a passkey is asked once, also with no service within reach: its word goes out with the removal', async () => {
+  const { home, ben, phone, tablet, alone, hears } = await olgas()
+  await (await alone(tablet)).close()
+  let there = true
+  const t = await home.device(tablet, () => there)
+  there = false
+  expect((await t.removeDevice(phone.id, { proofs: [passkey] })).stands.in).toBe('here')
+  await hears([phone, tablet], [true, true])
+  there = true
+  await until(async () => { await t.sync().catch(() => undefined); return (await t.removalStands(phone.id)).in }, 'everywhere')
+  await hears([phone, tablet, ben], [false, true, true])
+}, 60_000)
+
+it('whoever stole a phone that signs puts out the new one: with passkey and code the owner has it all back', async () => {
+  const { home, ann, ben, phone, laptop, tablet, own, joins, hears } = await olgas(), thief = home.owner, t = own.get(tablet)!
+  await thief.removeDevice(laptop.id)
+  await until(async () => { await thief.sync(); return (await thief.removalStands(laptop.id)).in }, 'everywhere')
+  await hears([laptop, tablet, ben], [false, true, true])
+  await t.sync()
+  const { stands, refusedFromMs } = await t.removeDevice(phone.id, { proofs: [passkey, code] })
+  expect([stands.in, refusedFromMs! <= Date.now() + 1_000]).toEqual(['everywhere', true])
+  await hears([phone, tablet], [false, true])
+  // The tablet signs from now on. Whatever the phone says of the Home counts nowhere
+  await expect(thief.removeDevice(ann.id)).rejects.toThrow()
+  await thief.session.signRights().catch(() => null)
+  const anew = createLogIdentity()
+  await says(t, { relation: 'admit', principalHex: anew.id, accountId: 'olga' })
+  await joins(anew, t)
+  await hears([phone, anew, tablet, ann, ben], [false, true, true, true, true])
+}, 120_000)
+
+it('an administrator puts the owner out neither at home nor elsewhere, and no service passes on what isn\'t so', async () => {
+  const { home, ann, ben, phone, laptop, tablet, own, alone, hears } = await olgas()
+  await says(home.owner, grant(`pid:${ann.id}`, 'admin'))
+  await until(async () => { await home.owner.sync(); await own.get(ann)!.sync(); return (await own.get(ann)!.session.seatFor('home', ['admin'])) !== null }, true)
+  const admin = await alone(ann)
+  for (const who of [phone, laptop, tablet]) await expect(admin.removeDevice(who.id)).rejects.toThrow()
+  expect((await admin.removeDevice(ben.id)).stands.in).toBe('everywhere')
+  // Said of a state that never was
+  const step = admin.session.authority!.latest().registers.signers.step, at = Date.now()
+  const vote = await signedVote(ann, { logId: home.genesis.logId, domain: 'authority', at, root: { through: at, authority: at, root: new Uint8Array(32).fill(7) }, under: step })
+  expect(await home.host.submitEntries(home.genesis.logId, { domain: votesDomain('authority'), items: [vote] })).toMatchObject([{ ok: false }])
+  await hears([phone, laptop, tablet, ben], [true, true, true, false])
+}, 60_000)

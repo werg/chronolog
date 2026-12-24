@@ -35,7 +35,7 @@ const hex = 'c'.repeat(64)
 
 /** Takes any root and any seat: what is asked here is what comes of them. */
 const believes: ShownCheck = {
-  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true,
+  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true, early: () => ({ refused: 'none here' }),
   take: ({ of, root, rows }, record) => ({ record, takes: [], ended: false, given: { of, root, by: { throughMs: T0, authorityMs: T0, step: { number: 0, hash: hex }, weight: 1 },
     rows: rows.map(({ path }) => (path[0] === 'seats' ? { path, found: 'record' as const, value: new Uint8Array(64), taken: null } : { path, found: 'value' as const, value: 0xffff_ffff, taken: null })) } }),
 }

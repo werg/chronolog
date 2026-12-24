@@ -8,7 +8,7 @@ import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-key
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC, logSignalDomain } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
-import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
+import { bringsSource, decodeAnyEntry, decodeEntry, flowRulePermitsRead, readEntry, readVoteRoot, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, type NegentropyMessage, type ShownCheck, spendGuest, encodeKernelCbor } from '@chronolog/kernel'
 import { claimsIn } from '@chronolog/derivations'
 import {
   ContentAddressedStore,
@@ -39,7 +39,7 @@ import { voteOf, type Vote } from './vote-book.js'
 import { shownCheck } from './shown-check.js'
 import { logOf } from './authority-sources.js'
 import { AuthorityRoots } from './authority-roots.js'
-import { newsBetween, type SignedAuthority } from './seats-between-logs.js'
+import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
 import { keysChanged } from './layered-map.js'
 import { LISTED_AT_ONCE, signVote, type OwnVote } from './own-votes.js'
@@ -198,6 +198,8 @@ async function readTogether<T extends readonly unknown[]>(...reads: { [K in keyo
 /** Where entries, their author-time index and what this service owes as a voter live, beside `LogStoreKeys`. */
 /** So many logs' authorities stand ready as trees for the logs that go by them. */
 const MAX_TREES = 8
+/** So many keys' early words of an authority are looked at, and so often in a row a log is told what is new. */
+const MAX_EARLY = 4, TELL_TURNS = 3
 /** A root of the authority that a signer signed, and the vote it stands in. */
 interface SignedRights { readonly copy: string; readonly under: StepName; readonly through: number; readonly root: string }
 const EntryKeys = {
@@ -878,27 +880,35 @@ export class LogService {
     return trees
   }
 
-  /** The newest state of a log's authority that enough of its signers signed, and what shows rows of it. */
-  async #signedAuthority(log: HostLogState): Promise<{ readonly signed: SignedAuthority; readonly access: ShowRowsAccess } | null> {
-    const { logId } = log.genesis, { lists } = signersOf(logId, log.authority), { need, signers } = lists.get(rootsList(lists, AUTHORITY_DOMAIN))!, { step } = log.authority.signers
+  /** The newest state of a log's authority that enough of its signers signed, what single keys said of it since, and what shows rows of both. */
+  async #signedAuthority(log: HostLogState): Promise<{ readonly signed: SignedAuthority | null; readonly early: readonly EarlyAuthority[]; readonly access: ShowRowsAccess } | null> {
+    const { logId } = log.genesis, { lists } = signersOf(logId, log.authority), { need, signers } = lists.get(rootsList(lists, AUTHORITY_DOMAIN))!, { step, proofs } = log.authority.signers, all: { readonly by: PrincipalId; readonly at: SignedRights }[] = []
     const prefix = EntryKeys.signedRights(logId), given = new Map<string, { weight: number; at: SignedRights[] }>()
     for (const { key, value } of await this.#scan(prefix)) {
       const at = decodeRecord<SignedRights>(value), signer = signers[key.slice(prefix.length)]
+      if (sameStep(at.under, step)) all.push({ by: key.slice(prefix.length) as PrincipalId, at })
       if (signer === undefined || signer.since > step.number || !sameStep(at.under, step) || at.through >= signer.until * 60_000) continue
       const one = given.get(`${at.through}/${at.root}`) ?? { weight: 0, at: [] }
       given.set(`${at.through}/${at.root}`, { weight: one.weight + signer.weight, at: [...one.at, at] })
     }
     const last = [...given.values()].filter(g => g.weight >= need).sort((a, b) => b.at[0]!.through - a.at[0]!.through)[0]?.at
-    if (last === undefined) return null
-    const throughMs = last[0]!.through, registers = this.#registersBeforeInFold(log, await this.#authorityFold(log), throughMs + 1), trees = this.#treesOf(logId)
-    // It says of the log what this service doesn't find in it: not all is here, or its signers lie
-    if (trees.rootOf(registers) !== last[0]!.root) return null
+    const later = all.filter(({ at }) => at.through > (last?.[0]!.through ?? 0)).sort((a, b) => Number(b.by in proofs) - Number(a.by in proofs) || b.at.through - a.at.through).slice(0, MAX_EARLY)
+    if (last === undefined && later.length === 0) return null
+    const fold = await this.#authorityFold(log), trees = this.#treesOf(logId)
+    /** The registers these signed. Null: it says of the log what this service doesn't find in it: not all is here, or its signers lie. */
+    const signedOf = ({ through, root }: SignedRights): AuthorityRegisters | null => { const registers = this.#registersBeforeInFold(log, fold, through + 1); return trees.rootOf(registers) === root ? registers : null }
+    const registers = last === undefined ? null : signedOf(last[0]!)
     const open = async (domain: string, ids: Iterable<string>) => (await Promise.all([...ids].map(id => this.#storedCopy(logId, domain, id)))).flatMap(row => row?.entry === undefined ? [] : [{ entry: row.entry, sealing: null }])
-    const votes = (await open(votesDomain(AUTHORITY_DOMAIN), last.map(v => v.copy))).map(showRoot)
+    const shown = async (copies: readonly string[]) => (await open(votesDomain(AUTHORITY_DOMAIN), copies)).map(showRoot)
+    const votes = registers === null ? [] : await shown(last!.map(v => v.copy)), early: EarlyAuthority[] = []
+    for (const { by, at } of later) {
+      const state = signedOf(at), [vote] = state === null ? [] : await shown([at.copy])
+      if (state !== null && vote !== undefined) early.push({ throughMs: at.through, by, vote, registers: state })
+    }
     const made = await open(AUTHORITY_DOMAIN, [...log.authority.signerSteps.values()].flatMap(s => [s.ask, ...s.words]))
-    const by = [...votes.map(v => v.head.by), ...made.flatMap(({ entry }) => signersIn(readEntry(decodeEntry(entry))))], known = await this.#keysOf(logId, [...new Set(by.map(id => bytesToHex(id) as PrincipalId))])
+    const by = [...votes.map(v => v.head.by), ...early.map(e => e.vote.head.by), ...made.flatMap(({ entry }) => signersIn(readEntry(decodeEntry(entry))))], known = await this.#keysOf(logId, [...new Set(by.map(id => bytesToHex(id) as PrincipalId))])
     return {
-      signed: { throughMs, votes, registers },
+      signed: registers === null ? null : { throughMs: last![0]!.through, votes, registers }, early,
       access: {
         logId, keyOf: id => known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null,
         states: { reading: () => Promise.reject(new Error('SHOW_STATE: a service shows only the authority')) },
@@ -919,11 +929,12 @@ export class LogService {
     })).map(key => key.slice(prefix.length))
     let told = 0
     // A call for each: nobody waits for all of them
-    for (const follower of followers) told += await this.#run(async () => {
+    for (const follower of followers) for (let turn = 0, more = 1; turn < TELL_TURNS && more > 0; turn++) told += more = await this.#run(async () => {
       const [log, page] = [await this.#findLog(logId), await this.#findLog(follower)], from = log === null || page === null ? null : await this.#signedAuthority(log)
       if (page === null) this.#del(prefix + follower)
       if (from === null || page === null) return 0
-      const news = await newsBetween(page.authority, from.access, from.signed)
+      const signed = from.signed === null ? [] : await newsBetween(page.authority, from.access, from.signed)
+      const news = signed.length > 0 ? signed : await earlyBetween(page.authority, from.access, from.signed, from.early)
       for (const [i, { says, shown }] of news.entries()) {
         const { entry, keys } = createAuthorityEntry({ logId: follower, author: this.identity, authorTimeMs: Math.max(this.#now(), page.authority.timeMs) + i, assertions: says, shown })
         const res = await this.#submitAuthorityEntry(follower, { entry, keys })
@@ -2403,6 +2414,20 @@ export class LogService {
     } catch (err) { throwHostFault(err); return { ok: false, code: 'ENTRY_INVALID', reason: errorMessage(err) } }
   }
 
+  /**
+   * Whether this vote says early, for the logs that go by this one, what its authority is (docs/SHOWN.md §1): one of the owner's proofs or a device that is on the log, of the time
+   * of an entry there, and once for each. So nobody fills the log by it. Whether it is so is looked at when it is passed on (`#signedAuthority`).
+   */
+  async #saysEarly(log: HostLogState, entry: ReturnType<typeof decodeAnyEntry>, by: PrincipalId): Promise<boolean> {
+    const { authority } = log, { logId } = log.genesis
+    if (authority.askedMs === 0 || 'sealing' in entry || !(by in authority.signers.proofs || (isJoined(authority, by) && !authority.revoked.has(by)))) return false
+    const said = readVoteRoot(entry.parts.filter(([name]) => name !== 'after')), of = said?.root ?? null
+    if (said === null || of === null || of.through === null || of.authority !== of.through || entry.parts.some(([name]) => !['after', 'under', 'root'].includes(name))) return false
+    const had = await this.#get<SignedRights>(EntryKeys.signedRights(logId) + by)
+    if (had !== null && had.through >= of.through) return false
+    return this.#registersBeforeInFold(log, await this.#authorityFold(log), of.through + 1).timeMs === of.through
+  }
+
   /** Whether this key signs the log's roots, or a policy of `domain` names it, or a role that it held at some state of the authority. */
   async #mayVote(log: HostLogState, domain: string, by: PrincipalId): Promise<boolean> {
     if ((log.authority.domainFinality.get(domain) ?? []).some(({ verifier: { policy } }) => isSequencePolicy(policy) && sequenceMembers(policy).some(m => principalOf(m.key) === by))) return true
@@ -2561,7 +2586,7 @@ export class LogService {
     // Either way its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
     if (on !== null) {
-      if (!await this.#mayVote(log, on, by)) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
+      if (!await this.#mayVote(log, on, by) && !(on === AUTHORITY_DOMAIN && await this.#saysEarly(log, outer.entry, by))) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
     } else if (!hidden) {
       // One that takes another over: its importer writes as a member. The command's author is judged as if it
       // wrote here at that time: a member's write, or a guest's

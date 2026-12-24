@@ -18,5 +18,5 @@ it('the vectors come out as they say, with every way a part can go', () => {
     expect(got, `case ${i}`).toBe(out)
     ways.add(out.startsWith('shown:') ? out : 'taken')
   }
-  expect([...ways].sort()).toEqual(['shown:ended', 'shown:few', 'shown:form', 'shown:kind', 'shown:old', 'shown:path', 'shown:proof', 'shown:root', 'shown:source', 'shown:step', 'shown:word', 'taken'])
+  expect([...ways].sort()).toEqual(['shown:early', 'shown:ended', 'shown:few', 'shown:form', 'shown:kind', 'shown:old', 'shown:path', 'shown:proof', 'shown:root', 'shown:source', 'shown:step', 'shown:word', 'taken'])
 }, 60_000)

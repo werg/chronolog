@@ -53,7 +53,7 @@ export class PathError extends Error {
 }
 
 /** The entry's id and its author, both in hex, and its parts, if its author signed them in this log. */
-function opened({ head, parts, seal, sealing }: ShownEntry, log: string, keyOf: KeyOf): { readonly id: string; readonly author: string; readonly parts: readonly EntryPart[] } {
+export function opened({ head, parts, seal, sealing }: ShownEntry, log: string, keyOf: KeyOf): { readonly id: string; readonly author: string; readonly parts: readonly EntryPart[] } {
   const no = (reason: string) => new PathError('PATH_ENTRY', reason)
   if (bytesToHex(head.log) !== log) throw no('it is from another log')
   const key = keyOf(head.by)

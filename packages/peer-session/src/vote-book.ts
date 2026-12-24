@@ -167,7 +167,7 @@ export interface AgreedRoot {
   readonly votes: readonly string[]
 }
 /** What a signer gave the cut `through` under one step and one state of the authority. */
-export interface GivenRoot { readonly under: StepName; readonly through: number; readonly authority: number; readonly root: string; readonly atMs: number }
+export interface GivenRoot { readonly under: StepName; readonly through: number; readonly authority: number; readonly root: string; readonly atMs: number; readonly vote: string }
 interface CutRoot extends GivenRoot { vote: string; atMs: number; two: boolean }
 
 /** `unsigned`: it counts for nothing until a signed vote of the same voter follows it. */
@@ -324,6 +324,9 @@ export class VoteBook implements Votes {
 
   /** The roots with a cut that `by` gave, whoever that is, under any step. */
   rootsBy(by: string): Iterable<GivenRoot> { return this.#roots.get(by)?.values() ?? [] }
+
+  /** Whoever gave a root with a cut. */
+  get gaveRoots(): Iterable<string> { return this.#roots.keys() }
 
   /** Forget the roots of cuts before `throughMs`, once this device goes by one there. */
   forgetRoots(throughMs: number): void {

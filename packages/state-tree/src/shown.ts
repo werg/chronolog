@@ -7,9 +7,9 @@
  */
 import { firstListsHash, goesOver, isListSettings, isSignerKey, isSignerList, isSignersNow, listHeadHash, MAX_WEIGHT, memberDigest, membersRoot, signerListHash, signersNowHash, stepHash, type OwnerKeys, type Signer, type SignerList, type SignersNow } from '@chronolog/authority/signers'
 import { bytesToHex, equalBytes, hexToBytes, HostFaultError, NO_STEP, sameStep, type Path, type StepName } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type Given, type HeldRoot, type KeyOf, type OnceMark, type ShownPart, type ShownRows, type SourceOf, type WholeKey } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, headValues, isPath, keysBeside, onceMark, readHeadAndSeal, readShown, sealValues, shownGenesisValue, type EntryPart, type EarlyWord, type Given, type HeldRoot, type KeyOf, type OnceMark, readVote, type SeatOpened, type ShownMay, type ShownPart, type ShownRows, type SourceOf, type WholeKey } from '@chronolog/kernel'
 import { checkAll, type Answer } from './check.js'
-import { checkRoot, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
+import { checkRoot, opened, PathError, rootsList, walkSteps, type LogSigners, type ShownEntry, type ShownStep } from './signers.js'
 
 // What a domain keeps of a source
 
@@ -49,6 +49,8 @@ export interface SourceRecord {
   readonly ended: SourceEnd | null
 }
 export const MAX_HELD_ROOTS = 16
+/** So much later than the entry that shows it may a root be: clocks differ. */
+export const MAX_AHEAD_MS = 60_000
 /** A record keeps so many steps, so that a word under one of them still counts while the source goes on. */
 export const MAX_HELD_STEPS = 16
 
@@ -82,7 +84,7 @@ const SOURCE_NAME = /^[A-Za-z0-9._-]{1,64}$/u
 
 // Whose word a root is
 
-export type ShownErrorCode = 'shown:form' | 'shown:kind' | 'shown:word' | 'shown:proof' | 'shown:source' | 'shown:path' | 'shown:step' | 'shown:few' | 'shown:old' | 'shown:ended' | 'shown:root' | 'shown:taken'
+export type ShownErrorCode = 'shown:form' | 'shown:kind' | 'shown:word' | 'shown:proof' | 'shown:source' | 'shown:path' | 'shown:step' | 'shown:few' | 'shown:early' | 'shown:old' | 'shown:ended' | 'shown:root' | 'shown:taken'
 /** Why an entry that shows this is refused. */
 export class ShownError extends Error {
   constructor(readonly code: ShownErrorCode, readonly reason: string) { super(`${code}: ${reason}`); this.name = 'ShownError' }
@@ -105,6 +107,8 @@ export interface Word {
   readonly weight: number
   readonly need: number
   readonly total: number
+  /** It is one key's word, and stands for nothing unless its reader takes that (`takeWord`). */
+  readonly early?: EarlyWord
 }
 
 /** An entry shown in parts, as it stands in a word. */
@@ -129,13 +133,17 @@ export function listValues(list: SignerList, ids: ReadonlySet<string> | null): r
 }
 const NONE = new Uint8Array(32)
 
+/** An early word in place of the votes: one key's vote on its own log's authority, and the seats that show what this key may do there. */
+export interface EarlyVote { readonly vote: ShownEntry; readonly opens: readonly SeatOpened[] }
+const openValues = ({ device, seat, cohort, until, slots }: SeatOpened): readonly unknown[] => [device, seat, cohort, until, slots]
+
 /** The word for a root. With `steps` it shows whole lists, since the rule by which one follows from another looks at everybody; else those who signed, on the list that counts. */
-export function wordValues(start: WordStart, { signers, lists }: Pick<LogSigners, 'signers' | 'lists'>, domain: string, steps: readonly ShownStep[], votes: readonly ShownEntry[]): readonly unknown[] {
-  const { step: _step, former: _former, ...now } = signers, counts = rootsList(lists, domain), whole = steps.length > 0, by = new Set(votes.map(v => bytesToHex(v.head.by)))
-  const from = [whole ? now : signersNowHash(now), [...lists].sort(([a], [b]) => (a < b ? -1 : 1)).map(([purpose, list]) => [purpose, whole ? listValues(list, null) : purpose === counts ? listValues(list, by) : signerListHash(list)])]
+export function wordValues(start: WordStart, { signers, lists }: Pick<LogSigners, 'signers' | 'lists'>, domain: string, steps: readonly ShownStep[], votes: readonly ShownEntry[] | EarlyVote): readonly unknown[] {
+  const early = 'vote' in votes, { step: _step, former: _former, ...now } = signers, counts = rootsList(lists, domain), whole = steps.length > 0, by = new Set(early ? [] : votes.map(v => bytesToHex(v.head.by)))
+  const from = [whole || early ? now : signersNowHash(now), [...lists].sort(([a], [b]) => (a < b ? -1 : 1)).map(([purpose, list]) => [purpose, whole ? listValues(list, null) : purpose === counts ? listValues(list, by) : signerListHash(list)])]
   return [
     'genesis' in start ? ['genesis', ...from, [start.genesis.part, start.genesis.salt, start.genesis.place, start.genesis.way]] : ['step', ...from, start.number, start.before, start.changes],
-    steps.map(stepValues), ['votes', ...votes.map(shownValues)],
+    steps.map(stepValues), early ? ['early', shownValues(votes.vote), votes.opens.map(openValues)] : ['votes', ...votes.map(shownValues)],
   ]
 }
 
@@ -172,6 +180,25 @@ function stepOf(v: unknown): ShownStep {
     return [key, as]
   })
   return { ask: shownOf(ask), words: words.map(shownOf), kinds: Object.fromEntries(known) }
+}
+
+/** At most as many as may sign, and the one who says it. */
+const MAX_OPENS = 257, MAX_SLOTS_SHOWN = 1024
+function openOf(v: unknown): SeatOpened {
+  const [device, seat, cohort, until, slots] = listOf(v, 5, 'an opened seat has its device, its number, a cohort, its end and its slots')
+  if (!bytesOf(device, 32) || !isMs(seat) || !isMs(cohort) || !isMs(until) || !(slots instanceof Uint8Array) || slots.length > MAX_SLOTS_SHOWN) throw no('an opened seat is wrong')
+  return { device, seat, cohort, until, slots }
+}
+/** What one key says of its log's authority: a state by the rights of the same time, under the step that was the last one then. */
+function earlyOf({ log, signers }: LogSigners, domain: string, values: readonly unknown[], root: Uint8Array, key: KeyOf): Pick<Word, 'root' | 'throughMs' | 'authorityMs'> & { readonly early: EarlyWord } {
+  const [, shown, opens] = listOf(values, 3, 'an early word has its vote and seats')
+  if (domain !== 'authority' || signers.devices === NOBODY.devices) throw no('only of an authority, and with those who sign there')
+  if (!Array.isArray(opens) || opens.length > MAX_OPENS) throw no('an early word has its vote and seats')
+  const vote = voteOf(shown), said = readVote(vote.head, opened(vote, log, key).parts), of = said?.root ?? null
+  if (vote.head.domain !== `votes/${domain}` || said === null || of === null || of.through === null || of.authority !== of.through) throw no('it says no state of the authority')
+  if (!sameStep(said.under, signers.step)) throw no('it stands under another step')
+  if (!equalBytes(of.root, root)) throw no('it is for another root')
+  return { root: bytesToHex(root), throughMs: of.through, authorityMs: of.authority, early: { by: bytesToHex(vote.head.by), devices: Object.keys(signers.devices).sort(), proofs: Object.keys(signers.proofs).sort(), opens: opens.map(openOf) } }
 }
 
 /** A list as it is shown, with only those signers that are, and its hash. */
@@ -244,7 +271,7 @@ const NOBODY: SignersNow = { devices: {}, proofs: {}, helpers: null, by: [], wai
 export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknown, keyOf: KeyOf): Word {
   const [start, steps, votes] = listOf(word, 3, 'it has where it starts, the steps and the votes')
   if (!Array.isArray(steps) || !Array.isArray(votes)) throw no('it has where it starts, the steps and the votes')
-  if (votes[0] !== 'votes') throw new ShownError('shown:kind', 'this version reads votes shown one by one')
+  if (votes[0] !== 'votes' && votes[0] !== 'early') throw new ShownError('shown:kind', 'this version reads votes shown one by one')
   const from = startOf([log, domain], start, steps.length > 0), key: KeyOf = by => { const known = keyOf(by); if (known === null) throw new ShownKeyMissing(by as Uint8Array); return known }
   const through: SeenStep[] = [{ ...plainStep(from.signers.step), made: null }]
   try {
@@ -256,6 +283,7 @@ export function readWord([log, domain]: SourceOf, root: Uint8Array, word: unknow
       if (number !== before.step.number + 1) throw no('its steps do not follow one another')
       through.push({ number, hash, made: { keys, at: (read.words.at(-1) ?? read.ask).head.at!, waitMs: before.need !== null || (keys.passkey && keys.code) ? 0 : before.waitMs } })
     }
+    if (votes[0] === 'early') return { through, by: [], weight: 0, need: 0, total: 0, ...earlyOf(last, domain, votes, root, key) }
     const { root: signed, signedBy, asOf } = checkRoot(last, domain, votes.slice(1).map(voteOf), key)
     if (!equalBytes(signed, root)) throw no('its votes are for another root')
     return { through, root: bytesToHex(root), ...asOf, by: Object.keys(signedBy.keys), weight: signedBy.weight, need: signedBy.need, total: signedBy.all }
@@ -287,24 +315,45 @@ function goOn(held: readonly SeenStep[], through: readonly SeenStep[]): { readon
   return { steps: [...held.slice(0, at + 1), ...through.slice(met + 1)].slice(-MAX_HELD_STEPS), fell: held.slice(at + 1) }
 }
 
-/** What a word makes of a record, and the root it was brought for. The record is the same object if nothing changed. */
-export function takeWord(record: SourceRecord, word: Word): { readonly record: SourceRecord; readonly held: HeldRoot } {
-  const { rule, ended } = record
-  if (ended !== null) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
-  assertEnough(word, rule)
-  const on = goOn(record.steps, word.through), step = plainStep(word.through.at(-1)!)
+/** Whether this root is of a time at which the next step was made: whoever signed it so was asked no more. */
+function overtaken(steps: readonly SeenStep[], { step, throughMs }: Pick<HeldRoot, 'step' | 'throughMs'>): boolean {
+  const at = steps.findIndex(s => sameStep(s, step)), made = at < 0 ? undefined : steps[at + 1]?.made
+  return made !== undefined && made !== null && throughMs >= made.at
+}
+
+/**
+ * What a word makes of a record, and the root it was brought for. The record is the same object if nothing changed. `at`: the entry's date.
+ * A signer that was taken off the list lies as it likes: what it says of the time after counts for nothing, and it can end the source no more.
+ */
+export function takeWord(record: SourceRecord, word: Word, at: number | null = null, barred: readonly string[] = []): { readonly record: SourceRecord; readonly held: HeldRoot } {
+  const { rule, ended } = record, on = goOn(record.steps, word.through), step = plainStep(word.through.at(-1)!)
+  // Of two roots for one time one signer lied. The next step says who signs from then on
+  if (ended !== null && !('split' in ended && on !== null && !sameStep(on.steps.at(-1)!, record.steps.at(-1)!))) throw new ShownError('shown:ended', 'this source counts for nothing until its rule is said anew')
+  if (word.early === undefined) assertEnough(word, rule)
+  if (word.by.some(id => barred.includes(id))) throw new ShownError('shown:word', 'one of those who signed was put out there')
   if (on === null) throw new ShownError('shown:step', 'it leads to no step that could follow those seen here')
   const { root, throughMs, authorityMs, weight } = word, held: HeldRoot = { root, throughMs, authorityMs, step, weight }
+  if (at !== null && throughMs > at + MAX_AHEAD_MS) throw new ShownError('shown:early', 'it is of a time that has not come')
+  if (overtaken(on.steps, held)) throw new ShownError('shown:step', 'who signs had changed by the time it is of')
+  if (word.early !== undefined) {
+    // It adds no root to the record: the next one of enough signers comes after it, whatever it said
+    if (on.fell.length > 0 || !sameStep(on.steps.at(-1)!, step)) throw new ShownError('shown:step', 'who signs there has changed')
+    if (throughMs <= (record.roots[0]?.throughMs ?? 0)) throw new ShownError('shown:old', 'enough signers said a newer one')
+    return { record: on.steps === record.steps ? record : { ...record, steps: on.steps, ended: null, roots: ended !== null ? [] : record.roots.filter(r => !overtaken(on.steps, r)) }, held }
+  }
   if (on.fell.length > 0 && rule.stronger === 'stop') return { record: { ...record, ended: { step } }, held }
-  const roots = record.roots.filter(r => !on.fell.some(gone => sameStep(gone, r.step)))
+  const roots = ended !== null ? [] : record.roots.filter(r => !on.fell.some(gone => sameStep(gone, r.step)) && (on.steps === record.steps || !overtaken(on.steps, r)))
   const other = roots.find(r => r.throughMs === throughMs && r.authorityMs === authorityMs && sameStep(r.step, step) && r.root !== root)
-  if (other !== undefined) return { record: { ...record, ended: { split: [other.root, root] } }, held }
+  if (other !== undefined) {
+    if (!sameStep(on.steps.at(-1)!, step)) throw new ShownError('shown:step', 'who signs has changed since, and another root of that time is held here')
+    return { record: { ...record, steps: on.steps, ended: { split: [other.root, root] } }, held }
+  }
   const newest = Math.max(throughMs, ...roots.map(r => r.throughMs)), stands = (r: HeldRoot) => rule.old === null || r.throughMs >= newest - rule.old
   if (!stands(held)) throw new ShownError('shown:old', 'a newer root was seen here')
   const has = roots.some(r => r.root === root && r.throughMs === throughMs && r.authorityMs === authorityMs)
   if (has && on.steps === record.steps) return { record, held }
   const next = (has ? roots : [...roots, held]).filter(stands).sort((a, b) => b.throughMs - a.throughMs || b.authorityMs - a.authorityMs || (a.root < b.root ? -1 : 1)).slice(0, MAX_HELD_ROOTS)
-  return { record: { ...record, steps: on.steps, roots: next }, held }
+  return { record: { ...record, steps: on.steps, roots: next, ended: null }, held }
 }
 
 /** The root that a record holds, or why it doesn't. */
@@ -365,11 +414,15 @@ function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: Ret
   })
 }
 
+const isEarly = (word: unknown): boolean => Array.isArray(word) && word.length === 3 && word.slice(0, 3).every(Array.isArray) && (word[2] as unknown[])[0] === 'early'
+const notHere = () => new ShownError('shown:kind', 'one key\'s word counts only where people come in by the source')
+const NOTHING_ELSE: ShownMay = { early: false, barred: [] }
+
 /**
  * One shown part, checked against the record of its source (null: it names none). `word`: how a device looks up what it found out before (`readWord`).
  * Throws a `ShownError` if the entry is to be refused. A record that has `ended` by it is to be kept, and nothing else goes by the entry.
  */
-export function takeShown(shown: ShownRows, record: SourceRecord | null, at: number | null, word: (of: SourceOf, root: Uint8Array, word: unknown) => Word): ShownTaken {
+export function takeShown(shown: ShownRows, record: SourceRecord | null, at: number | null, word: (of: SourceOf, root: Uint8Array, word: unknown) => Word, may: ShownMay = NOTHING_ELSE): ShownTaken {
   const { of, root } = shown
   if (of === null) {
     // Without a source nobody could tell whether it was taken before
@@ -377,6 +430,7 @@ export function takeShown(shown: ShownRows, record: SourceRecord | null, at: num
     return { given: readRows(shown, null).given, record: null, takes: [] }
   }
   if (typeof of !== 'string') {
+    if (isEarly(shown.word)) throw notHere()
     const said = word(of, root, shown.word)
     if (said.through[0]!.number !== 0) throw new ShownError('shown:step', 'a log that introduces itself starts at its genesis')
     const { throughMs, authorityMs, weight } = said
@@ -386,10 +440,12 @@ export function takeShown(shown: ShownRows, record: SourceRecord | null, at: num
   if (record === null) throw new ShownError('shown:source', `this domain has no source ${of}`)
   const { rule } = record
   const source: SourceOf = [hexToBytes(rule.of[0]), rule.of[1]]
-  const { record: next, held } = shown.word === null ? { record, held: heldRoot(record, root) } : takeWord(record, word(source, root, shown.word))
+  if (!may.early && isEarly(shown.word)) throw notHere()
+  const said = shown.word === null ? null : word(source, root, shown.word)
+  const { record: next, held } = said === null ? { record, held: heldRoot(record, root) } : takeWord(record, said, at, may.barred)
   if (next.ended === null) fitsRule(next, shown.rows, at)
   const read = readRows(shown, held)
-  return { given: read.given, record: next, takes: next.ended === null ? takenRows(source, read, at) : [] }
+  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at) : [] }
 }
 
 /**

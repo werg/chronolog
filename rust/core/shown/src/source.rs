@@ -8,6 +8,8 @@ use chronolog_signers::{goes_over, hash::*, Id, Keys, Step};
 
 pub const MAX_HELD_ROOTS: usize = 16;
 pub const MAX_HELD_STEPS: usize = 16;
+/// So much later than the entry that shows it may a root be: clocks differ.
+pub const MAX_AHEAD_MS: u64 = 60_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rule {
@@ -52,6 +54,12 @@ fn step(item: &Item) -> Option<Step> {
 }
 fn write_step(step: &Step) -> Vec<u8> {
     fields([("number", number(step.number)), ("hash", hex(&step.hash))])
+}
+/// Whether this root is of a time at which the next step was made: whoever signed it so was asked no more.
+fn overtaken(steps: &[Seen], root: &Root) -> bool {
+    let at = steps.iter().position(|s| s.step == root.step);
+    let next = at.and_then(|at| steps.get(at + 1)).and_then(|s| s.made);
+    next.is_some_and(|made| root.through_ms >= made.at)
 }
 fn bool(yes: bool) -> Vec<u8> {
     alloc::vec![if yes { 0xf5 } else { 0xf4 }]
@@ -204,9 +212,14 @@ impl Record {
         Some((steps, at + 1))
     }
 
-    /// What a word for `root` makes of the record. The root it was brought for comes back too.
-    pub fn take(&mut self, root: Id, word: &Word) -> Result<Root, Refused> {
-        if self.ended.is_some() {
+    /// What a word for `root` makes of the record. The root it was brought for comes back too. `at`: the entry's date.
+    pub fn take(&mut self, root: Id, word: &Word, at: Option<u64>) -> Result<Root, Refused> {
+        let on = self.go_on(&word.through);
+        let last = self.steps[self.steps.len() - 1].step;
+        let moves = |(steps, _): &(Vec<Seen>, usize)| steps[steps.len() - 1].step != last;
+        // Of two roots for one time one signer lied. The next step says who signs from then on
+        let split = matches!(self.ended, Some(End::Split(..))) && on.as_ref().is_some_and(moves);
+        if self.ended.is_some() && !split {
             return Err(Refused::Ended);
         }
         // Whether it is enough for this rule. That it is enough for the source's own list was seen before
@@ -224,7 +237,7 @@ impl Record {
         if signed as u128 * d as u128 <= n as u128 * of as u128 {
             return Err(Refused::Few);
         }
-        let (steps, stay) = self.go_on(&word.through).ok_or(Refused::Step)?;
+        let (steps, stay) = on.ok_or(Refused::Step)?;
         let step = word.through[word.through.len() - 1].step;
         let held = Root {
             root,
@@ -233,6 +246,12 @@ impl Record {
             step,
             weight: word.weight,
         };
+        if at.is_some_and(|at| held.through_ms > at.saturating_add(MAX_AHEAD_MS)) {
+            return Err(Refused::Early);
+        }
+        if overtaken(&steps, &held) {
+            return Err(Refused::Step);
+        }
         let fell = &self.steps[stay..];
         if !fell.is_empty() && self.rule.stops {
             self.ended = Some(End::Step(step));
@@ -241,7 +260,8 @@ impl Record {
         let mut roots: Vec<Root> = self
             .roots
             .iter()
-            .filter(|r| !fell.iter().any(|gone| gone.step == r.step))
+            .filter(|r| !split && !fell.iter().any(|gone| gone.step == r.step))
+            .filter(|r| steps == self.steps || !overtaken(&steps, r))
             .copied()
             .collect();
         let same_time =
@@ -251,7 +271,11 @@ impl Record {
             .filter(same_time)
             .find(|r| r.step == step && r.root != root)
         {
+            if steps[steps.len() - 1].step != step {
+                return Err(Refused::Step);
+            }
             self.ended = Some(End::Split(other.root, root));
+            self.steps = steps;
             return Ok(held);
         }
         let newest = roots
@@ -279,6 +303,7 @@ impl Record {
         roots.truncate(MAX_HELD_ROOTS);
         self.steps = steps;
         self.roots = roots;
+        self.ended = None;
         Ok(held)
     }
 

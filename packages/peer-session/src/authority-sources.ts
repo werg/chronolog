@@ -8,13 +8,16 @@
  * `from:<source>/<audience>` is a group like any other, only that nobody is put into it by name. A member keeps the seat's record as it was
  * shown last. When the audience's `lost` moves, everybody's seat is shown again, or the entry is refused: so nobody is left out by whoever
  * brings the news. A seat that is written anew puts its person out until they show it, which their own device does by itself.
+ *
+ * Whoever takes a right away there need not be one of those who sign roots, and none of those need be there. So the other log's word may come early, by one
+ * key (`ShownCheck.early`): it only puts out and shortens, and the next root of enough signers puts right whatever it said wrongly.
  */
 import { endMs, NEVER, onSignIn, readLeft, type LeftSeats } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import { personOf } from './authority-members.js'
 import { AUTHORITY_DOMAIN } from './authority-values.js'
-import { FoldInterruptedError, type Given, type ShownCheck, type ShownRows } from '@chronolog/kernel'
+import { FoldInterruptedError, type EarlyRight, type Given, type ShownCheck, type ShownRows } from '@chronolog/kernel'
 
 /** How a member of a followed audience was seen there last. */
 export interface SeenSeat {
@@ -34,6 +37,10 @@ export interface SourceRegister {
   readonly lost: Readonly<Record<string, number>>
   /** Seats of people who were removed here: only somebody who lets people in brings them back. */
   readonly out: readonly number[]
+  /** By audience: when somebody lost the right there, as an early word has it. Until enough signers said more, nobody comes in by a state from before. */
+  readonly early: Readonly<Record<string, number>>
+  /** Devices that sign for the source and that its owner put out there: until its next step their word counts for nothing here. */
+  readonly barred: readonly string[]
 }
 export interface SourceAssertion {
   readonly relation: 'source'
@@ -69,6 +76,8 @@ export interface SourceRows {
   /** Until when a cohort leads to an audience, by `<audience>/<cohort>`; null: it doesn't. */
   readonly cohorts: ReadonlyMap<string, number | null>
   readonly seats: ReadonlyMap<number, Uint8Array | null>
+  /** One key said it, and may put out these. */
+  readonly early?: EarlyRight
 }
 /** What was shown of a topic's state, by path (`JSON.stringify`): the value there, null for nothing. A map or a list is no value. */
 export type ShownValues = ReadonlyMap<string, unknown>
@@ -90,19 +99,29 @@ const malformed = (reason: string) => new SourceRefused('AUTHORITY_MALFORMED', r
 /** Check what an entry of the authority shows of its sources. A device that can't check yet doesn't answer: the fold waits. */
 export function takeSources(before: ReadonlyMap<string, SourceRegister>, shown: readonly ShownRows[], atMs: number, check: ShownCheck | undefined): TakenSources {
   if (shown.length > 0 && check === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_MISSING' })
-  const sources = new Map<string, SourceRegister>(), given = new Map<string, Given[]>(), ended: string[] = []
+  const sources = new Map<string, SourceRegister>(), given = new Map<string, Given[]>(), early = new Map<string, Given>(), ended: string[] = []
   for (const part of shown) {
     if (typeof part.of !== 'string') throw malformed('the authority goes by a source it has named, and by no other log')
     const source = sources.get(part.of) ?? before.get(part.of)
     if (source === undefined) throw new SourceRefused('AUTHORITY_SOURCE', `this log has no source ${part.of}`)
-    const taken = check!.take(part, source.record, atMs)
+    const taken = check!.take(part, source.record, atMs, { early: true, barred: source.barred })
     if ('refused' in taken) throw new SourceRefused('AUTHORITY_SOURCE', `${part.of}: ${taken.refused}`)
     if (taken.takes.length > 0) throw malformed('the authority takes nothing from another log')
-    if (taken.record !== source.record) sources.set(part.of, { ...source, record: taken.record })
+    if (taken.record !== source.record) sources.set(part.of, { ...source, record: taken.record, barred: stepOf(taken.record) === stepOf(source.record) ? source.barred : [] })
     if (taken.ended) { if (!ended.includes(part.of)) ended.push(part.of) }
-    else given.set(part.of, [...given.get(part.of) ?? [], taken.given])
+    else if (taken.given.early !== undefined) {
+      if (early.has(part.of)) throw malformed('an entry shows one early state of a source')
+      early.set(part.of, taken.given)
+    } else given.set(part.of, [...given.get(part.of) ?? [], taken.given])
   }
   const rows = new Map<string, SourceRows>(), values = new Map<string, ShownValues>()
+  for (const [name, said] of early) if (!ended.includes(name)) {
+    const { record } = (sources.get(name) ?? before.get(name))!, by = given.get(name) ?? [], plain = said.rows.filter(r => r.path[0] !== 'registers')
+    given.delete(name)
+    const early = check!.early(said, by, record)
+    if ('refused' in early) throw new SourceRefused('AUTHORITY_SOURCE', `an early state: ${early.refused}`)
+    rows.set(name, { ...rowsOf([{ ...said, rows: plain }], ageOf(record)), early })
+  }
   for (const [name, parts] of given) if (!ended.includes(name)) {
     const { record } = (sources.get(name) ?? before.get(name))!, root = bytesToHex(parts[0]!.root)
     if (parts.some(part => bytesToHex(part.root) !== root)) throw malformed('an entry shows a source under one root')
@@ -125,7 +144,10 @@ function rowsOf(parts: readonly Given[], age: number | null): SourceRows {
       else throw malformed('of a source the authority reads seats, and of an audience its cohorts, when it was lost last and by whom')
     }
   }
-  return { atMs: parts[0]!.by!.throughMs, age, lost, left, cohorts, seats }
+  const { throughMs } = parts[0]!.by!
+  // Nobody would come in again before that time
+  if ([...lost.values()].some(ms => ms !== null && ms > throughMs)) throw malformed('nobody has lost a right later than the state it stands in')
+  return { atMs: throughMs, age, lost, left, cohorts, seats }
 }
 
 /** Until when a seat is in an audience (ms), as these rows show it; null: it isn't. */
@@ -164,6 +186,8 @@ export function mayHaveLost({ seat, atMs }: Pick<SeenSeat, 'seat' | 'atMs'>, kno
 
 /** How old the newest root of a source may be. Whoever is in by it is out so long after the last one that showed them. */
 export const ageOf = (record: unknown): number | null => (record as { readonly rule: { readonly age: number | null } }).rule.age
+/** The hash of the last step of a source that an entry here has shown. */
+export const stepOf = (record: unknown): string => (record as { readonly steps: readonly { readonly hash: string }[] }).steps.at(-1)!.hash
 /** The time of the newest root of a source that an entry here has shown; null: none has. */
 export const heardOf = (record: unknown): number | null => (record as { readonly roots: readonly { readonly throughMs: number }[] }).roots[0]?.throughMs ?? null
 /** So long after the last root one is shown that changes nothing, so that people see that news still comes. */

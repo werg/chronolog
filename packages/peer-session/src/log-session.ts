@@ -214,6 +214,7 @@ import { type RootAnswer, checkRoot } from '@chronolog/state-tree/signers'
 import { keysChanged } from './layered-map.js'
 import { logOf, seatOver } from './authority-sources.js'
 import type { ShowRowsAccess, ShowRowsOptions, SignedState } from './show-rows.js'
+import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { SaidWithRows, SignedAuthority } from './seats-between-logs.js'
 import { type BlobReference, contentRootOf } from './content-bytes.js'
 import { type LogSessionCheckpointsAccess, addPastCheckpoints, exportCheckpoint, installCheckpoints, signedRoot, standingAt } from './log-session-checkpoints.js'
@@ -3121,6 +3122,40 @@ export class LogSession {
     return { throughMs: at.throughMs, votes, registers }
   }
 
+  /** What the early words of this log need of the session (`early-word.ts`). */
+  get #earlyAccess(): EarlyAccess {
+    return {
+      logId: this.logId, identity: this.identity, view: this.#authorityView, roots: this.#authorityRoots, entries: this.#entries, book: this.#votes.held(AUTHORITY_DOMAIN), served: this.host !== null, now: () => this.#now(),
+      signedMs: async () => (await this.#signedAuthority())?.throughMs ?? 0,
+      vote: async root => await this.#votes.vote(AUTHORITY_DOMAIN, () => ({ root })) !== null,
+      passKey: key => { this.keys.pass(key) },
+      refresh: async () => (await this.submitAuthority([{ relation: 'refresh', people: [] }])).ok,
+      sendVotes: () => this.#sendVotes().catch(() => undefined),
+    }
+  }
+
+  /**
+   * Say at once what the authority is now, where other logs go by it and this device took somebody's right away: until enough signers
+   * sign that, they put out whom this word may put out (docs/SHOWN.md §1). `proof`: one of the owner's proofs says it instead, and may put out
+   * also a device that signs. Whether it is said.
+   */
+  async signEarly(proof?: LogPrincipalIdentity): Promise<boolean> {
+    const registers = this.#authorityView?.latest().registers
+    if (registers === undefined || registers.askedMs === 0 || !this.#votesRead) return false
+    // Everybody says it of what they took themselves. Mostly there is nothing, and this comes with every sync
+    const lost = new Set([...registers.audiences.values()].map(a => a.lost)), took = this.#entries.of(AUTHORITY_DOMAIN).filter(({ head }) => head.at !== null && lost.has(head.at) && bytesToHex(head.by) === this.identity.id)
+    if (proof === undefined && took.length === 0) return false
+    return (await import('./early-word.js')).signEarly(() => this.#earlyAccess, Math.max(0, ...took.map(({ head }) => head.at!)), proof)
+  }
+
+  /** How far the removal of these devices goes: whether the logs that go by this one hear of it (`RemovalStands`). */
+  removalStands(gone: readonly PrincipalId[]): Promise<RemovalStands> {
+    return this.#whileOpen(async () => {
+      const signed = await this.#signedAuthority()
+      return (await import('./early-word.js')).removalStands(this.#earlyAccess, this.#showAccess, signed, gone)
+    })
+  }
+
   /** Changes whenever `#signedAuthority` may. */
   get rightsMark(): string { return `${this.finality(AUTHORITY_DOMAIN).finalThroughMs}/${this.#votes.held(AUTHORITY_DOMAIN)?.version ?? 0}` }
 
@@ -3189,8 +3224,10 @@ export class LogSession {
   /** What a log with these registers hasn't heard of this one yet (`newsBetween`). */
   newsFor(here: AuthorityRegisters, device?: PrincipalId): Promise<readonly SaidWithRows[]> {
     return this.#whileOpen(async () => {
-      const signed = await this.#signedAuthority()
-      return signed === null ? [] : (await import('./seats-between-logs.js')).newsBetween(here, this.#showAccess, signed, device)
+      const signed = await this.#signedAuthority(), { earlyBetween, newsBetween, namesOf } = await import('./seats-between-logs.js')
+      if (namesOf(here, this.logId).length === 0) return []
+      const news = signed === null ? [] : await newsBetween(here, this.#showAccess, signed, device)
+      return news.length > 0 ? news : earlyBetween(here, this.#showAccess, signed, await (await import('./early-word.js')).earlyAuthority(this.#earlyAccess, signed?.throughMs ?? 0))
     })
   }
 
@@ -7438,7 +7475,7 @@ export class LogSession {
 
   /** Judges what an entry brings of other logs (docs/SHOWN.md). Most pages have none, so its code comes with the first such entry (`#readyFor`). */
   #shownCheck: ShownCheck | null = null
-  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value), seated: (...given) => this.#checkSources().seated(...given) }
+  readonly #sources: ShownCheck = { take: (...given) => this.#checkSources().take(...given), source: value => this.#checkSources().source(value), early: (...given) => this.#checkSources().early(...given), seated: (...given) => this.#checkSources().seated(...given) }
   #checkSources(): ShownCheck {
     if (this.#shownCheck === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'SHOWN_CHECK_NOT_LOADED' })
     return this.#shownCheck

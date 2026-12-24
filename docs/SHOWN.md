@@ -67,6 +67,20 @@ For that the other log's state has to be signed. Its signers do so from the firs
 by itself): after each change of people's rights, with one vote for all that happens within a second or so, and once a day without one. A log that nobody goes by signs
 nothing for this.
 
+**Nobody who signs for the other log need be there.** Often a removal is made on a phone that signs nothing. That device then says **early,** with one vote of its own, what the
+state of its log's authority is now, and the pages act on it at once. Its vote stands in the place of the signers' votes (§6), and it can only take:
+
+- It puts people out and shortens their time. It lets nobody in and gives nobody longer.
+- The page checks by the newest root of enough signers that it knows what this device may do there. Somebody who may let people in there puts out anybody, except whoever signs for that log. Anybody else puts
+  out devices of their own person alone. So no administrator puts out the owner, whatever they sign.
+- **One of the owner's proofs** (a passkey, a recovery code) puts out anybody, also a device that signs. What that device signs counts on the page no more until the other log's next step. So whoever lost
+  their phone locks it out everywhere with a new one and the passkey, at once and with nobody else there: `removeDevice(phone, { proofs: [passkey] })`.
+- The next root of enough signers that is newer goes over all of it again. Whom an early word put out wrongly comes in by their own device then.
+- Until then nobody comes in by a root from before the loss. Whoever joined the other log after its last signed root comes in, or removes somebody here, only after the next one.
+
+The service passes on only an early word that says what it finds in the log itself. `removeDevice` and `removePerson` answer how far it went: `stands` is `{ in: 'everywhere', waitsFor: [] }`, or `{ in: 'here', waitsFor }`:
+only the log itself has it, until one of those devices is open or a proof says it (`waitsFor` is empty where only a proof can). An app should show that and not just "removed". `removalStands(device)` asks again.
+
 **How long can somebody go on here whom the other log removed?** Where the service has both logs, or one device has both open: some seconds. Otherwise until the next time
 that one of these three brings a newer root, and **nothing says when that is.** Mostly it is soon, since everybody else who is in by that log has both. A page that can't
 rely on it sets `age` in the source's rule: whoever is in by the other log is then out so long after the last root that showed them in it. It is off by default; a page
@@ -271,7 +285,7 @@ the state with a proof like any other topic:
 | `rule` | As it was said. Said anew, the record begins anew |
 | `steps` | The last 16 steps seen, with the keys behind each, its time, and how long a stronger one can take its place |
 | `roots` | The newest roots, with their times, step and weight: those at most `old` before the newest, never more than 16. `weight` means that at least so much is shown to have signed |
-| `ended` | `null`, or why the source counts for nothing until its rule is said anew |
+| `ended` | `null`, or why the source counts for nothing: until its rule is said anew, or until the next step if it was for two roots of one time |
 
 - **A root that comes with its word counts whenever it is within `old` of the newest,** whether the record still holds it or not. Being held only saves
   sending the word again.
@@ -283,7 +297,9 @@ the state with a proof like any other topic:
 - **Nobody can tell from a word that it leaves out a stronger step.** Whoever knows of one shows it (an entry that brings only a root is enough). Until then
   `age` stops old words: those who went over to the stronger step sign nothing new under the weaker one. Against thieves who go on signing under it only
   `need` or `who` helps: ask for more signers, or for some, than a thief is likely to have.
-- **Two roots by enough signers for the same times under the same step** end the source: its signers lie, or lost their keys.
+- **Two roots by enough signers for the same times under the same step** end the source: its signers lie, or lost their keys. The log's next step begins it again, without the roots from before: it says who signs from then on.
+- **A root counts under the step it stands under only up to the time of the next one.** Whoever was taken off the list goes on signing as they like, and nothing of the time after comes of it. Roots that were held go with it.
+- **No root is of a time to come:** more than a minute after the entry's date it is refused.
 - **Only an entry that brings nothing else ends a source.** One that also has commands is refused with `shown:ended` and changes nothing, or a program would act
   on a source that ends with that very entry.
 - **An entry that brings only a root** needs the right to write `source/<name>`.
@@ -320,7 +336,7 @@ belonged to.
 | `now` | Who changes who signs, whole or as its hash |
 | `lists` | `[[purpose, list or its hash], …]`, all of them |
 | `steps` | The steps since, each with the entries that made it |
-| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root |
+| `votes` | `["votes", entry, …]`: the votes for the root, each with nothing but the step it stands under and the root. Or `["early", entry, opens]`: one key's vote (§1) |
 
 - **The reader takes no list from what it is shown.** All the hashes in `start` have to make the hash of a step it has seen, or the genesis' own.
 - **A list's hash** is SHA-256 over CBOR `["chronolog/signer-list/v1", { rules, settings, need, least, liars, total, count, root }]`. `root` is that of a tree
@@ -328,6 +344,10 @@ belonged to.
   which one follows from another looks at everybody ([SIGNER_REMOVAL.md](SIGNER_REMOVAL.md)).
 - **Steps follow one another.** Each is checked by the log's own rule.
 - **The list that counts** is `roots:<domain>` where the log has one, else `roots`.
+- **An early word** is of an authority alone, by the rights of the same time, and only another authority takes it. All others refuse it with `shown:kind`. `now` stands there whole, so the reader knows the proofs and the devices of the
+  last step. `opens` is `[[device, seat, cohort, until, slots], …]`: the seats of its author and of each of those devices, under the source's newest root. A second part of the entry shows that root's rows: these
+  seats, the audience by which the author lets people in (`caps`, `target`, `cohorts`), and `registers`/`s/revoked/<device>` for a device that has none any more. A proof's word needs no such part. It shows under its own root which of
+  the devices were removed, by the same row. The record gets no root by an early word.
 - **A kind that a version doesn't know** (the first word of `start` or `votes`) is refused with `shown:kind`.
 
 A device checks the signatures of a word once and remembers it, whoever brings it.
@@ -342,8 +362,9 @@ A device checks the signatures of a word once and remembers it, whoever brings i
 | `shown:few` | Enough for the other log, and not for this domain's rule |
 | `shown:step` | It leads to no step that could follow those seen here |
 | `shown:root` | The record doesn't hold this root |
+| `shown:early` | The root is of a time more than a minute after the entry's date |
 | `shown:old` | Too old by the rule, or a row that could only be taken earlier |
-| `shown:ended` | The source counts for nothing until its rule is said anew |
+| `shown:ended` | The source counts for nothing until its rule is said anew, or its log's next step is shown |
 | `shown:source` | The domain has no such source |
 | `shown:path` | The source doesn't count for that path, or nothing stands where something is to be taken |
 | `shown:proof` | The proof doesn't lead from the root to these rows |

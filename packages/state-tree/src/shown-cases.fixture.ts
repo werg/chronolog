@@ -85,7 +85,7 @@ export function shownCases(seed: number, count: number, each = Infinity): ShownC
     }
     // Kinds that a later version may know
     const kind = below(60)
-    if (kind < 2) (word[2] as unknown[])[0] = 'sample'
+    if (kind < 2) (word[2] as unknown[])[0] = kind === 0 ? 'sample' : 'early'
     else if (kind < 4) (word[0] as unknown[])[0] = 'jump'
     const proof = rows.length === 0 ? new Uint8Array() : over.record(t => { for (const path of pathsOf(rows)) t.get(path) }, { neighbours: true })
     return [of, [...shownPart(0, { of, root: over.root, word: of === null || (of === 'home' && chance(0.2)) ? null : word, rows, proof })]]
@@ -101,7 +101,7 @@ export function shownCases(seed: number, count: number, each = Infinity): ShownC
     const [, part] = show(), whole = [part, KEYS.filter(() => chance(0.98))], value = chance(0.35) ? bent(whole, below) : whole
     let bytes = encodeKernelCbor(value)
     if (chance(0.03)) bytes = flipped(bytes, below, 40)
-    const at = chance(0.2) ? null : F + pick([0, 40, 60, 100, 101]), held: SourceRecord | null = record
+    const at = chance(0.2) ? null : F + pick([0, 40, 60, 100, 101, -60_002]), held: SourceRecord | null = record
     let out: string
     try {
       const { given, record: after, takes } = checkShown(bytes, held, at)

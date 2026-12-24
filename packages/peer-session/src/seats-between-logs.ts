@@ -3,26 +3,28 @@
  * authority that enough of its signers signed, and from it somebody's seat, or whoever lost a right since. It loads with first use.
  */
 import { fromOf, NEVER } from '@chronolog/authority'
-import { NO_STEP, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP, type PrincipalId, type StepName } from '@chronolog/canonical'
 import type { ShownRow } from '@chronolog/kernel'
-import type { SourceRecord } from '@chronolog/state-tree/shown'
+import type { EarlyVote, SourceRecord } from '@chronolog/state-tree/shown'
 import { personOf } from './authority-members.js'
-import { heardLongAgo, logOf } from './authority-sources.js'
+import { heardLongAgo, heardOf, logOf } from './authority-sources.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type AuthorityRegisters } from './datalog-authority.js'
 import type { ShownWithKeys } from './log-session-types.js'
-import { audiencesOf, ownSeat, seatNews } from './seat-news.js'
+import { audiencesOf, earlyGrounds, earlyNews, ownSeat, seatNews } from './seat-news.js'
 import { showRows, type ShowRowsAccess } from './show-rows.js'
 import type { ShownEntry } from './signed-root.js'
 
 /** A state of the authority with the word of enough of the log's signers. */
 export interface SignedAuthority { readonly throughMs: number; readonly votes: readonly ShownEntry[]; readonly registers: AuthorityRegisters }
+/** A state of the authority by one key's word, newer than what enough signers signed: who took a right away there needs none of them. */
+export interface EarlyAuthority { readonly throughMs: number; readonly by: PrincipalId; readonly vote: ShownEntry; readonly registers: AuthorityRegisters }
 /** What one entry of the reading log says, and shows for it. */
 export interface SaidWithRows { readonly says: readonly AuthorityAssertion[]; readonly shown: ShownWithKeys }
 
 /** So many steps may lie between the last one a log has seen of its source and the present one: then it is told of them, long before it would know none of the last ones. */
 const STEPS_BEHIND = 8
 
-const show = async (there: ShowRowsAccess, { votes, registers }: SignedAuthority, as: string, from: StepName | undefined, rows: readonly ShownRow[]): Promise<ShownWithKeys> =>
+const show = async (there: ShowRowsAccess, { votes, registers }: { readonly votes: readonly ShownEntry[] | EarlyVote; readonly registers: AuthorityRegisters }, as: string, from: StepName | undefined, rows: readonly ShownRow[]): Promise<ShownWithKeys> =>
   showRows(there, { domain: AUTHORITY_DOMAIN, votes }, { registers }, rows, { as, ...(from === undefined ? {} : { from }) })
 
 /** The seat of `device` for a log that calls this one `source`. `from`: the last step of this one it knows. Null: this device is in none of the audiences. */
@@ -34,6 +36,32 @@ export async function showSeat(there: ShowRowsAccess, signed: SignedAuthority, s
 /** The names under which a log goes by the authority of `log`. */
 export const namesOf = (here: AuthorityRegisters, log: string): readonly string[] =>
   [...here.sources].filter(([, { record }]) => logOf(record) === `${log}/${AUTHORITY_DOMAIN}`).map(([name]) => name).sort()
+
+/** What was said early of `there` that puts somebody out in `here`: by a key that may, as far as `here` can see. */
+export async function earlyBetween(here: AuthorityRegisters, there: ShowRowsAccess, signed: SignedAuthority | null, early: readonly EarlyAuthority[]): Promise<readonly SaidWithRows[]> {
+  const { signers } = there.registers(), devices = Object.keys(signers.devices).sort(), out: SaidWithRows[] = []
+  for (const name of namesOf(here, there.logId)) {
+    const { record } = here.sources.get(name)!, { steps, ended, rule } = record as SourceRecord, heard = heardOf(record) ?? 0
+    if (ended !== null) continue
+    const seen = steps.findLast(s => there.registers().signerSteps.get(String(s.number))?.hash === s.hash) ?? NO_STEP
+    for (const { throughMs, by, vote, registers } of early) {
+      if (throughMs <= Math.max(heard, signed?.throughMs ?? 0)) continue
+      const proof = by in signers.proofs
+      // Any other key goes by the newest root that `here` knows. Has it heard more than this device, somebody else tells it
+      const grounds = proof || signed === null || signed.throughMs < heard ? null : earlyGrounds(there.treeOf(signed.registers), by, devices, throughMs)
+      if (!proof && grounds === null) continue
+      const bars = proof && rule.at.some(([first, ...rest]) => first === 'registers' && rest.length === 0) ? devices : null
+      for (const { says, rows } of earlyNews(here, name, there.treeOf(registers), throughMs, grounds?.mayTake ?? (() => true), bars)) {
+        const under = grounds === null ? null : await show(there, signed!, name, seen, grounds.rows)
+        const said = await show(there, { votes: { vote, opens: grounds?.opens ?? [] }, registers }, name, under === null ? seen : signers.step, rows)
+        out.push({ says, shown: { rows: [...under?.rows ?? [], ...said.rows], keys: [...new Map([...under?.keys ?? [], ...said.keys].map(key => [bytesToHex(key[1]), key])).values()] } })
+      }
+      // The next one is looked at once this one is in
+      if (out.length > 0) return out
+    }
+  }
+  return out
+}
 
 /** What `here` hasn't heard yet of `there`, each part an entry of its own; `device`: and that this one is in an audience it isn't in there yet. */
 export async function newsBetween(here: AuthorityRegisters, there: ShowRowsAccess, signed: SignedAuthority, device?: PrincipalId): Promise<readonly SaidWithRows[]> {

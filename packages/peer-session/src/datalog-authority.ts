@@ -4634,7 +4634,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             }
             leaveSource(a.name)
           }
-          next.sources.set(a.name, { record: made.record, lost: same ? old.lost : {}, out: same ? old.out : [] })
+          next.sources.set(a.name, { record: made.record, lost: same ? old.lost : {}, out: same ? old.out : [], early: same ? old.early : {}, barred: [] })
           // Whoever is in without an end has one from now on, where the word ages
           const age = ageOf(made.record)
           if (same && age !== null) for (const [key, m] of [...next.groupMembers]) {
@@ -4881,6 +4881,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     }
     const drop = (key: string): void => { next.groupMembers.delete(key); bySource.add(key); news = narrowed = true }
 
+    /** What an early word leaves of somebody's right: never more than before. */
+    const less = (key: string, m: GroupMemberRegister, seen: SeenSeat, untilMs: number): void => {
+      const ends = Math.min(m.untilMs ?? NEVER, untilMs)
+      if (ends === (m.untilMs ?? NEVER) && sameSeat(seen, m.seen!)) return
+      if (ends < (m.untilMs ?? NEVER)) narrowed = true
+      next.groupMembers.set(key, { group: m.group, member: m.member, ...endsAt(ends), seen })
+      bySource.add(key)
+      news = true
+    }
+
     const now = new Set<string>(), waiting = new Map<string, GroupMemberRegister[]>()
     for (const { deviceHex: device, source: name, audience, seen, untilMs, confirmed } of shows) {
       const subject = deviceSubjectOf(device), group = fromSubject(name, audience)
@@ -4896,7 +4906,17 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         next.sources.set(name, { ...source, out: source.out.filter(seat => seat !== seen.seat) })
         welcome(person)
       }
-      if (seen.atMs < (source.lost[audience] ?? 0)) return reject('AUTHORITY_SOURCE', `somebody lost ${audience} after this root, so it takes a newer one`)
+      const early = rows.get(name)?.early
+      if (early !== undefined) {
+        const key = groupMemberKey(group, person), m = next.groupMembers.get(key)
+        if (m?.seen?.seat !== seen.seat || !next.devices.has(device) || !early.mayTake(seen.seat)) return reject('AUTHORITY_SOURCE', 'what one key says early lets nobody in')
+        given.add(subject).add(person)
+        now.add(key)
+        // As new as before: the next root of enough signers looks at them all the same
+        less(key, m, { ...seen, atMs: m.seen.atMs }, untilMs)
+        continue
+      }
+      if (seen.atMs < Math.max(source.lost[audience] ?? 0, source.early[audience] ?? 0)) return reject('AUTHORITY_SOURCE', `somebody lost ${audience} after this root, so it takes a newer one`)
       if (!next.devices.has(device)) {
         // A right given to the source's audience names everybody in it. A device that is there on a sign-in's word counts as named only if its person is here already, as with an account
         const named = confirmed || [...next.groupMembers.values()].some(m => m.seen?.seat === seen.seat && fromOf(m.group)?.source === name)
@@ -4931,23 +4951,25 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       return typeof when === 'number' && mayHaveLost(next.groupMembers.get(key)!.seen!, next.sources.get(source)!.lost[audience] ?? 0, when, left.get(audience))
     }
     for (const of of members) {
-      const { key, m, source, audience } = of
+      const { key, m, source, audience } = of, early = rows.get(source)?.early
+      if (early !== undefined && !early.mayTake(m.seen!.seat)) continue
       if (ended.includes(source) || rows.get(source)!.lost.get(audience) === null) { drop(key); continue }
       if (now.has(key)) continue
       const again = seenAgain(rows.get(source)!, audience, m.seen!)
       // A seat is also written anew when a device comes. Then nobody goes for it
       if (again === null) { if (open(of)) drop(key) }
+      else if (again !== undefined && early !== undefined) less(key, m, m.seen!, again.untilMs)
       else if (again !== undefined) put(key, { group: m.group, member: m.member, ...endsAt(again.untilMs), seen: again.seen })
     }
     // Who waits is looked at like who is in, only that nobody has to show them: they ask again
     for (const [device, request] of others ? [...next.joinRequests] : []) {
       const stay = request.seats?.flatMap(m => {
         const { source, audience } = fromOf(m.group)!, shownNow = rows.get(source)
-        if (shownNow === undefined && !ended.includes(source)) return [m]
+        if (shownNow === undefined && !ended.includes(source) || shownNow?.early?.mayTake(m.seen!.seat) === false) return [m]
         const when = shownNow?.lost.get(audience)
         if (shownNow === undefined || when === null) return []
         const again = seenAgain(shownNow, audience, m.seen!)
-        if (again !== undefined && again !== null) return [{ group: m.group, member: m.member, ...endsAt(again.untilMs), seen: again.seen }]
+        if (again !== undefined && again !== null) return shownNow.early !== undefined ? [m] : [{ group: m.group, member: m.member, ...endsAt(again.untilMs), seen: again.seen }]
         return when !== undefined && mayHaveLost(m.seen!, next.sources.get(source)!.lost[audience] ?? 0, when, shownNow.left.get(audience)) ? [] : [m]
       })
       if (stay === undefined || stay.every((m, i) => m === request.seats![i]) && stay.length === request.seats!.length) continue
@@ -4957,10 +4979,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       else next.joinRequests.delete(device)
       news = true
     }
-    const missing = members.filter(m => next.groupMembers.has(m.key) && !ended.includes(m.source) && open(m)).map(m => next.groupMembers.get(m.key)!.seen!.seat)
+    const missing = members.filter(m => next.groupMembers.has(m.key) && !ended.includes(m.source) && rows.get(m.source)!.early === undefined && open(m)).map(m => next.groupMembers.get(m.key)!.seen!.seat)
     if (missing.length > 0) return reject('AUTHORITY_SOURCE', `somebody lost this right, so these seats are to be shown again: ${missing.slice(0, 16).join(', ')}${missing.length > 16 ? `, and ${missing.length - 16} more` : ''}`)
-    for (const [name, { lost, atMs }] of rows) for (const [audience, when] of lost) {
+    for (const [name, { early }] of rows) if (early !== undefined && early.barred.length > 0) {
+      const source = next.sources.get(name)!, more = early.barred.filter(d => !source.barred.includes(d))
+      if (more.length > 0) { next.sources.set(name, { ...source, barred: [...source.barred, ...more].sort() }); news = true }
+    }
+    for (const [name, { lost, atMs, early }] of rows) for (const [audience, when] of lost) {
       const source = next.sources.get(name)!, place = when ?? atMs
+      // That it is so by itself is no news: nobody fills the log with it
+      if (early !== undefined) { if (news && place > (source.early[audience] ?? 0)) next.sources.set(name, { ...source, early: { ...source.early, [audience]: place } }); continue }
       if (place > (source.lost[audience] ?? 0)) { next.sources.set(name, { ...source, lost: { ...source.lost, [audience]: place } }); news = true }
     }
     return news || ended.length > 0 ? null : reject('AUTHORITY_MALFORMED', 'this shows nothing that is new here')
