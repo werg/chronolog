@@ -2700,14 +2700,14 @@ export class LogService {
 
   /** Votes or a certificate name these: those that aren't here (`wants`) are taken when somebody brings them, whoever wrote them. */
   async #noteNamed(logId: string, domain: string, ids: readonly string[], wants: string[]): Promise<void> {
-    for (const id of await this.#lacking(logId, domain, ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
+    for (const id of await this.#absentEntries(logId, domain, ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
   }
 
   /** What was named in `domain` before it came here, and still isn't here. */
   async #wanted(logId: string, domain: string): Promise<{ readonly wants: string[]; readonly came: string[] }> {
     const named = EntryKeys.named(logId, domain, ''), noted: string[] = []
     for await (const row of this.store.iteratePrefix(named, { limit: MAX_WANTED })) noted.push(row.key.slice(named.length))
-    const wants = noted.length === 0 ? [] : await this.#lacking(logId, domain, noted), wanted = new Set(wants)
+    const wants = noted.length === 0 ? [] : await this.#absentEntries(logId, domain, noted), wanted = new Set(wants)
     return { wants, came: noted.filter(id => !wanted.has(id)) }
   }
 
@@ -2954,7 +2954,7 @@ export class LogService {
   }
 
   /** Those of `ids`, entries of `domain`, that aren't here. */
-  async #lacking(logId: string, domain: string, ids: readonly string[]): Promise<string[]> {
+  async #absentEntries(logId: string, domain: string, ids: readonly string[]): Promise<string[]> {
     const found = await this.#getMany<string>(ids.map(id => LogStoreKeys.fact(logId, domain, id)))
     const left = ids.filter((_, i) => found[i] === null), isHere = await Promise.all(left.map(async id => (await this.#stored(logId, domain, id)).length > 0))
     return left.filter((_, i) => !isHere[i])
