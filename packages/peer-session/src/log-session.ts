@@ -9971,7 +9971,7 @@ export class LogSession {
     for (let asked = wants; asked.length > 0;) {
       if (await this.#giveNamedEntries(domain, asked) === 0 || asked.length < MAX_WANTED) return
       // An answer names so many at most: there may be more
-      const { height } = this.#serviceTips.get(domain) ?? { height: 0 }
+      const { height } = this.#at.tips.get(domain) ?? { height: 0 }
       asked = (await this.#withHostClock(() => this.host!.certificatesAfter(this.logId, domain, height, this.#reader(domain)))).wants
     }
   }

@@ -2840,7 +2840,7 @@ export class LogService {
   }
 
   /** Those of `ids`, entries of `domain`, that aren't here. */
-  async #lacking(logId: string, domain: string, ids: readonly string[]): Promise<string[]> {
+  async #absentEntries(logId: string, domain: string, ids: readonly string[]): Promise<string[]> {
     const found = await this.#getMany<string>(ids.map(id => LogStoreKeys.fact(logId, domain, id)))
     const left = ids.filter((_, i) => found[i] === null), isHere = await Promise.all(left.map(async id => (await this.#stored(logId, domain, id)).length > 0))
     return left.filter((_, i) => !isHere[i])
@@ -2867,7 +2867,7 @@ export class LogService {
     if ((await lanes.runtime.take(c, bindings)) !== 'added') return 'CERTIFICATE_UNVERIFIED'
     if (!(await this.#noteCertificate(EntryKeys.certificateSlot(logId, domain, step.hash, height), logId, domain, key))) return 'CERTIFICATE_HEIGHT_FULL'
     this.#put(key, packCertificate(c))
-    for (const id of await this.#lacking(logId, domain, c.batch.ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
+    for (const id of await this.#absentEntries(logId, domain, c.batch.ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
     // One that goes on from another step's batch is the first of its own, whichever of the two came sooner
     const below = height === 1 ? null : await this.#get<PackedCertificate>(EntryKeys.certificate(logId, domain, height - 1, prev))
     const firsts = height === 1 || (below !== null && !sameStep(below.step, step)) ? [{ key, step }] : []
@@ -2931,7 +2931,7 @@ export class LogService {
       }
       const named = EntryKeys.named(logId, domain, ''), noted: string[] = []
       for await (const row of this.store.iteratePrefix(named, { limit: MAX_WANTED })) noted.push(row.key.slice(named.length))
-      const wants = noted.length === 0 ? [] : await this.#lacking(logId, domain, noted), wanted = new Set(wants)
+      const wants = noted.length === 0 ? [] : await this.#absentEntries(logId, domain, noted), wanted = new Set(wants)
       for (const id of noted) if (!wanted.has(id)) this.#del(named + id)
       const tip = await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain))
       return { certificates, evidence, more, wants, tip: tip === null ? null : { height: tip.height, head: tip.head } }
