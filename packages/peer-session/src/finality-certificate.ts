@@ -399,6 +399,8 @@ function decide(input: DecisionInput): Decision | null {
   }
   let bindings = inForce()
   if (bindings === null) return null
+  // What is held is named without the topics it writes. For such a domain its signed root is what anybody can check
+  if (bindings.some(b => b.policy.closingEveryMs !== null)) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:topics')
   const voters = new Set(anchorSegments(input.genesis, view, input.domain, authority ? null : ceiling)!.flatMap(({ policy, from }) => view.signerSegments(policy, from).flatMap(s => s.signers)))
   const refusedNow = (): Set<string> => new Set(bindings!.flatMap(b => [...segmentOf(b).refused]))
   const genesisMs = input.genesis.createdAtMs, closings = new Closings(), agreeing: AgreeingVote[] = [], timeOf = new Map(all.flatMap(f => f.copies.map(copy => [copy, f.t] as const)))

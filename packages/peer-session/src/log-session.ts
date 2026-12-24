@@ -10,7 +10,7 @@ import { exactNames, needsTrackedBindingSync, runsBatch, syncTrackedBinding } fr
 import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
-import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
+import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { checksOf, EntryLogs, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, signersIn, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type OpenedEntry, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict } from './entry-log.js'
 import { idOfKey, keysBeside, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkedEntry, checkPullProgress, compareAuthored } from './log-entries.js'
@@ -30,6 +30,9 @@ import type { AddedToRestored, ServiceCursor, StoredCertificate, StoredRefusal, 
 import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
 import { SessionClosings, withSettled, type HeldNow, type Settled } from './log-session-closings.js'
+import { SessionPlaces } from './log-session-places.js'
+import type { TopicEntry } from './topic-histories.js'
+import { closingFrom, votersFixedMs, VOTING_PERIODS } from './voting-periods.js'
 import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment, type Stretch, closableThrough, closesAt, settlementOf, stretchesOf } from './log-anchors.js'
@@ -296,6 +299,8 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 const LIVE_KEEP_EVERY = 8
 /** So long after it folded or heard votes a session compares the roots that others signed with its own, and at most so many of a domain, the latest ones. */
 const COMPARE_AFTER_MS = 1_000, MAX_COMPARED = 16
+/** Where several write a topic, a voter waits so long past an entry's date before it names it: an earlier one may still be on its way. */
+const SHARED_TOPIC_WAIT_MS = 300
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
 const STATE_KEY_RETRY_MAX_MS = 3_600_000
@@ -1517,6 +1522,12 @@ export class LogSession {
       ready: domains => this.#whileOpen(() => this.#refold(domains)),
       given: () => { void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
     })
+    this.#places = new SessionPlaces({
+      votes: this.#votes, clock: { now: () => this.#now(), after: (ms, run) => systemClock.after(ms, run) }, engine: engine === undefined ? null : () => engine('bft-qc'),
+      mayVote: () => this.#votesRead && this.#votes.votes,
+      ready: domains => this.#whileOpen(() => this.#refold(domains)),
+      given: () => { this.#votesGoOut(); void this.#whileOpen(() => this.#refoldVoted()).catch(() => undefined) },
+    })
     this.#entries.on((domain, votes) => { const on = votedOn(domain)!; if (this.#votes.take(on, votes)) { this.#votesMoved.add(on); this.#compareSoon(); this.#votesForCheckpoint(on) } })
     this.seatSecrets = new SeatSecrets({
       logId: options.logId, identity: options.identity, store: this.#store,
@@ -1724,6 +1735,7 @@ export class LogSession {
     await session.#restore()
     // What was final before is so from the start
     await session.#closings.loaded()
+    await session.#places.loaded()
     return session
   }
 
@@ -2200,6 +2212,7 @@ export class LogSession {
       this.#derivations.clearWarmContinuationInstances?.()
     }
     this.#closings.close()
+    this.#places.close()
     this.#closing = (async () => {
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
@@ -5432,6 +5445,7 @@ export class LogSession {
   }> {
     return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options)).then(async booted => {
       await this.#closings.loaded()
+      await this.#places.loaded()
       this.#outside = null
       return booted
     }, async (err: unknown) => {
@@ -6302,6 +6316,7 @@ export class LogSession {
   /** What was voted on each domain (the authority domain included), and this device's own chains. */
   readonly #votes: SessionVotes
   readonly #closings: SessionClosings
+  readonly #places: SessionPlaces
   /** Domains whose votes may decide something else since they were last folded. */
   readonly #votesMoved = new Set<string>()
   /** Per domain, what its votes decide by now (`decideVotes`): decided entries never change. Folding, voting and writing go by it; readers go by `#workedOut`. */
@@ -7109,7 +7124,7 @@ export class LogSession {
     }
     const segments = this.#laneSegments(domain)
     if (segments !== null) return this.#decideLanes(domain, segments, authority)
-    const raw = this.#decideRaw(domain, authority)
+    const raw = this.#byTopic(domain) ? this.#decideByTopic(domain, authority) : this.#decideRaw(domain, authority)
     if (raw === null) return null
     const out = this.#ratchet(domain, raw)
     this.#decisions.set(domain, out)
@@ -7251,6 +7266,49 @@ export class LogSession {
     }))
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
     return { ...result, finalThroughMs }
+  }
+
+  /** Whether voters settle each topic of `domain` by itself: what its first policy says, for good. */
+  #byTopic(domain: string): boolean {
+    const first = this.#finalityBindings(domain)[0]
+    return first !== undefined && settlesTopics(first.verifier)
+  }
+
+  #decideByTopic(domain: string, authority: DomainDecisions | null): DomainDecisions {
+    const base = this.#checkpointBases.get(domain), bindings = this.#finalityBindings(domain), known = this.#entries.known.get(domain), view = this.#authorityView
+    const policyAt = (ms: number): ResolvedSettlement | null => { const b = bindings.findLast(({ from }) => from <= ms); return b === undefined ? null : settlementOf(b.verifier) }
+    const { closingEveryMs, slackMs, maxFutureSkewMs } = settlementOf(bindings[0]!.verifier)!, facts: HeldFact[] = []
+    for (const [id, entry] of known ?? []) if (base === undefined || entry.head.at! > base.throughMs) facts.push({ id, copies: this.#copiesOf(domain, [id]), t: entry.head.at! })
+    return this.#places.decide(domain, {
+      genesisMs: this.#genesis!.createdAtMs, startsMs: base === undefined ? this.#genesis!.createdAtMs : base.throughMs + 1, times: { everyMs: closingEveryMs!, waitMs: slackMs, aheadMs: maxFutureSkewMs },
+      authorityFinalMs: this.#authorityFinal(authority), facts,
+      votersAt: ms => {
+        const policy = policyAt(ms)
+        // By their roles nobody can tell who voted before the state this device's authority starts from: then it goes on with the next period
+        if (policy === null || policy.closingEveryMs === null || (policy.roles.length > 0 && view !== null && ms <= view.startsAtMs)) return null
+        const voters = (view?.signerSegments(policy, ms) ?? staticSignerSegments(policy)).findLast(s => s.from <= ms)
+        return voters === undefined ? null : { policy, voters }
+      },
+      entryOf: id => { const entry = known?.get(id); return entry === undefined ? undefined : this.#topicEntry(domain, entry) },
+      mayComeNext: ({ id }, { last }) => {
+        const entry = known?.get(id), before = known?.get(last.id)
+        if (entry === undefined || view === null) return null
+        if (!view.can(entry.by, 'write', this.logId, entry.head.at!)) return false
+        // Where others write too, an earlier one may still be on its way
+        return { waitMs: before === undefined || before.by === entry.by ? 0 : SHARED_TOPIC_WAIT_MS }
+      },
+    })
+  }
+
+  readonly #topicEntries = new WeakMap<LogEntry, TopicEntry>()
+  /** `entry` with the topics it writes, or undefined while the program that says so isn't here. */
+  #topicEntry(domain: string, entry: LogEntry): TopicEntry | undefined {
+    let made = this.#topicEntries.get(entry)
+    if (made !== undefined) return made
+    const writes = new Set<string>()
+    for (const { topic } of commandsOf(entry)) writes.add(topic)
+    this.#topicEntries.set(entry, made = { id: entry.id, atMs: entry.head.at!, writes: [...writes].sort() })
+    return made
   }
 
   /** The highest cut each domain reached in this session (`#ratchet`). */
@@ -8133,6 +8191,7 @@ export class LogSession {
   #forgetDecided(name: string): void {
     this.#verifiers.forget(name)
     this.#closings.restart(name)
+    this.#places.restart(name)
   }
 
   /** Whether some policy here reckons with voters that lie. Only then can votes leave something open that a closing settles. */
@@ -9349,6 +9408,7 @@ export class LogSession {
     }
     // Somebody may have asked for a closing, or answered
     void this.#closings.look().catch(() => undefined)
+    void this.#places.look().catch(() => undefined)
   }
 
   readonly #evidenceListeners = new Set<(domains: readonly string[], from?: object) => void>()
@@ -9527,7 +9587,7 @@ export class LogSession {
     const given: (OwnVote & { readonly domain: string })[] = []
     try {
       if (this.#votesRead) {
-        const duties = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()].flatMap(domain => { const voting = this.#votingPolicy(domain); return voting === null ? [] : [{ domain, ...voting }] })
+        const duties = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()].flatMap(domain => { const voting = this.#byTopic(domain) ? null : this.#votingPolicy(domain); return voting === null ? [] : [{ domain, ...voting }] })
         const closing = this.#closingDue(duties.map(d => d.policy))
         for (const { domain, policy, until } of duties) {
           const tip = this.#votes.held(domain)?.tip(this.#votes.self)
@@ -9550,6 +9610,7 @@ export class LogSession {
       await this.#refoldVoted()
     }
     await this.#closings.look()
+    await this.#places.look()
     return given
   }
 
@@ -9573,6 +9634,12 @@ export class LogSession {
   /** The dates of what is held of `domain`, to close past. One that is hidden here has two: when it was listed, and the latest it can be. */
   * #heldTimes(domain: string): Generator<number> {
     if (domain === AUTHORITY_DOMAIN) { for (const f of this.#authorityView?.entries().values() ?? []) yield f.head.at!; return }
+    if (this.#byTopic(domain)) {
+      // The authority has to be final up to when the voters of a period are fixed, and then as far as a closing goes
+      const everyMs = this.#settlement(domain)!.closingEveryMs!, genesisMs = this.#genesis!.createdAtMs
+      for (const { head } of this.#entries.known.get(domain)?.values() ?? []) { yield votersFixedMs(VOTING_PERIODS, genesisMs, head.at!); yield closingFrom({ everyMs }, head.at!) }
+      return
+    }
     for (const f of this.#entries.known.get(domain)?.values() ?? []) yield f.head.at!
     for (const { t, last } of this.#sealedVotable(domain)) { yield t; if (last > t) yield last }
   }
@@ -9592,7 +9659,7 @@ export class LogSession {
     })
     let next = Number.POSITIVE_INFINITY
     if (this.#votes.error === null) for (const domain of domains) {
-      const voting = this.#votingPolicy(domain)
+      const voting = this.#byTopic(domain) ? null : this.#votingPolicy(domain)
       if (voting === null) continue
       const { policy, until } = voting, closed = this.#closedHere(domain), tip = this.#votes.book(domain).tip(this.#votes.self)
       const earliest = Math.max(tip === undefined ? now : tip.atMs + Math.max(policy.intervalMs, 1), this.#votes.leftUntil)
@@ -9602,7 +9669,7 @@ export class LogSession {
       for (const one of this.#votable(domain, now)) if (one.last > closed && this.#unlisted(domain, one)) next = Math.min(next, Math.max(earliest, one.t))
       for (const { t, slack } of times) if (t > closed) next = Math.min(next, Math.max(earliest, closesAt(policy, t, slack)))
     }
-    if (this.#votes.error === null) next = Math.min(next, this.#closings.dueAt() ?? Number.POSITIVE_INFINITY)
+    if (this.#votes.error === null) next = Math.min(next, this.#closings.dueAt() ?? Number.POSITIVE_INFINITY, this.#places.dueAt() ?? Number.POSITIVE_INFINITY)
     next = Math.min(next, this.#nextBatchDueAt() ?? Number.POSITIVE_INFINITY)
     return Number.isFinite(next) ? next : null
   }
@@ -9896,8 +9963,8 @@ export class LogSession {
   /** Whether the votes of this key that others hold were read once: with a service, by a boot or a pull. A device whose store was lost would otherwise begin a second chain. */
   get #votesRead(): boolean { return this.host === null || this.#lastBootResponse !== null || this.#pulledVotes }
 
-  /** Why this device votes no more (`SessionVotes.error`), or why it only lists and closes and takes no part in agreeing (`SessionClosings.error`). Null while all is well. */
-  get votingError(): string | null { return this.#votes.error ?? this.#closings.error }
+  /** Why this device votes no more (`SessionVotes.error`), or why it only lists and closes and takes no part in agreeing (`SessionClosings.error`, `SessionPlaces.error`). Null while all is well. */
+  get votingError(): string | null { return this.#votes.error ?? this.#closings.error ?? this.#places.error }
 
   #votesHost(store: BytesStore | null): SessionVotesHost {
     return {
@@ -10210,11 +10277,13 @@ export class LogSession {
       if (before === 0) own = started
     }
     const lane = this.#laneRecord(domain) !== undefined
+    /** Where a base over the first `n` of them can end, or null. */
+    const cutAfter = (n: number): number | null => { const [last, next] = [settled[n - 1]!.t, settled[n]!.t], at = this.#byTopic(domain) ? this.#cutBy(domain, next - 1) : last; return last < next && at >= last ? at : null }
     const copy = lane || !settled.every((r, i) => held.items[i]?.id === r.id) ? undefined
-      : held.kept.findLast(k => k.engine.whole === k.engine && k.count > before && k.count <= settled.length - OWN_BASE_TAIL && settled[k.count - 1]!.t < settled[k.count]!.t)
+      : held.kept.findLast(k => k.engine.whole === k.engine && k.count > before && k.count <= settled.length - OWN_BASE_TAIL && cutAfter(k.count) !== null)
     if (settled.length - before >= OWN_BASE_EVERY * (lane || copy !== undefined ? 1 : 2)) {
       const count = copy?.count ?? settled.length
-      const next = this.#makeOwnBase(domain, settled.slice(before, count), count, copy?.engine ?? final, copy === undefined ? this.#workedOut(domain)?.finalThroughMs ?? null : settled[count - 1]!.t, own?.record)
+      const next = this.#makeOwnBase(domain, settled.slice(before, count), count, copy?.engine ?? final, copy === undefined ? this.#workedOut(domain)?.finalThroughMs ?? null : cutAfter(count), own?.record)
       if (next !== null) { own = next; before = count }
     }
     if (own === undefined) this.#ownBases.delete(domain)
@@ -10237,10 +10306,13 @@ export class LogSession {
       authority: this.#foldAuthority()!.historyThrough(positionMs), count: (before?.count ?? 0) + facts.length, last: facts.at(-1)!.id, earlier: earlier.at(-1)!.hash } }
   }
 
+  /** The latest time up to `ms` that somebody can start `domain` from. */
+  #cutBy(domain: string, ms: number): number { return this.#byTopic(domain) ? this.#places.closingBy(domain, ms) : ms }
+
   /** The votes on `domain` that whoever starts it at `throughMs` needs from before (`VoteBook.startAt`). */
   #votesBefore(domain: string, throughMs: number): EarlierVotes {
-    const ids = new Set([...this.#votes.held(domain)?.startAt(throughMs) ?? [], ...this.#closings.shows(domain, throughMs)])
-    return ids.size === 0 ? [] : this.votesOn(domain).flatMap(({ id, copy, head }) => (ids.has(id) ? [[head.at!, copy] as const] : []))
+    const ids = new Set([...this.#votes.held(domain)?.startAt(throughMs) ?? [], ...this.#closings.shows(domain, throughMs), ...this.#places.shows(domain, throughMs)])
+    return ids.size === 0 ? [] : this.votesOn(domain).flatMap(({ id, copy, head }) => (ids.has(id) && head.at! <= throughMs ? [[head.at!, copy] as const] : []))
   }
 
   /** Whether the domain's own base still holds: nothing it was made of counts another way since, and its state is here. */
@@ -11862,6 +11934,11 @@ export class LogSession {
   /** The whole keys of who signed `entries`, votes among them, each once, as far as this device has them. */
   signersKeys(entries: readonly Uint8Array[]): WholeKey[] { return signerKeys(entries, this.keyOf) }
 
+  /** The votes from before the state this device starts from that it still lacks: that state names them, and no comparison goes back so far. */
+  peerVotesBefore(domain: string): string[] {
+    const held = new Set(this.votesOn(domain).map(v => v.copy))
+    return (this.#checkpointBases.get(domain)?.before ?? []).flatMap(([, copy]) => (held.has(copy) ? [] : [copy]))
+  }
   peerVotes(domain: string, copies: readonly string[]): Uint8Array[] { return this.#entries.bytes(votesDomain(domain), copies) }
 
   /** Take votes a peer sent, each checked as from anybody. */
@@ -12433,6 +12510,7 @@ export class LogSession {
       signers: () => this.#signers(),
       takeSigners: signers => { this.#shownSigners = signers },
       votesBefore: (domain, throughMs) => this.#votesBefore(domain, throughMs),
+      cutBy: (domain, ms) => this.#cutBy(domain, ms),
       coverAuthority: fromMs => this.#coverAuthority([], fromMs),
       authorityPulled: () => this.#authorityPull,
       settledHistory: this.#settledHistory,

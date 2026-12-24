@@ -61,10 +61,18 @@ export type SettlementPolicy =
        * they leave open is settled by closings (docs/FINALITY.md#the-edge-of-a-window).
        */
       readonly equivocators?: number
+      /**
+       * `topics`: voters say what comes next in each topic an entry writes, so an entry counts after one exchange, and what they
+       * leave open they settle for all topics at once (docs/FINALITY.md#histories-by-topic). Topics close every `closingEveryMs`,
+       * `slackMs` later (default 2 s). Chosen at the domain's start, and not for the authority. Left out: by windows.
+       */
+      readonly settles?: 'topics'
+      /** With `settles: 'topics'` alone: all topics close at the multiples of this (default 60 s). No entry waits for it: it is where a new device can start, and what a root covers. */
+      readonly closingEveryMs?: number
     }
 
 type SettlementPolicyBag = Exclude<SettlementPolicy, 'none'>
-const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators'])
+const SETTLEMENT_POLICY_OPTIONS = optionKeys<SettlementPolicyBag>()(['signers', 'quorum', 'slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
 const SETTLEMENT_SIGNER_OPTIONS = optionKeys<SettlementPolicyBag['signers']>()(['roles', 'roleWeight', 'keys'])
 
 /** Refuse a finality policy given as an option with a key it does not know (`OPTION_UNKNOWN:<key>`), its signers included. */
@@ -89,6 +97,8 @@ export interface ResolvedSettlement {
   readonly maxFutureSkewMs: number
   /** What the policy says may lie, or null: nobody. */
   readonly equivocators: number | null
+  /** Where voters settle each topic by itself: how often all topics close. Null: they go by windows. */
+  readonly closingEveryMs: number | null
 }
 
 export const DEFAULT_SETTLEMENT = Object.freeze({
@@ -98,10 +108,11 @@ export const DEFAULT_SETTLEMENT = Object.freeze({
   intervalMs: 60_000,
   maxFutureSkewMs: 60_000,
 }) satisfies SettlementPolicy
+const BY_TOPIC = { slackMs: 2_000, closingEveryMs: 60_000, maxFutureSkewMs: 5_000 }
 
 /** The timing options of `notaryPolicy` and `committeePolicy`: the policy less its signers and quorum. */
 export type SettlementTimingOptions = Omit<SettlementPolicyBag, 'signers' | 'quorum'>
-const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators'])
+const SETTLEMENT_TIMING_OPTIONS = optionKeys<SettlementTimingOptions>()(['slackMs', 'intervalMs', 'roundMs', 'maxFutureSkewMs', 'equivocators', 'settles', 'closingEveryMs'])
 
 /** A policy where one key (typically a service's `voterId`) anchors alone. */
 export function notaryPolicy(keyOrId: string, options: SettlementTimingOptions = {}): SettlementPolicy {
@@ -164,11 +175,15 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   if (roles.length === 0 && keys.length === 0) return 'at least one signer role or key'
   const q = policy.quorum ?? 'majority'
   if (typeof q === 'number' ? !Number.isSafeInteger(q) || q < 1 : !['majority', 'all', 'any'].includes(q)) return 'quorum must be a positive integer, majority, all or any'
-  for (const [name, value] of [['slackMs', policy.slackMs], ['intervalMs', policy.intervalMs], ['roundMs', policy.roundMs], ['maxFutureSkewMs', policy.maxFutureSkewMs]] as const) {
+  for (const [name, value] of [['slackMs', policy.slackMs], ['intervalMs', policy.intervalMs], ['roundMs', policy.roundMs], ['maxFutureSkewMs', policy.maxFutureSkewMs], ['closingEveryMs', policy.closingEveryMs]] as const) {
     if (value !== undefined && (!Number.isSafeInteger(value) || value < 0 || value > 365 * 86_400_000)) return `${name} must be a non-negative integer of at most a year`
   }
   if (policy.roundMs === 0) return 'roundMs must be at least 1'
   if (policy.equivocators !== undefined && (!Number.isSafeInteger(policy.equivocators) || policy.equivocators < 0)) return 'equivocators must be a non-negative integer'
+  if (policy.settles !== undefined && policy.settles !== 'topics') return 'settles must be topics, or left out'
+  if (policy.settles === undefined && policy.closingEveryMs !== undefined) return 'closingEveryMs goes with settles: topics'
+  if (policy.settles === 'topics' && (policy.roundMs !== undefined || policy.intervalMs !== undefined)) return 'roundMs and intervalMs are for windows, and topics close every closingEveryMs'
+  if (policy.closingEveryMs === 0) return 'closingEveryMs must be at least 1'
   return null
 }
 
@@ -178,7 +193,7 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
   if (p === 'none' || 'kind' in p) return null
   const problem = settlementPolicyProblem(p)
   if (problem !== null) throw new Error(`SETTLEMENT_POLICY_INVALID: ${problem}`)
-  const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!), slackMs = p.slackMs ?? DEFAULT_SETTLEMENT.slackMs
+  const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!), byTopic = p.settles === 'topics', usual = byTopic ? BY_TOPIC : DEFAULT_SETTLEMENT, slackMs = p.slackMs ?? usual.slackMs
   return {
     roles: [...(p.signers.roles ?? [])],
     keys: named.map(k => k.key),
@@ -188,8 +203,9 @@ export function resolveSettlement(policy: SettlementPolicy | { readonly kind: st
     slackMs,
     intervalMs: p.intervalMs ?? DEFAULT_SETTLEMENT.intervalMs,
     roundMs: p.roundMs ?? Math.max(1, Math.floor(slackMs / 20)),
-    maxFutureSkewMs: p.maxFutureSkewMs ?? DEFAULT_SETTLEMENT.maxFutureSkewMs,
+    maxFutureSkewMs: p.maxFutureSkewMs ?? usual.maxFutureSkewMs,
     equivocators: p.equivocators ?? null,
+    closingEveryMs: byTopic ? p.closingEveryMs ?? BY_TOPIC.closingEveryMs : null,
   }
 }
 

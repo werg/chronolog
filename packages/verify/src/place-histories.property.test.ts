@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 import { bytesToHex, hexToBytes, NO_STEP } from '@chronolog/canonical'
 import { historyClosed, type AgreementStep } from '@chronolog/kernel'
 import { committeePolicy, resolveSettlement, type Stretch } from '../../peer-session/src/log-anchors.js'
-import { closingFrom, closingUpTo, PlaceHistories } from '../../peer-session/src/place-histories.js'
+import { PlaceHistories } from '../../peer-session/src/place-histories.js'
+import { closingFrom, closingUpTo } from '../../peer-session/src/voting-periods.js'
 import { judgeSettlement, proposeSettlement } from '../../peer-session/src/place-voter.js'
 import type { TopicEntry } from '../../peer-session/src/topic-histories.js'
 import type { AgreeingVote } from '../../peer-session/src/vote-agreements.js'
@@ -19,7 +20,7 @@ const POLICY = resolveSettlement(committeePolicy(['ab'.repeat(1952)], 'majority'
 const stretchOf = (n: number, liars: number): Stretch => ({
   from: FROM, untilMs: Number.POSITIVE_INFINITY, policy: POLICY, voters: { from: FROM, signers: members(n), liars },
 })
-const reader = (stretch: Stretch) => new PlaceHistories({ times: TIMES, genesisMs: FROM, stretchAt: ms => ms >= FROM ? stretch : null, entryOf })
+const reader = (stretch: Stretch) => new PlaceHistories({ times: TIMES, startsMs: FROM, stretchAt: ms => ms >= FROM ? stretch : null, entryOf })
 const place = { under: NO_STEP, topic: TOPIC, after: historyClosed(FROM - 1), from: FROM }
 /** A voter's only vote: `word` is an entry's number, 0 for having closed. `story` tells apart what a liar shows to different people. */
 const vote = (by: string, word: number, story: number): Vote => ({
@@ -52,7 +53,7 @@ describe('the histories that votes show', () => {
         return answer
       }
       if (note(own) !== null) byVotes++
-      const at = own.answered(placeKey(place)) === undefined ? own.place(TOPIC)! : { ...own.place(TOPIC)!, question: place, key: placeKey(place), last: { id: '~', atMs: FROM - 1, writes: [TOPIC], closes: true as const }, closesMs: FROM + 59_999 }
+      const at = own.answered(placeKey(place)) === undefined ? own.place(TOPIC)! : { ...own.place(TOPIC)!, question: place, key: placeKey(place), last: { id: '~', atMs: FROM - 1, writes: [TOPIC], closes: true as const }, closesMs: FROM + 59_999, sinceMs: FROM - 1 }
       const host = { histories: own, times: TIMES, entryOf, mayComeNext: () => ({ waitMs: 0 }) }
       const { question, number } = own.question(stretch), proposal = proposeSettlement(host, first, stretch, number, [at], null)
       let agreed: AgreeingVote[] = []

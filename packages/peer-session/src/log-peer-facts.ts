@@ -826,8 +826,13 @@ export class PeerFactLink {
       const { need, reach } = this.#o.session.peerSpan(domain, set)
       this.#compare(domain, set, { from: need, need, reach })
     }
+    this.#wantItems(domain, 'v', this.#o.session.peerVotesBefore(domain))
     this.#asked.delete(domain)
     this.#askCertificates(domain)
+  }
+
+  #wantItems(domain: string, set: ItemSet, ids: readonly string[]): void {
+    for (let at = 0; at < ids.length; at += MAX_WANT_IDS) this.#send({ t: 'want', d: domain, s: set, ids: ids.slice(at, at + MAX_WANT_IDS) })
   }
 
   /** Begin to compare `set` after `span.from`. */
@@ -855,6 +860,7 @@ export class PeerFactLink {
   async #answerSpan(domain: string, set: ItemSet, span: PeerSpan): Promise<NegentropyReconciler | null> {
     const { session } = this.#o, key = `${set}:${domain}`, mine = session.peerSpan(domain, set)
     const from = Math.max(span.again === true ? span.from : Math.min(mine.need, span.need), mine.reach, span.reach)
+    if (set === 'v' && span.again !== true) this.#wantItems(domain, 'v', session.peerVotesBefore(domain))
     this.#earlier.delete(key)
     const earlier = await session.peerEarlier(domain, from)
     if (earlier !== null) this.#earlier.set(key, earlier)
@@ -1204,9 +1210,7 @@ export class PeerFactLink {
         let result: ReturnType<NegentropyReconciler['reconcile']>
         try { result = rec.reconcile(message.m) } catch { fail('PEER_FACT_NEG_INVALID') }
         if (result.haveIds.length > 0) await this.#sendItems(message.d, message.s, result.haveIds)
-        for (let at = 0; at < result.needIds.length; at += MAX_WANT_IDS) {
-          this.#send({ t: 'want', d: message.d, s: message.s, ids: result.needIds.slice(at, at + MAX_WANT_IDS) })
-        }
+        this.#wantItems(message.d, message.s, result.needIds)
         if (result.nextMessage === null || message.round + 1 >= MAX_ROUNDS) {
           // Done (or out of rounds: the next link open continues): tell the peer, which holds its side open
           this.#endComparison(key)

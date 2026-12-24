@@ -81,6 +81,8 @@ export interface LogSessionCheckpointsAccess {
   takeSigners(signers: LogSigners): void
   /** The votes dated up to `throughMs` that whoever starts there still needs. */
   votesBefore(domain: string, throughMs: number): EarlierVotes
+  /** The latest time up to `ms` that somebody can start `domain` from: any, or a closing where each topic is settled by itself. */
+  cutBy(domain: string, ms: number): number
   /** `LogSession.#caughtUp`. */
   caughtUp(engine: DomainFoldEngine, domain: string, atMs: number): Promise<DomainFoldEngine>
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
@@ -152,7 +154,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
       const { finalThroughMs, sequence: ordered } = session.finality(domain)
-      const throughMs = finalThroughMs === null ? null : Math.min(finalThroughMs, atMostMs)
+      const throughMs = finalThroughMs === null ? null : session.cutBy(domain, Math.min(finalThroughMs, atMostMs))
       // Before an ordered domain's first batch there is nothing to start from that the authority does not say
       if (throughMs === null || ordered?.height === 0 || !base || session.staleCheckpoints.has(domain)) return null
       const rows = session.settledHistory.get(domain) ?? []

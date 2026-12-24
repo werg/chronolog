@@ -134,8 +134,8 @@ interface Chain extends Said {
   pending: Vote | null
   /** The position of each vote linked. */
   readonly places: Map<string, number>
-  /** Its first word on each place that it named something for, and the position of that vote. */
-  readonly words: Map<string, { readonly place: number; readonly topic: string; readonly entry: string }>
+  /** What it named for each place, in order, and the position of the vote. */
+  readonly words: Map<string, { readonly place: number; readonly topic: string; readonly entry: string }[]>
   /** Votes whose vote before is missing, by its id. */
   readonly waiting: Map<string, Vote[]>
   waits: number
@@ -375,11 +375,12 @@ export class VoteBook implements Votes {
     const lists = tooLong ? [] : named.length === 0 ? v.lists : [...new Map([...named.reverse(), v.lists].flat()).entries()].sort(byId)
     c.votes.push(v)
     c.dates.push(v.atMs)
-    c.closed.push(Math.max(c.closed.at(-1) ?? Number.NEGATIVE_INFINITY, (tooLong ? null : v.closed) ?? Number.NEGATIVE_INFINITY))
+    c.closed.push(Math.max(c.closed.at(-1) ?? Number.NEGATIVE_INFINITY, // It says nothing about what is dated later than itself
+      tooLong || v.closed === null ? Number.NEGATIVE_INFINITY : Math.min(v.closed, v.atMs)))
     c.lists.push(lists)
     c.places.set(v.id, place)
     noteListed(c.listed, lists, place)
-    for (const { key, topic, entry } of v.places ?? []) if (!c.words.has(key)) c.words.set(key, { place, topic, entry })
+    for (const { key, topic, entry } of v.places ?? []) c.words.set(key, [...c.words.get(key) ?? [], { place, topic, entry }])
   }
 
   #fork(c: Chain, a: Vote, b: Vote): void {
@@ -417,6 +418,10 @@ export class VoteBook implements Votes {
     const c = this.#chains.get(by), n = c === undefined ? 0 : counting(c)
     return n === 0 ? null : { c: c!, n }
   }
+
+  /** Whose vote this is, if it is held. */
+  voterOf(id: string): string | undefined { return this.#votes.get(id)?.by }
+  dateOf(id: string): number | undefined { return this.#votes.get(id)?.atMs }
 
   /** The voter's last vote that counts, also when it is from before the cut this book starts at. */
   tip(by: string): Vote | undefined {
@@ -476,7 +481,7 @@ export class VoteBook implements Votes {
         other.lists.push(c.lists[n]!)
         noteListed(other.listed, c.lists[n]!, n)
       }
-      for (const [key, word] of c.words) if (word.place < shared) other.words.set(key, word)
+      for (const [key, words] of c.words) { const of = words.filter(w => w.place < shared); if (of.length > 0) other.words.set(key, of) }
       for (const w of run.reverse()) this.#append(other, w)
       book.#chains.set(v.by, other)
     }
@@ -485,12 +490,13 @@ export class VoteBook implements Votes {
 
   /**
    * The one word of `by` on a place where the closing of `closesMs` comes next: what it named there, or `CLOSES` if it
-   * closed so far first. Undefined while it has none.
+   * closed so far first. Undefined while it has none. `sinceMs`: the last closing before the place. What was said up to then says nothing
+   * of it, or whoever starts at that closing would come to something else than those who were there before.
    */
-  word(by: string, key: string, closesMs: number): { readonly entry: string; readonly atMs: number } | undefined {
+  word(by: string, key: string, closesMs: number, sinceMs: number): { readonly entry: string; readonly atMs: number } | undefined {
     const u = this.#of(by)
     if (u === null) return undefined
-    const said = u.c.words.get(key), named = said !== undefined && said.place < u.n ? said : undefined, closed = firstFrom(u.c.closed, u.n, closesMs)
+    const named = u.c.words.get(key)?.find(w => w.place < u.n && u.c.dates[w.place]! > sinceMs), closed = firstFrom(u.c.closed, u.n, closesMs)
     if (named !== undefined && (closed === null || named.place <= closed)) return { entry: named.entry, atMs: u.c.dates[named.place]! }
     return closed === null ? undefined : { entry: CLOSES, atMs: u.c.dates[closed]! }
   }
@@ -499,7 +505,7 @@ export class VoteBook implements Votes {
   *named(): Iterable<{ readonly by: string; readonly key: string; readonly topic: string; readonly entry: string }> {
     for (const [by, c] of this.#chains) {
       const n = counting(c)
-      for (const [key, { place, topic, entry }] of c.words) if (place < n) yield { by, key, topic, entry }
+      for (const [key, words] of c.words) { const { place, topic, entry } = words[0]!; if (place < n) yield { by, key, topic, entry } }
     }
   }
 

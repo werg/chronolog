@@ -56,7 +56,7 @@ There are two kinds, and **a vote says the same thing in both: only where it is 
 - **In a log, whatever first votes left open:** a closing, or a settlement of what comes next in many topics'
   [histories](FINALITY.md#histories-by-topic) at once. On one topic alone there is no agreement. The votes are entries (`agree/n`, [ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11). They
   travel, are kept and are shown to others like any vote, and one vote carries this device's steps on all open
-  questions. What was agreed is shown by the votes that precommit it (`agreedBy`), without the engine. A session opens it for the closings of windows. **Not wired yet:** settlements, which `PlaceVoter` asks for by itself.
+  questions. What was agreed is shown by the votes that precommit it (`agreedBy`), without the engine. A session opens it for the closings of windows, and `PlaceVoter` for the settlements of a domain whose topics are settled singly.
 - **For batches, which one comes after the last** (`BatchVoter`). Nobody gives a first word on that. Each step is a short
   signed message, sent from member to member and gone once the batch is settled. The precommits make the
   certificate. A log would otherwise get two votes of each member for every batch.

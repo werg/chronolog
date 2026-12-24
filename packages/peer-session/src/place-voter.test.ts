@@ -92,11 +92,11 @@ function numbers(seed: number): (below: number) => number {
 }
 const TOPICS = ['account/ada', 'account/ben', 'shop', 'row/1']
 
-/** Says anything: words on any place, a second history to some, steps on any settlement, a time closed early. */
+/** Says anything: words on any place, also on one that nobody has come to yet, a second history to some, steps on any settlement, a time closed early or before it has come. */
 async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => number): Promise<void> {
   const other = net.devices[random(net.devices.length)]!, entries = [...liar.entries.keys()], anyId = () => entries.length === 0 || random(3) === 0 ? NEXT_CLOSING : hexToBytes(entries[random(entries.length)]!)
   const stretch = net.stretchAt(net.clock.time)!, { question, number } = other.histories.question(stretch), votes = [...liar.votes.keys()]
-  const places = TOPICS.filter(() => random(2) === 0).flatMap(topic => { const place = other.histories.place(topic); return place === null ? [] : [{ ...place.question, entry: anyId() }] })
+  const places = TOPICS.filter(() => random(2) === 0).flatMap(topic => { const place = other.histories.place(topic); const of = place !== null && random(4) === 0 ? other.histories.placeAhead(place, place.closesMs) ?? place : place; return of === null ? [] : [{ ...of.question, entry: anyId() }] })
   const agreements: AgreementStep[] = []
   if (random(2) === 0) {
     const named = net.devices.filter(d => d !== liar || random(2) === 0).flatMap(d => { const tip = liar.book.tip(d.id); return tip === undefined ? [] : [hexToBytes(tip.id)] }).sort((a, b) => bytesToHex(a) < bytesToHex(b) ? -1 : 1)
@@ -106,7 +106,7 @@ async function lie(net: PlaceNetwork, liar: Device, random: (below: number) => n
     const answer = heard.length === 0 || random(3) === 0 ? null : heard[random(heard.length)]!.answer
     for (const step of ['prevote', 'precommit'] as const) if (random(2) === 0) agreements.push({ ...question, try: round, step, answer })
   }
-  const closed = random(6) === 0 ? { closed: net.clock.time - random(100_000) } : {}
+  const closed = random(6) === 0 ? { closed: net.clock.time + 100_000 - random(200_000) } : {}
   // Now and then from an earlier vote: a second history
   const after = votes.length > 0 && random(8) === 0 ? hexToBytes(votes[random(votes.length)]!) : liar.last
   const { bytes } = await liar.sign({ places, agreements, ...closed }, after)
@@ -118,7 +118,7 @@ describe('whatever liars, lines and clocks do', () => {
   // Each a run of its own: members, how many may lie, how many do, and how many are away
   const RUNS = Number(process.env['PLACE_RUNS'] ?? 40)
   it(`nothing is in for one and out for another, and all is decided (${RUNS} runs)`, async () => {
-    let contested = 0, settled = 0, out = 0
+    let contested = 0, settled = 0, out = 0, starts = 0, whole = 0
     for (let seed = Number(process.env['PLACE_SEED'] ?? 1), end = seed + RUNS; seed < end; seed++) {
       // The clock is made up, so without this the test's worker never answers its runner
       await new Promise(resolve => setImmediate(resolve))
@@ -162,12 +162,28 @@ describe('whatever liars, lines and clocks do', () => {
         const longest = histories.reduce((a, b) => b.length > a.length ? b : a)
         for (const h of histories) expect(longest.startsWith(h), `${why}, ${topic}: ${histories.join(' | ')}`).toBe(true)
       }
-      settled += honest[0]!.histories.settlements.length
-      contested += honest[0]!.histories.settlements.filter(s => s.listed.size > 0).length
+      // Whoever starts at a closing comes to nothing else than who was there before. Of a liar found out since it may know a little less for now
+      const [first] = honest as [Device]
+      for (let at = GENESIS + 59_999; at <= first.histories.closedMs; at += 60_000) {
+        const started = first.startedAt(at)
+        starts++
+        let same = started.closedMs === first.histories.closedMs
+        for (const topic of TOPICS) {
+          const [theirs, ours] = [first.histories.history(topic), started.history(topic)].map(h => h.filter(e => e.closes !== true && e.atMs > at).map(e => e.id.slice(0, 4)).join()) as [string, string]
+          expect(theirs.startsWith(ours), `${why}, ${topic} from ${at - GENESIS}: ${theirs} | ${ours}`).toBe(true)
+          same &&= theirs === ours
+        }
+        const stretch = net.stretchAt(net.clock.time)!
+        if (same) expect(started.question(stretch), `${why}, from ${at - GENESIS}`).toEqual(first.histories.question(stretch))
+        if (same) whole++
+      }
+      settled += first.histories.settlements.length
+      contested += first.histories.settlements.filter(s => s.listed.size > 0).length
       net.stop()
     }
-    console.log({ settled, contested, out })
+    console.log({ settled, contested, out, starts, whole })
     expect(settled).toBeGreaterThan(RUNS)
     expect(contested).toBeGreaterThan(0)
+    expect(whole).toBeGreaterThan(starts / 2)
   }, 280_000)
 })

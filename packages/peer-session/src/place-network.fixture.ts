@@ -1,4 +1,4 @@
-import { bytesToHex, principalIdSync } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalIdSync } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { decodeEntry, entryId, entryRoot, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
@@ -48,7 +48,7 @@ export class Device {
     this.id = bytesToHex(this.principal)
     this.histories = this.#read()
   }
-  #read(): PlaceHistories { return new PlaceHistories({ times: this.net.times, genesisMs: GENESIS, stretchAt: ms => this.net.stretchAt(ms), entryOf: id => this.entries.get(id)?.entry }) }
+  #read(): PlaceHistories { return new PlaceHistories({ times: this.net.times, startsMs: GENESIS, stretchAt: ms => this.net.stretchAt(ms), entryOf: id => this.entries.get(id)?.entry }) }
   now = (): number => this.net.clock.now() + this.aheadMs
 
   /** Sign a vote after its last one, or after `after`: a liar's other history. */
@@ -86,6 +86,20 @@ export class Device {
       const is = this.histories.standing(entry)
       if (is !== 'open') this.decided.set(entry.id, { is, atMs: this.net.clock.now() })
     }
+  }
+  /** What somebody finds who starts at the closing `throughMs` with this device's later votes, and the earlier ones it is told to take along. */
+  startedAt(throughMs: number): PlaceHistories {
+    const from = new Set([...this.book.startAt(throughMs), ...this.histories.shows(throughMs)]), book = new VoteBook({ from: throughMs }), agreeing: AgreeingVote[] = []
+    for (const [id, bytes] of this.votes) {
+      const { head, parts } = decodeEntry(bytes)
+      if (head.at! <= throughMs && !from.has(id)) continue
+      const of = { id: hexToBytes(id), head, parts }, steps = agreeingOf(of), vote = voteOf(of)
+      if (steps !== null) agreeing.push(steps)
+      if (vote !== null) book.add(vote)
+    }
+    const histories = new PlaceHistories({ times: this.net.times, startsMs: throughMs + 1, stretchAt: ms => this.net.stretchAt(ms), entryOf: id => { const entry = this.entries.get(id)?.entry; return entry === undefined || entry.atMs <= throughMs ? undefined : entry } })
+    histories.read(book, agreeing)
+    return histories
   }
   /** Runs, or runs again from what it stored. */
   start(): void {

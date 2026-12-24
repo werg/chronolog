@@ -87,6 +87,7 @@ import {
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   orderingKeyProblem,
+  topicTimes,
   whoOrders,
 } from './domain-records.js'
 import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
@@ -3157,6 +3158,8 @@ function usesRefusal(uses: readonly string[] | undefined, name: string, domain: 
 /** Why `domain` cannot become final under `binding` from `position` on, or null. */
 function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, policy }: VerifierBinding, position: number): AuthorityRejected | null {
   if (domain === AUTHORITY_DOMAIN && isSequencePolicy(policy)) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
+  const before = regs.domainFinality.get(domain)?.[0]?.verifier
+  if (before !== undefined && topicTimes(before) !== topicTimes({ verifier, policy })) return reject('AUTHORITY_MALFORMED', `whether ${domain} settles each topic by itself, and when topics close, is chosen at its start`)
   // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
   const named = registryNameRefusal(regs, verifier, 'finality', position) ?? usesRefusal(domainUsesAt(regs, domain, position), verifier, domain)
   if (named !== null) return named

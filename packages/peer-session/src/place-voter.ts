@@ -11,7 +11,8 @@ import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-eng
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { AnswerVerdict, CommitteeClock } from './agreement.js'
 import { voteWeight, type Stretch } from './log-anchors.js'
-import { closingAt, closingFrom, closingUpTo, mayStand, wordsOn, type Place, type PlaceHistories, type PlaceTimes } from './place-histories.js'
+import { closingAt, mayStand, wordOn, wordsOn, type Place, type PlaceHistories } from './place-histories.js'
+import { closingFrom, closingUpTo, type PlaceTimes } from './voting-periods.js'
 import { CLOSES, enoughToSettle, firstNamed, namedByMost, placeSettled, placeVote, type MayComeNext, type PlaceJudging, type PlaceVotes, type TopicEntry } from './topic-histories.js'
 import { VoteAgreements, type AnswerProposal, type VoteAgreementTiming } from './vote-agreements.js'
 import { placeKey, type VoteBook } from './vote-book.js'
@@ -93,7 +94,7 @@ const timeOf = (book: VoteBook, { policy, voters }: Stretch): number => reachedB
  */
 export function proposeSettlement(host: Judging, book: VoteBook, stretch: Stretch, number: number, places: readonly Place[], closing: number | null): AnswerProposal | null {
   const able = stretch.voters.signers.filter((_, i) => voteWeight(stretch.voters, i) > 0), tried = new Set<string>()
-  const judged = (place: Place, by: string) => { const word = book.word(by, place.key, place.closesMs), is = word === undefined ? {} : firstNamed(judging(host, place, Number.POSITIVE_INFINITY), [word.entry]); return is === null || 'id' in is }
+  const judged = (place: Place, by: string) => { const word = wordOn(book, place, by), is = word === undefined ? {} : firstNamed(judging(host, place, Number.POSITIVE_INFINITY), [word.entry]); return is === null || 'id' in is }
   for (const voters of function* () {
     for (const place of places) yield able.filter(by => judged(place, by))
     if (closing !== null) yield able.filter(by => book.closedThrough(by) >= closing)
@@ -216,13 +217,13 @@ export function whatToSay(host: Pick<PlaceVoterHost, 'self' | 'histories' | 'tim
   // --- A word for each place that has something to name ---
   const places: TopicPlace[] = [], myClosedMs = Math.max(book.closedThrough(self), closed ?? Number.NEGATIVE_INFINITY)
   for (const [topic, { place: reached, held }] of topics) {
-    let place = reached, word = book.word(self, place.key, place.closesMs)
+    let place = reached, word = wordOn(book, place, self)
     if (word === undefined && closed !== null && closed >= place.closesMs) word = { entry: CLOSES, atMs: nowMs }
     if (word?.entry === CLOSES && !waiting.has(topic)) {
       // It said that all before that closes: what comes after it can be named at once
       const firstMs = held.reduce((ms, e) => e.atMs > place.closesMs ? Math.min(ms, e.atMs) : ms, Number.POSITIVE_INFINITY), afterMs = closingBefore(times, firstMs)
       const ahead = Number.isFinite(firstMs) && afterMs >= place.closesMs && afterMs <= myClosedMs ? histories.placeAhead(place, afterMs) : null
-      if (ahead !== null) { place = ahead; word = book.word(self, place.key, place.closesMs) }
+      if (ahead !== null) { place = ahead; word = wordOn(book, place, self) }
     }
     if (word !== undefined || !votesIn(place.stretch, self)) continue
     const due = place.closesMs <= dueMs, closing = closingAt(topic, place.closesMs), standing = held.filter(e => mayStand(place, e, times) && (!due || e.atMs <= place.closesMs))
@@ -284,7 +285,7 @@ export class PlaceVoter {
       const tip = by === self ? undefined : book.tip(by)
       if (tip === undefined || this.#heard.get(by) === tip.id) continue
       this.#heard.set(by, tip.id)
-      const mine = tip.places?.flatMap(({ key }) => book.word(self, key, Number.POSITIVE_INFINITY)?.atMs ?? []) ?? []
+      const mine = tip.places?.flatMap(({ key }) => book.word(self, key, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY)?.atMs ?? []) ?? []
       if (mine.length === 0) continue
       const ms = Math.max(0, clock.now() - Math.max(...mine))
       this.#took.set(by, ms)
@@ -296,7 +297,7 @@ export class PlaceVoter {
   #open(stretch: Stretch): { readonly places: readonly Place[]; readonly closing: number | null; readonly sinceMs: number } {
     const { histories, self } = this.#host, book = this.#host.book(), closedMs = Math.min(book.closedThrough(self), stretch.untilMs)
     const places = [...histories.topics()].flatMap(topic => {
-      const place = histories.place(topic), word = place === null || place.stretch.from !== stretch.from ? undefined : book.word(self, place.key, place.closesMs)
+      const place = histories.place(topic), word = place === null || place.stretch.from !== stretch.from ? undefined : wordOn(book, place, self)
       return word === undefined ? [] : [{ place: place!, atMs: word.atMs }]
     }).sort((a, b) => a.atMs - b.atMs)
     const closing = closedMs > histories.quietMs ? closedMs : null
@@ -355,7 +356,7 @@ export class PlaceVoter {
         },
         vote: async agreements => {
           const made = await this.#host.vote({ agreements })
-          if (made === null) { this.#leave(); throw new Error('PLACES_LEFT: another session votes for this key') }
+          if (made === null) { this.#leave(); throw new Error('PLACES_LEFT: this key votes no more, or not now') }
           return [{ id: hexToBytes(made.id), by: hexToBytes(self), agreements }]
         },
         // The session votes only once it has read what this key gave

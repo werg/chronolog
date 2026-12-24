@@ -353,9 +353,17 @@ together are Bosco (Song and van Renesse, 2008). Whoever names an entry that nob
 
 One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
 results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
-when an entry may be voted for. **Not wired yet:**
-`PlaceVoter` (`place-voter.ts`) names, closes and settles by itself, and no session opens it. A domain that takes entries written long ago keeps its windows, since a
-history does not go back.
+when an entry may be voted for.
+
+**A domain does this with `settles: 'topics'` in its policy,** from its start on and for good. `PlaceVoter` (`place-voter.ts`) then names, closes and settles by itself in every session of a voter (`log-session-places.ts`).
+An entry is `accepted` as soon as it stands in the history of every topic it writes, and `final` from the next closing on. The final cut is always a closing that the authority is final past.
+The authority itself closes by windows, and so does a domain that takes entries written long ago, since a history does not go back.
+
+- **Who votes is the same for a whole period** (one hour, `voting-periods.ts`): whom the authority named five minutes before it began. So nothing that is written waits for the authority. Where nobody
+  could vote by that, or fewer are present than the liars reckoned with allow, those of the period before go on.
+- **Whoever starts from a state starts at a closing,** and what a voter says of a topic counts only if it said it after the last closing there. So nobody who starts there lacks a word that others count. With the
+  state it gets the votes of the last settlement before, and goes on from that one. Where signers have their say by role, a device whose authority starts within the period can't tell who they were, and counts from the next period on.
+- **There is no finality certificate** for such a domain: a certificate names entries without their topics. What anybody can check is its signed root.
 
 ### The draw
 
@@ -363,8 +371,7 @@ With many members each topic is decided by a group of them (`member-groups.ts`).
 hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
 from all of them publish their next numbers, and the next seed is the hash of the last one and of the
 numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
-from, and the groups are large enough for that. **Not wired yet.** A domain that takes entries written long
-ago keeps its windows, since a history does not go back.
+from, and the groups are large enough for that. **Not wired yet.**
 
 ### Signers that lie
 
@@ -572,6 +579,8 @@ type SettlementPolicy =
       readonly roundMs?: number                               // voters close only at multiples of it; default slackMs / 20, at least 1
       readonly maxFutureSkewMs?: number                       // default 60_000
       readonly equivocators?: number                          // a weight; default 0 (committeePolicy: floor((n - 1) / 3))
+      readonly settles?: 'topics'                             // each topic by itself; then slackMs is 2_000 by default and maxFutureSkewMs 5_000
+      readonly closingEveryMs?: number                        // with settles: 'topics': all topics close at its multiples; default 60_000
     }
 ```
 
