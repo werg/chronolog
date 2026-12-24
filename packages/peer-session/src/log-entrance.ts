@@ -45,8 +45,9 @@ export type LogJoin = (
 export interface LogEntered {
   readonly genesis: DomainLogGenesis | null
   readonly standing: LogStanding | null
-  /** What it signed for that, as the log took it. */
+  /** What it signed for that, as the log took it, and its id there. */
   readonly entry: GivenEntry
+  readonly id: string
   readonly lockboxes: readonly GroupLockbox[]
 }
 
@@ -99,11 +100,11 @@ export class LogEntrance {
       ...('attestation' in how && how.attestation?.limit !== undefined ? [] : [{ relation: 'seat_secret' as const, ...await seat.make() }]),
       ...(how.displayName !== undefined ? [{ relation: 'display_name' as const, displayName: how.displayName }] : []),
     ]
-    let entry!: GivenEntry
-    const res = await this.#inTime(() => host.selfAdmit(logId, { join: entry = this.#entry(identity, assertions, issuedAt(how)), ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
+    let signed!: { readonly given: GivenEntry; readonly id: string }
+    const res = await this.#inTime(() => host.selfAdmit(logId, { join: (signed = this.#entry(identity, assertions, issuedAt(how))).given, ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
     if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
     if (res.genesis !== null) this.#checked(res.genesis)
-    return { genesis: res.genesis, standing: res.standing, entry, lockboxes: res.lockboxes }
+    return { genesis: res.genesis, standing: res.standing, entry: signed.given, id: signed.id, lockboxes: res.lockboxes }
   }
 
   async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
@@ -203,14 +204,14 @@ export class LogEntrance {
   }
 
   #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<AuthorityFactResult> {
-    return this.#inTime(() => this.#o.host.submitAuthorityEntry(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore)))
+    return this.#inTime(() => this.#o.host.submitAuthorityEntry(this.#o.logId, this.#entry(author, assertions(this.#hostNow()), notBefore).given))
   }
 
-  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0): GivenEntry {
+  #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0): { readonly given: GivenEntry; readonly id: string } {
     // One key's entries never share an author time
     const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1)
-    const { entry, keys } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions })
-    return { entry, keys }
+    const { entry, keys, said } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions })
+    return { given: { entry, keys }, id: said.id }
   }
 
   #request<B>(action: HostRequestAction, body: B): ReturnType<typeof signHostRequest<B>> {

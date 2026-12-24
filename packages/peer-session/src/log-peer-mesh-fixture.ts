@@ -167,9 +167,11 @@ export interface MeshPageOptions {
   readonly unlinkable?: readonly number[]
   /** Per member, how far its clock is from the others' (ms; a device whose clock is wrong). */
   readonly clockOffsetsMs?: readonly number[]
+  /** `syncIntervalMs` of every member (0, none, unless given). */
+  readonly syncIntervalMs?: number
 }
 
-const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'roots', 'firstQueries', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs'])
+const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'roots', 'firstQueries', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs', 'syncIntervalMs'])
 
 export async function meshPage(n: number, options: MeshPageOptions = {}): Promise<Page> {
   assertKnownOptions(options, MESH_PAGE_OPTIONS, 'meshPage')
@@ -244,7 +246,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
     async open(i, peers = options.mesh !== false, checkpoints) {
       const app = await LogApplicationSession.open({
-        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0, ...clockOf(i),
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: options.syncIntervalMs ?? 0, ...clockOf(i),
         ...(checkpoints !== undefined ? { checkpoints } : {}),
         ...(options.firstQueries !== undefined ? { firstQueries: options.firstQueries } : {}),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
@@ -258,7 +260,7 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     async openSession(i, name) {
       const gate: Gate = { paused: false, refused: 0, relayed: { frames: 0, bytes: 0, inFlight: 0, maxInFlight: 0 }, requests: [] }
       const app = await LogApplicationSession.open({
-        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: 0,
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gate), store: new MemoryBytesStore(), syncIntervalMs: options.syncIntervalMs ?? 0,
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         peers: { createPeerConnection: network.createPeerConnection(name), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 },
       })
