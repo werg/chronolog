@@ -30,7 +30,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 
 | Part | Holds | Where |
 |---|---|---|
-| `request` | The request's id, 1 to 128 characters, and its end if it may count only once (section 3). **In every entry an author signs.** Whoever signs a request again keeps it | everywhere but section 7 |
+| `request` | The request's id, 1 to 128 characters, and its end if it may count only once (section 3). **In every entry an author signs.** Whoever signs a request again keeps it | everywhere |
 | `do/0`, `do/1` … | topic, command, input, and a fuel limit if there is one | domains with programs |
 | `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority |
 | `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
@@ -280,7 +280,9 @@ sent = [ head, root, content or null, [ group, epoch, nonce, ciphertext ], seal 
 content = [ part, salt, place, way ]                            as any shown part
 ```
 
-- **The ciphertext** holds `[seed, parts]` without `content`, the only open part. It is always the first one, so everybody counts the others alike. It is
+- **The ciphertext** holds `[seed, parts, keys]` without `content`, the only open part. It is always the first one, so everybody counts the others alike.
+  `keys` are whole keys of those who signed inside, as far as the log may lack them, ascending by their bytes and mostly none: the service can't see
+  whose they are, so it could never ask for one. A copy with any other key in it is none. They are no part of the entry and don't change its id. It is
   encrypted with the group key (`epoch.ts`), with the entry's id as the associated data, so it opens for no other entry.
 - **The author's signature covers the id, the group, the epoch and the hash of the ciphertext.** So the service can check everything it acts on, and
   learns nothing about the other parts, not even whether a guess is right.
@@ -322,37 +324,17 @@ chained domains.
 
 **In the order of the authors' dates no entry counts before its own date.** It waits until then, and holds up nothing that doesn't name it.
 
-## 7. Entries that a program vouches for
+## 7. Payments
 
-The ledger's payments come in without a carrier. The domain's record says so: `enters: program`.
+A payment is an ordinary entry, and its author is the payer. Who else signs something for the ledger, such as the owner of a second account, does it
+inside a command, and the program checks that.
 
-```
-entry = [ head, payload, seal ]            seal: only the payer's signature
-id    = K(id/program) over BLAKE3(CBOR(head)) ‖ BLAKE3(CBOR([ "do/0", payload ]))
-```
-
-- **The payload** is `01 ‖ payment ‖ card`. The payer signs the entry's id, and so the card and the form only as part of the payload.
-- `by` and `at` are what the program reads from the payload, and so is the request. There is one part, and none of the salts of section 2.
-- **In a private ledger a member brings the payment in,** since somebody has to seal it: an entry of theirs, whose only sealed part is `entry` with the
-  payment in the form above. If two members bring in the same one, the inner id is the same and the first in the order counts, as with hidden authors.
-- **The inner id may be shown to outsiders:** nobody can test guesses for payer, payee and amount with it, *because* every payment has a
-  `salt` of 16 random bytes under its signature. The kit makes it, and no caller can set it.
+- **The salt.** Every payment has a `salt` of 16 random bytes under its signature, so nobody can test guesses for payer, payee and amount with an id
+  that is shown to them. The kit makes it, and no caller can set it.
 - **A payment's mark goes by its `commandId` alone,** so for one payer one name stands for exactly one bill. Two payers can both pay it, unless the payee's
   program keeps whether it is paid. A device that is refused looks at the payment beside the mark
   before it says "paid": it may be another one under the same name.
-- **Everybody who brings a payment in makes the same bytes and the same id.** Two copies are one entry by themselves, whoever carried them and however
-  often the payer signed. Nobody can bring it in under another date.
-- **It is also the ledger's own id.** The payer's signature and `chain.after` name it. That takes about 10 hash steps for a plain payment instead of 4
-  (calculated), beside some 215 for its daily signature.
-- The program gets payload and seal side by side. **A step in a dispute commits to both,** or somebody could claim a step for an entry nobody signed.
-- The function that names the topics gives, for each entry: its fuel, its topics with read, write or add, who it is by, its date, its place in the
-  payer's chain, and signatures that the host still has to check. The log uses the chain only once these are right.
-- **Chain:** within one card, by the card's hash. At least 1 ms after the one before. A missing one is waited for until the window closes, or the
-  entry's own last minute, then the later ones go on. A refused one stops nobody. A `renew` is the last link of the old card's chain, whether it
-  counted or not, and the first entry of the new card names it too. If it is out for good, the old card goes on after it, and entries of the new card
-  are refused free of charge.
-- **Rules:** the function is called with the program and rules in force at the entry's place, and again if a late entry changes them. An entry signed for
-  others is refused before anything else, free of charge. It has no topics, holds up nothing, and stays a link in its chain. The kit signs anew.
+- **A refused payment stops nobody.** The next one of the same payer counts without it.
 - **How long an id is remembered.** In the order of the authors' dates: until its window is closed, since all copies have one date. In an agreed order:
   until the entry's last minute, or without one for a fixed time that the log sets when it is made. After that a refused entry can come in again and
   have a second outcome. It is never carried out twice: the mark of its `commandId`

@@ -2,7 +2,7 @@
 import { writeFileSync } from 'node:fs'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
-import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, programEntryId, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep } from '@chronolog/kernel'
+import { alongMessage, closingDigest, copyPath, decodeEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, sealEntries, showPart, voteParts, type EntryHead, type EntryPart, type EntrySealing, effectId, requestId, STEPS_TOPIC, type AgreementStep } from '@chronolog/kernel'
 
 const fill = (n: number, length = 32) => new Uint8Array(length).fill(n)
 const signers = ['ada', 'ben', 'cleo'].map((name, i) => {
@@ -206,7 +206,6 @@ const refusedEntries = [
 
 const copies = [1, 2, 3, 4, 5].map(n => fill(0xa0 + n)), seals = sealEntries(copies, ada.signingSeed)
 const message = seals.map(s => s.together!)
-const payload = utf8('a payment as the program reads it'), programHead = headOf({ domain: 'ledger', by: ben.id })
 const { blake3Key, blake3Keyed, blake3Sync } = await import('@chronolog/canonical')
 const key = blake3Key(blake3Sync(utf8('chronolog/entry/v2/together'))), pair = (a: Uint8Array, b: Uint8Array) => blake3Keyed(key, Uint8Array.of(...a, ...b))
 const togetherRoot = pair(pair(pair(copies[0]!, copies[1]!), pair(copies[2]!, copies[3]!)), copies[4]!)
@@ -235,5 +234,4 @@ writeFileSync(new URL('../packages/kernel/vectors/entry-v2.json', import.meta.ur
   effects: ([[e1, 0, 'send'], [e1, 1, 'send'], [e1, 0, 'send/1'], [e2, 0, 'send']] as const).map(([entry, command, slot]) => ({ entry: hex(entry), command, slot, id: hex(effectId(entry, command, slot)) })),
   votes: { histories: [{ entries: [], digest: hex(HISTORY_START) }, { entries: [hex(e1)], digest: hex(then) }, { entries: [e1, e2].map(hex), digest: hex(historyAfter(then, e2)) }], sayNothing: refused, roots,
     closings: [[], inClosing.slice(0, 1), inClosing].map(copies => ({ throughMs: at - 5, copies: copies.map(hex), digest: hex(closingDigest(at - 5, copies)), paths: copies.map((_, i) => copyPath(copies, i).map(hex)) })) },
-  program: { values: values(programHead), head: hex(headBytes(programHead)), payload: hex(payload), id: hex(programEntryId(programHead, payload)) },
 }, null, 1) + '\n')

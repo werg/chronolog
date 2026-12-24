@@ -1,5 +1,6 @@
 /** A signature names its signer by the key's id. The key itself goes along only to somebody who may lack it, and whoever lacks it after all asks. */
-import { KEY_SCHEME, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, compareBytes, principalIdHexSync, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, entryContents, entryPart, entryRoot, keysBeside, readContents, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { admitAs, AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -179,6 +180,71 @@ describe('without a key', () => {
     // And who asks for a key has to be somebody who reads who is on the log
     await expect(p.at.host.service.keys(p.logId, [p.member.id])).rejects.toThrow()
   })
+})
+
+it('of who signed inside a sealed entry the key lies under the seal: a reader needs to ask nobody, and who carries the entry learns nothing', async () => {
+  const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), member = createLogIdentity(), [ours, theirs] = [createPseudonym(), createPseudonym()]
+  const policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 } as const
+  const { genesis, entries } = buildLogGenesis({
+    creator: owner, createdAtMs: clock.t, finality: policy, initialAuthority: admitAs(member.id, 'writer'), initialGroups: [groupEpoch(GROUP, KEY, 1, [ours.publicKey, theirs.publicKey])],
+    domains: [{ domain: 'hidden', isDefaultDomain: true, topics: ['a'], finality: policy, privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+  }), { logId } = genesis, store = new MemoryBytesStore()
+  const open = async (keys = true, own?: MemoryBytesStore) => {
+    const session = await LogSession.open({ logId, identity: owner, genesis, domains: genesis.domains, now, ...(own === undefined ? {} : { store: own }) }), told: (readonly PrincipalId[])[] = []
+    onTestFinished(() => session.close())
+    if (keys) session.setGroupKey(GROUP, 1, KEY)
+    session.askForKeys(ids => { told.push(ids) })
+    await give(session, AUTHORITY_DOMAIN, entries)
+    return { session, told }
+  }
+  clock.t += 10
+  const own = written(member, { logId, domain: 'hidden', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] }), seal = { group: GROUP, epoch: 1, key: KEY, hidden: theirs.seed }
+  const [bare, whole] = [await sealed(own, member, seal), await sealed(own, member, { ...seal, inside: [[KEY_SCHEME, member.publicKey]] })]
+
+  const without = await open()
+  expect(await give(without.session, 'hidden', [bare])).toMatchObject({ rejected: 0 })
+  expect([without.session.knownFact('hidden', own.said.id), without.told]).toEqual([undefined, [[member.id]]])
+
+  const reader = await open(true, store)
+  expect(await give(reader.session, 'hidden', [whole])).toMatchObject({ rejected: 0 })
+  expect(reader.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect(reader.told).toEqual([])
+  // It can now show it to others, and knows it again after a restart
+  expect(reader.session.keyOf(member.id)).toEqual(member.publicKey)
+  await reader.session.close()
+  const again = await open(true, store)
+  expect(again.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect([again.session.keyOf(member.id), again.told]).toEqual([member.publicKey, []])
+
+  // Who has no key of the group sees nobody's name but the pseudonym's
+  const carrier = await open(false)
+  await give(carrier.session, 'hidden', [whole])
+  expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([null, []])
+
+  // The key comes later: then the same
+  carrier.session.setGroupKey(GROUP, 1, KEY)
+  await expect.poll(() => carrier.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([member.publicKey, []])
+})
+
+it('an entry takes under its seal the keys that the log may lack, of those who signed in it, and no others', () => {
+  const [author, known, unknown, absent, stranger] = Array.from({ length: 5 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+  const wholeOf = ({ publicKey }: LogPrincipalIdentity) => [KEY_SCHEME, publicKey] as const, inOrder = (keys: readonly LogPrincipalIdentity[]) => keys.map(wholeOf).sort((a, b) => compareBytes(a[1], b[1]))
+  const keyOf = keysBeside([author, known, unknown, stranger].map(wholeOf)), seed = new Uint8Array(32).fill(3)
+  const inner: EntryPart[] = [['request', 'a', null], ['do/0', 'a', 'add', 1], ['with', [known, unknown, absent].map(({ publicKey }) => principalIdSync(publicKey)).sort(compareBytes)]]
+  const head = { log: new Uint8Array(32).fill(1), domain: 'notes', by: principalIdSync(author.publicKey), at: 1 }
+  const around: EntryPart[] = [entryPart({ head, seed, parts: inner, seal: { signatures: [] } })]
+  const read = (parts: readonly EntryPart[], contents: Uint8Array) => readContents({ root: entryRoot(seed, parts), content: null }, contents)
+  expect(read(inner, entryContents(seed, inner, keyOf, id => id === known.id))?.keys).toEqual([wholeOf(unknown)])
+  // Around a hidden author's stands a pseudonym
+  const all = entryContents(seed, around, keyOf)
+  expect(read(around, all)?.keys).toEqual(inOrder([author, known, unknown]))
+
+  // A copy with anything else in it is none
+  const [, parts] = decodeKernelCbor(all) as [Uint8Array, EntryPart[]], with_ = (keys: unknown) => read(around, encodeKernelCbor([seed, parts, keys]))
+  expect(with_([])?.keys).toEqual([])
+  for (const keys of [inOrder([author, stranger]), inOrder([author, known]).reverse(), [wholeOf(author), wholeOf(author)], [[KEY_SCHEME, new Uint8Array(3)]], null]) expect(with_(keys)).toBeNull()
+  expect(read(around, encodeKernelCbor([seed, parts]))).toBeNull()
 })
 
 it('the key of a pseudonym is stored like any other, and with nothing of the member behind it', async () => {

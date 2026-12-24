@@ -2563,7 +2563,10 @@ export class LogService {
       // wrote here at that time: a member's write, or a guest's counted against the limits
       const taken = said === null || said.takes === null ? null : writingOf(said), writers = [{ by, entry: said }, ...taken === null ? [] : [{ by: taken.by, entry: taken }]]
       const registers = await this.#registersAt(log, row.at, evaluations)
+      // For a batch program: it decides itself who may do what, and whoever hasn't joined says nothing beside it
+      const free = registers.programsDecide(domain, said === null ? null : commandTopics(said)) && !said?.notes.some(note => !GUEST_NOTES.has(note.relation))
       for (const writer of writers) {
+        if (free && writer.entry === said) continue
         if (isJoined(registers, writer.by) && this.#allowsIn(log, registers, writer.by, 'write', logId)) continue
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)

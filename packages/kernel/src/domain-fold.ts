@@ -1320,7 +1320,7 @@ export class DomainFoldEngine {
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry, since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
     if (since !== undefined && timeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
-    if (row.authority.guest?.(entry, batch.topic, row.authorityPosition, timeOf(row)) === undefined && !row.authority.can(authorHex, 'write', batch.topic, row.authorityPosition)) return `UNAUTHORIZED_WRITE:${batch.topic}`
+    // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
     return batch.bound.fuel > Math.min(budget.mode === 'unmetered' ? Infinity : budget.max, this.#costSchedule.perPartMaxFuel) ? 'FACT_FUEL_EXCEEDED' : null
   }

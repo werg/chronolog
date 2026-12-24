@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
+import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -256,11 +256,6 @@ describe('vectors/entry-v2.json', () => {
     for (const r of file.refused) expect(() => decodeEntry(hexToBytes(r.bytes)), r.name).toThrow(r.code ?? undefined)
   })
 
-  it('an entry that a program vouches for', () => {
-    const v = file.program, headCbor = hexToBytes(v.head)
-    expect(hex(keyed('id/program', blake3(headCbor), blake3(encodeKernelCbor(['do/0', hexToBytes(v.payload)]))))).toBe(v.id)
-  })
-
   it('the module makes the same, from the same values', () => {
     for (const v of [...file.entries, ...file.chain]) {
       const list = v.parts.map(p => partOf(p.json)), h = headOf(v.values)
@@ -276,7 +271,6 @@ describe('vectors/entry-v2.json', () => {
       for (const c of v.copies) if (c.sealing === null) expect(hex(encodeEntry(decodeEntry(hexToBytes(c.bytes))))).toBe(c.bytes)
         else expect(hex(encodeSentEntry(decodeSentEntry(hexToBytes(c.bytes))))).toBe(c.bytes)
     }
-    expect(hex(programEntryId(headOf(file.program.values), hexToBytes(file.program.payload)))).toBe(file.program.id)
   })
 })
 
@@ -319,5 +313,4 @@ interface Vectors {
     }[]
     readonly closings: readonly { readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
   }
-  readonly program: { readonly values: HeadValues; readonly head: string; readonly payload: string; readonly id: string }
 }
