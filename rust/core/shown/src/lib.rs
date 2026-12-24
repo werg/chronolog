@@ -266,6 +266,92 @@ fn limits<'p>(paths: impl Iterator<Item = &'p Vec<Vec<u8>>>) -> Limits {
     })
 }
 
+/// What stands at `paths` under `root`.
+fn open(root: &Id, paths: &[Vec<Vec<u8>>], proof: &[u8]) -> Result<Vec<Found>, Error> {
+    let fail = |error| {
+        if error == chronolog_tree::Error::Memory {
+            Error::Memory
+        } else {
+            Refused::Proof.into()
+        }
+    };
+    let mut store = Store::default();
+    let tree = store
+        .open_witness(root, proof, limits(paths.iter()))
+        .map_err(fail)?;
+    let mut answers = Vec::new();
+    for path in paths {
+        answers.push(match store.get(tree, path).map_err(fail)? {
+            Answer::Nothing => Found::Nothing,
+            Answer::Value(_, bytes) => Found::Value(bytes.into()),
+            Answer::Record(_, bytes) => Found::Record(*bytes),
+            Answer::Container(_, kind, count) => Found::Container(kind, count),
+        });
+    }
+    Ok(answers)
+}
+
+/// The same with paths into the history. What came of every entry stands in a list of its own, and each of its items is a state of its own
+/// (docs/STATE_TREE.md §1). So such a path leads through the roots of both, and nowhere else does a value count as one. `proof` is then a CBOR list: the proof under
+/// `root`, the one of the list, and one for each item that is looked into.
+fn open_through(root: &Id, paths: &[Vec<Vec<u8>>], proof: &[u8]) -> Result<Vec<Found>, Error> {
+    let history = [layout::text("history"), layout::text("list")];
+    let is_in = |path: &Vec<Vec<u8>>| path.len() > 2 && path[..2] == history;
+    if !paths.iter().any(is_in) {
+        return open(root, paths, proof);
+    }
+    let read = value::read(proof).ok_or(Refused::Proof)?;
+    let proofs = read.list().ok_or(Refused::Proof)?;
+    let mut proofs = proofs.iter().map(Item::bytes);
+    let mut next = || proofs.next().flatten().ok_or(Error::from(Refused::Proof));
+    let root_at = |found: &Found| match found {
+        Found::Value(bytes) => value::read(bytes)
+            .and_then(|v| v.digest())
+            .ok_or(Error::from(Refused::Proof)),
+        _ => Err(Refused::Proof.into()),
+    };
+    let outer: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            if is_in(path) {
+                history.to_vec()
+            } else {
+                path.clone()
+            }
+        })
+        .collect();
+    let mut answers = open(root, &outer, next()?)?;
+    let into: Vec<usize> = (0..paths.len()).filter(|i| is_in(&paths[*i])).collect();
+    if answers[into[0]] != Found::Nothing {
+        let numbers: Vec<_> = into.iter().map(|i| paths[*i][2..3].to_vec()).collect();
+        let items = open(&root_at(&answers[into[0]])?, &numbers, next()?)?;
+        let mut deeper: Vec<Vec<usize>> = Vec::new();
+        for (i, item) in into.into_iter().zip(items) {
+            if item != Found::Nothing && paths[i].len() > 3 {
+                match deeper
+                    .iter_mut()
+                    .find(|rows| paths[rows[0]][2] == paths[i][2])
+                {
+                    Some(rows) => rows.push(i),
+                    None => deeper.push(alloc::vec![i]),
+                }
+            }
+            answers[i] = item;
+        }
+        for rows in deeper {
+            let inside: Vec<_> = rows.iter().map(|i| paths[*i][3..].to_vec()).collect();
+            let found = open(&root_at(&answers[rows[0]])?, &inside, next()?)?;
+            for (i, found) in rows.into_iter().zip(found) {
+                answers[i] = found;
+            }
+        }
+    }
+    if proofs.next().is_some() {
+        return Err(Refused::Proof.into());
+    }
+    Ok(answers)
+}
+
 /// What stands at the rows under `root`. Of those that are taken also what stands at their member `ends`.
 fn read_rows(root: &Id, asked: &[Asked], proof: &[u8]) -> Result<(Vec<Row>, Vec<Found>), Error> {
     if asked.is_empty() {
@@ -280,26 +366,7 @@ fn read_rows(root: &Id, asked: &[Asked], proof: &[u8]) -> Result<(Vec<Row>, Vec<
         .iter()
         .flat_map(|a| core::iter::once(a.path.clone()).chain(a.taker.map(|_| ends_of(&a.path))))
         .collect();
-    let fail = |error| {
-        if error == chronolog_tree::Error::Memory {
-            Error::Memory
-        } else {
-            Refused::Proof.into()
-        }
-    };
-    let mut store = Store::default();
-    let tree = store
-        .open_witness(root, proof, limits(paths.iter()))
-        .map_err(fail)?;
-    let mut answers = Vec::new();
-    for path in &paths {
-        answers.push(match store.get(tree, path).map_err(fail)? {
-            Answer::Nothing => Found::Nothing,
-            Answer::Value(_, bytes) => Found::Value(bytes.into()),
-            Answer::Record(_, bytes) => Found::Record(*bytes),
-            Answer::Container(_, kind, count) => Found::Container(kind, count),
-        });
-    }
+    let answers = open_through(root, &paths, proof)?;
     let (mut answers, mut rows, mut ends) = (answers.into_iter(), Vec::new(), Vec::new());
     for ask in asked {
         let found = answers.next().unwrap_or(Found::Nothing);

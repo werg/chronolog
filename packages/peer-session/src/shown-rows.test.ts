@@ -1,6 +1,6 @@
 /** One log goes by rows of another (docs/SHOWN.md): from the root that the one's signers signed to what the other's program does. */
 import { hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
-import { encodeKernelCbor, shownPart, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, shownPart, type ShownRow, type ShownRows, type WholeKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { checkShown, sourceValue, type SourceRule } from '@chronolog/state-tree/shown'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -12,11 +12,12 @@ import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
+import type { ShowRow } from './show-rows.js'
 
 const TEAM = 'ab'.repeat(32)
 /** Keeps what it is told, and what its write showed. */
 const PROGRAM = `export default {
-  reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.key]: tx.shown === undefined || tx.shown.length === 0 ? tx.payload.value : tx.shown } } },
+  reduce(state, tx) { return tx.payload.value === 'no' ? { ok: false, code: 'no_payment' } : { ok: true, result: { amount: tx.payload.value ?? null }, state: { ...state, [tx.payload.key]: tx.shown === undefined || tx.shown.length === 0 ? tx.payload.value : tx.shown } } },
   query(state) { return state },
 }`
 const open: LogApplicationSession[] = []
@@ -143,6 +144,40 @@ it('a page shows its poll to another one by one call, whoever is there: who sign
   const board = await here.app.query<Record<string, unknown[]>>('board', null)
   for (const key of ['mine', 'theirs']) expect(board[key]![0]).toMatchObject({ of: [poll.log, 'app'], rows: [{ found: 'value', value: 1 }, { found: 'value', value: 3 }] })
   expect(board['roles']![0]).toMatchObject({ of: [poll.log, 'authority'], rows: [{ path: ['audience'], found: 'map' }] })
+}, 60_000)
+
+it.each([false, true])('what came of an entry is shown like any row (its page sealed: %s), and can be taken once', async sealed => {
+  const bank = await page('payments', sealed), here = await page('board', false), store = new MemoryBytesStore()
+  const pay = async (key: string, value: unknown) => (await bank.app.write('payments', 'pay', { key, value })).id
+  const paid = await pay('tea', 5), refused = await pay('milk', 'no')
+  await bank.final(2)
+  const rows: ShowRow[] = [{ entry: paid, path: [], taker: ['topic', 'board'] }, { entry: paid, path: ['id'], taker: null }, { entry: paid, path: ['parts', 0, 'answer', 'amount'], taker: null },
+    { entry: refused, path: ['parts', 0, 'refused'], taker: null }, { entry: refused, path: ['parts', 0, 'answer'], taker: null }]
+  const answers = (amount: number) => [{ found: 'value' }, { found: 'value', value: hexToBytes(paid) }, { found: 'value', value: amount }, { found: 'value', value: 'no_payment' }, { found: false }]
+  // Whoever has the bytes and nothing of the log comes to it
+  const said = ({ rows: [part], keys }: ShownWithKeys) => checkShown(encodeKernelCbor([shownPart(0, part!), keys]), null).given.rows, first = (await bank.app.show('app', rows))!
+  expect(said(first)).toMatchObject(answers(5))
+  const takes = async (shown: ShownWithKeys) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'board', command: 'pin', input: { key: 'paid' } }], shown })).materialized(); return rejectionCode ?? outcome }
+  expect(await takes(first)).toBe('accepted')
+  // No other state changes what came of it, and its place stays: the same payment isn't taken a second time
+  const later = await pay('honey', 7)
+  expect(await bank.app.show('app', [{ entry: later, path: ['id'], taker: null }])).toBeNull()
+  await bank.final(3)
+  const again = (await bank.app.show('app', [...rows, { entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
+  expect(said(again)).toMatchObject([...answers(5), { value: 7 }])
+  expect(again.rows[0]!.root).not.toEqual(first.rows[0]!.root)
+  expect(await takes(again)).toBe('shown:taken')
+  // A device that has read it all, and starts again from a state in the middle
+  let device = await bank.device(bank.owner, store)
+  await device.publishCheckpoint('app')
+  await device.session.checkBases()
+  await device.close()
+  device = await bank.device(bank.owner, store)
+  expect(said((await device.show('app', rows))!)).toMatchObject(answers(5))
+  // Another's outcome under this root is no proof of it
+  const [part] = again.rows, proofs = decodeKernelCbor(part!.proof) as Uint8Array[]
+  const bent = { ...part!, proof: encodeKernelCbor([...proofs.slice(0, 2), proofs[3]!, proofs[2]!, ...proofs.slice(4)]) }
+  expect(() => said({ ...again, rows: [bent] })).toThrow('shown:proof')
 }, 60_000)
 
 it('a source that a domain keeps for its programs counts until it is taken back, and again once it is said anew', async () => {

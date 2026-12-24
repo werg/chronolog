@@ -2,7 +2,7 @@
  * Reads of the past (`LogSession.snapshotAt`, `branchBaseAt`): a domain folded up to a moment, never running a guest step. Loaded with the first one.
  */
 import { bytesToHex, perfCount, templateOf } from '@chronolog/canonical'
-import { type CommandOutcomeRecord, type DomainFoldEngine, FoldInterruptedError, type LogEntry } from '@chronolog/kernel'
+import { type CommandOutcomeRecord, type DomainFoldEngine, type FoldedEntry, type FoldedFact, FoldInterruptedError, type LogEntry, partOutcome } from '@chronolog/kernel'
 import type { DerivationAnswer, DerivationClaimIndex } from '@chronolog/materializer/derivation-table'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
@@ -72,6 +72,13 @@ export interface PastReadsAccess {
 /** A branch's base at a past moment (`LogSession.branchBaseAt`). */
 export interface BranchBase { readonly engine: DomainFoldEngine; readonly base: ForkBase; readonly tail: readonly LogEntry[] }
 
+/** What came of every entry of a domain that is final here, in its order, after the state that this device began with (null: from the domain's first). */
+export interface SettledOutcomes { readonly base: StateRef | null; readonly entries: readonly FoldedEntry[] }
+/** A fold of all these entries that nothing else goes on from, and what came of them. */
+interface OutcomesFold extends SettledOutcomes { readonly items: readonly FoldItem[]; readonly authorityVersion: number; readonly engine: DomainFoldEngine }
+/** A fold that sees each entry itself: it goes on from `from` alone, or from what the log starts with here. */
+interface Watched { readonly from: OutcomesFold | null; readonly committed: (row: LogRow, folded: FoldedFact) => void }
+
 /** Reads of the past keep their own copies (every LIVE_KEEP_EVERY entries), the last this many per domain. */
 const PAST_KEPT_COPIES = 16
 /** The cut of a read at a time (`atMs`): after every entry at that time (entry ids are lowercase hex). */
@@ -88,6 +95,9 @@ export class PastReads {
   #programs: ModulePrograms | null = null
   /** Copies of engines folded here, every LIVE_KEEP_EVERY entries, under the authority they folded with. */
   readonly #kept = new Map<string, { readonly items: readonly FoldItem[]; readonly authorityVersion: number; readonly engine: DomainFoldEngine }[]>()
+
+  /** By domain, for whoever shows what came of an entry. */
+  readonly #outcomes = new Map<string, OutcomesFold>()
 
   constructor(at: PastReadsAccess) { this.#at = at }
 
@@ -144,9 +154,9 @@ export class PastReads {
    * engine at or before the cut that folded exactly those entries (a kept copy of the live fold or of
    * an earlier read of the past, the live or settled engine, else the checkpoint or genesis), and
    * folds the rest with the past programs: nothing runs. A step those cannot answer stops the fold
-   * before its entry (`pending`). The engine's bindings are those as of the cut. `without`: as if these weren't there.
+   * before its entry (`pending`). The engine's bindings are those as of the cut. `without`: as if these weren't there. `watched`: see there.
    */
-  async foldAt(domain: string, cut: { readonly t: number; readonly id: string }, without?: ReadonlySet<string>): Promise<{
+  async foldAt(domain: string, cut: { readonly t: number; readonly id: string }, without?: ReadonlySet<string>, watched?: Watched): Promise<{
     readonly engine: DomainFoldEngine; readonly folded: FoldedCut; readonly pending: LogMomentPending | null; readonly reused: number; readonly refolded: number
   }> {
     const past = await this.#programsReady()
@@ -177,9 +187,10 @@ export class PastReads {
       if (count <= rows.length && count > (best.start?.count ?? 0)) best.start = { count, engine: engine().clone() }
     }
     const version = this.#at.view()?.version ?? -1
-    for (const k of this.#kept.get(domain) ?? []) if (k.authorityVersion === version && this.#at.foldedAlike(domain, k.items, rows) === k.items.length) consider(k.items.length, () => k.engine)
+    const kept = watched === undefined ? this.#kept.get(domain) ?? [] : watched.from === null ? [] : [watched.from]
+    for (const k of kept) if (k.authorityVersion === version && this.#at.foldedAlike(domain, k.items, rows) === k.items.length) consider(k.items.length, () => k.engine)
     const held = this.#at.liveFolds.get(domain)
-    if (held !== undefined) {
+    if (held !== undefined && watched === undefined) {
       const valid = Math.min(this.#at.foldedAlike(domain, held.items, rows), this.#at.liveStanding(domain, held))
       for (const k of held.kept) if (k.count <= valid) consider(k.count, () => k.engine)
       const last = held.items[held.items.length - 1]
@@ -188,14 +199,14 @@ export class PastReads {
       }
     }
     const settled = this.#at.settledEngines.get(domain)
-    if (settled !== undefined && this.#at.withdrawnAsIn(domain, settled) && !this.#at.folding.has(domain) && this.#at.foldedAlike(domain, (this.#at.settledHistory.get(domain) ?? []).slice(0, settled.applied).map(r => ({ id: r.factId })), rows) === settled.applied) {
+    if (settled !== undefined && watched === undefined && this.#at.withdrawnAsIn(domain, settled) && !this.#at.folding.has(domain) && this.#at.foldedAlike(domain, (this.#at.settledHistory.get(domain) ?? []).slice(0, settled.applied).map(r => ({ id: r.factId })), rows) === settled.applied) {
       consider(settled.applied, () => settled.engine)
     }
     // The latest checkpoint at or before the cut (this domain's base, or a published one kept for
     // the past that no withdrawal since outdates) starts the fold where it covers more of it than
     // any kept engine. Before the base only a checkpoint's own cut is read (`#momentOf` refuses
     // the rest): the entries between it and the base are not held here.
-    const start = this.#checkpointStart(domain, { t: position })
+    const start = watched === undefined ? this.#checkpointStart(domain, { t: position }) : base
     const after = start === undefined ? -1 : rows.findIndex(r => r.t > start.throughMs)
     const covered = start === undefined ? 0
       // On the lane a checkpoint covers a count of settled entries, whatever their times
@@ -217,9 +228,10 @@ export class PastReads {
     // Only the last PAST_KEPT_COPIES copies stay (`#keep`), each O(entries folded): copy only where one can
     const keepAfter = rows.length - PAST_KEPT_COPIES * LIVE_KEEP_EVERY
     try {
-      await this.#at.foldRows(engine, domain, rows.slice(from.count), { programs: past, after: rows[from.count - 1], committed: () => {
+      await this.#at.foldRows(engine, domain, rows.slice(from.count), { programs: past, after: rows[from.count - 1], committed: (row, folded) => {
         count++
-        if (count % LIVE_KEEP_EVERY === 0 && count > keepAfter) this.#keep(domain, rows.slice(0, count).map(itemOf), version, engine.clone())
+        if (watched !== undefined) watched.committed(row, folded)
+        else if (count % LIVE_KEEP_EVERY === 0 && count > keepAfter) this.#keep(domain, rows.slice(0, count).map(itemOf), version, engine.clone())
       } })
     } catch (err) {
       if (!(err instanceof FoldInterruptedError)) throw err
@@ -443,6 +455,29 @@ export class PastReads {
     await this.#at.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
   }
 
+  /**
+   * What came of every entry that is final here (docs/SHOWN.md §2). Nobody keeps that, so they are folded again: all of them the first time, and then those that
+   * came since. Null where a step cannot be answered without running it.
+   */
+  async outcomes(domain: string): Promise<SettledOutcomes | null> {
+    await this.#at.session.holdEarlier(domain)
+    // A device that opened again may know the authority from later on only
+    await this.#at.coverAuthority([domain], Math.min(this.#at.settledHistory.get(domain)?.[0]?.entry.head.at ?? Number.POSITIVE_INFINITY, this.#at.bases.get(domain)?.positionMs ?? Number.POSITIVE_INFINITY))
+    const last = this.#at.settledHistory.get(domain)?.at(-1), base = this.#at.bases.get(domain)
+    if (last === undefined) return null
+    const from = this.#outcomes.get(domain) ?? null, version = this.#at.view()?.version ?? -1, items: FoldItem[] = [], entries: FoldedEntry[] = []
+    const isPublic = this.#at.engines.get(domain)?.label === 'public'
+    const { engine, pending, reused } = await this.foldAt(domain, { t: last.entry.head.at!, id: last.factId }, undefined, { from, committed: (row, { outcomes }) => {
+      items.push(itemOf(row))
+      if (outcomes.length > 0) entries.push({ id: row.entry.id, seed: isPublic ? null : row.entry.seed, parts: outcomes.map(partOutcome) })
+    } })
+    if (pending !== null) return null
+    const before = from !== null && reused === from.items.length ? from : null
+    const made: OutcomesFold = { base: before === null ? base?.state ?? null : before.base, items: [...before?.items ?? [], ...items], entries: [...before?.entries ?? [], ...entries], authorityVersion: version, engine }
+    this.#outcomes.set(domain, made)
+    return made
+  }
+
   /** The domain is folded anew from its base: nothing kept of it stands. */
-  forget(domain: string): void { this.#kept.delete(domain) }
+  forget(domain: string): void { this.#kept.delete(domain); this.#outcomes.delete(domain) }
 }
