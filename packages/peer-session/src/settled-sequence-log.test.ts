@@ -233,8 +233,11 @@ describe('a domain its sequencer orders', () => {
       }
       const runs = new Map<string, number>()
       for (const [, , , ctx] of reduce.mock.calls) runs.set(ctx.factId, (runs.get(ctx.factId) ?? 0) + 1)
-      expect([finalTexts(a).length, finalTexts(q).length].every(n => n >= 10 && n < 20)).toBe(true)
-      expect(written.map(id => runs.get(id))).toEqual(written.map(() => 2))
+      const inOrder = order !== 'in authored order'
+      // By their dates the last ones are still open. A batch settles what is there
+      for (const s of [a, q]) if (inOrder) expect(finalTexts(s)).toHaveLength(20); else { expect(finalTexts(s).length).toBeGreaterThanOrEqual(10); expect(finalTexts(s).length).toBeLessThan(20) }
+      // Until the authority is final for the first time, a batch goes by what it was before anybody was let in: another state than the live one
+      expect(written.map(id => runs.get(id))).toEqual(written.map((_, i) => inOrder && i < 3 ? 4 : 2))
     } finally { reduce.mockRestore() }
   }, 120_000)
 
@@ -428,7 +431,7 @@ describe('batches and the authority', () => {
     // The owner, who signs for the authority, is gone: what the removed one wrote gets in before the removal does
     expect(accepted(q)).toEqual(['first', 'x'])
     for (const text of ['y', 'z']) {
-      expect(await m.submitAuthority([{ relation: 'grant', subject: `pid:${a.identity.id}`, role: 'reader', target: `topic:${text}` }, { relation: 'target_policy', target: 'topic:list', inherit: text === 'z' }])).toMatchObject({ ok: true })
+      expect(await m.submitAuthority([{ relation: 'grant', subject: `pid:${a.identity.id}`, role: 'reader', target: 'topic:list', ...(text === 'z' ? { untilMs: clock.t + 10_000 } : {}) }])).toMatchObject({ ok: true })
       await write(a, text)
       await order(clock, 1, a, m, q)
       expect(accepted(q)).toContain(text)
@@ -456,6 +459,7 @@ describe('batches and the authority', () => {
       const { clock, writer, a, m, w, q } = await governedLog()
       const ends = clock.t + SLACK + 100
       expect(await m.submitAuthority([{ relation: 'revoke_grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page' }, { relation: 'grant', subject: `pid:${writer.id}`, role: 'writer', target: 'page', untilMs: ends }])).toMatchObject({ ok: true })
+      await gossip(a, m, w, q)
       await settle(clock, SLACK + 10, a, m, w, q)
       expect(q.finality(AUTHORITY_DOMAIN).finalThroughMs!).toBeLessThan(ends)
       clock.t = ends - 1

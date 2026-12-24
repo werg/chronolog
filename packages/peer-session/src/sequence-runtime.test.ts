@@ -68,13 +68,13 @@ describe('a sequencer orders a domain', () => {
     expect(r.reports()).toEqual([])
   })
 
-  it('refuses a fact dated before the window, named or not, whenever it comes, and leaves one past the authority cut pending', async () => {
+  it('refuses a fact dated before the window, named or not, whenever it comes, and takes one that is newer than the authority’s cut', async () => {
     const r = await runtime()
     const [one] = chainOf([{ atMs: 1000, authorityMs: 980, ids: [id(1), id(2), id(3)] }])
     await r.take(sign(alice, one!), [solo])
     const input = { segment: whole(solo), ceiling: 2000 }
     const record = r.evaluate(DOMAIN, { ...input, held: [fact(1, 899), fact(2, 900), fact(3, 981), fact(4, 10)] })
-    expect(record.order).toEqual([id(2)])
+    expect(record.order).toEqual([id(2), id(3)])
     expect([...record.refused].sort()).toEqual([id(1), id(4)])
     // It comes after its window closed: refused with no new certificate
     const later = r.evaluate(DOMAIN, { ...input, held: [fact(1, 899), fact(2, 900), fact(3, 981), fact(4, 10), fact(5, 899), fact(6, 900)] })
