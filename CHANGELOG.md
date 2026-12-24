@@ -681,6 +681,30 @@ Nothing puts in a release by itself unless a binding says so. Then whoever may w
 - **A program kept in memory may touch many pages in one step.** Its next checkpoint compared them with the last one by loading each from the store, one at a time, and the step failed with `WASI_PROC_V3_MERKLE_MEMORY_WRITE_LIMIT` after 256. They are compared by their hash now.
 - **A call that reads more than the device keeps in memory fails as the device's failure** (`HOST_FAULT`, naming `maxCacheBytes`), and no longer as missing content.
 - **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
+### On-log modules
+
+## [0.3.13] - 2026-12-24
+
+### Outer shell
+
+- **Content written a second time stays in an object store.** A page's service that keeps its log in an object store (`transactObjectLogStore`) holds small content in the log's manifest first and packs it once there is no room. If the write that filled the manifest named content it held already, that content left the manifest and was not packed: up to a minute later the service no longer had it, and said `PROLLY_NODE_MISSING` or `CONTENT_UNAVAILABLE` until somebody sent it again. Since 0.3.3.
+
+### On-log modules
+
+## [0.3.12] - 2026-12-24
+
+### Outer shell
+
+- **A new member gets the keys of every epoch at once.** Since 0.3.10 a device that knew of nobody else online drew a time to deliver for each key by itself, so the newest one could go out up to 1.5 seconds before the earlier ones. A device that was closed in between left the new member unable to read anything written before the newest epoch, and unable to pass that on to devices that came later. All that one member is owed now goes out together.
+- **A key whose turn comes while the device's sync still runs is delivered right after it,** not at the next change of the log.
+
+### On-log modules
+
+## [0.3.11] - 2026-12-24
+
+### Outer shell
+
+- **A device that opens a page for the first time can write one round trip sooner:** joining no longer waits for a second look at the log.
 
 ### On-log modules
 
