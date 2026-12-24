@@ -105,7 +105,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     const reader = new DomainTree(key, kept), opened = (await reader.open(ref)).rows
     await (opened.states.raw('big-0') as TopicPage).hydrate()
     await (opened.results.get('small') as TopicPage).hydrate()
-    const guests = opened.guests.snapshot(), row = (n: number) => new Uint8Array(32).fill(n)
+    const guests = opened.guests.copy(), row = (n: number) => new Uint8Array(32).fill(n)
     for (const [who, n] of [['all', 1], ['key:a', 2]] as const) guests.set(who, row(n))
     const state = opened.states.snapshot(), changed = { ...topics['big-0'] as object, 't0-5': { text: 'other', n: -1 } }
     state.set('big-0', changed)

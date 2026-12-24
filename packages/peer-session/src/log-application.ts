@@ -379,10 +379,11 @@ export interface LogOperationInspection {
   readonly visibility: 'public' | 'encrypted'
   readonly stored: boolean
   /**
-   * What a write without an outcome here waits for: a key, or, past the limit for guests, the next window (`againMs`). Then it is written again by itself
-   * with the same operation id, also after the page was closed; `withdraw` takes it back.
+   * What a write without an outcome here waits for: a key, or, past the limit for guests, the next window (`againMs`), and then a new sign-in where the
+   * one it was written with is over (`writeAsGuest`). It is written again by itself then with the same operation id, also after the page was closed;
+   * `withdraw` takes it back.
    */
-  readonly pending: 'key' | { readonly reason: 'guest-limit'; readonly againMs: number } | null
+  readonly pending: 'key' | NonNullable<ReturnType<LogSession['waitingAsGuest']>> | null
   /** Its outcome as folded here (provisional until finalized). */
   readonly materialized: LogMaterialized | null
   /** Inside its domain's final cut and folded in the final prefix. */
@@ -2676,7 +2677,7 @@ export class LogApplicationSession {
 
   #outcomes(record: StoredOperation): LogMaterialized | null {
     // Past the limit for guests: it is written again
-    if (this.session.waitsForLimit(record.factId) !== null) return null
+    if (this.session.waitingAsGuest(record.factId) !== null) return null
     const engine = this.session.getEngine(record.domain)
     const outcomes: CommandOutcomeRecord[] = []
     for (let i = 0; i < record.parts; i++) {
@@ -2693,7 +2694,6 @@ export class LogApplicationSession {
       const { record, revisions } = this.#current(operationId, first)
       const withdrawal = this.session.withdrawal(record.domain, record.factId)
       const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
-      const againMs = materialized === null ? this.session.waitsForLimit(record.factId) : null
       return {
         applicationId: this.applicationId,
         author: this.id,
@@ -2702,7 +2702,7 @@ export class LogApplicationSession {
         operationId,
         visibility: record.visibility,
         stored: true,
-        pending: againMs !== null ? { reason: 'guest-limit', againMs } : materialized === null ? 'key' : null,
+        pending: materialized !== null ? null : this.session.waitingAsGuest(record.factId) ?? 'key',
         materialized,
         finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
         status: this.#status(record),
@@ -5116,7 +5116,7 @@ export class LogApplicationSession {
    * waiting for content or a fault.
    */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > this.session.waitingForLimit || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+    return this.#syncError !== null || this.session.outside?.waits === true || this.session.pendingCount > this.session.waitingAsGuestCount || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
       (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')

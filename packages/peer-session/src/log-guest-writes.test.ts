@@ -643,6 +643,7 @@ describe('guest limits in the fold', () => {
   const refused = (app: LogApplicationSession, id: string) => app.session.getEngine('app').getOutcome(id, 0)?.reason ?? null
   /** What an entry of the window of `t` is refused with. */
   const past = (t: number) => `GUEST_LIMIT:${(Math.floor(t / WINDOW) + 1) * WINDOW}`
+  const factsOf = async (host: LogService, logId: string) => (await host.pullAfter(logId, 'app', '')).entries.map(e => e.id)
   const finalTexts = async (app: LogApplicationSession) => {
     const answer = await app.session.queryFinal('app', 'book', null)
     return answer.kind === 'final' ? (answer.value as string[]).slice() : answer
@@ -716,7 +717,7 @@ describe('guest limits in the fold', () => {
     }
     let guest = await reopen()
     const again = (Math.floor(clock.t / WINDOW) + 1) * WINDOW, left = []
-    const say = (text: string) => { clock.t += 10; return guest.command('book', 'sign', text, { operationId: `op-${text}` }) }
+    const say = (text: string) => { clock.t += 10; return guest.submit({ operationId: `op-${text}`, updates: [{ topic: 'book', command: 'sign', input: text }] }) }
     for (const text of ['a', 'b']) { left.push(guest.guestAllowance()); await say(text) }
     expect([...left, guest.guestAllowance()]).toEqual([{ left: 2, again }, { left: 1, again }, { left: 0, again }])
     const waits = { materialized: null, finalized: false, pending: { reason: 'guest-limit', againMs: again } }
@@ -799,7 +800,7 @@ describe('guest limits in the fold', () => {
     expect(guest.guestAllowance()!.left).toBe(2)
     clock.t += 10
     const bad = await guest.write('book', 'sign', 'no')
-    expect((await bad.inspect()).materialized).toMatchObject({ outcome: 'rejected', rejectionCode: 'not that' })
+    expect((await bad.inspect()).materialized).toMatchObject({ outcome: 'rejected', rejectionCode: 'reducer:rejected' })
     expect(guest.guestAllowance()!.left).toBe(1)
     await Promise.all([guest.close(), owned.close()])
   }, 60_000)
@@ -911,7 +912,6 @@ describe('guest limits in the fold', () => {
     }
     /** Facts folded again by a rebuild, from a kept engine or from the start. */
     const refoldedFacts = () => counter('live-fold.refolded') + counter('live-fold.extended')
-    const factsOf = async (host: LogService, logId: string) => (await host.pullAfter(logId, 'app', '')).entries.map(e => e.id)
 
     it('a guest\'s third write at the tip of the live fold is refused there as on a refold and a reopen', async () => {
       const { clock, host, owned, genesis, now } = await limitedPage('service')

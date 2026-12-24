@@ -590,7 +590,8 @@ enters it in the authority first.
 | `target_policy` | `target`, `inherit` |
 | `join` | `account`, `issuer`, `from`, `until`, `signature`, `groups?`, `invite?` |
 | `open_join` | |
-| `guest_limits`, `history_retention`, `quorum`, `guardians` | one field each: `limits?`, `retention?`, `quorum?`, `guardians?` (*none*: unset) |
+| `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
+| `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
 | `ban` | `who`, `banned` |
 | `remove_person` | `account` |
 | `audience` | `name`, `question?` { `caps`, `target` } (*none*: it goes) |

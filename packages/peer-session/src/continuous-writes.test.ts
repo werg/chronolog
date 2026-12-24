@@ -3,7 +3,7 @@ import { expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import {
-  admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLogIdentity, DEFAULT_GUEST_LIMITS, LogSession, notaryPolicy, reconcilePeerSessions, type DomainLogGenesis, type DomainOptions,
+  admitAs, AUTHORITY_DOMAIN, buildLogGenesis, createLogIdentity, LogSession, notaryPolicy, reconcilePeerSessions, type DomainLogGenesis, type DomainOptions,
 } from './index.js'
 
 /**

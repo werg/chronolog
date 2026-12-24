@@ -417,77 +417,39 @@ log that doesn't want that names its admins, or its admins and the notary.
 
 ### Guest limits
 
-A log that takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`) limits
-them by its `guest_limits` per window of `limits.windowMs`: each
-guest key (`perKey`), each signed-in account over all its keys (`perAccount`) and all guests together
-(`perLog`), and each fact's size (`maxFactBytes`). A key new to the log writes at most `perNewKey`
-per window (default 5, never more than `perKey`) while `newKeyMs` is set (default 0, off; at most
-ten windows): a key is new at a fact's time `t` unless one of its counted facts is dated in
-`[t - 2·newKeyMs, t - newKeyMs]`. So a key is new until it has written for `newKeyMs`, and new again
-after a pause longer than that; a banned guest who comes back under a fresh key starts slow. Every
-replica and the service count the same way
-([`log-guest-quota.ts`](../packages/peer-session/src/log-guest-quota.ts)):
+Where a log takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`), each **domain** counts its own guests and has its own
+limits (`domain_guest_limits`, `setGuestLimits(limits, domain)`): in a window of `windowMs`, so many entries of a key (`perKey`), of a signed-in
+account over all its keys (`perAccount`) and of all guests together (`perDomain`), and how large an entry may be (`maxEntryBytes`, over its parts).
+Nothing is counted over several domains, so none waits for another. A log with two open domains takes as much as both allow.
 
-- the guest facts of the log's public domains are counted in windows of their **author time**, in
-  authored order `(authorTime, factId)`;
-- a fact counts when its key, its account and the log's guests are all under their limits among the
-  facts counted before it in its window, and it is not too large; a fact that does not count is
-  **refused as `quota`**, for good, and counts toward nothing;
-- a fact refused for another reason (late, withdrawn, unauthorized) is not counted.
+- **Windows begin at fixed times,** at the multiples of `windowMs`, not with somebody's first write. So everybody knows beforehand when the next one begins.
+- **The fold counts** ([`spendGuest`](../packages/kernel/src/allowance.ts)): one entry after the other in the domain's order, by the time that counts there,
+  before anything of the entry runs. An entry within the limits counts for the work it makes, also when the program refuses it. One past a limit changes
+  nothing, counts for nothing, and has the outcome `GUEST_LIMIT:<ms>` with the time from which on its author can write again; one that is too large has
+  `GUEST_ENTRY_TOO_LARGE:<bytes>`. Such an entry is in the log like any other that was refused, and final when its place is.
+- **What is counted lies under the domain's signed root** (`guests`): 16 bytes for a key, an account and all together, the number of the last window and
+  how many entries. With the first entry of a new window the rows of those before it go. So a device that starts from a checkpoint, folds again or comes
+  back counts on alike, and votes on the root are votes on the counts.
+- **A new key writes less.** While `newKeyMs` is set (default 0, off; at most ten windows), a key writes at most `perNewKey` a window (default 5) until it
+  has written for `newKeyMs`, and again after a pause of more than twice that: a banned guest who comes back under a fresh key starts slow. Its row then
+  has two more times: since when it writes, and when it last did. Those rows go once they are too old to matter.
+- **An entry for a batch program alone is not counted.** Such a program counts by itself, with the same function
+  ([units that are free](BATCH_PROGRAMS.md#units-that-are-free)).
+- A guest's deferred entry of claims alone is not counted: each claim names one of the guest's commands. Nor is what was withdrawn or came too late.
 
-So a fact past a limit is refused on every replica whether it came from the service, over a peer
-link or by restore. A quota refusal is a decision like `late`: the fact does not fold, does not block
-the cut (a signer listing it does not hold the cut back), and a member that votes
-does not list it. A fact's count depends on every earlier fact of its window, in any public domain,
-so while a log takes guest writes its public domains share one final cut: the least of theirs.
+Before an entry is final, one dated earlier can still arrive and take its place within the limits. Then it is refused after all, on every device alike.
 
-**The closed window.** A quota decision is made for good only at or before the shared cut. There,
-every timely fact of every public domain is held and decided, so the count is a function of the
-evidence alone. Past the cut a guest fact counted now may still be displaced by an earlier-authored
-one that arrives late in a domain whose cut lags. So each replica keeps two views:
-- **Provisional:** counted over every held fact. A fact past a limit is kept out of the live fold
-  and of listings, and `refusalOf` reports it as `quota` at once. This is how a guest's third write
-  in a window is refused immediately, before any cut.
-- **Committed:** the provisional refusals at or before the shared cut. These go to the verifier,
-  which never proposes them, and into the decision map as `refused`. The limits count in authored
-  order, and a fact's standing depends only on the facts authored before it in its window. So for a
-  fact at or before the cut, this equals counting the closed window alone.
+**Nobody has to write anything twice.** A write past a limit is given to nobody. It waits in its device's outbox, also while the page is closed, and is
+written again by itself in the next window, as a new entry with a new date and the same request id. Until then
+`op.inspect()` says `pending: { reason: 'guest-limit', againMs }` and has no outcome, and `app.withdraw([op.id])` takes it back.
+If the sign-in it was written under is over by then, it waits for a new one of the same account (`pending: { reason: 'sign-in' }`, `app.writeAsGuest`).
+`app.guestAllowance(domain)` says beforehand how many are left and until when. A device that didn't know how much the others wrote may have sent one that is
+past the limit. That one is written again too, but only once its refusal is final, so the first can't count any more. In a domain where nothing becomes
+final (`finality: 'none'`) it stays refused. An import of another log's entry stays refused too; whoever imported it can do so again.
 
-A guest fact past the shared cut stays undecided in the decision map, whatever a leading domain's
-verifier decided, and its status shows `provisional`. It is never shown accepted and then refused,
-or refused and then accepted. Replicas that received the facts in different orders reach the same
-decisions. A change in the provisional count folds the other public domains again.
-
-The quota decision is made before any fold and only removes facts from what folds, so every way a
-device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
-past a limit is shown at once, then folded out and written again), a fold again from a kept copy of
-the engine (one every 8 facts over the last 64 and one every 128 over the last 512; a late, earlier-authored guest fact that displaces a later one changes the
-facts from its place on), and a fold kept across reopen (restored only while the facts held begin
-with exactly those it folded).
-
-A checkpoint carries the counted guest facts at or before its cut whose window reaches past it, and,
-while `newKeyMs` is set, those dated within `2·newKeyMs` of the cut, which say whether a later
-fact's key is new (`LogCheckpointHeader.guestQuota`, covered by the state root). A device booted from
-the checkpoint counts them as they stand: they were decided, so they are not judged again.
-
-The service applies the rule before it stores a fact, over an index of the guest facts it holds by
-author time (`gq/`, rebuilt by `completeRestore`), so a restart or a restore does not reset it. It
-stores at most twice each limit of a window. A guest's fact authored earlier but delivered later can
-still displace one the service already stored: the replicas then refuse the later-authored one as
-`quota`. Content uploads (`putContent`) are no part of the log: the service counts a guest's uploads
-together with the guest facts of the current window, but uploads never count against facts. A
-guest's deferred claims-only fact is not counted (each claim names one of the guest's commands). A
-new key's uploads count against `perNewKey` too, judged by the key's guest facts the service holds.
-
-A device whose write is refused as `quota`, by the service or by the fold, writes it again as a new
-fact with the same command id, dated at the start of the next window (or now, if later), and the
-app sees it as a revision of the same operation: `op.inspect().revisions` lists the refused fact and
-its code, `opId` names the new fact, and the local view shows the write provisionally throughout. It
-never waits for finality to do so. A service refusal is recorded in the device store before the
-write leaves the outbox (`StoredQuotaRefusal`), so a restart before the new fact is signed reads it
-back and signs it then, once, under the same operation and command id (it reuses the write's own
-sign-in credential if the device has not signed in again). A fold refusal needs no record: the
-refused fact stays in the store.
+**The service** counts nothing for the log. For its own sake, so that nobody fills its store with what counts nowhere, it takes twice each limit in a
+window, by its own clock and from memory, entries and content uploads (`putContent`) together. Past that it answers `INGRESS_RATE_LIMITED`, and the entry
+stays in the outbox. No outcome depends on that count.
 
 ### Bans and withdrawal
 
@@ -942,8 +904,8 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Fold | The exporter's signed cut at `F` |
 | Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
-| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Fold | Author-time windows in authored order; refused as `quota` ([guest limits](#guest-limits)) |
-| Guest limits on content uploads | `log-service-runtime.ts` | Local | The service's clock, with the window's guest facts counted |
+| Guest limits of a domain | `allowance.ts`, `domain-fold.ts` | Fold | Fixed windows of the time that counts in the domain, in its order ([guest limits](#guest-limits)) |
+| How much of guests the service stores | `log-service-runtime.ts` | Local | The service's clock, entries and uploads together, twice the limits |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |
 
 Nothing on this list needs trusted time. Expiries need votes to bound backdating, not-before checks
@@ -1050,24 +1012,6 @@ frontier digest.
     226,620 states. `before_genesis` is a function of the fact alone and adds no transition.
   - `PeerFactDelivery.tla` has no notary or watermark: peers carry facts and statements, and a
     member's final cut comes from the statements it holds.
-  - [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer:
-    three facts of one account in one window, two of them in one millisecond, submitted to the
-    service in any order, pulled by two replicas or handed to them over links. No replica folds more
-    than the limit, every final prefix is the service log's counted facts, and the service stores
-    only facts that count unless an earlier-authored one reached it later. An owner may admit the
-    guest while its writes are on their way: a fact dated before the admission stays a guest's, and
-    the service judges its standing under the authority through its author time, never refusing it
-    for want of a standing its author then held (`NoLostWrite`). Its mutations: a fold that ignores
-    the limits, a refused fact counted over a link, a service that stores past the limit, and a guest
-    write judged under the admission that followed it.
-  - [`GuestQuotaCuts.tla`](../specs/tla/GuestQuotaCuts.tla) models [the closed window](#guest-limits):
-    two public domains whose signers seal their cuts independently, one account with one fact
-    counted per window, an earlier fact in the lagging domain, and two replicas that receive the
-    facts over links in any order. A committed decision, once shown, never changes (`NoFlip`); only
-    facts at or before the shared cut are committed accepted or quota (`CommittedInCut`); and the
-    replicas show the same committed decisions (`Agreement`). Its mutations: a quota refusal
-    committed past the shared cut, a cut passing listed facts the replica does not hold, a fact
-    refused as late still counted, and a replica breaking same-millisecond ties the other way.
 - **Tests.** `log-finality.test.ts`: logs with no `LogService`, members linked by the peer fact
   protocol in memory: writes, convergence after a partition, provisional to accepted to final, `late`
   refusal on every replica, admission over peers, key rotation on a private log, one writer's offline
@@ -1084,19 +1028,11 @@ frontier digest.
   in more than `e` signers); `vote-book.test.ts`, `vote-decision.test.ts` and `vote-closing.test.ts`
   check chains, decisions and closings. `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
   `log-peer-facts.test.ts` rejects a forged fact and a forged vote from a peer. The `guest limits in
-  the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
-  owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
-  a third write is re-authored and lands in the next window, also when the device restarts between
-  the refusal and the re-author; the service keeps refusing after a
-  reopen or a restore; a checkpoint carries the window's counted facts; two devices of one account
-  writing offline at once converge on the account's earliest facts. `guest limits across public domains whose cuts
-  differ`: an earlier guest fact arriving late in the lagging domain displaces a later one the
-  leading domain's verifier already passed, and one the lagging domain refuses as late releases it.
-  In both, the later fact is refused provisionally at once, stays undecided until the shared cut
-  passes it, is never decided both ways, and a replica that got the facts in another order ends equal. `on every fold path` compares
-  the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
-  write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
-  device booted from a checkpoint reopening from its kept fold.
+  the fold` tests in `log-guest-writes.test.ts`: a write past the limit waits on its device over a reopen and past closed windows, goes by itself in the
+  next one and counts once; one that was sent is written again once its refusal is final; one that comes over a link or from the service has the same
+  outcome and root everywhere, on a fresh device too; a device that starts from a checkpoint goes on counting; two devices of one account writing offline
+  at once end with the account's earliest entries; and the fold at the tip, folded again and after a reopen agree. Another test has two domains with other
+  limits, one of them behind. `guest-write-budget.test.ts` checks the function and the service against models that keep every entry.
 - **Defects the tests must catch.** For finality: the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
   refused fact being folded, a signer back from offline vetoing what reached it meanwhile, a write
@@ -1104,8 +1040,6 @@ frontier digest.
   listing holding the cut, a refusal quorum without the tolerated equivocators, a fact dated before
   the genesis voted on or stored, and the jet's cut moving back. The session's cut ratchet has no
   test of its own: with the rules above the cut is already monotone (`CutMonotone`), so removing it changes
-  no outcome. For guests: the fold ignoring the limits, counting in arrival order, the
-  service not checking or not rebuilding its index on restore, a signer listing a refused fact, a
-  listing blocking the cut, a checkpoint not carrying counted facts, a dropped refusal, a service
-  refusal not recorded or not read back after a restart, a write re-authored twice, and a
-  re-authored write in the same window.
+  no outcome. For guests: the fold ignoring the limits, counting in arrival order, a
+  checkpoint without the counts, a write past the limit sent or lost, one written again twice, and one written
+  again while its first entry could still count.

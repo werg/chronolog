@@ -5729,6 +5729,8 @@ export class LogSession {
    */
   setGuestCredential(credential: { readonly accountId: string; readonly attestation: JoinAttestation; readonly displayName?: string } | null): void {
     this.#guestCredential = credential
+    // What waited for it goes now
+    if (this.#ownUndecided.size > 0) this.#scheduleRequeue()
   }
 
   /**
@@ -5753,12 +5755,19 @@ export class LogSession {
 
   /** How many entries this device can still write as a guest in `domain`, as it holds the domain, and when the next window begins; null where it is none. */
   guestAllowance(domain: string): { readonly left: number; readonly again: number } | null {
+    const allowance = this.#allowance(domain, this.#guestCredential === null ? null : { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation })
+    return allowance === 'none' ? null : allowance
+  }
+
+  /** The same under `credential`; null for whoever isn't counted, 'none' for whoever may write nothing (as far as this device knows). */
+  #allowance(domain: string, credential: ReturnType<typeof credentialOf>): { readonly left: number; readonly again: number } | 'none' | null {
     const view = this.#authorityView, engine = this.#engines.get(domain), at = this.#nextTime(domain), key = this.identity.id
-    if (view === null || this.#genesis === null || engine === undefined) return null
-    const { registers } = view.latest(), genesis = authorityGenesisOf(this.#genesis), credential = this.#guestCredential
+    if (view === null || this.#genesis === null || engine === undefined) return 'none'
+    const { registers } = view.latest(), genesis = authorityGenesisOf(this.#genesis)
     if (isJoined(registers, key)) return null
-    const guest = guestContentStanding(genesis, registers, key, credential === null ? null : { accountId: credential.accountId, ...credential.attestation }, at)
-    if (guest === undefined || pageOpensTo(genesis, registers, key, guest.account, at)) return null
+    const guest = guestContentStanding(genesis, registers, key, credential, at)
+    if (guest === undefined) return 'none'
+    if (pageOpensTo(genesis, registers, key, guest.account, at)) return null
     return engine.ahead.guestLeft(at, { key, account: guest.account }, guestLimitsOf(registers, domain))
   }
 
@@ -5808,7 +5817,7 @@ export class LogSession {
         grants: (position: number) => this.#authorityView!.grants(position),
         declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position),
         guest: (entry: LogEntry, topic: string, position: number, timeMs: number) => {
-          const standing = this.#authorityView!.guest(entry, topic, this.domainOfTopic(topic) ?? domain, position, timeMs)
+          const standing = this.#authorityView!.guest(entry, topic, this.domainOfTopic(topic) ?? '', position, timeMs)
           if (standing?.account != null) this.#noteSignedInGuest(entry)
           return standing
         },
@@ -7305,33 +7314,47 @@ export class LogSession {
     return this.#movable(domain, factId) ? Number(again) : null
   }
 
-  /** Whether this device can write nothing in `domain` as a guest until the next window begins, and when that is. */
-  #limitedUntil(domain: string): number | null {
-    const allowance = this.guestAllowance(domain)
-    return allowance?.left === 0 ? allowance.again : null
+  /** From when on this device can write again in `domain` what `entry` says, under the sign-in it was written with: 0 now, `Infinity` once its author signs in again. */
+  #mayWriteFrom(domain: string, entry: LogEntry): number {
+    const { credential } = this.#signInOf(entry), allowance = this.#allowance(domain, credential)
+    // A grant that is gone comes back by nothing its author does: written again, it says so
+    return allowance === 'none' ? credential === null ? 0 : Number.POSITIVE_INFINITY : allowance === null || allowance.left > 0 ? 0 : allowance.again
+  }
+
+  /** The sign-in that `entry` goes out with when it is written again: this device's present one, where that is the same account's. */
+  #signInOf(entry: LogEntry): { readonly credential: ReturnType<typeof credentialOf>; readonly notes: readonly EntryStatement[] } {
+    const written = credentialOf(entry), now = this.#guestCredential, notes = entry.notes.filter(({ relation }) => relation !== 'claim')
+    if (written === null || now === null || now.accountId !== written.accountId) return { credential: written, notes }
+    return { credential: { accountId: now.accountId, ...now.attestation }, notes: notes.map(note => note.relation === 'credential' ? credentialNote(now.accountId, now.attestation) : note) }
   }
 
   /**
-   * When this device's write `factId` is written again, dated by then, with the same request id: 0 now, a time, `Infinity` once its refusal is final, null
-   * never. Late ones are now. One past the limit for guests that nobody was given waits in the outbox until its author can write again, and so does
-   * one that got too old meanwhile; if the device didn't know of the others' writes and sent it, it can't count any more once it is final. So nobody who
-   * wrote something has to come back and write it anew, and none counts twice. `throughMs`: a checkpoint through it takes the place of the entries before.
+   * When this device's write `factId` is written again, dated by then, with the same request id: 0 now, a time, `Infinity` once something else has
+   * happened, null never. Late ones are now. One past the limit for guests that nobody was given waits in the outbox until its author can write again, and
+   * so does one that got too old meanwhile; if the device didn't know of the others' writes and sent it, it waits until its refusal is final and it can't
+   * count any more. So nobody has to come back and write anything anew, and nothing counts twice. `throughMs`: a checkpoint through it takes the
+   * place of the entries before.
    */
   #againAt(domain: string, factId: string, throughMs = Number.NEGATIVE_INFINITY): number | null {
     const late = this.#lateRewritable(domain, factId)
     if (!late && this.#pastLimit(domain, factId) === null) return null
     if (!this.#unsent.has(factId)) return late || this.factStatus(domain, factId) === 'final' ? 0 : Number.POSITIVE_INFINITY
-    return this.#entries.known.get(domain)!.get(factId)!.head.at! <= throughMs ? 0 : this.#limitedUntil(domain) ?? 0
+    const entry = this.#entries.known.get(domain)!.get(factId)!
+    return entry.head.at! <= throughMs ? 0 : this.#mayWriteFrom(domain, entry)
   }
 
-  /** Until when this device's write `factId` waits because its author wrote as much as a guest may; null: it doesn't. */
-  waitsForLimit(factId: string): number | null {
-    for (const [domain, ids] of this.#ownUndecided) if (ids.has(factId)) return this.#pastLimit(domain, factId) ?? (this.#unsent.has(factId) && this.#lateRewritable(domain, factId) ? this.#limitedUntil(domain) : null)
-    return null
+  /** What this device's write `factId` waits for until it is written again, where its author has to know: the next window for guests, or a new sign-in. */
+  waitingAsGuest(factId: string): { readonly reason: 'guest-limit'; readonly againMs: number } | { readonly reason: 'sign-in' } | null {
+    const domain = [...this.#ownUndecided].find(([, ids]) => ids.has(factId))?.[0]
+    if (domain === undefined) return null
+    const past = this.#pastLimit(domain, factId), unsent = this.#unsent.has(factId)
+    if (past === null && !(unsent && this.#lateRewritable(domain, factId))) return null
+    const from = unsent ? this.#mayWriteFrom(domain, this.#entries.known.get(domain)!.get(factId)!) : past!
+    return from === Number.POSITIVE_INFINITY ? { reason: 'sign-in' } : past === null && from === 0 ? null : { reason: 'guest-limit', againMs: Math.max(from, past ?? 0) }
   }
 
-  /** Writes of the outbox that nothing but time moves (`waitsForLimit`). */
-  get waitingForLimit(): number { return this.#pendingOutbox.filter(item => this.waitsForLimit(item.factId) !== null).length }
+  /** Writes of the outbox that no sync moves (`waitingAsGuest`). */
+  get waitingAsGuestCount(): number { return this.#pendingOutbox.filter(item => this.waitingAsGuest(item.factId) !== null).length }
 
   /** Whether this device's write `factId` can be written again at all. */
   #movable(domain: string, factId: string): boolean {
@@ -7432,9 +7455,11 @@ export class LogSession {
   }
 
   /** Whether this device keeps a write of `domain` made now to itself for now: marked so, it can still move. */
-  #writesUnsent(domain: string, { id: factId, head }: LogEntry): boolean {
+  #writesUnsent(domain: string, entry: LogEntry): boolean {
+    const { id: factId, head } = entry
     this.#unsent.set(factId, domain)
-    if (this.host === null || !this.#online || !this.#serviceAnswers || this.#heldBackTimes(domain).has(head.at!) || this.#limitedUntil(domain) !== null) return true
+    if (this.#mayWriteFrom(domain, entry) > 0) return true
+    if (this.host === null || !this.#online || !this.#serviceAnswers || this.#heldBackTimes(domain).has(head.at!)) return true
     this.#unsent.delete(factId)
     return false
   }
@@ -7614,8 +7639,8 @@ export class LogSession {
         for (const [i, id] of ids.entries()) {
           const from = facts.get(id)
           if (from === undefined) return []
-          // Claims are made again for the new entry; its previews and sign-in stay with it. Of what it expects, one of these goes by its new id
-          const open = openOwn(this.#authoringAccess, domain, { ...draftOf(from), at: first + i, notes: from.notes.filter(({ relation }) => relation !== 'claim'),
+          // Claims are made again for the new entry; its previews stay with it. Of what it expects, one of these goes by its new id
+          const open = openOwn(this.#authoringAccess, domain, { ...draftOf(from), at: first + i, notes: this.#signInOf(from).notes,
             expects: from.expects.map(e => ({ ...e, entry: e.entry === null ? null : renamed.get(e.entry) ?? e.entry })) })
           renamed.set(id, open.entry.id)
           made.push({ from, open })
@@ -7722,14 +7747,16 @@ export class LogSession {
     const undecided = this.#ownUndecided.get(domain), decisions = this.#decisions.get(domain)?.decisions
     const settlement = this.#settlement(domain)
     let held: Set<number> | null = null
-    const limited = undecided === undefined ? null : this.#limitedUntil(domain), engine = this.#engines.get(domain)
+    const engine = this.#engines.get(domain)
     for (const id of undecided ?? []) {
-      if (!this.#unsent.has(id) || (this.#pastLimit(domain, id) === null && (limited === null || (engine?.ahead.getOutcome(id, 0) !== undefined && decisions?.get(id) !== 'refused')))) continue
-      const entry = this.#entries.known.get(domain)?.get(id)
+      const entry = this.#unsent.has(id) ? this.#entries.known.get(domain)?.get(id) : undefined
       if (entry === undefined) continue
+      // One that isn't folded yet waits with those before it
+      const at = this.#againAt(domain, id) ?? (engine?.ahead.getOutcome(id, 0) === undefined && decisions?.get(id) !== 'refused' ? this.#mayWriteFrom(domain, entry) : 0)
+      if (at === 0 && this.#pastLimit(domain, id) === null) continue
       held ??= new Set()
       held.add(entry.head.at!)
-      if (limited !== null) note?.(this.#hostNow() + limited - this.#now())
+      if (at > 0 && Number.isFinite(at)) note?.(this.#hostNow() + at - this.#now())
     }
     const late = decisions === undefined ? [] : [...undecided ?? []].filter(id => decisions.get(id) === 'refused')
       .map(id => ({ id, place: this.#origins.get(id) ?? 0 })).sort((x, y) => x.place - y.place)
@@ -11994,6 +12021,7 @@ export class LogSession {
       entries: this.#entries,
       syncWithHost: (...args) => this.syncWithHost(...args),
       keyOf: this.keyOf,
+      domainOfTopic: topic => this.domainOfTopic(topic),
       importedHere: (domain, factId) => this.#engines.get(domain)?.hasImported(factId) === true || this.#settledEngines.get(domain)?.engine.hasImported(factId) === true,
       outcomeOf: (domain, factId, part) => this.#engines.get(domain)?.ahead.getOutcome(factId, part),
       refusalOf: factId => this.refusalOf(factId),

@@ -28,3 +28,22 @@ fn spends_as_the_log_does() {
         }
     }
 }
+
+/// How a program that gives each account two free units charges for an entry, whatever becomes of it: as the module's own words ask for.
+fn charge(rows: &mut std::collections::BTreeMap<u8, Row>, named: u8, author: u8, signers: &[u8], units: u64) -> (u8, u64) {
+    let who = if named == author || signers.contains(&named) { named } else { author };
+    let spent = spend(rows.get(&who), 5, units, 100, 2).unwrap();
+    rows.extend(spent.row.map(|row| (who, row)));
+    (who, units - spent.free)
+}
+
+#[test]
+fn takes_units_only_of_who_signed() {
+    let mut rows = Default::default();
+    let (alice, bob, thief) = (1, 2, 3);
+    // Whoever names somebody who didn't sign pays with their own units, and then with money
+    assert_eq!([charge(&mut rows, alice, thief, &[], 1), charge(&mut rows, alice, thief, &[bob], 2)], [(thief, 0), (thief, 1)]);
+    assert!(!rows.contains_key(&alice) && !rows.contains_key(&bob));
+    // Bob pays for Alice's entry, which he signed too
+    assert_eq!([charge(&mut rows, bob, alice, &[bob], 2), charge(&mut rows, alice, alice, &[], 1)], [(bob, 0), (alice, 0)]);
+}

@@ -44,8 +44,8 @@ Its depth follows from its length. Appending touches only the right edge.
 canonical CBOR. A number that is no whole number, or too large for one, is a CBOR double of eight bytes, so nobody has to print numbers alike. There is no size limit below which an object stays whole: one rule, and a path
 to one member shows no other. A string or byte value over 4 KB is a list of 4 KB pieces.
 
-**`history`** is a list with one item for each entry that folded, in the order of the fold, those included that the program refused. Not in it: what the signers refused as
-late, what a guest's limit refused, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
+**`history`** is a list with one item for each entry that folded, in the order of the fold, those included that the program or a guest's limit refused. Not in it: what the signers refused as
+late, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
 ones would have two roots.
 
 - An item is a small map: the entry's id, who signed it, and the outcome of each part: topic, command, input, and the answer or why it was refused. So one field can be shown

@@ -209,18 +209,21 @@
    "bytes": "82696f70656e5f6a6f696ea0"
   },
   {
-   "relation": "guest_limits",
+   "relation": "domain_guest_limits",
    "fields": {
+    "domain": "app",
     "limits": {
      "perKey": 3
     }
    },
-   "bytes": "826c67756573745f6c696d697473a1666c696d697473a1667065724b657903"
+   "bytes": "8273646f6d61696e5f67756573745f6c696d697473a266646f6d61696e63617070666c696d697473a1667065724b657903"
   },
   {
-   "relation": "guest_limits",
-   "fields": {},
-   "bytes": "826c67756573745f6c696d697473a0"
+   "relation": "domain_guest_limits",
+   "fields": {
+    "domain": "app"
+   },
+   "bytes": "8273646f6d61696e5f67756573745f6c696d697473a166646f6d61696e63617070"
   },
   {
    "relation": "history_retention",

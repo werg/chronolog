@@ -42,6 +42,7 @@ export interface LogSessionForeignAccess {
   /** Part `part` of fact `factId`'s outcome in the domain's current fold. */
   outcomeOf(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined
   readonly refusalOf: LogSession['refusalOf']
+  readonly domainOfTopic: LogSession['domainOfTopic']
 }
 
 /** Steps one entry with an import carries at most: each holds a signature, and a new signer's key. */
