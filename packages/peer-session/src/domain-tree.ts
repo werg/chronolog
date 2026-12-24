@@ -217,7 +217,7 @@ export class DomainTree {
   readonly #tops = new Map<string, StatePart>()
   readonly #links = new Map<string, { readonly hash: string; readonly links: readonly StatePart[] }>()
   /** Where the content lies that a private state names: under its own hash if anyone may have it, otherwise sealed for the readers (log-sealed-content.ts). */
-  readonly #places = new Map<string, string>()
+  readonly #places = new Map<string, { readonly at: string }>()
   /** Handed out by the tree and not by `save` yet: first whole batches of parts, then what became of them. */
   #batches: Batch[] = []
   #ready: StateNode[] = []
@@ -463,14 +463,14 @@ export class DomainTree {
     if (!sameNames([...new Set(at)].sort(), places)) throw damaged('a part that leads to other content than it names')
     const sealed = new Set(sealedContentIds(valuesIn(own, true)))
     if (names.some((name, i) => sealed.has(name) && at[i] !== name)) throw damaged('sealed content lies under its own name')
-    names.forEach((name, i) => { this.#places.set(name, at[i]!) })
+    names.forEach((name, i) => { this.#places.set(name, { at: at[i]! }) })
     return own
   }
 
   get key(): StateKey | undefined { return this.#key }
   /** Where the content `hash` lies that a private state names, as far as its parts were read or made here. */
-  placeOf(hash: string): string | undefined { return this.#places.get(hash) }
-  tell(places: Iterable<readonly [string, string]>): void { for (const [hash, at] of places) this.#places.set(hash, at) }
+  placeOf(hash: string): string | undefined { return this.#places.get(hash)?.at }
+  tell(places: Iterable<readonly [string, string]>): void { for (const [hash, at] of places) this.#places.set(hash, { at }) }
 
   #keep(point: Point): Point {
     this.#points.push(point)
@@ -556,7 +556,7 @@ export class DomainTree {
     for (const { digest, bytes, links, near } of parts.slice(made.length)) {
       const names = this.#namesIn(bytes), sealed = new Set(this.#key === undefined || names.length === 0 ? [] : sealedContentIds(valuesIn(bytes, true)))
       const lies = names.flatMap(name => {
-        const at = this.#key === undefined || sealed.has(name) ? name : this.#places.get(name)
+        const at = this.#key === undefined || sealed.has(name) ? name : this.#places.get(name)?.at
         if (at === undefined) lacking.add(name)
         return at ?? []
       })
@@ -588,16 +588,16 @@ export class DomainTree {
   }
 
   /**
-   * From here on the caller keeps no parts but those of `rows`: others are handed out again when a state needs them. The answer is for when it knows which parts
-   * stayed, and forgets where the others were.
+   * From here on the caller keeps the parts of the saved states whose top parts are among `tops`, and of others maybe none: those are handed out again when a
+   * state needs them. The answer is for when it knows which parts stayed, and forgets where the others were, but not one that was handed out again since.
    */
-  onlyKept(rows: DomainRows): (kept: ReadonlySet<string>) => void {
-    if (this.#parts.begin(this.#point(rows).tree) !== null) throw damaged('a part of a state that changed was not loaded')
-    const before = [this.#tops, this.#links].map(places => [places, [...places.keys()]] as const)
-    const content = [...this.#places].filter(([hash, at]) => at !== hash)
+  onlyKept(tops: readonly string[]): (kept: ReadonlySet<string>) => void {
+    const named = new Set(tops)
+    this.#parts.keep([...this.#tops].filter(([, top]) => named.has(top.hash)).map(([root]) => hexToBytes(root)))
+    const before = [this.#tops, this.#links].map(places => [places, [...places]] as const), content = [...this.#places].filter(([hash, { at }]) => at !== hash)
     return kept => {
-      for (const [places, digests] of before) for (const digest of digests) if (!kept.has(places.get(digest)?.hash ?? '')) places.delete(digest)
-      for (const [hash, at] of content) if (!kept.has(at)) this.#places.delete(hash)
+      for (const [places, had] of before) for (const [digest, part] of had) if (!kept.has(part.hash) && places.get(digest) === part) places.delete(digest)
+      for (const [hash, place] of content) if (!kept.has(place.at) && this.#places.get(hash) === place) this.#places.delete(hash)
     }
   }
 

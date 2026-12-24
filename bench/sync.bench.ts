@@ -115,7 +115,7 @@ async function scenario(reducer: string, n: number): Promise<ScenarioResult> {
   // Two devices of the one owner (B holds the group key as any second device of a member would)
   const open = async (store: MemoryBytesStore, deviceHost: ReturnType<typeof wire>) => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host: deviceHost, store, syncIntervalMs: 0 })
-    if (privateLog) app.session.setGroupKey(label, 1, key)
+    if (privateLog) app.session.setGroupKey(label, key)
     await app.sync()
     return app
   }

@@ -73,13 +73,13 @@ function engine(random: () => number, faults: Map<string, number>) {
   let running = 0, most = 0
   const pause = () => random() < 0.3 ? Promise.resolve() : new Promise(r => setTimeout(r, random() * 3))
   const program = (hash: string): DomainProgram => ({
-    hash, parallel: hash !== ALONE, ...(hash === ANSWERS ? { results: 4 } : {}),
+    hash, parallel: hash !== ALONE, takesFrom: TOPICS, ...(hash === ANSWERS ? { results: 4 } : {}),
     async reduce(state, command, input, ctx) {
       most = Math.max(most, ++running)
       try {
         await pause()
         const s = state as { n: number; log: string[] }
-        if (command === 'applyFrom') return { state: { n: s.n + 1, log: [...s.log, `from ${(input as { arguments: { topic: string } }).arguments.topic}`] } }
+        if (command === 'applyFrom') return { state: { n: s.n + 1, log: [...s.log, `from ${ctx.from!.topic}`] } }
         const left = faults.get(ctx.factId) ?? 0
         if (left > 0) { faults.set(ctx.factId, left - 1); throw new FoldInterruptedError({ reason: 'missing-content', missing: ['c'.repeat(64)] }) }
         const op = input as Op
@@ -93,7 +93,7 @@ function engine(random: () => number, faults: Map<string, number>) {
           : op.op === 'mine' ? `me@${ctx.foldHeads().authors.get(ctx.authorHex)?.opId ?? '-'}` : op.op
         await pause()
         if (random() < 0.3) ctx.beforeWork()
-        const applies = op.op === 'apply' ? { applies: [op.to] } : {}
+        const applies = op.op === 'apply' ? { applies: [{ topic: op.to, commands: [{ command: 'add', arguments: {} }] }] } : {}
         if (hash === ANSWERS && op.op !== 'rest') return { state: null, keep: true, result: `${note}/${s.n}`, ...applies }
         return { state: { ...s, n: s.n + 1, log: [...s.log, note] }, ...applies }
       } finally { running-- }

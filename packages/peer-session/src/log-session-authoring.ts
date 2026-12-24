@@ -35,13 +35,16 @@ export interface LogSessionAuthoringAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
-  /** The lowest epoch of a group that the log takes a write of `atMs` under. */
-  readonly lowestEpochAt: (group: string, atMs: number) => number
+  /** Whether the log takes a write of `atMs` under this epoch of a group. */
+  readonly sealsAt: (group: string, epoch: string, atMs: number) => boolean
   readonly authorityView: LogAuthorityView | null
   mayWriteIn(domain?: string): boolean
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   readonly identity: LogSession['identity']
   readonly logId: LogSession['logId']
+  readonly wantKeys: LogSession['wantKeys']
+  /** The keys of these are here from now on: something that stays names them. */
+  keepKeys(ids: readonly Uint8Array[]): void
   readonly service: LogServiceApi | null
   readonly online: boolean
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
@@ -97,7 +100,7 @@ export interface LogSessionAuthoringAccess {
   readonly storing: Set<string>
   readonly privacyAt: LogSession['privacyAt']
   /** The seed of this member's pseudonym, and its id; null: it was given none. */
-  pseudonymFor(group: string, epoch: number): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
+  pseudonymFor(group: string, epoch: string): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
@@ -123,7 +126,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   /** The family's root log (`familyRootOf`), if its other logs may take the write over. A guest's never may. */
   readonly family?: string | null
   /** Seal it for this epoch of the domain's group, not for the newest this device has a key of. */
-  readonly authoredEpoch?: number
+  readonly authoredEpoch?: string
   /** More commands of the same domain in the same entry (one atomic write). */
   readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   /** The write's final id, before it is folded or shown (`commitAuthored`'s `onFactId`). */
@@ -215,7 +218,7 @@ export interface AuthoredWrite {
 }
 
 /** An entry of this device before anybody signed it. `seal`: a hidden author's own, made already. */
-interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: number }
+interface OwnEntry { readonly domain: string; readonly open: Omit<Entry, 'seal'>; readonly seal?: EntrySeal; readonly epoch?: string }
 
 interface PendingSignature {
   readonly own: OwnEntry
@@ -310,7 +313,7 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
-    const id = idOf(open), contents = entryContents(open.seed, open.parts, session.keyOf), sealing = await sealFor(label, epoch, key, contents, id), copy = entryCopy(id, sealing)
+    const id = idOf(open), contents = entryContents(open.seed, open.parts, session.keyOf), sealing = await sealFor(label, key, contents, id), copy = entryCopy(id, sealing)
     const sent = { head: open.head, root: entryRoot(open.seed, open.parts), content: open.parts[0]![0] === 'content' ? showPart(open.seed, open.parts, 0) : null, sealing }
     bySigner.set(seed, [...bySigner.get(seed) ?? [], { i, at: open.head.at ?? 0, id, copy, sent, contents }])
   }
@@ -342,7 +345,7 @@ export function ownEntryOf(row: KeptEntry): OwnEntry {
 export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, draft: OwnDraft, options: {
   readonly attest: boolean | 'deferred'
   /** Seal it for this epoch, not for the newest one this device has a key of. */
-  readonly epoch?: number
+  readonly epoch?: string
   /** Abort before the entry is stored (`authorCommand`'s `signal`). */
   readonly signal?: AbortSignal
   /**
@@ -400,8 +403,16 @@ export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' |
 
 /** What `entry` says, for one that says it again. */
 export function draftOf(entry: LogEntry): EntryDraft {
-  const { request, commands, says, notes, expects, content, shown, approved, along, family, takes } = entry
-  return { request: request!, commands, says, notes, expects, content, shown, approved, along, family, ...(takes === null ? {} : { takes: takes.signed }) }
+  const { request, commands, says, notes, expects, content, shown, approved, along, signers, family, takes } = entry
+  return { request: request!, commands, says, notes, expects, content, shown, approved, along, signers, family, ...(takes === null ? {} : { takes: takes.signed }) }
+}
+
+/** Whoever takes an entry needs the keys of all whom it names, so its author has to have them first. */
+async function haveKeys(session: LogSessionAuthoringAccess, ids: readonly Uint8Array[]): Promise<void> {
+  const lacking = () => ids.filter(id => session.keyOf(id) === null).map(bytesToHex)
+  if (lacking().length > 0) await session.wantKeys(lacking())
+  const [missing] = lacking()
+  if (missing !== undefined) throw new Error(`ENTRY_KEY_UNKNOWN:${missing}: it holds a signature of somebody whose key neither this device nor the service has: give it to passKeys first`)
 }
 
 async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): Promise<AuthoredWrite> {
@@ -415,6 +426,11 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // One request, however often the entry is made anew here
   const draft = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
   let { open, entry } = openOwn(session, domain, draft)
+  const signers = (session.engines.get(domain)?.signersOf(entry) ?? []).filter(id => bytesToHex(id) !== session.identity.id)
+  if (signers.length > 0) {
+    await haveKeys(session, signers)
+    ;({ open, entry } = openOwn(session, domain, { ...draft, signers }))
+  }
   // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
   const said = { ...draftOf(entry), at: draft.at }
   const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
@@ -492,6 +508,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       if (topics.length > 0) session.ownWrite(domain, entry.id, options.origin)
       session.storing.add(entry.id)
       session.entries.hold(domain, row, entry)
+      if (entry.signers.length > 0) session.keepKeys(entry.signers)
       // Others moved the fold since it ran: where that is what its programs read, it claims what they
       // compute there too, once it is folded
       if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(entry.id)
@@ -545,7 +562,7 @@ export async function sealForNow(session: LogSessionAuthoringAccess, items: read
     const newest = session.getGroupKey(row.label)
     if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return []
     const sent = row.entry === undefined ? null : decodeAnyEntry(row.entry)
-    return sent === null || ('sealing' in sent && sent.sealing.epoch < newest.epoch) ? [{ item, sent }] : []
+    return sent === null || ('sealing' in sent && bytesToHex(sent.sealing.epoch) !== newest.epoch) ? [{ item, sent }] : []
   })
   const rows = await signOwn(session, old.map(({ item: { row } }) => ownEntryOf(row)))
   for (const [i, { item, sent }] of old.entries()) {
@@ -555,7 +572,7 @@ export async function sealForNow(session: LogSessionAuthoringAccess, items: read
     item.row = row
     item.entry = { ...item.entry, copy: row.copy }
     session.entries.hold(item.domain, row, item.entry)
-    if (sent === null || !('sealing' in sent) || sent.sealing.epoch < session.lowestEpochAt(row.label, row.at)) session.entries.forget(item.domain, [before])
+    if (sent === null || !('sealing' in sent) || !session.sealsAt(row.label, bytesToHex(sent.sealing.epoch), row.at)) session.entries.forget(item.domain, [before])
     if (session.store !== null) await session.store.putSealedAgain(item)
   }
 }

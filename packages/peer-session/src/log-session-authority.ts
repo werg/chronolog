@@ -48,7 +48,7 @@ export interface LogSessionAuthorityAccess {
   lastBootResponse: BootResponse | null
   takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
   skewMs: number
-  openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
+  openLockbox(lb: GroupLockbox, group: string, epoch: string): Promise<Uint8Array>
   readRequest(): SignedHostRequest<null>
   boxesListed(boxes: readonly GroupLockbox[]): void
   readonly entrance: LogEntrance

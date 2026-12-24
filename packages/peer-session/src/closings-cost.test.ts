@@ -1,4 +1,4 @@
-import { give, given, written } from './entries.fixture.js'
+import { handIn, give, given, written } from './entries.fixture.js'
 import { afterEach, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
@@ -89,7 +89,7 @@ it('on a service that signs: an entry has the same rows read, signatures checked
   const entry = async () => {
     clock.t += 20
     const publicFact = written(owner, { logId: genesis.logId, domain: 'd', at: clock.t, commands: [{ topic: 'd', command: 'add', input: 1 }] })
-    expect(await host.submitEntry(genesis.logId, { domain: 'd', ...publicFact })).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: 'd', ...publicFact })).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { closings += (await host.vote(genesis.logId)).length; clock.t += 20 }
   }
   const cost = async () => { reads = 0; const [signatures, votes, policies] = await counted(entry); return { reads, signatures, votes, policies } }

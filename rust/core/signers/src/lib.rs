@@ -24,6 +24,8 @@ pub const NO_END: u64 = u32::MAX as u64;
 pub const MAX_SIGNERS: usize = 256;
 pub const MAX_CHANGES: usize = 16;
 pub const MAX_HELPERS: usize = 16;
+/// Who counts the days: so many at most.
+pub const MAX_COUNTERS: usize = 8;
 /// Above so many signers a log always needs its full number.
 pub const MAX_WITHOUT: usize = 16;
 /// The most one key of a list counts for: sums of a whole list are exact in every language.
@@ -108,8 +110,8 @@ pub struct Now {
     pub devices: BTreeMap<Id, u64>,
     pub proofs: BTreeMap<Id, Proof>,
     pub helpers: Option<Helpers>,
-    /// Who counts the days of what waits.
-    pub by: Option<Id>,
+    /// Who counts the days of what waits: at least half of them have to say that they are over. None: nobody does.
+    pub by: BTreeSet<Id>,
     pub wait_ms: u64,
     /// So many devices of a group make a step at once; none: one owner.
     pub need: Option<u64>,
@@ -148,7 +150,7 @@ pub enum Change {
         with: Option<Id>,
     },
     Days {
-        by: Option<Id>,
+        by: BTreeSet<Id>,
         wait_ms: u64,
     },
     Need(Option<u64>),
@@ -191,6 +193,8 @@ pub struct Ask {
     pub no: BTreeSet<Id>,
     /// Since when one of the owner's keys stands behind it.
     pub since: Option<u64>,
+    /// Who of `Now::by` said that the days are over.
+    pub over: BTreeSet<Id>,
 }
 
 /// What a step changed, as it was before.

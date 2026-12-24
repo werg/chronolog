@@ -21,7 +21,7 @@ export interface TreeExports extends CheckExports {
   nodes_free(nodes: number): void
   nodes_open(nodes: number, size: number): number
   nodes_release(nodes: number, tree: number): void
-  nodes_begin(nodes: number, tree: number): number
+  nodes_keep(nodes: number, size: number): number
   nodes_load(nodes: number, size: number): number
   nodes_place(nodes: number, size: number): number
   nodes_digest(tree: number, size: number): number

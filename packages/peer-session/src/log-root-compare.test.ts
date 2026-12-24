@@ -26,13 +26,13 @@ async function page(sealed = false) {
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-  if (sealed) setup.setGroupKey(GROUP, 1, key)
+  if (sealed) setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   expect((await setup.bindTopic({ domain: 'app', topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, checkAfterMs = 0, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0, checkAfterMs } })
-    if (sealed) app.session.setGroupKey(GROUP, 1, key)
+    if (sealed) app.session.setGroupKey(GROUP, key)
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app

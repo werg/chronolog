@@ -17,7 +17,7 @@
  */
 import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits } from '@chronolog/canonical'
 import {
-  MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_USES, type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason,
+  MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason,
   type BatchKey, type BatchOutcome, type BatchPlaceToGoOn, type BatchRun, type BatchSignature, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchUnseenTopic, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
 import { MAX_STATE_LEVEL, MAX_STATE_NEAR, MAX_STATE_NODE_BYTES, MAX_STATE_NODE_CONTENT, MAX_STATE_NODE_LINKS, type StateNode } from './state-node.js'
@@ -328,7 +328,7 @@ function useOf(value: CborValue, what: string): BatchUse {
   if (turn !== undefined && (typeof turn !== 'bigint' || turn < 1n || turn > BigInt(MAX_BATCH_USES))) throw new BatchMessageError(what)
   return { name: nameOf(name, what), ...how, ...turn === undefined ? {} : { turn: Number(turn) } }
 }
-const signatureOf = (r: Reader): BatchSignature => ({ key: r.bytes('key'), message: r.bytes('message'), signature: r.bytes('signature') })
+const signatureOf = (r: Reader): BatchSignature => ({ by: r.hash('by'), message: r.bytes('message'), signature: r.bytes('signature') })
 const entryOf = (r: Reader): BatchEntry => ({
   id: r.hash('id'), request: r.hash('request'), by: r.hash('by'), datedMs: r.whole('datedMs'),
   ...(r.has('fromMs') ? { fromMs: r.whole('fromMs') } : {}),
@@ -347,7 +347,12 @@ function boundOf(r: Reader): BatchBound {
   }
   // More than any limit, whatever it is
   const most = (name: string): number => Math.min(r.whole(name, Infinity), Number.MAX_SAFE_INTEGER)
-  return { fuel: most('fuel'), room: most('room'), uses, ...(r.has('entry') ? { entry: r.map('entry', entryOf) } : {}) }
+  const signers = r.list('signers', (value, what) => {
+    if (!(value instanceof Uint8Array) || value.length !== 32) throw new BatchMessageError(what)
+    return value
+  }, { max: MAX_BATCH_SIGNERS })
+  if (signers.some((id, i) => i > 0 && compareBytes(signers[i - 1]!, id) >= 0)) throw new BatchMessageError(`${r.what}.signers are not in order`)
+  return { fuel: most('fuel'), room: most('room'), uses, signers, ...(r.has('entry') ? { entry: r.map('entry', entryOf) } : {}) }
 }
 const nextOf = (r: Reader): BatchPlaceToGoOn => ({ at: r.bytes('at', MAX_ADOPT_PLACE_BYTES), left: r.whole('left', MAX_ADOPT_STEPS) })
 const rootOf = (r: Reader): NewRoot => ({ topic: r.whole('at'), root: r.has('root') ? r.hash('root') : null })
@@ -481,7 +486,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
       config: r.bytes('config'),
       place: r.map('place', p => {
         if (p.hex('module') !== module) throw new BatchMessageError(`${p.what}.module`)
-        return { log: p.hash('log'), domain: p.text('domain'), creator: p.bytes('creator') }
+        return { log: p.hash('log'), domain: p.text('domain'), creator: p.hash('creator') }
       }),
       topics: r.maps('topics', t => ({ name: nameOf(t.text('name'), t.what), ...(t.has('root') ? { root: t.hash('root') } : {}) }), { max: MAX_BATCH_USES }),
       fact: r.has('adopt') ? r.map('adopt', a => {
@@ -490,7 +495,7 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
         return null
       }) : r.map('fact', f => {
         f.hash('id'); f.hash('request'); f.whole('atMs')
-        if (f.has('author')) f.bytes('author')
+        if (f.has('author')) f.hash('author')
         return { payload: f.bytes('payload'), seal: f.bytes('seal') }
       }),
     }

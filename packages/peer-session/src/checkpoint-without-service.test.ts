@@ -21,7 +21,7 @@ const pair = () => meshPage(3, {
 it('two signers who are only linked make a checkpoint, a new device starts from it, and the service gets it when it is back', async () => {
   const page = await pair(), [a, b] = page.apps as [LogApplicationSession, LogApplicationSession], { logId } = a.session
   await vi.waitFor(() => { expect([a, b].map(app => app.peers.list().length)).toEqual([2, 2]) }, { timeout: 30_000, interval: 100 })
-  for (const gate of page.gates) gate.off = true
+  for (const gate of page.gates) gate.off = 'but signals'
   for (const [app, v] of [[a, 'one'], [b, 'two'], [a, 'three']] as const) await app.write('feed', 'add', v)
   await vi.waitFor(async () => {
     for (const app of [a, b]) await app.session.publishVotes()

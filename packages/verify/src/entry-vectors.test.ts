@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
 import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, type EntryHead, entryId, type EntryPart, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, historyClosed, NEXT_CLOSING, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, type RootAt, sealHolds, settlementDigest, shownPartRoot, showPart, stoodFor, voteParts, type VoteRoot } from '@chronolog/kernel'
+import { byStep, closingDigest, closingHolds, commandId, commandsBase, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, readContents, readRequest, readVote, requestId, requestMark, sealHolds, shownPartRoot, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot, historyClosed, NEXT_CLOSING, settlementDigest } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 type Step = string | number | Uint8Array
@@ -45,14 +45,14 @@ describe('vectors/entry-v2.json', () => {
     const id = keyed('id', blake3(hexToBytes(v.head)), level[0]!)
     expect(hex(id)).toBe(v.id)
     for (const c of v.copies) {
-      const copy = c.sealing === null ? id : keyed('sent', id, blake3(encodeKernelCbor([hexToBytes(c.sealing.group), c.sealing.epoch, hexToBytes(c.sealing.nonce), blake3(hexToBytes(c.sealing.ciphertext))])))
+      const copy = c.sealing === null ? id : keyed('sent', id, blake3(encodeKernelCbor([hexToBytes(c.sealing.group), hexToBytes(c.sealing.epoch), hexToBytes(c.sealing.nonce), blake3(hexToBytes(c.sealing.ciphertext))])))
       expect(hex(copy)).toBe(c.copy)
       expect(verifyMLDSA65Sync(keyOf(v.author), signed('chronolog/entries/v2', u32(1), copy), hexToBytes(c.signatures[0]!))).toBe(true)
       for (const [i, name] of v.along.entries()) expect(verifyMLDSA65Sync(keyOf(name), signed('chronolog/entry-with/v2', id), hexToBytes(c.signatures[i + 1]!))).toBe(true)
       expect(c.signatures.length).toBe(1 + v.along.length)
       if (c.sealing === null) continue
       // What a member finds inside, sealed for this entry's id and no other
-      const payload = { epoch: BigInt(c.sealing.epoch), nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }
+      const payload = { nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }
       const contents = await decryptEpochPayload(hexToBytes(c.sealing.key), payload, id)
       await expect(decryptEpochPayload(hexToBytes(c.sealing.key), payload, new Uint8Array(32).fill(9))).rejects.toThrow()
       expect(hex(contents)).toBe(c.sealing.contents)
@@ -63,7 +63,7 @@ describe('vectors/entry-v2.json', () => {
       // The keys of all who signed inside, by their bytes
       const inside = v.parts.flatMap(({ cbor }) => {
         const [name, ids, , word] = decodeKernelCbor(hexToBytes(cbor)) as [string, unknown[], unknown, [unknown, unknown, [string, ...[[unknown, unknown, unknown, Uint8Array]][]]] | null]
-        return name === 'with' ? ids as Uint8Array[] : name === 'entry' ? [ids[3] as Uint8Array] : name.startsWith('shown/') ? (word?.[2] ?? []).slice(1).map(vote => (vote as [[unknown, unknown, unknown, Uint8Array]])[0][3]) : []
+        return name === 'with' || name === 'signers' ? ids as Uint8Array[] : name === 'entry' ? [ids[3] as Uint8Array] : name.startsWith('shown/') ? (word?.[2] ?? []).slice(1).map(vote => (vote as [[unknown, unknown, unknown, Uint8Array]])[0][3]) : []
       }).map(hex)
       expect(read.keys.map(([scheme, key]) => [scheme, hex(key)])).toEqual(file.signers.filter(s => inside.includes(s.id)).map(s => ['ml-dsa-65', hex(keyOf(s.name))]).sort((a, b) => a[1]! < b[1]! ? -1 : 1))
     }
@@ -247,6 +247,16 @@ describe('vectors/entry-v2.json', () => {
     }
   })
 
+  it('what programs know a command by', () => {
+    for (const v of file.commands) {
+      const commands = JSON.parse(v.commands) as [string, string, unknown][], ends = 'ends' in v.request ? [v.request.ends] : []
+      const base = keyed('command', blake3(encodeKernelCbor([hexToBytes(v.log), v.domain, hexToBytes(v.by), v.request.id, ...ends])), blake3(encodeKernelCbor(commands)))
+      expect(hex(keyed('command', base, blake3(encodeKernelCbor(v.place)))), v.name).toBe(v.id)
+      expect(commandId(commandsBase({ log: hexToBytes(v.log), domain: v.domain, by: hexToBytes(v.by) }, v.request, commands), v.place), v.name).toBe(v.id)
+    }
+    expect(new Set(file.commands.map(v => v.id)).size).toBe(7)
+  })
+
   it('requests that count once', () => {
     const { named, marks, rows, dates, parts } = file.requests
     for (const n of named) {
@@ -301,7 +311,7 @@ describe('vectors/entry-v2.json', () => {
       expect(list.map((_, i) => hex(entrySalt(hexToBytes(v.seed), i)))).toEqual(v.parts.map(p => p.salt))
       const root = entryRoot(hexToBytes(v.seed), list), id = entryId(h, root)
       expect([hex(root), hex(id)]).toEqual([v.root, v.id])
-      for (const c of v.copies) expect(hex(entryCopy(id, c.sealing === null ? null : { group: hexToBytes(c.sealing.group), epoch: c.sealing.epoch, nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }))).toBe(c.copy)
+      for (const c of v.copies) expect(hex(entryCopy(id, c.sealing === null ? null : { group: hexToBytes(c.sealing.group), epoch: hexToBytes(c.sealing.epoch), nonce: hexToBytes(c.sealing.nonce), ciphertext: hexToBytes(c.sealing.ciphertext) }))).toBe(c.copy)
       for (const s of v.shown) {
         const { place, way } = showPart(hexToBytes(v.seed), list, s.part)
         expect([place, way.map(hex)]).toEqual([s.place, s.way])
@@ -323,7 +333,7 @@ interface VectorEntry {
   readonly parts: readonly { readonly json: string; readonly cbor: string; readonly salt: string }[]
   readonly root: string; readonly id: string
   readonly copies: readonly {
-    readonly sealing: { readonly group: string; readonly epoch: number; readonly nonce: string; readonly ciphertext: string; readonly key: string; readonly contents: string } | null
+    readonly sealing: { readonly group: string; readonly epoch: string; readonly nonce: string; readonly ciphertext: string; readonly key: string; readonly contents: string } | null
     readonly good: boolean; readonly copy: string; readonly bytes: string; readonly signatures: readonly string[]
   }[]
   readonly shown: readonly { readonly part: number; readonly place: number; readonly way: readonly string[] }[]
@@ -342,6 +352,7 @@ interface Vectors {
     readonly parts: readonly { readonly name: string; readonly json: string; readonly cbor: string; readonly reads: { readonly id: string; readonly ends?: number | null } | null }[]
     readonly named: readonly { readonly log: string; readonly person: string; readonly name: string; readonly ends: number | null; readonly id: string }[]
   }
+  readonly commands: readonly { readonly name: string; readonly log: string; readonly domain: string; readonly by: string; readonly request: { readonly id: string; readonly ends?: number | null }; readonly commands: string; readonly place: readonly number[]; readonly id: string }[]
   readonly effects: readonly { readonly entry: string; readonly command: number; readonly slot: string; readonly id: string }[]
   readonly votes: {
     readonly histories: readonly { readonly entries: readonly string[]; readonly digest: string }[]

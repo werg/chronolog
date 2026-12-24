@@ -70,7 +70,7 @@ async function sealedPage(grants: Grants) {
     trustedIssuers: [host.identity.publicKeyHex], ...(grants !== undefined ? { grants } : {}),
     initialGroups: [groupEpoch(group, key)] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-  app.session.setGroupKey(group, 1, key)
+  app.session.setGroupKey(group, key)
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
   expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -92,7 +92,7 @@ function ownersDevice({ host, genesis, key, group }: Awaited<ReturnType<typeof s
         const answer = await target.selfAdmit(...args)
         await later()
         if (!answer.ok) return answer
-        return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
+        return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
       }
       return (...args: unknown[]) => {
         if (fails.has(String(name))) return Promise.reject(new Error('CONNECTION_LOST'))
@@ -193,7 +193,7 @@ describe('a device joins and writes with no other device online', () => {
         initialGroups: [groupEpoch(group, key)] })
       const open = (identity: ReturnType<typeof createLogIdentity>, at: LogService) => LogApplicationSession.open({ genesis, identity, host: at, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       const app = await open(owner, host)
-      app.session.setGroupKey(group, 1, key)
+      app.session.setGroupKey(group, key)
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
       expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
@@ -213,7 +213,7 @@ describe('a device joins and writes with no other device online', () => {
             return async (...args: Parameters<LogService['selfAdmit']>) => {
               const answer = await target.selfAdmit(...args)
               if (!answer.ok || !letIn) return answer
-              return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
+              return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
             }
           },
         })
@@ -259,7 +259,7 @@ describe('a device joins and writes with no other device online', () => {
           const at = calls.length
           await device.sync()
           midJoin = calls.slice(at)
-          const sealed = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })
+          const sealed = await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })
           return { ...answer, lockboxes: [...answer.lockboxes, sealed] }
         }
       },
@@ -311,7 +311,7 @@ describe('a device joins and writes with no other device online', () => {
     expect([waiting.isWriter(), waiting.status.awaitingKeys]).toEqual([true, true])
 
     const { calls, open, how, fails, identity } = ownersDevice(page, { delayMs: 100 })
-    for (const name of closes ? [] : ['submitAuthorityEntry', 'lockboxPresence', 'storeLockboxes']) fails.add(name)
+    for (const name of closes ? [] : ['submitEntries', 'lockboxPresence', 'storeLockboxes']) fails.add(name)
     let device = await open({ syncIntervalMs: 0 })
     // Its place among the signers: those who are there say yes to it, or its days pass
     const asks = () => [...device.session.authority!.latest().registers.signersAsks.values()].some(ask => ask.author === identity.id)
@@ -325,11 +325,13 @@ describe('a device joins and writes with no other device online', () => {
         device = await open({ syncIntervalMs: 0 })
       } else {
         await device.sync()
-        expect([asks(), device.status.syncError]).toEqual([false, 'CONNECTION_LOST'])
+        // It has asked on this device, and the service hears of it once it answers
+        expect([asks(), device.status.syncError]).toEqual([true, 'CONNECTION_LOST'])
+        expect(device.ownChanges().some(change => change.state === 'here')).toBe(true)
         fails.clear()
       }
       await device.sync()
-      expect(asks()).toBe(true)
+      expect([asks(), device.ownChanges().filter(change => change.state === 'here')]).toEqual([true, []])
       await waiting.sync()
       await waiting.sync()
       expect(waiting.topic('notes')).toEqual([{ text: 'before you came' }, { text: 'at once' }])

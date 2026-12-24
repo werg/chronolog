@@ -57,7 +57,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   ban: [{ subject: 'acct:ann', banned: true }, { subject: `pid:${ann}`, banned: false }],
   remove_person: [{ accountId: 'ann' }],
   audience: [{ name: 'editors', question: { caps: ['write'], target: PAGE } }, { name: 'editors', question: null }],
-  signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: null, waitMs: 0 }], step }],
+  signers_ask: [{ changes: [{ admit: ann, lists: { closings: 1 } }, { by: [], waitMs: 0 }], step }],
   signers_say: [{ ask: hash('ask'), word: { yes: {} }, step }],
   present: [{ from: T0, came: [ann], gone: [] }, { from: T0, came: [], gone: [ann, ben].sort() }],
   refresh: [{ people: ['acct:ann', `pid:${ben}`] }],
@@ -68,8 +68,8 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   invite: [{ publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0 }, { publicKeyHex: whole, role: 'writer', maxUses: 1, expiresAtMs: T0, accountDigest: hash('ann') }],
   revoke_invite: [{ inviteId: hash('invite') }],
   redeem: [{ inviteId: hash('invite'), signatureHex: some(3309, 3) }],
-  group_epoch: [{ group: 'team', epoch: 1, keyCommitment: hash('key'), pseudonyms: [] }],
-  group_pseudonyms: [{ group: 'team', epoch: 1, pseudonyms: [hash('p')] }],
+  group_epoch: [{ group: 'team', epoch: hash('key'), pseudonyms: [] }, { group: 'team', epoch: hash('key'), pseudonyms: [], left: hash('gone') }, { group: 'team', epoch: hash('key'), pseudonyms: [], number: 3 }],
+  group_pseudonyms: [{ group: 'team', epoch: hash('key'), pseudonyms: [hash('p')] }],
   import: [
     {
       alias: 'home', sourceLogId: log, viewName: 'list', sourceGenesis: home,

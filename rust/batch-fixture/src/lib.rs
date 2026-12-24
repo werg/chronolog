@@ -206,10 +206,21 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         "put" | "empty" => vec![row(ROUND.to_vec(), How::Write)],
         // Its fourth word is a row, so that it is handed nodes
         "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
+        "signed" | "unnamed" if args.len() > 3 => vec![row(bytes(&args, 3), How::Read)],
         "bad" if args.len() > 3 => vec![row(bytes(&args, 3), How::Read)],
         "many" => many(&args).map(|key| row(key, How::Write)).collect(),
         _ => Vec::new(),
     }
+}
+/// Whose signatures a payload holds: that of `["signed", by, message, signature, row]`, and those that `["judge", module, message, row, …]` names after its
+/// row. `unnamed` is a `signed` that hides whom it will ask about.
+fn signers(payload: &[u8]) -> BTreeSet<Vec<u8>> {
+    let args = match op(payload) {
+        Some((word, args)) if word == "signed" => args[..1.min(args.len())].to_vec(),
+        Some((word, args)) if word == "judge" => args[3.min(args.len())..].to_vec(),
+        _ => Vec::new(),
+    };
+    args.iter().filter_map(|id| Some(id.digest()?.to_vec())).collect()
 }
 /// The topics a fact uses, in the order of their names.
 fn uses(fact: &Fact, split: u64) -> BTreeMap<String, How> {
@@ -257,7 +268,7 @@ fn count(payload: &[u8]) -> u64 {
 fn config(m: &V) -> Res<V> {
     m.get("config").and_then(|c| c.b()).and_then(V::read).filter(|c| matches!(c, V::M(_))).ok_or(Stop::Fault("config"))
 }
-/// `["own", by, dated, after]` with the seal `[key, signature]`: an entry of its own. An empty `after` is left out. None with another seal.
+/// `["own", by, dated, after]` with the seal `[signer, signature]`: an entry of its own. An empty `after` is left out. None with another seal.
 fn entry(fact: &Fact) -> Option<V> {
     let payload = &fact.payload;
     let (word, args) = op(payload)?;
@@ -267,9 +278,9 @@ fn entry(fact: &Fact) -> Option<V> {
     let id = V::B(blake3::hash(payload).as_bytes().to_vec());
     let (by, after) = (bytes(&args, 0), bytes(&args, 2));
     let seal = V::read(&fact.seal)?;
-    let [V::B(key), V::B(signature)] = seal.l()? else { return None };
+    let [V::B(signer), V::B(signature)] = seal.l()? else { return None };
     let chain = map([("card", V::B(by.clone()))].into_iter().chain((!after.is_empty()).then(|| ("after", V::B(after)))));
-    let signed = V::L(vec![map([("key", V::B(key.clone())), ("message", V::B(payload.clone())), ("signature", V::B(signature.clone()))])]);
+    let signed = V::L(vec![map([("by", V::B(signer.clone())), ("message", V::B(payload.clone())), ("signature", V::B(signature.clone()))])]);
     Some(map([("id", id.clone()), ("request", id), ("by", V::B(by)), ("datedMs", V::U(number(&args, 1))), ("chain", chain), ("signatures", signed)]))
 }
 fn balance(value: &Option<Vec<u8>>) -> u64 {
@@ -444,7 +455,7 @@ impl Program {
                         })
                         .collect();
                     let rows = names(&fact, split).len() + 1;
-                    facts.push(map([("fuel", V::U(count(&fact.payload))), ("room", V::U(room(&fact.payload, rows))), ("uses", V::L(uses))].into_iter().chain(entry(&fact).map(|e| ("entry", e)))));
+                    facts.push(map([("fuel", V::U(count(&fact.payload))), ("room", V::U(room(&fact.payload, rows))), ("uses", V::L(uses)), ("signers", V::L(signers(&fact.payload).into_iter().map(V::B).collect()))].into_iter().chain(entry(&fact).map(|e| ("entry", e)))));
                 }
                 Ok(message("bounds", [("facts", V::L(facts))]))
             }
@@ -455,11 +466,8 @@ impl Program {
     fn begin(&mut self, kind: &str, m: V) -> Res<V> {
         let kind = ["start", "run", "merge", "judge", "query", "changes", "adopt"].into_iter().find(|k| *k == kind).ok_or(MESSAGE)?;
         let config = config(&m)?;
-        for (name, size) in [("log", 32), ("module", 32), ("creator", 0)] {
-            let field = m.get("place").and_then(|p| p.get(name)).and_then(|v| v.b()).ok_or(MESSAGE)?;
-            if size != 0 && field.len() != size {
-                return Err(MESSAGE);
-            }
+        for name in ["log", "module", "creator"] {
+            m.get("place").and_then(|p| p.get(name)).and_then(|v| v.digest()).ok_or(MESSAGE)?;
         }
         let write = m.get("stateKey").and_then(|n| n.u()).unwrap_or(0) as u32;
         let one = [m.get("topic").cloned().unwrap_or(V::U(0))];
@@ -599,8 +607,8 @@ impl Program {
                 }
             }
             match op(&f.payload) {
-                Some((word, args)) if word == "signed" && !self.known.contains_key(&f.payload) => {
-                    let ask = map([("key", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1))), ("signature", V::B(bytes(&args, 2)))]);
+                Some((word, args)) if matches!(&*word, "signed" | "unnamed") && !self.known.contains_key(&f.payload) => {
+                    let ask = map([("by", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1))), ("signature", V::B(bytes(&args, 2)))]);
                     known.push((false, f.payload.clone(), ask));
                 }
                 Some((word, args)) if word == "judge" && !self.known.contains_key(&asked(number, f)) => {
@@ -742,7 +750,7 @@ impl Program {
                         code = "not_named";
                     }
                 }
-                "signed" => code = if self.known.get(&f.payload) == Some(&V::Is(true)) { "accepted" } else { "signature" },
+                "signed" | "unnamed" => code = if self.known.get(&f.payload) == Some(&V::Is(true)) { "accepted" } else { "signature" },
                 word @ ("judge" | "ask") => match self.known.get(&asked(at, &f)) {
                     Some(V::B(said)) => answer = said.clone(),
                     _ => code = if word == "ask" { "no_answer" } else { "no_verdict" },

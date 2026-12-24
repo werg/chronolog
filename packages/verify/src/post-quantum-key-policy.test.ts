@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import type { KeyHex, PrincipalId } from '@chronolog/canonical'
-import { KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
+import { epochKeyCommitment, KEY_BOX_SUITE_MLKEM } from '@chronolog/crypto'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
@@ -16,18 +16,17 @@ const outcome = (opening: Promise<{ readonly epochKey: Uint8Array }>) => opening
 )
 
 describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () => {
-  it('fast-check: group lockboxes bind the log, recipient, group, epoch, key commitment and complete encapsulation', async () => {
+  it('fast-check: group lockboxes bind the log, recipient, group, epoch and complete encapsulation', async () => {
     await fc.assert(fc.asyncProperty(
       fc.uint8Array({ minLength: 64, maxLength: 64 }),
       fc.uint8Array({ minLength: 32, maxLength: 32 }),
-      fc.nat({ max: 1_000_000 }),
       fc.integer({ min: 0, max: 1087 }),
-      async (wrapSeed, epochKey, epoch, mutationIndex) => {
+      async (wrapSeed, epochKey, mutationIndex) => {
         const recipient = createLogIdentity({ wrapSeed })
         const originalSecret = recipient.wrapSecretKey.slice()
         const logId = 'ab'.repeat(32), group = 'cd'.repeat(32)
         const seal = (over: Partial<Parameters<typeof sealGroupLockbox>[0]> = {}) => sealGroupLockbox({
-          logId, group, epoch, epochKey, recipientHex: recipient.id, recipientWrapPublicKey: recipient.wrapPublicKey, ...over,
+          logId, group, epochKey, recipientHex: recipient.id, recipientWrapPublicKey: recipient.wrapPublicKey, ...over,
         })
         const sealed = await seal()
         expect(sealed.suite).toBe(KEY_BOX_SUITE_MLKEM)
@@ -35,12 +34,11 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
         const open = (lockbox: GroupLockbox, identity = recipient, id = logId) => openGroupLockbox({ logId: id, lockbox, identity })
         expect(await outcome(open(sealed))).toEqual({ epochKey })
         expect(recipient.wrapSecretKey).toEqual(originalSecret)
-        // Another log, group or epoch, or a substituted key commitment, does not open: the box fails authentication
+        // Another log, group or epoch does not open: the box fails authentication
         const unauthentic = { refused: 'INVALID_SIGNATURE' }
         expect(await outcome(open(sealed, recipient, 'ef'.repeat(32)))).toEqual(unauthentic)
         expect(await outcome(open({ ...sealed, group: `${group}:other` }))).toEqual(unauthentic)
-        expect(await outcome(open({ ...sealed, epoch: epoch + 1 }))).toEqual(unauthentic)
-        expect(await outcome(open({ ...sealed, keyCommitment: (await seal({ epochKey: epochKey.map(b => b ^ 1) })).keyCommitment }))).toEqual(unauthentic)
+        expect(await outcome(open({ ...sealed, epoch: epochKeyCommitment(epochKey.map(b => b ^ 1)) }))).toEqual(unauthentic)
         // Mutate both boundaries and a generated position in the complete ML-KEM ciphertext
         for (const index of new Set([0, 1087, mutationIndex])) {
           const damaged = sealed.encapsulatedKey.slice()

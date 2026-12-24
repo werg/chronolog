@@ -9,7 +9,7 @@
  * - A public demo (`writer` on the page to `@anyone`) lets anonymous guests self-attest and lets
  *   claims-only readers converge without executing code.
  */
-import { written } from '../../peer-session/src/entries.fixture.js'
+import { handIn, written } from '../../peer-session/src/entries.fixture.js'
 import { describe, expect, it, type TestContext } from 'vitest'
 import { claimNote } from '@chronolog/derivations'
 import {
@@ -164,7 +164,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
         context: { reads: casRef(fixture.programHash) },
       })],
     })
-    expect(await host.submitEntry(genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect(await handIn(host, genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     const reader = await openClaimsReader(context, fixture)
     expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')

@@ -272,7 +272,7 @@ describe('an account the page names', () => {
 
   it('that reads no more because of it: the page\'s keys are renewed', () => {
     const G = 'a'.repeat(64), p = page(), [phone, laptop] = two()
-    expect(p.submit(p.owner, [{ relation: 'role', name: 'sender', label: 'Sender', caps: ['write'] }, { relation: 'group_epoch', group: G, epoch: 1, keyCommitment: 'b'.repeat(64), pseudonyms: [] } as unknown as AuthorityAssertion])).toBe('ok')
+    expect(p.submit(p.owner, [{ relation: 'role', name: 'sender', label: 'Sender', caps: ['write'] }, { relation: 'group_epoch', group: G, epoch: 'b'.repeat(64), pseudonyms: [] } as unknown as AuthorityAssertion])).toBe('ok')
     expect(p.submit(phone, [p.join(phone, 'ann')])).toBe('ok')
     expect(p.regs().staleGroups.has(G)).toBe(false)
     expect(p.submit(p.owner, [grant('acct:ann', 'sender')])).toBe('ok')

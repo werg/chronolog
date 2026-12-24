@@ -14,7 +14,7 @@ import { memberChanging, memberLasting } from '@chronolog/crypto'
 import { personOf } from './authority-members.js'
 import { SEAT_GROUP, type SeatRegister } from './authority-seats.js'
 import type { BytesStore } from '@chronolog/records'
-import { deviceSubjectOf, principalOfSubject, seatDevices, type AuthorityRegisters } from './datalog-authority.js'
+import { keyringKind, deviceSubjectOf, principalOfSubject, seatDevices, type AuthorityRegisters } from './datalog-authority.js'
 import { openGroupLockbox, sealGroupLockbox, type GroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
 import { LogSessionStore } from './log-session-store.js'
 
@@ -51,7 +51,7 @@ const devicesOf = (regs: AuthorityRegisters, who: string): PrincipalId[] => seat
 /** The keyrings a person keeps themselves (`central` is the service's). */
 function keyringsOf(regs: AuthorityRegisters, who: string): PrincipalId[] {
   return !who.startsWith('acct:') ? [] : [...regs.keyringOwners].flatMap(([hex, { accountId }]) =>
-    (accountId === who.slice(5) && regs.keyringScopes.get(hex) !== 'central' && !regs.revoked.has(hex) ? [hex] : []))
+    (accountId === who.slice(5) && keyringKind(regs, hex) !== 'central' && !regs.revoked.has(hex) ? [hex] : []))
 }
 
 const isDigest = (group: string, digest: Uint8Array | undefined): boolean => digest !== undefined && group === SEAT_GROUP + bytesToHex(digest)
@@ -59,7 +59,7 @@ const isDigest = (group: string, digest: Uint8Array | undefined): boolean => dig
 /** Why a box with a person's secret is not taken from `senderHex`, or null: only between that person's keys, and only of a secret their seat names. */
 export function seatBoxProblem(regs: AuthorityRegisters, senderHex: string, box: GroupLockbox): string | null {
   const person = seatOf(regs, senderHex)
-  if (person === null || box.epoch !== 1 || !(isDigest(box.group, person.seat.changing) || isDigest(box.group, person.seat.lasting))) return 'LOCKBOX_SEAT_UNKNOWN'
+  if (person === null || !(isDigest(box.group, person.seat.changing) || isDigest(box.group, person.seat.lasting))) return 'LOCKBOX_SEAT_UNKNOWN'
   return [...devicesOf(regs, person.who), ...keyringsOf(regs, person.who)].includes(box.recipientHex) ? null : 'LOCKBOX_UNAUTHORIZED_RECIPIENT'
 }
 
@@ -213,7 +213,7 @@ export class SeatSecrets {
         if (hex === me || wrapKeyHex === undefined || held!.sealed.includes(mark!)) continue
         given.push({ held: held!, to: hex, mark: mark! })
         boxes.push(await sealGroupLockbox({
-          logId: this.#host.logId, group: SEAT_GROUP + held!.digestHex, epoch: 1, epochKey: held!.secret, recipientHex: hex, recipientWrapPublicKey: hexToBytes(wrapKeyHex),
+          logId: this.#host.logId, group: SEAT_GROUP + held!.digestHex, epochKey: held!.secret, recipientHex: hex, recipientWrapPublicKey: hexToBytes(wrapKeyHex),
         }))
       }
     }

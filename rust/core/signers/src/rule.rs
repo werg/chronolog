@@ -87,16 +87,17 @@ impl Now {
         )
     }
 
-    /// Whether a change may be carried out now. Any two of the owner's keys act at once, one alone waits; in a group enough of them act at once.
-    fn may_change(&self, keys: Keys, waited: Option<(u64, u64)>) -> bool {
+    /// Whether a change may be carried out now. Any two of the owner's keys act at once, one alone waits until `over`, at least half of those
+    /// who count the days, say that they have passed; in a group enough of them act at once.
+    fn may_change(&self, keys: Keys, over: usize) -> bool {
         if self.need.is_some() {
             return keys.half;
         }
         let n = keys.how_many();
         n >= 2
             || n == 1
-                && self.by.is_some()
-                && waited.is_some_and(|(from, to)| to - from >= self.wait_ms)
+                && !self.by.is_empty()
+                && over >= self.by.len().div_ceil(2)
     }
 
     /// Whether those who said no stop what waits.
@@ -128,21 +129,21 @@ impl Now {
             if h.weights.keys().any(|k| {
                 self.devices.contains_key(k)
                     || self.proofs.contains_key(k)
-                    || Some(k) == self.by.as_ref()
+                    || self.by.contains(k)
             }) {
                 return false;
             }
         }
         let owner = !self.proofs.is_empty() || self.helpers.is_some();
         // Whoever counts the days is none of the owner's own keys
-        if self.by.is_some_and(|by| {
-            self.proofs.contains_key(&by) || owner && self.devices.contains_key(&by)
+        if self.by.iter().any(|by| {
+            self.proofs.contains_key(by) || owner && self.devices.contains_key(by)
         }) {
             return false;
         }
         // More than two thirds of a group make a step, and it has neither proofs nor days
         self.need
-            .is_none_or(|need| !owner && self.by.is_none() && need <= n && 3 * need > 2 * n)
+            .is_none_or(|need| !owner && self.by.is_empty() && need <= n && 3 * need > 2 * n)
     }
 }
 
@@ -269,7 +270,7 @@ fn changed(
                 {
                     return None;
                 }
-                if now.by != Some(*key)
+                if !now.by.contains(key)
                     && !drafts
                         .values()
                         .any(|(_, signers)| signers.contains_key(key))
@@ -281,11 +282,13 @@ fn changed(
                         signers.insert(*with, Signer { since, ..had });
                     }
                 }
-                if now.by == Some(*key) {
-                    now.by = *with;
+                if now.by.remove(key) {
+                    now.by.extend(with);
                 }
             }
-            Change::Days { by, wait_ms } => (now.by, now.wait_ms) = (*by, *wait_ms),
+            Change::Days { by, wait_ms } => {
+                (now.by, now.wait_ms) = (by.clone(), *wait_ms);
+            }
             Change::Need(need) => {
                 // Roots and views take what a step takes, unless somebody set another number
                 let quorum = |need: Option<u64>| need.map_or(Quorum::Any, Quorum::Weight);
@@ -358,6 +361,7 @@ pub fn ask(
                 yes: BTreeSet::new(),
                 no: BTreeSet::new(),
                 since: None,
+                over: BTreeSet::new(),
             },
         );
         word(log, s, id, id, author, Word::Yes, at, kind_of)
@@ -495,7 +499,7 @@ fn word(
     } else {
         None
     };
-    if waited.is_some() && now.by != Some(author) {
+    if waited.is_some() && !now.by.contains(&author) {
         return Err(Refused::Unauthorized);
     }
     // Whoever asked for themselves has said so, and it is no yes of an owner's key
@@ -516,7 +520,9 @@ fn word(
         return Ok(Outcome::Stopped);
     }
     // Said once is said
-    if said == Word::Yes && !asked.yes.insert(author) {
+    if said == Word::Yes && !asked.yes.insert(author)
+        || waited.is_some() && !asked.over.insert(author)
+    {
         return Ok(Outcome::Waits);
     }
     let (keys, count) = now.keys_of(&asked.yes);
@@ -539,7 +545,7 @@ fn word(
         && asked.yes.iter().any(|key| {
             *key != asked.author && (now.devices.contains_key(key) || now.proofs.contains_key(key))
         });
-    if !follows && !now.may_change(keys, waited) {
+    if !follows && !now.may_change(keys, asked.over.len()) {
         // One waits under each key. Whoever could stop the others puts theirs in their place, in one act
         if said == Word::Yes {
             let others: Vec<Id> = state

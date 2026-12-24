@@ -72,7 +72,7 @@ async function page(sealed = false) {
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     cleanup.push(() => app.close())
-    if (sealed) app.session.setGroupKey(group, 1, key)
+    if (sealed) app.session.setGroupKey(group, key)
     await app.sync()
     return app
   }
@@ -85,8 +85,8 @@ async function page(sealed = false) {
   })
   await app.session.publishContent([descriptor.slice(11)])
   const bind = (topic: string, name: string, more: object) => app.session.bindTopic({ domain: 'os', topic, module: std[`chronolog/${name}`]!, imports: std, ...more })
-  expect(await bind('source', 'source', { exportName: 'sourceRepo' })).toMatchObject({ ok: true })
-  expect(await bind('db', 'sql', {})).toMatchObject({ ok: true })
+  expect(await bind('source', 'source', { exportName: 'sourceRepo', config: { takesFrom: ['proc'] } })).toMatchObject({ ok: true })
+  expect(await bind('db', 'sql', { config: { takesFrom: ['proc'] } })).toMatchObject({ ok: true })
   expect(await bind('proc', 'proc-tree', { config: { derive: { descriptors: [descriptor] } } })).toMatchObject({ ok: true })
   await app.sync()
   const blob = async (bytes: Uint8Array, at: LogApplicationSession) => sealed ? await at.content.put(bytes, { visibility: 'private', group, deduplicate: true, mediaType: 'application/octet-stream' }) : ({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(at.cas, bytes, 'public')).hash, bytes: bytes.byteLength, mediaType: 'application/octet-stream' })

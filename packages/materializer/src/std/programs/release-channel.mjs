@@ -160,21 +160,16 @@ function maybeAutoPromote(state, commitSha, fromStream, toStream, atMs) {
   };
 }
 
-// The next two writes consume this exact operation's commands or reject the entire fact.
-function stageWrites(state, tx, commitSha, branch, entries) {
-  const updates = tx.updates;
-  if (tx.updateIndex !== 0 || updates.length !== 3 ||
-      !['source', 'packages'].every((name, i) => updates[i + 1].topic === name &&
-        updates[i + 1].input.action === 'applyFrom' && updates[i + 1].input.topic === 'releases')) {
-    return { ok: false, code: 'release:atomic_writes_required' };
-  }
+// The state, and what follows from it for the source and the packages: they take it with this very write, or all of it is refused.
+function promoted(state, commitSha, branch, entries) {
   const refs = branch ? ['refs/heads/' + branch, 'refs/releases/' + branch] : [];
   if (branch === 'production') {
     for (const version of new Set(entries.map(([, v]) => v.version))) refs.push('refs/tags/v' + version);
   }
   const source = refs.map(ref => ({ command: 'push', arguments: { ref, newSha: commitSha, commits: [] } }));
-  const packages = entries.filter(([, v]) => v.pkgRef).map(([name, v]) => ({ name, version: v.version, pkgRef: v.pkgRef, drvRef: v.drvRef || null }));
-  return { ok: true, state: { ...state, staged: { opId: tx.opId, topics: { source, packages } } } };
+  const packages = entries.filter(([, v]) => v.pkgRef)
+    .map(([name, v]) => ({ command: 'publish', arguments: { name, version: v.version, pkgRef: v.pkgRef, drvRef: v.drvRef || null } }));
+  return { ok: true, state, applies: [{ topic: 'source', commands: source }, { topic: 'packages', commands: packages }] };
 }
 
 // Canonical CBOR for the five-field QuorumRotationCert signed by the SDK.
@@ -356,7 +351,7 @@ export const releaseChannel = {
       if (stream === 'channel/staging') {
         const sha = p.entries[0].commitSha;
         if (!/^[0-9a-f]{40}$/.test(sha) || p.entries.some(e => e.commitSha !== sha)) return { ok: false, code: 'release:invalid_commit' };
-        return stageWrites(nextState, tx, sha, 'staging', []);
+        return promoted(nextState, sha, 'staging', []);
       }
       return { ok: true, state: nextState };
     }
@@ -378,9 +373,9 @@ export const releaseChannel = {
         [approvalKey]: { ...(s.approvals[approvalKey] || {}), [author]: tx.authorTimestampMs },
       };
       let nextState = { ...s, approvals: nextApprovals };
-      const promoted = maybeAutoPromote(nextState, commitSha, fromStream, toStream, tx.authorTimestampMs);
-      const changed = stagedEntries(promoted, commitSha).filter(([k]) => promoted.streams[toStream][k] !== s.streams[toStream][k]);
-      return stageWrites(promoted, tx, commitSha, changed.length ? 'production' : null, changed);
+      const next = maybeAutoPromote(nextState, commitSha, fromStream, toStream, tx.authorTimestampMs);
+      const changed = stagedEntries(next, commitSha).filter(([k]) => next.streams[toStream][k] !== s.streams[toStream][k]);
+      return promoted(next, commitSha, changed.length ? 'production' : null, changed);
     }
 
     if (action === 'publishAdvisory') {

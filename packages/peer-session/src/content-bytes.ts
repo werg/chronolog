@@ -5,7 +5,7 @@ export const CONTENT_CHUNK_BYTES = 65_536
 export const MAX_CONTENT_BYTES = 128 * 1024 * 1024
 export const MAX_BLOB_BYTES = 16 * 1024 * 1024
 export const MAX_BLOB_CHUNKS = MAX_BLOB_BYTES / CONTENT_CHUNK_BYTES
-export interface ContentPutBytesOptions { readonly releaseKey?: string; readonly mediaType?: string; readonly signal?: AbortSignal; readonly group?: string; readonly epoch?: number }
+export interface ContentPutBytesOptions { readonly releaseKey?: string; readonly mediaType?: string; readonly signal?: AbortSignal; readonly group?: string; readonly epoch?: string }
 export interface ContentReadBytesOptions { readonly maxBytes: number; readonly signal?: AbortSignal }
 export interface BlobInfo { readonly hash: string; readonly bytes: number }
 export interface BlobPutOptions { readonly signal?: AbortSignal }
@@ -38,7 +38,7 @@ export interface ContentPutOptions {
   /** Private content only: convergent encryption (identical bytes in one epoch, one reference). Requires bytes. */
   readonly deduplicate?: boolean
   /** Private convergent content only: pin encryption to an exact historical epoch (deterministic replay across rotations). */
-  readonly epoch?: number
+  readonly epoch?: string
   /** Streamed input: total length, so private content is written chunk by chunk. */
   readonly totalBytes?: number
   /**

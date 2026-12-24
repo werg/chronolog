@@ -46,7 +46,8 @@ export interface EntrySeal {
 /** What a private entry's contents were sealed into. */
 export interface EntrySealing {
   readonly group: Uint8Array
-  readonly epoch: number
+  /** The public commitment to its key (32 bytes): by it the log names an epoch. */
+  readonly epoch: Uint8Array
   readonly nonce: Uint8Array
   readonly ciphertext: Uint8Array
 }
@@ -61,7 +62,7 @@ export class EntryError extends Error {
 /** The key of one use of BLAKE3 in this format. */
 export const entryUse = (name: string) => blake3Key(blake3Sync(utf8(`chronolog/entry/v2/${name}`)))
 const SALT = entryUse('salt'), PART = entryUse('part'), EMPTY = entryUse('empty'), INNER = entryUse('inner'), ID = entryUse('id'),
-  REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together')
+  REQUEST = entryUse('request'), ONCE = entryUse('once'), EFFECT = entryUse('effect'), SENT = entryUse('sent'), TOGETHER = entryUse('together'), COMMAND = entryUse('command')
 const ENTRIES = utf8('chronolog/entries/v2'), ALONG = utf8('chronolog/entry-with/v2')
 
 export const isDigest = (value: unknown): value is Uint8Array => value instanceof Uint8Array && value.length === DIGEST
@@ -96,7 +97,7 @@ export function entrySalt(seed: Uint8Array, index: number): Uint8Array {
 /** A part's leaf: what the way starts at, and what `approved` names a command by. */
 export const partDigest = (part: EntryPart, salt: Uint8Array): Uint8Array => hashPair(PART, salt, blake3Sync(encodeKernelCbor(part)))
 
-const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
+const NAMES: ReadonlySet<string> = new Set(['request', 'expects', 'content', 'approved', 'with', 'signers', 'entry', 'family', 'after', 'under', 'also', 'closed', 'root', 'seen'])
 const NUMBERED: ReadonlySet<string> = new Set(['do', 'say', 'note', 'shown', 'list', 'place', 'agree'])
 
 /** This format's names, each at most once, and the numbered ones in their order. Another name needs another `ENTRY_FORMAT`. */
@@ -184,6 +185,15 @@ export const MAX_REQUEST_MS = 32 * 24 * 60 * 60_000
  */
 export const requestId = (log: Uint8Array, person: string | Uint8Array, name: string, ends: number | null): string =>
   bytesToHex(hashPair(REQUEST, blake3Sync(encodeKernelCbor([log, person, name, ends])), new Uint8Array(DIGEST)))
+
+/**
+ * What programs know a command by (`tx.opId`): made of who wrote it, in which log and domain, the request it carries and all its
+ * entry's commands. So nobody gets somebody else's, nor their own a second time for something different, and an entry signed again has the
+ * same. `place`: which command it is, then which one that command sent on.
+ */
+export const commandsBase = ({ log, domain, by }: Pick<EntryHead, 'log' | 'domain' | 'by'>, request: EntryRequest, commands: readonly (readonly [topic: string, command: string, input: unknown])[]): Uint8Array =>
+  hashPair(COMMAND, blake3Sync(encodeKernelCbor([log, domain, by, request.id, ...(request.ends === undefined ? [] : [request.ends])])), blake3Sync(encodeKernelCbor(commands)))
+export const commandId = (base: Uint8Array, place: readonly number[]): string => bytesToHex(hashPair(COMMAND, base, blake3Sync(encodeKernelCbor(place))))
 
 /** The part `request`, or null: there is none, or its values are wrong, and the entry is refused. */
 export function readRequest(parts: readonly EntryPart[]): EntryRequest | null {
@@ -423,10 +433,10 @@ export function signersOfWord(word: unknown): Uint8Array[] {
   const shown = [...list(steps).flatMap(step => { const [ask, words] = list(step); return [ask, ...list(words)] }), ...list(votes).slice(1)]
   return shown.flatMap(entry => { const by = list(list(entry)[0])[3]; return isDigest(by) ? [by] : [] })
 }
-/** Who signed something inside an entry besides whoever seals it: whom it names `with` it, whose word it shows, and those of an entry it takes over or that a hidden author signed. */
+/** Who signed something inside an entry besides whoever seals it: whom it names in `with` and `signers`, whose word it shows, and those of an entry it takes over or that a hidden author signed. */
 const signersInside = (parts: readonly EntryPart[]): Uint8Array[] => parts.flatMap(part => {
   if (part[0].startsWith('shown/')) return signersOfWord(part[3])
-  if (part[0] === 'with') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
+  if (part[0] === 'with' || part[0] === 'signers') return Array.isArray(part[1]) ? (part[1] as unknown[]).filter(isDigest) : []
   if (part[0] !== 'entry') return []
   const by = Array.isArray(part[1]) ? (part[1] as unknown[])[3] : null, inner = part[3]
   return [...isDigest(by) ? [by] : [], ...Array.isArray(inner) && inner.every(Array.isArray) ? signersInside(inner as unknown as EntryPart[]) : []]
@@ -485,8 +495,8 @@ function sentOf(value: unknown): Omit<SentEntry, 'seal'> {
   }
   if (!Array.isArray(sealing) || sealing.length !== 4) throw bad('a sealing has group, epoch, nonce and ciphertext')
   const [group, epoch, nonce, ciphertext] = sealing as unknown[]
-  if (!isDigest(group) || !Number.isSafeInteger(epoch) || (epoch as number) < 0 || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) throw bad('a sealing has group, epoch, nonce and ciphertext')
-  return { head, root, content, sealing: { group, epoch: epoch as number, nonce, ciphertext } }
+  if (!isDigest(group) || !isDigest(epoch) || !(nonce instanceof Uint8Array) || nonce.length !== 24 || !(ciphertext instanceof Uint8Array)) throw bad('a sealing has group, epoch, nonce and ciphertext')
+  return { head, root, content, sealing: { group, epoch, nonce, ciphertext } }
 }
 
 /** An entry as it lies in a store or came from somebody: open, or sealed (`'sealing' in entry`). */

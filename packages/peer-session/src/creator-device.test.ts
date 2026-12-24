@@ -8,6 +8,7 @@ import { LogApplicationSession } from './log-application.js'
 import { activateForeignImport, createLog, createLogIdentity, LogService, publishExportedView, type BootResponse, type LogPrincipalIdentity } from './log-session.js'
 import { signExportedViewCutQuorum, signQuorumRotationCert, verifyExportedViewCutQuorum, type ExportedViewCutQuorumAuth } from './log-signatures.js'
 import { encodeLogValue } from './log-wire.js'
+import { handIn } from './entries.fixture.js'
 
 const [ADA, BEN] = ['acct:ada', 'acct:ben']
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)
@@ -444,7 +445,7 @@ describe('an imported list', () => {
     const { authoritySeq } = target.a.session.authority!.latest().registers.imports.get('home')!.quorum
     const cut = signExportedViewCutQuorum([source.laptop], { logId: source.genesis.logId, domain: 'app', viewName, cutTimeMs: Date.now() + 365 * 86_400_000, viewRoot: delegationViewRoot(viewName, list), authoritySeq })
     const ahead = createAuthorityEntry({ logId: target.genesis.logId, author: target.laptop, authorTimeMs: Date.now(), assertions: [{ relation: 'import', alias: 'home', sourceLogId: source.genesis.logId, viewName, cut }] })
-    expect(await target.host.submitAuthorityEntry(target.genesis.logId, ahead)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
+    expect(await handIn(target.host, target.genesis.logId, { domain: 'authority', ...ahead })).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED', reason: expect.stringContaining('dated ahead') as string })
     await source.a.publishDelegationView([...list, { accountId: ADA, role: 'admin' }], { viewName })
     const moved = await target.a.importView({ alias: 'home', sourceHost: source.host })
     expect(moved.cutTimeMs).toBeLessThanOrEqual(Date.now() + 60_000)

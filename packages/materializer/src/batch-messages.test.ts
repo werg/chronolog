@@ -5,7 +5,7 @@ import {
   BatchMessageError, judgeMessage, MAX_BATCH_ANSWER_BYTES, MAX_BATCH_NEEDS, readAnswer, readJudge, verdictMessage,
 } from './batch-messages.js'
 import { fact, PUBLIC } from './batch-program.test-support.js'
-import { MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_USES } from './batch-types.js'
+import { MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES } from './batch-types.js'
 import { MAX_STATE_NODE_BYTES, MAX_STATE_NODE_CONTENT, MAX_STATE_NODE_LINKS } from './state-node.js'
 
 type Tree = Uint8Array | string | bigint | boolean | null | readonly Tree[] | { readonly [name: string]: Tree }
@@ -18,7 +18,7 @@ const H = new Uint8Array(32).fill(0xab), HEX = 'ab'.repeat(32), B = Uint8Array.o
 const about = { kind: 'about', interfaces: ['ledger'], adopts: [{ module: H, how: 'same' }], guard: 2_000n }
 const needs = {
   kind: 'needs', nodes: [{ topic: 0n, digest: H }, { topic: 1n, digest: H, from: H, at: 3n, wrong: true }],
-  signatures: [{ key: B, message: B, signature: B }], asks: [{ fact: 1n, module: H, message: B }, { fact: 0n, module: H, message: B, instructions: 5n }], modules: [B],
+  signatures: [{ by: H, message: B, signature: B }], asks: [{ fact: 1n, module: H, message: B }, { fact: 0n, module: H, message: B, instructions: 5n }], modules: [B],
 }
 const judged = { kind: 'judged', code: 'ok', stage: 'program', fuel: 7n, answer: B }
 const node = { topic: 1n, digest: H, bytes: B, level: 2n, near: 0xffffn, links: [{ new: 0n }, { from: H, at: 1n }, { from: H, at: 2n, count: 3n }], content: [H] }
@@ -29,13 +29,13 @@ const done = {
 const verdict = { kind: 'verdict', says: 'outcome', code: 'ok', stage: 'program', fuel: 7n, answer: H, topics: [{ root: H }, {}] }
 const entry = {
   id: H, request: H, by: H, datedMs: 5n, fromMs: 1n, untilMs: 9n, seen: { recovery: 0n, height: 3n, digest: H }, chain: { card: H, after: H },
-  signatures: [{ key: B, message: B, signature: B }],
+  signatures: [{ by: H, message: B, signature: B }],
 }
 const row = { table: 'accounts', key: B, value: B, labels: { all: [B] } }
 const rows = { kind: 'rows', emptied: ['notes'], rows: [row], last: true }
 const whole = {
   about, needs, judged, done, verdict, rows,
-  bounds: { kind: 'bounds', facts: [{ fuel: 0n, room: 0n, uses: [] }, { fuel: 5n, room: 7n, uses: [['a', 'read'], ['b', 'add', 2n], ['c', 'fixed'], ['d', 'spend', 1n]], entry }] }, topics: { kind: 'topics', names: ['a'] }, ready: { kind: 'ready' }, answer: { kind: 'answer', bytes: B },
+  bounds: { kind: 'bounds', facts: [{ fuel: 0n, room: 0n, uses: [], signers: [] }, { fuel: 5n, room: 7n, uses: [['a', 'read'], ['b', 'add', 2n], ['c', 'fixed'], ['d', 'spend', 1n]], signers: [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)], entry }] }, topics: { kind: 'topics', names: ['a'] }, ready: { kind: 'ready' }, answer: { kind: 'answer', bytes: B },
   refused: { kind: 'refused', code: 'x' }, fault: { kind: 'fault', code: 'state' }, faultOfKey: { kind: 'fault', code: 'key', digest: H }, faultOfTopic: { kind: 'fault', code: 'topics', name: 'a' },
 } satisfies Record<string, Record<string, Tree>>
 
@@ -59,7 +59,7 @@ describe('an answer of a module', () => {
     expect(() => read({ ...about, approves: false })).toThrow()
     expect(read(needs)).toEqual({
       kind: 'needs', nodes: [{ topic: 0, digest: HEX, link: null, wrong: false }, { topic: 1, digest: HEX, link: { from: HEX, at: 3 }, wrong: true }],
-      signatures: [{ key: B, message: B, signature: B }], asks: [{ fact: 1, module: HEX, message: B }, { fact: 0, module: HEX, message: B, instructions: 5 }], modules: [B],
+      signatures: [{ by: H, message: B, signature: B }], asks: [{ fact: 1, module: HEX, message: B }, { fact: 0, module: HEX, message: B, instructions: 5 }], modules: [B],
     })
     expect(read(judged)).toEqual({ kind: 'judged', outcome: { code: 'ok', stage: 'program', fuel: 7, answer: B } })
     expect(read(done)).toEqual({
@@ -68,15 +68,15 @@ describe('an answer of a module', () => {
       adds: [[], [{ topic: 1, add: B }]], each: [[{ topic: 0, root: H }], []], trace: [{ editKeys: H, witness: B, keys: B }], next: { at: B, left: 5 },
     })
     expect(read({ kind: 'done', topics: [], nodes: [] })).toEqual({ kind: 'done', topics: [], nodes: [], adds: null, each: null, trace: null, next: null })
-    expect(read(whole.bounds)).toEqual({ kind: 'bounds', facts: [{ fuel: 0, room: 0, uses: [] }, {
-      fuel: 5, room: 7, uses: [{ name: 'a', how: 'read' }, { name: 'b', how: 'add', turn: 2 }, { name: 'c', how: 'read', fixed: true }, { name: 'd', how: 'write', spends: true, turn: 1 }],
-      entry: { id: H, request: H, by: H, datedMs: 5, fromMs: 1, untilMs: 9, seen: { recovery: 0, height: 3, digest: H }, chain: { card: H, after: H }, signatures: [{ key: B, message: B, signature: B }] },
+    expect(read(whole.bounds)).toEqual({ kind: 'bounds', facts: [{ fuel: 0, room: 0, uses: [], signers: [] }, {
+      fuel: 5, room: 7, uses: [{ name: 'a', how: 'read' }, { name: 'b', how: 'add', turn: 2 }, { name: 'c', how: 'read', fixed: true }, { name: 'd', how: 'write', spends: true, turn: 1 }], signers: [new Uint8Array(32).fill(1), new Uint8Array(32).fill(2)],
+      entry: { id: H, request: H, by: H, datedMs: 5, fromMs: 1, untilMs: 9, seen: { recovery: 0, height: 3, digest: H }, chain: { card: H, after: H }, signatures: [{ by: H, message: B, signature: B }] },
     }] })
     expect(readAnswer(verdictMessage({ says: 'outcome', code: 'ok', stage: 'program', fuel: 7, answer: H, roots: [H, null] }))).toEqual(read(verdict))
     expect(readAnswer(verdictMessage({ says: 'short' }))).toEqual({ kind: 'verdict', verdict: { says: 'short' } })
     expect(read(rows)).toEqual({ kind: 'rows', part: { emptied: ['notes'], rows: [{ table: 'accounts', key: B, value: B, labels: new Map([['all', [B]]]) }] }, last: true })
     // More than a limit can ever be is more than any limit
-    expect(read({ kind: 'bounds', facts: [{ fuel: 2n ** 63n, room: 2n ** 63n, uses: [] }] })).toEqual({ kind: 'bounds', facts: [{ fuel: Number.MAX_SAFE_INTEGER, room: Number.MAX_SAFE_INTEGER, uses: [] }] })
+    expect(read({ kind: 'bounds', facts: [{ fuel: 2n ** 63n, room: 2n ** 63n, uses: [], signers: [] }] })).toEqual({ kind: 'bounds', facts: [{ fuel: Number.MAX_SAFE_INTEGER, room: Number.MAX_SAFE_INTEGER, uses: [], signers: [] }] })
     expect(read(whole.faultOfKey)).toEqual({ kind: 'fault', reason: 'key', what: HEX })
     expect(read(whole.faultOfTopic)).toEqual({ kind: 'fault', reason: 'topics', what: 'a' })
   })
@@ -128,12 +128,16 @@ describe('an answer of a module', () => {
       ['too many links in runs', { ...done, nodes: [{ ...node, links: [{ from: H, at: 0n, count: BigInt(MAX_STATE_NODE_LINKS) }, { new: 0n }] }] }],
       ['a long name', { kind: 'topics', names: ['x'.repeat(MAX_BATCH_NAME_BYTES + 1)] }],
       ['a name that is long in bytes', { kind: 'topics', names: ['é'.repeat(MAX_BATCH_NAME_BYTES / 2 + 1)] }],
-      ['too many topics', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: Array.from({ length: MAX_BATCH_USES + 1 }, (_, i) => [String(i).padStart(4, '0'), 'read']) }] }],
-      ['a topic twice', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'read'], ['a', 'write']] }] }],
-      ['topics out of order', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['b', 'read'], ['a', 'read']] }] }],
-      ['a first turn that is said', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'write', 0n]] }] }],
-      ['a use nobody knows', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'look']] }] }],
-      ['two signatures of one entry', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], entry: { ...entry, signatures: [entry.signatures[0]!, entry.signatures[0]!] } }] }],
+      ['too many topics', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: Array.from({ length: MAX_BATCH_USES + 1 }, (_, i) => [String(i).padStart(4, '0'), 'read']), signers: [] }] }],
+      ['a topic twice', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'read'], ['a', 'write']], signers: [] }] }],
+      ['topics out of order', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['b', 'read'], ['a', 'read']], signers: [] }] }],
+      ['a first turn that is said', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'write', 0n]], signers: [] }] }],
+      ['a use nobody knows', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [['a', 'look']], signers: [] }] }],
+      ['a signer twice', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], signers: [H, H] }] }],
+      ['signers out of order', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], signers: [H, new Uint8Array(32)] }] }],
+      ['a key for a signer', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], signers: [B] }] }],
+      ['too many signers', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], signers: Array.from({ length: MAX_BATCH_SIGNERS + 1 }, (_, i) => new Uint8Array(32).fill(i >> 8, 0, 1).fill(i & 255, 1)) }] }],
+      ['two signatures of one entry', { kind: 'bounds', facts: [{ fuel: 1n, room: 1n, uses: [], signers: [], entry: { ...entry, signatures: [entry.signatures[0]!, entry.signatures[0]!] } }] }],
       ['too many steps', { ...done, next: { at: B, left: BigInt(MAX_ADOPT_STEPS) + 1n } }],
       ['a long answer', { ...judged, answer: new Uint8Array(MAX_BATCH_ANSWER_BYTES + 1) }],
       ['a long code', { ...judged, code: 'x'.repeat(257) }],

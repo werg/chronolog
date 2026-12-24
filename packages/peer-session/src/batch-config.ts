@@ -25,6 +25,8 @@ export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array
 export interface BatchAccess {
   /** The id of the key that made the log. */
   creator(): Promise<Uint8Array>
+  /** The whole key behind an id, or null where this device lacks it. */
+  key(by: Uint8Array): Uint8Array | null
   /** Who reads the domain: `public`, or its group. */
   label(domain: string): FactLabel
   topics(domain: string): TopicNodes

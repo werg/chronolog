@@ -159,9 +159,9 @@ late write on a copy of the state, then its own newer writes to those topics on 
   offer to send it again. One in its place that the moved writes leave as it is holds up nothing.
 
 After such a move the person's writes stand behind what others wrote meanwhile, also where one of
-them was still in time under its old date. `tx.opId`, `tx.factId` and `tx.authorTimestampMs` are those
-of the new fact, while `tx.operationId` stays. A program that names a record by `tx.opId` gives it another name
-then, so take record names from the input or from `tx.operationId`. `op.inspect().revisions` lists the
+them was still in time under its old date. `tx.factId` and `tx.authorTimestampMs` are those
+of the new fact, while `tx.opId` and `tx.operationId` stay. A program that names a record by `tx.opId` gives it the same name
+again. Don't name one by `tx.operationId`: another author can use the same. `op.inspect().revisions` lists the
 old fact with the code `late`, or `moved` where it was in time.
 
 **No write counts twice.** A write moves only when no copy of it can count any more: the signers
@@ -693,6 +693,20 @@ A key listed in the policy needs no membership. It only votes. The genesis names
 service by itself. A service that votes says who it is (`LogService.info().voterId`), and a log's
 creator who wants it puts that id in the policy. The whole key comes with its first vote.
 
+### A service that is silent
+
+A log whose policy doesn't name its service becomes final without it. Signers send each other their votes over
+links. But others may have given the service entries that a signer hasn't got, and whoever closed their time at the first failed
+request would shut those out. So:
+
+- A signer closes no time while the service has been silent for less than 30 s (`SERVICE_SILENT_MS`). They count from the first
+  request that failed since its last answer; any answer ends the count. It asks once more right before it votes.
+- After that it votes at each due time by what it holds and its links bring, and goes on asking. A signer with no link gives no
+  vote: it would close a time in which others wrote what it doesn't know of.
+- A log that has no service waits for none.
+
+What a device behind a broken connection wrote in that time is late once the others are final past it, as with any offline writer.
+
 ### Offline signers, writers, joins and clocks
 
 - **An offline writer** that isn't a signer goes on authoring. Its facts are held locally and fold
@@ -702,6 +716,12 @@ creator who wants it puts that id in the policy. The whole key comes with its fi
   The author sees `refusal.code === 'late'` and can sign the same request again under a new author
   time (`operations.retry`, same `commandId`). A late fact is never folded anywhere, so nothing it
   did is lost silently.
+- **A change of the rights made offline** (a removal, a role, a device let in) takes effect at once on the device that made it and
+  on those linked to it. For everybody else it doesn't yet, and the device says so: `ownChanges()` lists each with its state, `here`
+  (no service has it), `sent` (one has it, not final yet), `late` or `refused`, and `status.ownChanges` counts them. If the signers
+  closed its time without it, the device writes the same again under a new date, a removal with a new key; what others wrote meanwhile
+  under the old key stays. It doesn't if somebody changed the same thing since: then the newer change holds, and the
+  old one is listed as `refused` (`superseded`) until its person has seen it (`dismissChange`).
 - **An offline signer** casts no votes. Finality waits only if the signers still online can't reach
   `q` or `v`. Provisional state, writes and replication go on regardless. Removing or demoting a
   signer is an ordinary authority change. It is decided like any other, and the signer is out of
@@ -753,9 +773,9 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   arrives later and sorts earlier causes a suffix replay of the authority fold and of every domain
   whose permissions depend on it, until the window closes.
 - **Signer sets** come from the accepted facts before each `t` (see [Policies](#policies)).
-- **Key rotation.** A `group_epoch` fact at `t` sets `minWriteEpoch` from `t` on. A write sealed under
-  an older epoch and dated after `t` is rejected by the fold. A write dated before the rotation stays
-  valid only while its window is open. A copy under the older epoch that a link brings too late, from a
+- **Key rotation.** A `group_epoch` fact at `t` starts the group's newest epoch from `t` on. A write sealed
+  under an older one and dated after `t` waits until its author seals it again. A write dated before the
+  rotation stays valid only while its window is open. A copy under the older epoch that a link brings too late, from a
   device that hadn't heard of the rotation, breaks no rule: it waits, shown nowhere, until a vote lists
   it, its writer seals the entry again under the new key, or the domain is final past its date. At most
   1,024 entries or 8 MiB of one link wait like that, and 4,096 or 32 MiB of all; the oldest go first, and
@@ -996,7 +1016,7 @@ What each feature reads. "Fold" means every replica must agree. "Local" means on
 | Proposals (expiry, lapse) | `datalog-authority.ts` | Fold | Author time with votes |
 | Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
 | Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Fold | Author time with votes. The source cut must be final (signed exported cut at `F`) |
-| Key epochs, `minWriteEpoch` | `datalog-authority.ts` | Fold | Authored position with votes. `maxOpsPerEpoch` counts facts and needs no clock |
+| Key epochs | `datalog-authority.ts` | Fold | Authored position with votes. `maxOpsPerEpoch` counts facts and needs no clock |
 | Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Fold | Author time with votes and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Fold | Author time |
 | Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Fold | Author time with votes. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |

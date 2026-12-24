@@ -9,7 +9,7 @@ import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { journalIn } from './committee-network.fixture.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest } from './datalog-authority.js'
 import { DeclaredContent } from './declared-content.js'
-import { give, written } from './entries.fixture.js'
+import { handIn, give, written } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -199,7 +199,7 @@ describe('where nobody is reckoned to lie', () => {
     // The service gives this one: nobody has to ask whether it has the content
     const third = await put('third'), three = write(third.root)
     await third.give()
-    expect(await host.submitEntry(genesis.logId, { domain: 'notes', ...three })).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: 'notes', ...three })).toMatchObject({ ok: true })
     asked.mockClear()
     await app.sync()
     await lists(three.said.id)

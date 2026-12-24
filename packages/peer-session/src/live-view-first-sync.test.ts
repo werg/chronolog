@@ -57,7 +57,7 @@ describe('live views over a first sync (tendriller#166)', () => {
     const open = async () => {
       const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       closes.push(() => session.close())
-      session.session.setGroupKey(group, 1, key)
+      session.session.setGroupKey(group, key)
       await session.sync()
       return bindApplicationSession(session, definition)
     }

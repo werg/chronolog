@@ -2,7 +2,7 @@ import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis, type GroupEpochRegister } from './datalog-authority.js'
 import { DEFAULT_DOMAIN_PRIVACY, domainLabel } from './domain-records.js'
 import { signerKeys, votedOn, votesRecord } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
@@ -54,32 +54,31 @@ export function familyAdmission(
   return null
 }
 
-/** One epoch of a key group as its `group_epoch` statement names it: public values derived from the epoch key. */
+/** One epoch of a key group as its `group_epoch` statement starts it: public values derived from the epoch key. */
 export interface GroupEpochSpec {
   readonly group: string
-  readonly epoch: number
-  readonly keyCommitment: string
+  /** The commitment to its key: its name. */
+  readonly epoch: string
   /** Sorted pseudonym hashes (`pseudonymHash`) of the epoch's hidden senders. */
   readonly pseudonyms: readonly string[]
+  /** Who had left the group when it was made (`GroupEpochRegister.left`). None: nobody. */
+  readonly left?: string
+  /** Which one it is, for the first one of a copy (`fork`), where it isn't 1. */
+  readonly number?: number
 }
 
 /**
- * The on-log spec of `group`'s epoch `epoch` under `epochKey`, for `createLog` or a rotation.
+ * The on-log spec of the epoch of `group` that `epochKey` starts, for `createLog` or a rotation.
  * `pseudonyms` are the public keys of the epoch's hidden senders (one per member, plus any spares
  * for members admitted later); each member's seed goes in its lockbox. The spec lists only their
- * sorted hashes, so the service cannot tell whose is whose.
+ * sorted hashes, so the service cannot tell whose is whose. `before`: the group as its author knows it.
  */
-export function groupEpoch(
-  group: string,
-  epochKey: Uint8Array,
-  epoch = 1,
-  pseudonyms: readonly Uint8Array[] = [],
-): GroupEpochSpec {
+export function groupEpoch(group: string, epochKey: Uint8Array, pseudonyms: readonly Uint8Array[] = [], before?: Pick<GroupEpochRegister, 'left'>): GroupEpochSpec {
   return {
     group,
-    epoch,
-    keyCommitment: epochKeyCommitment(epochKey),
+    epoch: epochKeyCommitment(epochKey),
     pseudonyms: [...new Set(pseudonyms.map(pseudonymHash))].sort(),
+    ...(before === undefined || before.left === '' ? {} : { left: before.left }),
   }
 }
 

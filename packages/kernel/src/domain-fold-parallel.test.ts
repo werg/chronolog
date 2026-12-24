@@ -86,7 +86,7 @@ describe('DomainFoldEngine: the parallel window', () => {
   })
 })
 
-/** `src` runs stage `{ applies, value }`; `dst` applies what its source staged, or refuses `deny`. */
+/** `src` sends `value` to each topic of `applies`; `dst` takes it from `src` alone, or refuses `deny`. */
 function applying(flags: { parallel: boolean }) {
   const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other'], logId: LOG_ID })
   const calls: string[] = []
@@ -97,23 +97,22 @@ function applying(flags: { parallel: boolean }) {
       await Promise.resolve()
       ctx.meter.charge('wasmOps', 3)
       const { applies, value } = input as { applies?: string[]; value: unknown }
-      return { state: { last: value, opId: ctx.factId, staged: value, n: ((state as { n?: number }).n ?? 0) + 1 }, ...(applies !== undefined ? { applies } : {}) }
+      return { state: { n: ((state as { n?: number }).n ?? 0) + 1 }, ...(applies !== undefined ? { applies: applies.map(topic => ({ topic, commands: [{ command: 'add', arguments: value }] })) } : {}) }
     },
   })
   e.registerProgram({
-    hash: DST, ...flags,
+    hash: DST, ...flags, takesFrom: ['src'],
     async reduce(state, command, input, ctx) {
       calls.push(`${ctx.topic}:${command}`)
       await Promise.resolve()
       ctx.meter.charge('wasmOps', 2)
       const list = state as unknown[]
       if (command === 'applyFrom') {
-        const source = (input as { arguments: { topic: string } }).arguments.topic
-        const staged = ctx.readTopic(source) as { staged: unknown; opId: string }
-        if (staged.opId !== ctx.factId) throw new ProgramRejectedError('dst:nothing_to_apply')
-        if (staged.staged === 'deny') throw new ProgramRejectedError('dst:denied')
+        const values = (input as { arguments: { commands: { arguments: unknown }[] } }).arguments.commands.map(c => c.arguments)
+        if (values.includes('deny')) throw new ProgramRejectedError('dst:denied')
         expect(ctx.updates[ctx.updateIndex]).toMatchObject({ topic: ctx.topic, command: 'applyFrom' })
-        return { state: [...list, staged.staged] }
+        expect(ctx.from).toEqual({ topic: 'src', program: SRC })
+        return { state: [...list, ...values] }
       }
       return { state: [...list, command] }
     },
@@ -153,6 +152,42 @@ describe('DomainFoldEngine: derived applies', () => {
       expect(e.getTopicState('src'), name).toEqual({})
       expect(e.getTopicState('dst'), name).toEqual([])
       expect(e.getTopicLastOp('dst'), name).toBeNull()
+    }
+  })
+
+  it('hands on nothing that is not sent with this very write, and only to a topic that takes it from there', async () => {
+    const { e } = applying({ parallel: false })
+    const said = async (parts: Parameters<typeof fact>[1], n: number) => (await e.fold(batch([fact(n, parts)]))).map(o => o.reason ?? o.status)
+    expect(await said([{ topic: 'src', command: 'run', input: { applies: ['dst'], value: 'v1' } }], 1)).toEqual(['accepted'])
+    // Nothing of it stayed in the state, and no entry can ask for it: not by itself, not behind something harmless
+    expect(e.getTopicState('src')).toEqual({ n: 1 })
+    const asked = { topic: 'dst', command: 'applyFrom', input: { command: 'applyFrom', arguments: { commands: [{ command: 'add', arguments: 'v2' }] } } }
+    expect(await said([asked], 2)).toEqual(['APPLY_ONLY_BY_FOLD:dst'])
+    expect(await said([{ topic: 'src', command: 'run', input: { value: 'harmless' } }, asked], 3)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'APPLY_ONLY_BY_FOLD:dst'])
+    // `dst` takes from `src`, and `src` from nobody
+    e.rebind('other', SRC)
+    expect(await said([{ topic: 'other', command: 'run', input: { applies: ['dst'], value: 'v' } }], 4)).toEqual(['APPLY_NOT_TAKEN:dst: from other'])
+    expect(await said([{ topic: 'other', command: 'run', input: { applies: ['src'], value: 'v' } }], 5)).toEqual(['APPLY_NOT_TAKEN:src: from other'])
+    expect(e.getTopicState('dst')).toEqual(['v1'])
+  })
+
+  it('goes one step far, to at most 64 topics, and refuses anything but commands', async () => {
+    const send = async (applies: unknown, back = false) => {
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst'], logId: LOG_ID })
+      e.registerProgram({ hash: SRC, reduce: () => ({ state: {}, applies: applies as never }) })
+      // A topic that sends something on when it is sent something
+      e.registerProgram({ hash: DST, takesFrom: ['src'], reduce: (_s, _c, _i, ctx) => ({ state: { opId: ctx.opId }, ...(back ? { applies: [{ topic: 'src', commands: [{ command: 'add', arguments: {} }] }] } : {}) }) })
+      e.bindInitial('src', SRC, {})
+      e.bindInitial('dst', DST, {})
+      return (await e.fold(batch([fact(1, [{ topic: 'src', command: 'run' }])]))).map(o => o.reason ?? o.status)
+    }
+    const add = { command: 'add', arguments: {} }
+    expect(await send([{ topic: 'dst', commands: [add] }, { topic: 'dst', commands: [add] }])).toEqual(['accepted'])
+    expect(await send([{ topic: 'dst', commands: [] }])).toEqual(['accepted'])
+    expect(await send([{ topic: 'dst', commands: [add] }], true)).toEqual(['APPLY_NOT_FINAL: dst'])
+    for (const wrong of ['dst', ['dst'], [null], [{ topic: 'dst' }], [{ topic: '', commands: [] }], [{ topic: 'dst', commands: [null] }], [{ topic: 'dst', commands: [{ command: 'applyFrom', arguments: {} }] }],
+      Array.from({ length: 65 }, (_, i) => ({ topic: `t${i}`, commands: [add] }))]) {
+      expect(await send(wrong), JSON.stringify(wrong).slice(0, 60)).toEqual(['APPLY_INVALID: src'])
     }
   })
 

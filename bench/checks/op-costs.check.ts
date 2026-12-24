@@ -82,7 +82,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
-  setup.setGroupKey(SECRET, 1, secretKey)
+  setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
@@ -102,7 +102,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
       ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
       ...(options.mesh === true ? { peers: { createPeerConnection: rtc.network.createPeerConnection(String(i)), ice: { iceServers: [{ urls: 'stun:stun.example.test' }] }, retry: { baseMs: 1_000, maxMs: 8_000 }, lingerMs: 500, timeoutMs: 30_000 } } : {}),
     })
-    if (i <= 1) app.session.setGroupKey(SECRET, 1, secretKey)
+    if (i <= 1) app.session.setGroupKey(SECRET, secretKey)
     await app.sync()
     apps.push(app)
   }

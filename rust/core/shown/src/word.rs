@@ -139,7 +139,7 @@ fn start_of(of: &Of, start: &Item, walks: bool) -> Result<State, Refused> {
         devices: BTreeMap::new(),
         proofs: BTreeMap::new(),
         helpers: None,
-        by: None,
+        by: BTreeSet::new(),
         wait_ms: 0,
         need: None,
     };

@@ -226,8 +226,8 @@ third-party ecosystems) runs natively on **one canonical Source + Release Channe
 
 One canonical `openRead` Chronolog log (pinned by genesis `logId`) places four coordinated topics
 inside **one shared domain** (`domain: 'release'`, public on public channels; one shared private
-key-group domain on private org channels). Sharing a domain is required so multi-topic `applyFrom`
-facts can read and write all four topics atomically in a single settled fact:
+key-group domain on private org channels). Sharing a domain is required so one
+write can read and change all four topics in a single settled fact:
 
 1. **`source` (`chronolog/source`, upgraded — see §3.3):**
    * `refs/heads/main` (development tip),
@@ -316,7 +316,7 @@ To host Chronolog’s own monorepo (and Tendriller / templates / WASI tools) com
    * Enforce protected branch policies directly in the reducer: e.g., `refs/heads/main` requires
      `source.push`, `refs/heads/staging` requires `release.stage` + passing `drvRef`, and
      `refs/heads/production` + `refs/tags/v*` require M-of-N quorum approval in `releases` (bound
-     atomically via multi-topic `applyFrom` within `domain: 'release'`).
+     atomically: `releases` sends the refs in its `applies`, and `source` takes them from nobody else).
 3. **Extended Git ref namespaces in `validRefName`:**
    * Allow `refs/proposals/*`, `refs/releases/*`, and `refs/notes/*` alongside `refs/heads/*`,
      `refs/tags/*`, and `refs/conflicts/*`.
@@ -329,7 +329,7 @@ To host Chronolog’s own monorepo (and Tendriller / templates / WASI tools) com
      fast and cheap.
    * **Transparent chunked push + atomic ref move:** Automatically split pushes exceeding
      `MAX_COMMITS_PER_PUSH` (64) into storing chunks and move the target ref (and optional release
-     promotion via `applyFrom`) atomically on the final chunk.
+     promotion) atomically on the final chunk.
    * **Fast incremental `git fetch`:** Drive `git fetch` from checkpointed `source` SQLite state
      plus commit-ancestry cursors so fetching 1 new commit costs O(1), not O(repo history).
 5. **One-command developer & release affordances:**
@@ -577,19 +577,20 @@ Extend the page-log peer fabric (`log-peer-facts.ts`, `PAGE_PEERS.md`):
   jitter) and cancels immediately if the cut arrives via `$log` or WebRTC first.
 * **Host ingress coalescing (respecting partial chunks):**
   * For **complete (non-partial)** relay entries: if the log already holds `(alias, cutTimeMs, viewRoot)`
-    as its active completed cut, `LogService.submitAuthorityEntry` returns `{ ok: true, deduplicated: true }`
+    as its active completed cut, `LogService.submitEntries` answers `{ ok: true, deduplicated: true }`
     without appending a duplicate entry.
   * For **chunked (`partial: true`)** relay facts: deduplication keys on
     `(author, alias, cutTimeMs, viewRoot, chunkIndex, chunkDigest)` so chunks `1 .. chunkCount - 1`
     are never discarded as duplicates of chunk `0`.
 
-### 5.7 Atomic multi-topic promotion via `applyFrom`
+### 5.7 Atomic multi-topic promotion
 
 Because `source`, `builders`, `packages`, and `releases` share `domain: 'release'` (§3.1),
-Chronolog’s existing multi-topic atomic fact execution (`applyFrom`, tested in `log-source.test.ts`)
+one promotion
 atomically advances `source` (`refs/heads/staging` or `refs/heads/production` +
 `refs/releases/<channel>`), records the release in `packages`, and advances `releases` in a single
-settled fact—making source, build provenance, and exported release view drift structurally
+settled fact (`releases` sends them on in its `applies`, and the bindings of `source` and `packages`
+say `takesFrom: ['releases']`)—making source, build provenance, and exported release view drift structurally
 impossible.
 
 ---
@@ -822,7 +823,7 @@ environments):
   attempt in Paranoid mode.
 * **End-to-end & P2P conformance tests:**
   * Full self-hosted pipeline test: `git push` via `git-remote-chronolog` → `wasi-proc-v3` CI
-    derivation → atomic `applyFrom` in `domain: 'release'` to `channel/dev` → `channel/staging` +
+    derivation → one atomic write in `domain: 'release'` to `channel/dev` → `channel/staging` +
     audit verdict → M-of-N quorum promote to `channel/production` → automatic `import` + `track`
     convergence on downstream public & private pages (including `auto-drv` local migration) →
     schema-checked emergency roll-forward yank.
@@ -862,7 +863,7 @@ execute in parallel where decoupled:
 3. **Workstream C — Chronolog-as-Git & Release Channel Pipeline (`packages/materializer`, `packages/pack`, CLI):**
    * Upgrade `chronolog/source` (`source.mjs`): branch-scoped `AUTHORITY_MODEL.md` capabilities,
      protected branches (`main`/`staging`/`production`), `refs/proposals/*`, `refs/releases/*`,
-     `refs/notes/*`, and co-located `domain: 'release'` atomic `applyFrom` promotion binding.
+     `refs/notes/*`, and co-located `domain: 'release'` atomic promotion.
    * Native `git-remote-chronolog` (`chronolog://`, `chronolog+https://`, `chronolog+peer://`)
      with partial/lazy clone (`--filter=blob:none`), chunked push, and bidirectional lossless GitHub
      mirroring.

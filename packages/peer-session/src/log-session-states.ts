@@ -12,9 +12,9 @@ export interface DomainStatesAccess {
   logId(): string
   /** Where the device keeps this domain's parts; none for a session without a store. */
   keptParts(domain: string): KeptParts | undefined
-  /** The epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
+  /** The number of the epoch of the group that reads `domain`, by the authority as of a time; null for a public one. */
   epochAt(domain: string, atMs: number): number | null
-  /** All epochs of the group that reads `domain`, rising; null for a public one. */
+  /** The numbers of all epochs of the group that reads `domain`, rising; null for a public one. */
   epochs(domain: string): readonly number[] | null
   /** The group's key of this epoch, if it is here. */
   epochKey(domain: string, epoch: number): Uint8Array | undefined
@@ -127,9 +127,12 @@ export class DomainStates {
   #tree(domain: string, epoch: number): DomainTree {
     let trees = this.#trees.get(domain)
     if (trees === undefined) this.#trees.set(domain, trees = new Map<number, DomainTree>())
+    const key = epoch === PUBLIC ? undefined : this.key(domain, epoch)
     let tree = trees.get(epoch)
+    // An epoch that came to be known later may stand before this one, and take its number
+    if (tree !== undefined && tree.key !== key) { tree.close(); tree = undefined }
     if (tree === undefined) {
-      tree = new DomainTree(epoch === PUBLIC ? undefined : this.key(domain, epoch), { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
+      tree = new DomainTree(key, { all: hashes => this.nodes(domain, hashes), here: hashes => this.parts(domain).read(hashes), bad: hash => { this.parts(domain).bad(hash) } }, this.topics(domain))
       trees.set(epoch, tree)
       // The final state may still stand under the key before, and the one shown under this
       for (const old of [...trees.keys()].filter(e => e !== epoch).sort((a, b) => a - b).slice(0, -1)) { trees.get(old)!.close(); trees.delete(old) }
@@ -222,21 +225,29 @@ export class DomainStates {
     return ref
   }
 
-  /** Throws away the parts that nobody names, if there are many (`KeptParts.due`): all but what lies under `tops` and what `more` names, with `final` among it. */
-  sweep(domain: string, final: DomainRows, atMs: number, tops: readonly string[], more: () => Promise<readonly string[]>): void {
+  /**
+   * Throws away the parts that nobody names, if there are many (`KeptParts.due`): all but what lies under `tops` and what `more` names. The final state, as of `atMs`, is among `tops`, and so is every other
+   * whose parts may not all be in memory: those can't be made again.
+   */
+  sweep(domain: string, atMs: number, tops: readonly string[], more: () => Promise<readonly string[]>): void {
     const parts = this.parts(domain)
     if (!parts.due) return
     const trees = this.#trees.get(domain), epoch = this.#epoch(domain, atMs)
     // Parts that wait for their content are named by nobody yet
     if ([...trees?.values() ?? []].some(tree => tree.owes)) return
     if (trees?.has(epoch) === true) for (const old of [...trees.keys()]) if (old < epoch) { trees.get(old)!.close(); trees.delete(old) }
-    const stayed = [this.#for(domain, final, atMs).onlyKept(final), this.topics(domain).onlyKept()]
-    parts.keep([...tops, ...this.#forOthers.get(domain) ?? []], async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
+    const all = [...tops, ...this.#forOthers.get(domain) ?? []]
+    const stayed = [...[...trees?.values() ?? []].map(tree => tree.onlyKept(all)), this.topics(domain).onlyKept()]
+    parts.keep(all, async () => [...await more(), ...this.topics(domain).needed()], kept => { for (const told of stayed) told(kept) })
   }
 
-  forget(domain: string): void {
-    for (const tree of this.#trees.get(domain)?.values() ?? []) tree.close()
+  forget(domain: string): void { this.renew(domain)() }
+
+  /** What is kept of `domain` from here on is written anew, all of it. The answer lets the trees before go, once no fold reads in them any more. */
+  renew(domain: string): () => void {
+    const before = [...this.#trees.get(domain)?.values() ?? []]
     this.#trees.delete(domain)
+    return () => { for (const tree of before) tree.close() }
   }
 
   close(): void {

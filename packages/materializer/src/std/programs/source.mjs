@@ -72,15 +72,14 @@ function safeCan(ctx, cap, author, target) {
   }
 }
 
+/** Whether the release topic sent this command. The fold says who sent what (`tx.from`): nothing an author writes can claim it. */
+const byRelease = (ctx, tx) => tx.from !== undefined && tx.from.topic === ctx.config?.releaseTopic;
+
 function checkRefWriteAuth(ctx, tx, ref) {
   const author = tx.author;
   const cfg = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
-  if (cfg.releaseTopic && typeof ref === 'string' && /^(?:refs\/(?:heads|releases)\/(?:staging|production)$|refs\/tags\/v)/.test(ref)) {
-    const staged = ctx.topic(cfg.releaseTopic)?.staged;
-    const plannedRefs = staged?.topics?.source;
-    if (staged?.opId !== tx.opId || !Array.isArray(plannedRefs) || !plannedRefs.some(c => c.arguments.ref === ref && c.arguments.newSha === tx.payload.newSha)) {
-      return { ok: false, code: 'source:release_approval_required' };
-    }
+  if (cfg.releaseTopic && !byRelease(ctx, tx) && typeof ref === 'string' && /^(?:refs\/(?:heads|releases)\/(?:staging|production)$|refs\/tags\/v)/.test(ref)) {
+    return { ok: false, code: 'source:release_approval_required' };
   }
   const pub = ref === undefined ? null : ctx.topic('$publications');
   const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
@@ -538,24 +537,15 @@ export const sourceRepo = {
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'source:invalid_input' };
     const action = typeof input.action === 'string' ? input.action : (typeof input.command === 'string' ? input.command : (typeof tx.intent === 'string' ? tx.intent : ''));
     if (action === 'applyFrom') {
-      // Apply the writes another topic of this domain staged for this same operation (a machine
-      // command's: `{ staged: { opId, topics: { [topic]: [{ command, arguments }] } } }`), all or none.
-      const self = Array.isArray(tx.updates) && Number.isSafeInteger(tx.updateIndex) ? tx.updates[tx.updateIndex] : null;
-      const fromTopic = typeof input.topic === 'string' ? input.topic : (input.arguments && typeof input.arguments.topic === 'string' ? input.arguments.topic : null);
-      const source = fromTopic !== null && typeof ctx.topic === 'function' ? ctx.topic(fromTopic) : null;
-      const staged = source && typeof source === 'object' ? source.staged : null;
-      if (!self || typeof self.topic !== 'string' || !staged || staged.opId !== tx.opId || !staged.topics || typeof staged.topics !== 'object') {
-        return { ok: false, code: 'source:nothing_to_apply' };
-      }
-      const commands = staged.topics[self.topic] ?? [];
+      // What another topic of this domain sent with this write (a machine command's pushes, a release),
+      // applied in order, all or none. Each has an id and a request name of its own.
+      const commands = input.commands ?? input.arguments?.commands;
       if (!Array.isArray(commands)) return { ok: false, code: 'source:invalid_input' };
       let next = state;
       const events = [];
-      for (let i = 0; i < commands.length; i++) {
-        const c = commands[i];
+      for (const [i, c] of commands.entries()) {
         if (!c || typeof c.command !== 'string' || c.command === 'applyFrom') return { ok: false, code: 'source:invalid_input' };
-        const subOpId = typeof tx.operationId === 'string' && tx.operationId.length > 0 ? `${tx.operationId}:${i}` : tx.operationId;
-        const out = sourceRepo.reduce(next, { ...tx, operationId: subOpId, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
+        const out = sourceRepo.reduce(next, { ...tx, opId: sha256(tx.opId + ':' + i), operationId: `${tx.operationId}:${i}`, payload: { ...(c.arguments || {}), action: c.command } }, ctx);
         if (!out || out.ok !== true) return out || { ok: false, code: 'source:rejected' };
         next = out.state;
         if (Array.isArray(out.events)) for (const e of out.events) events.push(e);
@@ -576,9 +566,11 @@ export const sourceRepo = {
     }
     return withDb(rootOf(state), db => {
       ensureSchema(db);
-      // A retry of a recorded request (one command id, signed again) changes nothing: it never
-      // acts on a ref state its caller did not see
-      if ((action === 'push' || action === 'deleteRef') && rootOf(state) !== null && requestOf(db, tx.author, tx.operationId) !== null) {
+      // A retry of a recorded request (one name its author gave it, signed again) changes nothing: it
+      // never acts on a ref state its caller did not see. What another topic sends is no retry unless
+      // it is the same: a release must not end without its push because its approver used the name before
+      const earlier = (action === 'push' || action === 'deleteRef') && rootOf(state) !== null ? requestOf(db, tx.author, tx.operationId) : null;
+      if (earlier !== null && (tx.from === undefined || earlier[0] === tx.opId)) {
         return { ok: true, state };
       }
       let events;
@@ -610,7 +602,7 @@ export const sourceRepo = {
         /** @type {any} */
         const result = action === 'push' ? push(db, ctx, tx, input) : approvedMerge(db, ctx, tx, policy, input);
         if (!result.ok) return result;
-        if (ctx.config?.releaseTopic && result.outcome === 'conflict' && ctx.topic(ctx.config.releaseTopic)?.staged?.opId === tx.opId) return { ok: false, code: 'source:release_conflict' };
+        if (byRelease(ctx, tx) && result.outcome === 'conflict') return { ok: false, code: 'source:release_conflict' };
         recordRequest(db, tx, result);
         content = (input.commits ?? []).map(commit => commit.treeRef);
         events = [{ topic: 'source.push', payload: { ref: result.ref, oldSha: result.oldSha, newSha: result.sha, outcome: result.outcome, conflictRef: result.conflictRef, added: result.added.length } }];

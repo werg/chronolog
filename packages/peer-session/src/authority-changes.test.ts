@@ -196,7 +196,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   signers_ask: { atOnce: by(owner, asks({ admit: second.id, lists: { closings: 1 } })) },
   signers_say: {
     waits: after(log => log.act(owner, [asks({ admit: second.id, lists: { closings: 1 } })]), agrees),
-    atOnce: after(log => log.act(owner, [asks({ by: null, waitMs: 30 * 86_400_000 })]), agrees),
+    atOnce: after(log => log.act(owner, [asks({ by: [], waitMs: 30 * 86_400_000 })]), agrees),
   },
   revoke_keyring: {
     waits: after(keyringOf(second), by(owner, { relation: 'revoke_keyring', principalHex: phone.id, keeps: [] })),
@@ -243,8 +243,8 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   display_name: { atOnce: by(writer, { relation: 'display_name', displayName: 'Wren' }) },
   wrap_key: { atOnce: by(writer, { relation: 'wrap_key', wrapKeyHex: bytesToHex(writer.wrapPublicKey) }) },
   member_wrap_key: { atOnce: by(owner, { relation: 'member_wrap_key', principalHex: writer.id, wrapKeyHex: bytesToHex(writer.wrapPublicKey) }) },
-  group_epoch: { atOnce: by(owner, { relation: 'group_epoch', group: KEYS, epoch: 1, keyCommitment: hex, pseudonyms: [] }) },
-  group_pseudonyms: { atOnce: after(log => log.act(owner, [{ relation: 'group_epoch', group: KEYS, epoch: 1, keyCommitment: hex, pseudonyms: [] }]), by(owner, { relation: 'group_pseudonyms', group: KEYS, epoch: 1, pseudonyms: [hex] })) },
+  group_epoch: { atOnce: by(owner, { relation: 'group_epoch', group: KEYS, epoch: hex, pseudonyms: [] }) },
+  group_pseudonyms: { atOnce: after(log => log.act(owner, [{ relation: 'group_epoch', group: KEYS, epoch: hex, pseudonyms: [] }]), by(owner, { relation: 'group_pseudonyms', group: KEYS, epoch: hex, pseudonyms: [hex] })) },
 }
 function keyringOf(who: LogPrincipalIdentity) { return (log: Log) => log.act(who, [{ relation: 'admit', principalHex: phone.id, keyringScope: 'recovery' }]) }
 function withGuardianBy(): Act { return async log => { await withGuardian(log); return owner } }

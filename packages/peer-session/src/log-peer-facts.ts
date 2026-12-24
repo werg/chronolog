@@ -957,6 +957,14 @@ export class PeerFactLink {
     this.#backgroundQueue.clear()
   }
 
+  /** The last thing a link says to a peer the log no longer lets read: the entries by which it stopped (`copies`). Nothing it sends is answered any more. */
+  sayLast(copies: readonly string[]): void {
+    this.#over = true
+    const lacks = copies.filter(copy => !this.#peerHas.has(`f:${copy}`))
+    if (lacks.length > 0) void this.#sendItems(AUTHORITY_DOMAIN, 'f', lacks)
+  }
+  #over = false
+
   /** Send the peer the domain's certificates it is not known to hold. */
   pushEvidence(domain: string): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
@@ -1085,6 +1093,7 @@ export class PeerFactLink {
     try {
       for await (const bytes of this.#o.lane.frames(signal)) {
         if (signal.aborted) break
+        if (this.#over) continue
         this.#receivedMessages += 1
         const message = decodePeerFactMessage(bytes)
         if (message.t === 'nodes' || message.t === 'node-none' || message.t === 'node-want' ||
@@ -1285,7 +1294,7 @@ export class PeerFactLink {
         const result = await session.ingestPeerEntries(message.d, message.entries, { from: this, ...(keys === undefined ? {} : { keys }), ...(results === undefined ? {} : { results }) })
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
-        this.#reject(result.rejected)
+        this.#reject(result.rejected - result.broken)
         return
       }
       case 'lockboxes': {

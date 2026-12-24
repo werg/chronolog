@@ -204,7 +204,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     expect(p.statusOf(A, both, alone)).toEqual(['final', 'final'])
   }, 60_000)
 
-  it('a service that sides with the removed one holds the removal off, undoes nothing final, and the removal counts once it stops', async () => {
+  it('a service that sides with the removed one holds the removal off and undoes nothing final; the device says the removal again by itself, and it counts once the service stops', async () => {
     const p = await shared('admin', withService), { A } = p
     const settled = await p.write(A)
     await p.settle(A, p.B)
@@ -212,15 +212,16 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     p.signing.service = false
     await A.removeDevice(p.b.publicKeyHex)
     await A.caughtUp()
+    const changes = () => A.session.heldEntries(AUTHORITY_DOMAIN)!.length, before = changes()
     p.clock.t += 2 * SLACK
     for (const domain of [AUTHORITY_DOMAIN, 'app']) await put(p, domain, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
     await A.caughtUp()
-    expect(roleOf(A, p.b.id)).toBe('admin')
+    // The first came too late, so there is a second
+    expect([changes(), roleOf(A, p.b.id)]).toEqual([before + 1, null])
     expect(p.statusOf(A, settled)).toEqual(['final'])
     expect(A.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(cut)
     // It goes on by hand too: what signed beside it has ended its own journal's word
     p.signing.byHand = true
-    await A.removeDevice(p.b.publicKeyHex)
     const after = await p.write(A)
     await p.settle(A)
     expect(roleOf(A, p.b.id)).toBeNull()

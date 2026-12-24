@@ -70,7 +70,7 @@ async function fixture(context: TestContext) {
   }
   expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: Object.values(descriptors) } } })).ok).toBe(true)
   for (const [topic, name] of [['db', 'sql'], ['vfs', 'vfs']] as const) {
-    expect((await app.session.bindTopic({ domain: 'os', topic, module: imports[`chronolog/${name}`]!, imports })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'os', topic, module: imports[`chronolog/${name}`]!, imports, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   }
   await app.sync()
   const write = async (topic: string, command: string, args: Record<string, JsonValue>, ...more: { topic: string; input: JsonValue }[]) => {
@@ -144,13 +144,13 @@ it('puts the files each of several commands in one write makes on the drive once
   for (const session of [undefined, await open('execute', false), await open('trust', false)]) {
     expect([await file('/f', session), await file('/g', session)]).toEqual([['f', 1], ['g', 1]])
   }
-  // What the fold applies, no write applies again
+  // Only the fold hands it over: no write asks for it
   const waiting = await get('c')
-  expect(await go('c', { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'procs' } } })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:applies_itself' })
+  expect(await go('c', { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'procs' } } })).toMatchObject({ outcome: 'rejected', rejectionCode: 'APPLY_ONLY_BY_FOLD:vfs' })
   expect(await get('c')).toEqual(waiting)
   // One that may not write to the drive
   expect(await spawn('d', 'file', ['db'])).toMatchObject({ outcome: 'accepted' })
-  expect(await go('d')).toMatchObject({ outcome: 'rejected', rejectionCode: 'vfs:topic_denied: topic vfs' })
+  expect(await go('d')).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:topic_denied' })
   expect(await get('d')).toMatchObject({ status: 'waiting' })
   expect(await file('/f')).toEqual(['f', 1])
 })

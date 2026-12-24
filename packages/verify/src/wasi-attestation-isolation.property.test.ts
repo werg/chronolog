@@ -86,7 +86,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
         { domain: 'private', privacy: { content: { group } }, isDefaultDomain: false, topics: ['private'] },
       ], initialGroups: [groupEpoch(group, key)] })
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
-      await writer.bootFromHost(); writer.setGroupKey(group, 1, key)
+      await writer.bootFromHost(); writer.setGroupKey(group, key)
       for (const domain of privateFirst ? ['private', 'public'] : ['public', 'private']) {
         expect((await writer.bindTopic({ domain, topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
         const written = await writer.authorCommand({ domain, topic: domain, command: 'run', input: {}, attest: true })

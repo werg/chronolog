@@ -231,12 +231,17 @@ that could read the keys at the start has lost read through an `until` before `t
 Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
 may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
 stalls and the expired reader receives nothing written after its `until`.
-Two devices may start the same epoch at once. The entry signed first starts it. The other entry's key
-is none, and the rest of that entry holds: a removal stays a removal, and marks the group for its next
-epoch, since the removed device may hold the key that counts. Nobody starts a circle under the name
-of one that ended, whatever the epoch: they would come back to its keys.
-Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
-entry under an epoch that a rotation closed before the fact was written. History written before
+An epoch is named by its key (`epochKeyCommitment`), and the place of its entry in the log's order, by
+date and then by id, says which one is the newest. So two devices may start one at once: both start,
+both keys can be read by whoever got them, and what is written goes under the later one.
+An epoch's entry says which departures its author knew of (`left`): a hash over the entries that made
+somebody leave the group and who that was, each upon the one before. If the log holds others before
+it, or not all of these, the group stays marked: the device that started it may have given the key to
+somebody whose removal it hadn't heard of. The next writer starts a further epoch. One key too many
+does no harm, one too few would.
+Nobody starts a circle under the name of one that ended: they would come back to its keys.
+Peers check the epoch too, as the service does, but at the entry's author time. They refuse an
+entry under an epoch that a rotation closed before it was written. History written before
 the rotation still passes from peer to peer. The writer seals its unsent write again under the newest
 key it has before it sends it (`sealForNow`), and when the service refuses it for its epoch: the
 entry keeps its id and is another copy (ENTRY_FORMAT.md §5).
@@ -336,6 +341,19 @@ A device that is in already and signs in as another account waits like a new one
 approved for the enrolling device, the device, and when. An account that only the sign-in service gave the
 device does not count (`LogMember.attested`); the keyring is then nobody's until somebody the page approved
 enrolls it again.
+
+**Whether the keyring agreed.** The keyring signs the entry that enrolls it, together with the device (`enrollKeyring`), or publishes its own wrap key.
+Then `KeyringOwner.agreed` is true. Without it an entry only shows that somebody named this key here, which anybody who knows the key could do: whoever holds
+the keyring asks for `agreed` before believing that a page is theirs.
+
+**One in the place of another.** `enrollKeyring(keyring, { scope, role, insteadOf })` enrolls one keyring and takes back another in the same entry, with everybody that one let in and
+new keys for the page's groups. So there is no moment with both or with neither. The scope says what a keyring is for: what stands before its colon is the kind. One that isn't confirmed yet
+has its own scope (`home:unconfirmed`), and the confirmed one takes its place under `home`. Neither signs for the lists that other pages follow.
+
+**A number to compare.** Two devices that hear of each other only through a service can't tell whether it changed what they said. `@chronolog/peer-session/short-number` gives both the same
+four digits, and a person compares them. It takes three messages: the asking device sends a commitment to its words and a random value (`NumberAsker.commitment`), the other answers with its own
+(`NumberAnswerer.answer`), and only then the asker opens (`NumberAsker.open`, `NumberAnswerer.check`). Whoever is in between has one guess in 10,000. `NumberAttempts` keeps it at one: a number that
+didn't match, or two exchanges in a row that broke off, end it, and only a link or a picture code goes from there. Store its `history`, or opening the page anew gives another guess.
 
 - In a quorum, a keyring counts as its person, never as a second one. It votes for one thing: letting in a
   device that signed in as that person, with no role but the one the request would get anyway. It needs
@@ -573,7 +591,8 @@ names the first keys of `list` in the same way, and with `keys: []` the log neve
 
 After that three keys of the owner count: **the passkey, the recovery code, and more than half of the standing devices.**
 
-- **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
+- **Two make a step at once. One alone waits** until those whom the log names (`signers.by`) have counted the days (`waitMs`, 7 days by default). At least half of them have to say so: one named, that one;
+  two, either; three, two. With three, one that lies alone or is gone decides nothing. Each counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
 - **A device and any of the three keys stop what waits.** Not a device alone: a thief who has unlocked one could stop an owner with only the paper code left, for ever.
 - **A key hands on its own place with one yes** of any other device or proof, and at once: whoever asks is the key itself, and the change only puts a new key where it stood, with just what it had (`handsOn`). It gains nothing by that.

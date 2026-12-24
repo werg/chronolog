@@ -132,7 +132,7 @@ beforeAll(async () => {
   })
   const logId = genesis.logId
   const seal = (who: LogPrincipalIdentity, epoch: number, epochKey: Uint8Array) =>
-    sealGroupLockbox({ logId, group, epoch, epochKey, recipientHex: who.id, recipientWrapPublicKey: who.wrapPublicKey })
+    sealGroupLockbox({ logId, group, epochKey, recipientHex: who.id, recipientWrapPublicKey: who.wrapPublicKey })
   // Several authority changes: two admissions and a rotation
   await admitPrincipal(original, logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [await seal(member, 1, key1)] })
   await admitPrincipal(original, logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
@@ -142,9 +142,9 @@ beforeAll(async () => {
   ownerStore = new MemoryBytesStore()
   memberStore = new MemoryBytesStore()
   const ownerSession = await deviceSession(client.api, genesis, owner, ownerStore)
-  ownerSession.setGroupKey(group, 1, key1)
+  ownerSession.setGroupKey(group, key1)
   const memberSession = await deviceSession(client.api, genesis, member, memberStore)
-  memberSession.setGroupKey(group, 1, key1)
+  memberSession.setGroupKey(group, key1)
   for (let i = 0; i < 3; i++) {
     await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: `feed-${i}` } })
     await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `team-${i}` } })
@@ -152,9 +152,9 @@ beforeAll(async () => {
     await memberSession.syncWithHost()
     clock.ms += LINK_LAG_MS
   }
-  await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: [await seal(member, 2, key2), await seal(owner, 2, key2)] })
-  ownerSession.setGroupKey(group, 2, key2)
-  memberSession.setGroupKey(group, 2, key2)
+  await rotateGroupEpoch(original, logId, { rotator: owner, next: groupEpoch(group, key2), newLockboxes: [await seal(member, 2, key2), await seal(owner, 2, key2)] })
+  ownerSession.setGroupKey(group, key2)
+  memberSession.setGroupKey(group, key2)
   // An exported view, mid-history
   await publishExportedView(original, logId, owner, { domain: 'feed', viewName: 'v', entries: [['k', new Uint8Array([1])]] }, { nowMs: now })
   clock.ms += LINK_LAG_MS
@@ -211,8 +211,8 @@ describe('restoring a log onto its service', () => {
     expect(texts(ownerSession, 'feed', 'feed')).toEqual(['feed-0', 'feed-1', 'feed-2', 'feed-3'])
     // A new device reads it all from the restored service
     const fresh = await deviceSession(client.api, genesis, owner)
-    fresh.setGroupKey(group, 1, key1)
-    fresh.setGroupKey(group, 2, key2)
+    fresh.setGroupKey(group, key1)
+    fresh.setGroupKey(group, key2)
     expect((await fresh.syncWithHost()).rejected).toEqual([])
     expect(texts(fresh, 'team', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
     client.use(original)

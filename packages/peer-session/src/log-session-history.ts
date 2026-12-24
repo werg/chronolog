@@ -121,7 +121,7 @@ export async function verifyLogHistory(
     /** The log the caller expects: the id of the genesis it pinned. */
     readonly logId: string
     /** The epoch key of a key group the caller reads (`null`: not held). */
-    readonly groupKey?: (group: string, epoch: number) => Uint8Array | null | undefined
+    readonly groupKey?: (group: string, epoch: string) => Uint8Array | null | undefined
   },
 ): Promise<VerifiedLogHistory> {
   const h = history as Partial<LogHistoryExport> | null
@@ -139,8 +139,8 @@ export async function verifyLogHistory(
   const read = async ({ row, outer, entry }: CheckedEntry, at: string, contents?: Uint8Array): Promise<LogEntry | null> => {
     if (entry !== null) return entry
     const opened = await openEntry(outer, async epoch => options.groupKey?.(row.label, epoch) ?? null, keyOf, contents ?? null)
-    if (typeof opened !== 'string' && 'missing' in opened && opened.missing === 'group') return null
-    if (typeof opened === 'string' || 'missing' in opened || familyAdmission(opened.entry, genesis) !== null) throw historyFailure('entries', `${at}: the sealed entry does not open to one of its author's`)
+    if (opened === 'locked') return null
+    if (typeof opened === 'string' || familyAdmission(opened.entry, genesis) !== null) throw historyFailure('entries', `${at}: the sealed entry does not open to one of its author's`)
     return opened.entry
   }
   for (const { domain, entries } of h.runs) {

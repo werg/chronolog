@@ -44,7 +44,7 @@ describe('multi-replica DST over page logs', () => {
       })
       for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.id, role: 'writer' })
       const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
-      const keys = [[group, 1, key]] as const
+      const keys = [[group, key]] as const
       await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: skews.admin })
       await cluster.addPeer({ ...base, id: 'peerB', identity: peerB!, groupKeys: keys, clockSkewMs: skews.peerB })
       await cluster.addPeer({ ...base, id: 'peerC', identity: peerC!, groupKeys: keys, clockSkewMs: skews.peerC })

@@ -41,7 +41,7 @@ beforeAll(async () => {
     ],
     initialGroups: [groupEpoch(group, key)],
   })
-  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
+  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
   clock.ms++
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [lockbox] })
   const open = (who: LogPrincipalIdentity) => LogSession.open({
@@ -59,7 +59,7 @@ beforeAll(async () => {
   })
   const writer = await open(member)
   replica = await open(owner)
-  for (const s of [writer, replica]) s.setGroupKey(group, 1, key)
+  for (const s of [writer, replica]) s.setGroupKey(group, key)
   // Each device holds its admission before it writes (it authors after the authority facts it holds)
   for (const s of [writer, replica]) await s.syncWithHost()
   // The two sessions' facts can share an author time; one session's never do.

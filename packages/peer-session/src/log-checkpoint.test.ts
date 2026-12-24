@@ -951,7 +951,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 10 } })
-    app.session.setGroupKey(groupId, 1, key)
+    app.session.setGroupKey(groupId, key)
     await app.caughtUp()
     await app.admitMember({ principalHex: member.id, role: 'reader' })
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
@@ -994,7 +994,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const open = async () => {
       const session = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => session.close())
-      session.session.setGroupKey(groupId, 1, key)
+      session.session.setGroupKey(groupId, key)
       await session.caughtUp()
       return session
     }
@@ -1043,7 +1043,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const open = async (identity: LogPrincipalIdentity) => {
       const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => session.close())
-      session.session.setGroupKey(groupId, 1, key)
+      session.session.setGroupKey(groupId, key)
       await session.caughtUp()
       return session
     }
@@ -1101,16 +1101,16 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       creator: owner,
       finality: settlement,
       domains: [{ domain: 'app', privacy: { content: { group: groupId }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['counter'] }],
-      initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])],
+      initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
-    setup.setGroupKey(groupId, 1, key, pseudonym.seed)
+    setup.setGroupKey(groupId, key, pseudonym.seed)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
-    app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
+    app.session.setGroupKey(groupId, key, pseudonym.seed)
     await app.caughtUp()
     await app.admitMember({ principalHex: member.id, role: 'reader' })
     const m = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })

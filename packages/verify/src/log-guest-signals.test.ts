@@ -8,6 +8,7 @@ import {
 import {
   admitPrincipal, connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
+import { handIn } from '../../peer-session/src/entries.fixture.js'
 
 it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write', async () => {
   const options = { origins: ['https://signals.test'], identity: createLogIdentity(), store: new MemoryBytesStore() }
@@ -23,13 +24,13 @@ it('public guest signal writes, but not watches, follow policy changes made over
   // Who writes without joining is a grant of `write` to `@anyone` or `@signed-in`; one replaces the last
   let held: string | null = null
   for (const [who, allowed] of [['@anyone', true], ['@signed-in', false], ['@anyone', true], [null, false]] as const) {
-    const result = await client.submitAuthorityEntry(logId, createAuthorityEntry({
+    const result = await handIn(client, logId, { domain: 'authority', ...createAuthorityEntry({
       logId, author: owner, authorTimeMs: Date.now(),
       assertions: [
         ...(held !== null ? [{ relation: 'revoke_grant' as const, subject: held, role: 'writer', target: 'page' }] : []),
         ...(who !== null ? [{ relation: 'grant' as const, subject: who, role: 'writer', target: 'page' }] : []),
       ],
-    }))
+    }) })
     held = who
     expect(result.ok).toBe(true)
     const poll = () => signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
@@ -177,9 +178,9 @@ it.each([false, true])('batched push matches individual checks before and after 
   const signal = { topic: 'ping', from: 'sender', to: null, seq: 1, sentAtMs: 1, payload: 'hello' }
   for (const revoked of [false, true]) {
     if (revoked) {
-      const result = await host.submitAuthorityEntry(logId, createAuthorityEntry({
+      const result = await handIn(host, logId, { domain: 'authority', ...createAuthorityEntry({
         logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'revoke_device', principalHex: member.id }],
-      }))
+      }) })
       expect(result.ok).toBe(true)
     }
     for (const relay of [host, new LogService(options)]) {

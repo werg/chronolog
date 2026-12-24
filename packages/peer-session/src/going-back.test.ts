@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { finalityBinding } from './domain-records.js'
-import { give } from './entries.fixture.js'
+import { handIn, give } from './entries.fixture.js'
 import { saidBy } from './checkpoint-state-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -193,7 +193,7 @@ describe('a log that goes on from before what was final here', () => {
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
 
     for (const fact of stepFacts(genesis.logId, owner, a.authority!.latest().registers.signers.step, { notes: finalityBinding(orders(next)) }, clock.t)) {
-      expect(await service.submitAuthorityEntry(genesis.logId, fact)).toMatchObject({ ok: true })
+      expect(await handIn(service, genesis.logId, { domain: 'authority', ...fact })).toMatchObject({ ok: true })
     }
     await sync(a)
     await tell()

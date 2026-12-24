@@ -25,6 +25,7 @@
 import type { PrincipalId } from '@chronolog/canonical'
 import { backoffMs } from './backoff.js'
 import { votedOn } from './entry-log.js'
+import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { hostFaultIn } from '@chronolog/crypto'
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
@@ -204,6 +205,9 @@ interface Link {
   /** Since when this device no longer wants the link (null: wanted). */
   unwantedSince: number | null
 }
+
+/** How long a connection stays to tell a peer that it is out (`#letGo`). */
+const LAST_WORD_MS = 1_000
 
 /** The mesh behind `app.peers`. Its maps are keyed by member (`signalMember`: device and session). */
 export class LogPeerMesh {
@@ -556,7 +560,7 @@ export class LogPeerMesh {
     let recheck = Infinity
     for (const [peer, link] of [...this.#links]) {
       // The log no longer lets it read: drop the link at once
-      if (!this.#host.isReader(link.peer)) { this.#retire(peer, link); continue }
+      if (!this.#host.isReader(link.peer)) { this.#letGo(peer, link); continue }
       // A guest's sign-in ends with no authority change: look again then
       const until = this.#host.linkValidUntil?.(link.peer) ?? null
       if (until !== null && until >= now && Number.isFinite(until)) recheck = Math.min(recheck, until - now)
@@ -773,12 +777,32 @@ export class LogPeerMesh {
   }
 
   #retire(peer: string, link: Link): void {
-    link.stop.abort()
-    void link.connection.close().catch(() => undefined)
+    this.#end(link)
     this.#closed(peer, link)
   }
 
-  #closed(peer: string, link: Link): void {
+  #end(link: Link): void {
+    link.stop.abort()
+    void link.connection.close().catch(() => undefined)
+  }
+
+  /**
+   * End the link to a peer the log no longer lets read. It is no link of this device from now on; the connection stays for a moment, to
+   * tell the peer by which entry it is out: without a service nobody else would. An entry the service is still being asked about follows when it is given out.
+   */
+  #letGo(peer: string, link: Link): void {
+    const { session } = this.#host, tell = (): void => link.facts.sayLast(session.lastReadBy(link.peer))
+    if (session.lastReadBy(link.peer).length === 0) return this.#retire(peer, link)
+    tell()
+    const over = new AbortController(), quiet = session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && !this.#host.isReader(link.peer)) tell() })
+    const end = (): void => { over.abort(); clearTimeout(timer); quiet(); this.#end(link) }
+    const timer = setTimeout(end, LAST_WORD_MS)
+    ;(timer as { unref?: () => void }).unref?.()
+    for (const signal of [this.#stop.signal, this.#pauseStop.signal, link.connection.signal]) signal.addEventListener('abort', end, { once: true, signal: over.signal })
+    this.#closed(peer, link, false)
+  }
+
+  #closed(peer: string, link: Link, end = true): void {
     if (this.#links.get(peer) !== link) return
     this.#links.delete(peer)
     this.#accepted.delete(peer)
@@ -786,8 +810,7 @@ export class LogPeerMesh {
     link.detach()
     for (const bridge of link.cuts.values()) bridge.detach()
     link.cuts.clear()
-    link.stop.abort()
-    void link.connection.close().catch(() => undefined)
+    if (end) this.#end(link)
     if (!this.#stop.signal.aborted) {
       // Redial while still wanted, after a short jittered wait
       if (this.#wanted.has(peer)) this.#hold(peer)

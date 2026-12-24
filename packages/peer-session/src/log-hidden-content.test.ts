@@ -1,4 +1,4 @@
-import { give, given } from './entries.fixture.js'
+import { handIn, give, given } from './entries.fixture.js'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -42,7 +42,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
       genesis, identity, orderingKey: orderingKeyOf(identity), host: extra.host ?? service, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
       ...(extra.trust !== undefined ? { checkpoints: { trust: extra.trust } } : {}),
     })
-    if (sealed) a.session.setGroupKey(GROUP, 1, KEY)
+    if (sealed) a.session.setGroupKey(GROUP, KEY)
     return a
   }
   const app = await open(owner)
@@ -189,7 +189,7 @@ describe('hidden content', () => {
     await expect(app.withdraw([x])).rejects.toThrow(/AUTHORITY_WITHDRAW_ORDERED/u)
     // A moderator that names a height that did not settle it takes nothing from the service
     const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
-    expect(await service.submitAuthorityEntry(genesis.logId, forced)).toMatchObject({ ok: true })
+    expect(await handIn(service, genesis.logId, { domain: 'authority', ...forced })).toMatchObject({ ok: true })
     expect((await stored(x))!.entry).toBeDefined()
     // Once the batch at that height settles it, the content goes
     await settle()

@@ -7,7 +7,7 @@
 // signers claimed alike, as for every derivation it trusts them with.) A build the program's
 // package pins (`tool.builds`) is vouched for by the pin: an executing device takes it, fetching it
 // only then; one that verifies builds it again and reports a pin that is not the build.
-import { written } from './entries.fixture.js'
+import { handIn, written } from './entries.fixture.js'
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { claimNote } from '@chronolog/derivations'
@@ -95,7 +95,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
     const ref = casRef((await putBlobDag(a.cas, bytes, 'public')).hash)
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
     const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })] })
-    expect(await host.submitEntry(logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
+    expect(await handIn(host, logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { owner, a, device, writer, run, claim, pinned }

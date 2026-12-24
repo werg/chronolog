@@ -30,7 +30,7 @@ import {
   type LogPrincipalIdentity,
   type LogServiceApi,
 } from '@chronolog/peer-session'
-import { keptLockbox } from '@chronolog/peer-session/testing'
+import { newestNo, keyNo, keptLockbox } from '@chronolog/peer-session/testing'
 
 const GROUP = 'd'.repeat(64)
 const MEMBERS = 3
@@ -118,7 +118,7 @@ describe('concurrent key delivery (Layer 3)', () => {
       const open = (identity: LogPrincipalIdentity, device: 'a' | 'b') =>
         LogApplicationSession.open({ genesis, identity, host: recording(host, device, uploads, hold), store: new MemoryBytesStore(), syncIntervalMs: 0 })
       const a = await open(owner, 'a')
-      a.session.setGroupKey(GROUP, 1, key)
+      a.session.setGroupKey(GROUP, key)
       await a.sync()
       await a.admitMember({ principalHex: admin.id, role: 'admin', accountId: 'acct:admin' })
       const b = await open(admin, 'b')
@@ -198,7 +198,7 @@ describe('concurrent key delivery (Layer 3)', () => {
         }
 
         // Every current member and the keyring hold every epoch's key; a removed member none after it left
-        const epochs = a.session.authority!.latest().registers.groups.get(GROUP)!.currentEpoch
+        const epochs = newestNo(a.session, GROUP)
         const holders = [...[...admitted].filter(m => !removed.has(m)).map(m => members[m]!), ...(enrolled ? [keyring] : []), admin]
         for (const holder of holders) {
           for (let epoch = 1; epoch <= epochs; epoch++) {
@@ -215,7 +215,7 @@ describe('concurrent key delivery (Layer 3)', () => {
           try {
             await r.sync()
             expect(r.status.awaitingKeys).toBe(false)
-            for (let epoch = 1; epoch <= epochs; epoch++) expect(r.session.getGroupKey(GROUP, epoch)).not.toBeNull()
+            for (let epoch = 1; epoch <= epochs; epoch++) expect(keyNo(r.session, GROUP, epoch)).not.toBeNull()
           } finally { await r.close() }
         }
       } finally {

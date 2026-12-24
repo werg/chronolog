@@ -6,6 +6,7 @@ import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { stepFacts, withPasskey } from './ordering-step.fixture.js'
 import { packCertificate, sequenceBatchDigest, sequenceGenesis, sequencerPolicy, signSequencerCertificate, type SequenceBatch, type SequenceCertificate } from './settled-sequence.js'
+import { handIn } from './entries.fixture.js'
 
 /** What a service keeps of batches that contradict one another, or that a step of the log leaves behind. */
 
@@ -38,8 +39,8 @@ async function service() {
     now += 10_000
     const last = (await host.authorityRegisters(logId)).signers.step
     for (const fact of stepFacts(logId, owner, last, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(by).publicKeyHex, POLICY)) }, now)) {
-      const res = await host.submitAuthorityEntry(logId, fact)
-      if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+      const res = await handIn(host, logId, { domain: 'authority', ...fact })
+      if (!res.ok) throw new Error(res.code)
     }
     const { number, hash } = (await host.authorityRegisters(logId)).signers.step
     return { number, hash }

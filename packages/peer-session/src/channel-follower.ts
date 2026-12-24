@@ -38,11 +38,11 @@ import { isGenesisOf } from './genesis-parts.js'
 
 export interface PrivateChannelEpoch {
   readonly group: string
-  readonly epoch: bigint
+  readonly epoch: string
   readonly key: Uint8Array
 }
 
-type SealedChannelPayload = Awaited<ReturnType<typeof encryptEpochPayload>>
+type SealedChannelPayload = Awaited<ReturnType<typeof encryptEpochPayload>> & { readonly epoch: string }
 interface ChannelCheckpoint {
   readonly genesis: DomainLogGenesis
   readonly cut: ExportedViewCut
@@ -56,7 +56,7 @@ function channelAad(source: string, view: string, group: string): Uint8Array {
 /** Seal a complete proof bundle for transport or bridge it to another group epoch. */
 export async function sealChannelPayload(epoch: PrivateChannelEpoch, payload: ChannelCheckpoint): Promise<SealedChannelPayload> {
   const { logId, viewName } = payload.cut
-  return encryptEpochPayload(epoch.key, epoch.epoch, utf8(encodeLogWire(payload)), channelAad(logId, viewName, epoch.group))
+  return { epoch: epoch.epoch, ...await encryptEpochPayload(epoch.key, utf8(encodeLogWire(payload)), channelAad(logId, viewName, epoch.group)) }
 }
 
 export interface ChannelFollowSpec {
@@ -697,7 +697,7 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
       const result = await page.session.bindTopic({ domain, topic, module, initialState: {} })
       if (!result.ok) throw new Error(result.reason)
     } else if (bound.domain !== domain) throw new Error('TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN')
-    sealed = encodeLogWire(await sealChannelPayload({ group, epoch: BigInt(held.epoch), key: held.key }, { genesis, cut, proofs }))
+    sealed = encodeLogWire(await sealChannelPayload({ group, epoch: held.epoch, key: held.key }, { genesis, cut, proofs }))
   }
   const result = await page.session.submitAuthority([{
     relation: 'import', alias: rule.alias, viewName: rule.viewName, sourceLogId: rule.sourceLogId,
@@ -719,7 +719,7 @@ export async function readPrivateTrack(page: LogApplicationSession, id: string) 
   const raw = await page.query<string | null>(topic, { id })
   if (!raw) throw new Error('CHANNEL_PRIVATE_PROOFS_MISSING')
   const encrypted = decodeLogWire(raw) as SealedChannelPayload
-  const held = page.session.getGroupKey(group, Number(encrypted.epoch))
+  const held = page.session.getGroupKey(group, encrypted.epoch)
   if (!held) throw new Error('CHANNEL_PRIVATE_EPOCH_REQUIRED')
   const bytes = await decryptEpochPayload(held.key, encrypted, channelAad(rule.sourceLogId, rule.viewName, group))
   const { cut, proofs } = decodeLogWire(new TextDecoder().decode(bytes)) as ChannelCheckpoint

@@ -1,4 +1,4 @@
-import { said, written, sealed } from './entries.fixture.js'
+import { handIn, said, written, sealed } from './entries.fixture.js'
 import { principalIdHexSync, principalOf, type PrincipalId, KEY_SCHEME } from '@chronolog/canonical'
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
@@ -76,7 +76,8 @@ import { LogAuthorityView } from './log-authority-view.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
-import { keptLockbox } from './log-testing.js'
+import { newestNo, keyNo, keptLockbox } from './log-testing.js'
+import { epochKeyCommitment } from '@chronolog/crypto'
 
 const LOG = 'f'.repeat(64)
 /** A key group (its name is 64 hex characters, or `default`). */
@@ -350,7 +351,7 @@ describe('authority as signed facts', () => {
     const reader = createLogIdentity()
     const name = (displayName: string): AuthorityAssertion => ({ relation: 'display_name', displayName })
     expect(s.submit(s.owner, [...admitAs(reader.id, null), grant(pidOf(reader), 'reader', PAGE, 2_000)], 1_000).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 1, keyCommitment: 'c1'.repeat(32), pseudonyms: [] }], 1_100).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 'c1'.repeat(32), pseudonyms: [] }], 1_100).ok).toBe(true)
     expect(s.can(reader, 'read', KEYS)).toBe(true)
     // Before the expiry nothing narrows read
     expect(s.submit(s.owner, [name('Owner')], 1_500).ok).toBe(true)
@@ -359,35 +360,66 @@ describe('authority as signed facts', () => {
     expect(s.submit(s.owner, [name('Owner again')], 2_500).ok).toBe(true)
     expect([s.can(reader, 'read', KEYS), s.regs().staleGroups.has(G)]).toEqual([false, true])
     // The next epoch goes only to current readers and clears the mark; later facts do not set it again
-    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 2, keyCommitment: 'c2'.repeat(32), pseudonyms: [] }], 2_600).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 'c2'.repeat(32), pseudonyms: [], left: s.regs().groups.get(G)!.left }], 2_600).ok).toBe(true)
     expect(s.regs().staleGroups.has(G)).toBe(false)
     expect(s.submit(s.owner, [name('Owner')], 3_000).ok).toBe(true)
     expect(s.regs().staleGroups.has(G)).toBe(false)
     expectReplayAgrees(s)
   })
 
+  it('a key made without knowing exactly which departures the log has leaves the group waiting for another: every set of three known against every true one', () => {
+    const base = setup(), gone = Array.from({ length: 3 }, () => createLogIdentity())
+    const removals = gone.map((who, i) => createAuthorityEntry({ logId: LOG, author: base.owner, authorTimeMs: 2_000 + i, assertions: [{ relation: 'revoke_device', principalHex: who.id }] }))
+    /** The page with these of the three removals on its log, then what is said in `more`. */
+    const fold = (which: number, more: readonly { readonly said: LogEntry; readonly at: number }[] = []) => {
+      const { genesis } = base, admitted = createAuthorityEntry({ logId: LOG, author: base.owner, authorTimeMs: 1_000, assertions: [...gone.flatMap(who => admitAs(who.id, 'reader')), { relation: 'group_epoch', group: G, epoch: 'c1'.repeat(32), pseudonyms: [] }] })
+      let regs = AuthorityRegisters.initial(genesis)
+      for (const { said, at } of [{ said: admitted.said, at: 1_000 }, ...removals.map((r, i) => ({ said: r.said, at: 2_000 + i })).filter((_, i) => (which >> i & 1) === 1), ...more]) {
+        const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), said, at)
+        if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
+        regs = res.registers
+      }
+      return regs
+    }
+    for (let known = 0; known < 8; known++) {
+      const { left } = fold(known).groups.get(G)!
+      const { said } = createAuthorityEntry({ logId: LOG, author: base.owner, authorTimeMs: 3_000, assertions: [{ relation: 'group_epoch', group: G, epoch: 'c2'.repeat(32), pseudonyms: [], ...(left === '' ? {} : { left }) }] })
+      for (let real = 0; real < 8; real++) {
+        const regs = fold(real, [{ said, at: 3_000 }])
+        // Also where as many left as it knew of, but not the same ones
+        expect(regs.staleGroups.has(G), `known ${known}, on the log ${real}`).toBe(known !== real)
+        expect(regs.groups.get(G)!.currentEpoch).toBe('c2'.repeat(32))
+        // The next one, made knowing what the log has, settles it
+        const again = regs.groups.get(G)!.left
+        const next = createAuthorityEntry({ logId: LOG, author: base.owner, authorTimeMs: 4_000, assertions: [{ relation: 'group_epoch', group: G, epoch: 'c3'.repeat(32), pseudonyms: [], ...(again === '' ? {} : { left: again }) }] })
+        expect(fold(real, [{ said, at: 3_000 }, { said: next.said, at: 4_000 }]).staleGroups.has(G)).toBe(false)
+      }
+    }
+  })
+
   it('on a quiet log, content sealed under the epoch an expired reader held is refused from its expiry on, and any writer starts the next epoch without it', () => {
     const s = setup({ grants: [] })
     const reader = createLogIdentity()
     const writer = createLogIdentity()
-    const epoch = (n: number, keyCommitment: string): AuthorityAssertion => ({ relation: 'group_epoch', group: G, epoch: n, keyCommitment, pseudonyms: [] })
+    const first = 'c1'.repeat(32), second = 'c2'.repeat(32)
+    const epoch = (epoch: string): AuthorityAssertion => ({ relation: 'group_epoch', group: G, epoch, pseudonyms: [] })
     expect(s.submit(s.owner, [...admitAs(reader.id, null), grant(pidOf(reader), 'reader', PAGE, 2_000), ...admitAs(writer.id, 'writer')], 1_000).ok).toBe(true)
-    expect(s.submit(s.owner, [epoch(1, 'c1'.repeat(32))], 1_100).ok).toBe(true)
+    expect(s.submit(s.owner, [epoch(first)], 1_100).ok).toBe(true)
     const quiet = s.regs()
     expect(quiet.groups.get(G)!.startedMs).toBe(1_100)
     // No authority fact follows the expiry: content through it is the reader's, content after it is not
-    const expired = (n: number, t: number): boolean => epochReaderExpired(() => authorityStateOf(s.genesis, quiet), quiet, G, n, t)
-    expect([expired(1, 1_500), expired(1, 2_000), expired(1, 2_001), expired(1, 9_000)]).toEqual([false, false, true, true])
-    // Only the current epoch is judged here (an older one is past minWriteEpoch, a newer one started later)
-    expect(expired(2, 9_000)).toBe(false)
+    const expired = (epoch: string, t: number): boolean => epochReaderExpired(() => authorityStateOf(s.genesis, quiet), quiet, G, epoch, t)
+    expect([1_500, 2_000, 2_001, 9_000].map(t => expired(first, t))).toEqual([false, false, true, true])
+    // Only the current epoch is judged here (nothing is sealed under an older one, a newer one started later)
+    expect(expired(second, 9_000)).toBe(false)
     // Keys are given out at the keying device's clock: the expired reader is no recipient after its `until`
     expect([groupAdmits(s.genesis, quiet, G, reader.id), groupAdmits(s.genesis, quiet, G, reader.id, 2_001)]).toEqual([true, false])
     // A writer without courier may start the next epoch once the expiry passed, not before
-    expect(s.submit(writer, [epoch(2, 'c2'.repeat(32))], 1_900)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(writer, [epoch(2, 'c2'.repeat(32))], 2_500).ok).toBe(true)
+    expect(s.submit(writer, [epoch(second)], 1_900)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(writer, [epoch(second)], 2_500).ok).toBe(true)
     const rotated = s.regs()
-    expect(rotated.groups.get(G)).toMatchObject({ currentEpoch: 2, minWriteEpoch: 2, startedMs: 2_500 })
-    expect(epochReaderExpired(() => authorityStateOf(s.genesis, rotated), rotated, G, 2, 9_000)).toBe(false)
+    expect(rotated.groups.get(G)).toMatchObject({ currentEpoch: second, startedMs: 2_500 })
+    expect(epochReaderExpired(() => authorityStateOf(s.genesis, rotated), rotated, G, second, 9_000)).toBe(false)
     expect(rotated.staleGroups.has(G)).toBe(false)
     expectReplayAgrees(s)
   })
@@ -446,7 +478,7 @@ describe('authority as signed facts', () => {
     const service = new LogService(), visitor = createLogIdentity()
     const { logId } = await createLog(service, { creator: createLogIdentity(), creatorAccountId: 'acct:owner' })
     const join = createAuthorityEntry({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] })
-    expect(await service.submitAuthorityEntry(logId, join)).toMatchObject({ ok: false })
+    expect(await handIn(service, logId, { domain: 'authority', ...join })).toMatchObject({ ok: false })
   })
 
   it('takes open joins only on a page that grants @anyone, and an open join holds what @anyone holds', () => {
@@ -613,7 +645,7 @@ describe('authority facts on the service', () => {
       authorTimeMs: 1,
       assertions: admitAs(writer.publicKeyHex, 'owner'),
     })
-    const refused = await host.submitAuthorityEntry(genesis.logId, forged)
+    const refused = await handIn(host, genesis.logId, { domain: 'authority', ...forged })
     expect(refused.ok).toBe(false)
 
     const admitted = await admitPrincipal(host, genesis.logId, {
@@ -646,7 +678,7 @@ describe('host intake of encrypted envelopes', () => {
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
-      initialGroups: [groupEpoch(group, groupKey, 1, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
+      initialGroups: [groupEpoch(group, groupKey, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
       ...extra,
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
@@ -658,12 +690,12 @@ describe('host intake of encrypted envelopes', () => {
   it('rejects a sealed entry that claims someone else as its author', async () => {
     const { host, writer, group, genesis, groupKey, factBy } = await privateLog()
     const intruder = createLogIdentity()
-    const seal = { group, epoch: 1, key: groupKey }, own = await sealed(factBy(intruder), intruder, seal)
+    const seal = { group, key: groupKey }, own = await sealed(factBy(intruder), intruder, seal)
     // Signed honestly as itself: a non-member may not write
-    const asSelf = await host.submitEntry(genesis.logId, { domain: 'private', ...own })
+    const asSelf = await handIn(host, genesis.logId, { domain: 'private', ...own })
     expect(asSelf.ok).toBe(false)
     // In the writer's name: the signature isn't the writer's
-    const spoofed = await host.submitEntry(genesis.logId, {
+    const spoofed = await handIn(host, genesis.logId, {
       domain: 'private',
       ...await sealed(factBy(writer), intruder, seal),
     })
@@ -671,32 +703,32 @@ describe('host intake of encrypted envelopes', () => {
     if (!spoofed.ok) expect(spoofed).toMatchObject({ code: 'UNAUTHORIZED', reason: 'not on this log' })
 
     const honest = await sealed(factBy(writer), writer, seal)
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', ...honest })).ok).toBe(true)
+    expect((await handIn(host, genesis.logId, { domain: 'private', ...honest })).ok).toBe(true)
   })
 
   it('accepts hidden authors only under pseudonyms the log lists for the epoch', async () => {
     const { host, owner, writer, group, genesis, groupKey, factBy, writerPseudonym } = await privateLog()
     const hiddenAs = (seed: Uint8Array) =>
-      sealed(factBy(writer), writer, { group, epoch: 1, key: groupKey, hidden: seed })
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', ...await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
+      sealed(factBy(writer), writer, { group, key: groupKey, hidden: seed })
+    expect((await handIn(host, genesis.logId, { domain: 'private', ...await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
     // A pseudonym the log never listed is refused, whoever holds the epoch key
     const stranger = createPseudonym()
-    const unlisted = await host.submitEntry(genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })
+    const unlisted = await handIn(host, genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })
     expect(unlisted.ok).toBe(false)
     if (!unlisted.ok) expect(unlisted).toMatchObject({ code: 'UNAUTHORIZED', reason: 'not on this log' })
     // Claiming a listed pseudonym without its seed holds no signature
     const own = await hiddenAs(stranger.seed)
-    const claimed = await host.submitEntry(genesis.logId, {
+    const claimed = await handIn(host, genesis.logId, {
       domain: 'private',
       entry: own.entry, keys: [[KEY_SCHEME, writerPseudonym.publicKey]],
     })
     expect(claimed.ok).toBe(false)
     // Members added mid-epoch get pseudonyms listed by a courier of the group (a writer is none)
     await expect(
-      addGroupPseudonyms(host, genesis.logId, { admitter: writer, group, epoch: 1, pseudonyms: [stranger.publicKey] }),
+      addGroupPseudonyms(host, genesis.logId, { admitter: writer, group, epoch: epochKeyCommitment(groupKey), pseudonyms: [stranger.publicKey] }),
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
-    await addGroupPseudonyms(host, genesis.logId, { admitter: owner, group, epoch: 1, pseudonyms: [stranger.publicKey] })
-    expect((await host.submitEntry(genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })).ok).toBe(true)
+    await addGroupPseudonyms(host, genesis.logId, { admitter: owner, group, epoch: epochKeyCommitment(groupKey), pseudonyms: [stranger.publicKey] })
+    expect((await handIn(host, genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })).ok).toBe(true)
   })
 
   it('rate-limits each hidden sender as its pseudonym, at the per-member limit', async () => {
@@ -704,9 +736,9 @@ describe('host intake of encrypted envelopes', () => {
       ingressRateLimit: { maxPerWindow: 2, windowMs: 3_600_000 },
     })
     const hiddenAs = async (seed: Uint8Array) =>
-      host.submitEntry(genesis.logId, {
+      handIn(host, genesis.logId, {
         domain: 'private',
-        ...await sealed(factBy(writer), writer, { group, epoch: 1, key: groupKey, hidden: seed }),
+        ...await sealed(factBy(writer), writer, { group, key: groupKey, hidden: seed }),
       })
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
@@ -727,7 +759,7 @@ describe('host intake of encrypted envelopes', () => {
       ingressRateLimit: { maxPerWindow: 2, windowMs: 10_000 },
     })
     const post = () =>
-      host.submitEntry(genesis.logId, {
+      handIn(host, genesis.logId, {
         domain: 'pub',
         ...written(owner, { logId: genesis.logId, domain: 'pub', at: clock.ms, commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] }),
       })
@@ -746,7 +778,7 @@ describe('host intake of encrypted envelopes', () => {
   it('refuses an entry in clear for a private domain', async () => {
     const { host, writer, genesis } = await privateLog()
     const entry = written(writer, { logId: genesis.logId, domain: 'private', at: 5, commands: [{ topic: 'notes', command: 'add', input: {} }] })
-    expect(await host.submitEntry(genesis.logId, { domain: 'private', ...entry })).toMatchObject({ ok: false, code: 'ENTRY_INVALID' })
+    expect(await handIn(host, genesis.logId, { domain: 'private', ...entry })).toMatchObject({ ok: false, code: 'ENTRY_INVALID' })
   })
 })
 
@@ -767,11 +799,10 @@ describe('host actions need signed facts or signed requests', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     // The writer acts after its admission, in authored order
     clock.ms++
-    const box = (recipient: LogPrincipalIdentity, epochKey = key1, epoch = 1) =>
+    const box = (recipient: LogPrincipalIdentity, epochKey = key1) =>
       sealGroupLockbox({
         logId: genesis.logId,
         group,
-        epoch,
         epochKey,
         recipientHex: recipient.id,
         recipientWrapPublicKey: recipient.wrapPublicKey,
@@ -841,13 +872,12 @@ describe('host actions need signed facts or signed requests', () => {
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
-      initialGroups: [groupEpoch(group, key1, 1, [pseudonym.publicKey])],
+      initialGroups: [groupEpoch(group, key1, [pseudonym.publicKey])],
     })
     const seal = (epochKey: Uint8Array, pseudonymSeed: Uint8Array) =>
       sealGroupLockbox({
         logId: genesis.logId,
         group,
-        epoch: 1,
         epochKey,
         recipientHex: member.id,
         recipientWrapPublicKey: member.wrapPublicKey,
@@ -877,13 +907,13 @@ describe('host actions need signed facts or signed requests', () => {
       forged = lie
       const lied = session()
       expect((await lied.bootFromHost()).unwrappedLockboxCount).toBe(0)
-      expect(lied.getGroupKey(group, 1)).toBeNull()
+      expect(keyNo(lied, group, 1)).toBeNull()
     }
 
     forged = null
     const honest = session()
     expect((await honest.bootFromHost()).unwrappedLockboxCount).toBe(1)
-    expect(honest.getGroupKey(group, 1)?.key).toEqual(key1)
+    expect(keyNo(honest, group, 1)?.key).toEqual(key1)
     await honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' } })
     const synced = await honest.syncWithHost()
     expect(synced.rejected).toEqual([])
@@ -893,14 +923,14 @@ describe('host actions need signed facts or signed requests', () => {
   it('rotates groups only through couriers of the group', async () => {
     const { host, owner, writer, group, genesis, box, req } = await teamLog()
     const key2 = generateEpochKey()
-    const boxes = [await box(owner, key2, 2), await box(writer, key2, 2)]
+    const boxes = [await box(owner, key2), await box(writer, key2)]
     // A writer reads the group but carries no keys (courier)
     await expect(
-      rotateGroupEpoch(host, genesis.logId, { rotator: writer, next: groupEpoch(group, key2, 2), newLockboxes: boxes }),
+      rotateGroupEpoch(host, genesis.logId, { rotator: writer, next: groupEpoch(group, key2), newLockboxes: boxes }),
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
-    const rot = await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: boxes })
+    const rot = await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2), newLockboxes: boxes })
     expect(rot.authorityTimeMs).toBeGreaterThan(0)
-    expect((await host.standing(genesis.logId, req(writer, 'standing', {}))).epochs).toEqual({ [group]: { currentEpoch: 2, minWriteEpoch: 2 } })
+    expect((await host.standing(genesis.logId, req(writer, 'standing', {}))).epochs).toEqual({ [group]: epochKeyCommitment(key2) })
   })
 
   it('needs bind to publish exports or declare imports, read to relay an import, govern to delete', async () => {
@@ -1988,7 +2018,7 @@ describe('guardian recovery', () => {
 
   it('retires the replaced keyring: its groups rotate, its requests go, and its secret recovers nothing', async () => {
     const s = await withGuardians({ delayMs: 0 })
-    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 1, keyCommitment: 'c1'.repeat(32), pseudonyms: [] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 'c1'.repeat(32), pseudonyms: [] }]).ok).toBe(true)
     const device = spare[0]!
     expect(s.request(device).ok).toBe(true)
     expect((await s.answer(0, device, 1_000)).ok).toBe(true)
@@ -2180,10 +2210,10 @@ describe('grants, cuts and seals', () => {
     const [courier, writer] = [createLogIdentity(), createLogIdentity()]
     expect(s.submit(s.owner, [...admitAs(courier.id, 'courier'), ...admitAs(writer.id, 'writer')]).ok).toBe(true)
     expect([s.can(courier, 'courier', KEYS), s.can(courier, 'read', KEYS), s.can(courier, 'write', 'topic:notes'), s.can(courier, 'write')]).toEqual([true, true, false, false])
-    const epoch: AuthorityAssertion = { relation: 'group_epoch', group: G, epoch: 1, keyCommitment: 'c1'.repeat(32), pseudonyms: [] }
+    const epoch: AuthorityAssertion = { relation: 'group_epoch', group: G, epoch: 'c1'.repeat(32), pseudonyms: [] }
     expect(s.submit(writer, [epoch])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(s.submit(courier, [epoch]).ok).toBe(true)
-    expect(s.regs().groups.get(G)?.currentEpoch).toBe(1)
+    expect(newestNo(s.regs(), G)).toBe(1)
   })
 
   it('gives anchor only to keys, accounts and named groups (AUTHORITY_ANCHOR_UNBOUNDED)', () => {

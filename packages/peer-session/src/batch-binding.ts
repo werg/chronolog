@@ -120,6 +120,7 @@ interface CallSources {
   readonly modules: BatchModules
   readonly limits: BatchLimits
   readonly missing: (module: string) => Error
+  readonly key: (by: Uint8Array) => Uint8Array | null
 }
 /** What a call was given so far: it stays at hand until the call is over. */
 class Call implements BatchHost {
@@ -128,6 +129,7 @@ class Call implements BatchHost {
   wrong = 0
   constructor(of: CallSources) { this.#of = of }
   node(part: StatePart): CasNode | null { return this.read.get(part.hash) ?? this.#of.topics.node(part.hash) ?? null }
+  key(by: Uint8Array): Uint8Array | null { return this.#of.key(by) }
   program(module: string): BatchProgram | null {
     const program = this.#of.modules.loaded(module, this.#of.limits)
     if (program === undefined) throw this.#of.missing(module)
@@ -389,7 +391,7 @@ export class BatchBinding implements BatchDomainProgram {
   // ---- reading what isn't in memory ----
 
   #newCall({ host: { MissingContentNodesError }, program: { limits } }: Ready): Call {
-    return new Call({ topics: this.#access.topics(this.#domain), modules: this.#modules, limits, missing: module => new MissingContentNodesError(module) })
+    return new Call({ topics: this.#access.topics(this.#domain), modules: this.#modules, limits, missing: module => new MissingContentNodesError(module), key: by => this.#access.key(by) })
   }
 
   /** `mended`: whether the caller got rid of what the call failed at. */

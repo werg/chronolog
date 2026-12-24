@@ -157,7 +157,7 @@ try {
     }) },
   })
   native = owned
-  owned.session.setGroupKey(group, 1, key)
+  owned.session.setGroupKey(group, key)
   await owned.sync()
   const program = await readFile(join(workspace, programFile))
   const moduleHash = await owned.cas.put(program, [], 'public')

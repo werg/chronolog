@@ -301,7 +301,7 @@ on that evidence.
 ### Standard verifiers
 
 The standard verifier programs are compiled from one
-Rust crate (`rust/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
+Rust crate (`rust/core/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
 source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 
 | Program | For | Evidence |

@@ -117,7 +117,7 @@ describe('page-log authority: its root and its stored rows change by what a fact
           }
         }
         save(null, regs)
-        const epochs = new Map<string, number>()
+        const epochs = new Map<string, string>()
         // Two admins on accounts of their own first, so a quorum of admit holders can be reached and proposals stay pending
         const seeded: Step[] = [{ kind: 'admit', device: 8, role: 'admin', account: 8 }, { kind: 'admit', device: 9, role: 'admin', account: 9 }]
         for (const step of [...seeded, ...steps]) {
@@ -141,9 +141,9 @@ describe('page-log authority: its root and its stored rows change by what a fact
                           : step.kind === 'wrap_key'
                             ? [{ relation: 'member_wrap_key', principalHex: device, wrapKeyHex: sha(`wrap:${step.key}`).repeat(37).slice(0, 2368) }]
                             : step.kind === 'epoch'
-                              ? [{ relation: 'group_epoch', group: g, epoch: (epochs.get(g) ?? 0) + 1, keyCommitment: sha(`key:${g}:${t}`), pseudonyms: Array.from({ length: step.pseudonyms }, (_, i) => sha(`p:${g}:${t}:${i}`)).sort() }]
+                              ? [{ relation: 'group_epoch', group: g, epoch: sha(`key:${g}:${t}`), pseudonyms: Array.from({ length: step.pseudonyms }, (_, i) => sha(`p:${g}:${t}:${i}`)).sort() }]
                               : step.kind === 'pseudonyms'
-                                ? [{ relation: 'group_pseudonyms', group: g, epoch: epochs.get(g) ?? 1, pseudonyms: Array.from({ length: step.count }, (_, i) => sha(`q:${g}:${t}:${i}`)).sort() }]
+                                ? [{ relation: 'group_pseudonyms', group: g, epoch: epochs.get(g) ?? sha('no epoch'), pseudonyms: Array.from({ length: step.count }, (_, i) => sha(`q:${g}:${t}:${i}`)).sort() }]
                                 : step.kind === 'invite'
                                   ? [{ relation: 'invite', publicKeyHex: deviceHex(`invite:${step.n}`), role: step.role, maxUses: 2, expiresAtMs: 1_000_000 }]
                                   : step.kind === 'admission_mode'
