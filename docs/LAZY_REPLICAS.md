@@ -207,12 +207,8 @@ small picture of the window without folding its domain, running its program or f
 state. This fits the model as an observation, with no new machinery:
 
 - The actor attaches a preview to a point it writes: a content reference to at most 16 KiB (a
-  thumbnail), as an observation part of the fact, signed like the rest of it. A write for the
-  fork family (`writeTarget: 'family'`) carries no assertion, so its preview goes in a companion
-  fact for the log that names the write by its intent id. The two are signed in one batch and
-  delivered together, and a reader lists the preview under the write when it holds a write of the
-  same author, at the same author time, with that intent id and a command on the previewed topic.
-- Folding the fact checks its signature, as for any fact; listing its previews checks the form
+  thumbnail), as a note (`note/n`) of the entry, signed like the rest of it.
+- Folding the entry checks its signature, as for any entry; listing its previews checks the form
   and the size bound. Neither fetches anything.
 - A visible summary reads the preview (`app.previews.read`), not the window's topic: one bounded
   node, fetched alone. A read is the observation itself, so it needs no lease: a summary scrolled

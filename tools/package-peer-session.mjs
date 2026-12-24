@@ -3,7 +3,7 @@ import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
 import { cargoNotices } from './lib/cargo-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
-import { bundlePortableEntries, entriesLoadedTooEarly, portableEntries, pureExternals } from './lib/session-entries.mjs';
+import { bundlePortableEntries, entriesLoadedTooEarly, LIVE_VIEW, portableEntries, pureExternals } from './lib/session-entries.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -100,6 +100,7 @@ assert(
     value.path.startsWith('node:') ||
     value.path === 'module' ||
     value.path === './webrtc.mjs' ||
+    value.path === LIVE_VIEW ||
     value.path === 'quickjs-emscripten-core' ||
     value.path === '@jitl/quickjs-ng-wasmfile-release-sync' ||
     (value.path === 'binaryen' && value.kind === 'dynamic-import')),
@@ -147,7 +148,7 @@ assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.m
   const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs'))?.text;
   assert(whole, 'The browser entry was not bundled');
   const left = await build({
-    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: pureExternals,
+    stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: [...pureExternals, LIVE_VIEW],
   });
   const bytes = left.outputFiles[0].contents.length;
   assert(bytes <= 40 * 1024, `The browser entry keeps ${Math.round(bytes / 1024)} KB in every page (at most 40): something runs at the top of a module`);

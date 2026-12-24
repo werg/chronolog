@@ -798,6 +798,9 @@ library it reads whole in one closure answer, all of it in the scratchpad's over
 replica's store, and a package root still fetched alone when the request for its fellow roots
 fails.
 
+`wasiProcV3Needs(descriptor)` says what a program needs to run: `linked` by the descriptor's node, and
+`named` in it (the image). Who keeps a copy of a program or says that they hold it takes both.
+
 ## Loading packages and drive files
 
 A run reads its store synchronously and restarts on a node the store does not hold yet. A fault

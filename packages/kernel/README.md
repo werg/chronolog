@@ -1,6 +1,6 @@
 # `@chronolog/kernel`
 
-Core sovereign-log kernel primitives: signed facts, domain folds, sovereign 3-layer fuel/gas metering (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`), and content-intrinsic Negentropy set reconciliation.
+Core sovereign-log kernel primitives: signed entries, domain folds, sovereign 3-layer fuel/gas metering (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`), and content-intrinsic Negentropy set reconciliation.
 
 Zero native C/C++ builds. Runs in Node.js, browsers, and edge runtimes.
 

@@ -202,13 +202,11 @@ export interface KeptEntry extends StoredLogEntry {
 
 /** Whose whole keys go beside entries: of those whose signatures everybody can check, each once. */
 export function signersOf(entries: readonly Uint8Array[]): Uint8Array[] {
-  const found = new Map<string, Uint8Array>()
-  for (const bytes of entries) {
-    const outer = decodeAnyEntry(bytes), by = [outer.head.by]
-    if (!('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry' || name === 'shown/0')) by.push(...signersIn(readEntry(outer)))
-    for (const id of by) found.set(bytesToHex(id), id)
-  }
-  return [...found.values()]
+  return [...new Map(entries.flatMap(bytes => outerSigners(decodeAnyEntry(bytes))).map(id => [bytesToHex(id), id])).values()]
+}
+
+function outerSigners(outer: Entry | SentEntry): Uint8Array[] {
+  return !('sealing' in outer) && outer.parts.some(([name]) => name === 'with' || name === 'entry' || name === 'shown/0') ? signersIn(readEntry(outer)) : [outer.head.by]
 }
 
 /** Those keys, as far as they are here. */
@@ -515,7 +513,7 @@ export class EntryLogs {
         // Those of a private domain's words the service has never heard of
         const inside = 'entry' in opened ? new Set(opened.keys?.map(idOfKey)) : new Set(), known = (id: Uint8Array): boolean => inside.has(bytesToHex(id))
         if ('entry' in opened && opened.keys !== undefined) this.#host.learn(opened.keys.map(key => hexToBytes(idOfKey(key)!)), keysBeside(opened.keys), false)
-        this.#host.learn([...signersOf([one.entry!]), ...entry === null ? [] : signersIn(entry).filter(id => !known(id))], keyOf, source === 'service' || (stored && one.unsent !== true))
+        this.#host.learn([...outerSigners(outer.entry), ...entry === null ? [] : signersIn(entry).filter(id => !known(id))], keyOf, source === 'service' || (stored && one.unsent !== true))
         this.hold(domain, kept, entry)
         if (source === 'peer') held.get(copy)!.byPeer = true
         if (!('entry' in opened)) this.#unread.set(copy, { domain, missing: missingIn(opened) })

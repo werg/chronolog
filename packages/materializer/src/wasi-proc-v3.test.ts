@@ -16,8 +16,11 @@ import {
   readWasiProcV3Descriptor,
   validateWasiProcV3Reads,
   validateWasiProcV3Descriptor,
+  wasiProcV3Needs,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
+  WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
+  type WasiProcV3Descriptor,
   type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
@@ -521,6 +524,31 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     const forged = casRef(await source.put(utf8(JSON.stringify({ format: 'chronolog-wasi-image/v1', packages: { child } })), [], 'public'))
     await expect(readWasiImage(source, forged)).rejects.toThrow('WASI_IMAGE_LINKS_INVALID')
     expect(() => validateWasiProcV3Descriptor({ ...base, image: 'not-a-ref' })).toThrow('WASI_PROC_V3_DESCRIPTOR_IMAGE_INVALID')
+  })
+
+  it('says all the content a program needs: what its descriptor links, and what it only names', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const blob = async (text: string) => casRef(await cas.put(utf8(text), [], 'public'))
+    const [program, own, tool] = [await blob('program'), await blob('a package of its own'), await blob('a package of the image')]
+    const image = await putWasiImage(cas, { tool })
+    // Every field: a new one has to be added here, and what it holds is then asked for below
+    const descriptor: Required<WasiProcV3Descriptor> = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { own, again: program }, image,
+      queriesLog: true, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 65_536, maxFuel: 1,
+    }
+    const needs = wasiProcV3Needs(descriptor)
+    expect(needs).toEqual({ linked: [program, own].map(parseCasRef).sort(), named: [parseCasRef(image)] })
+    const written = new Set(JSON.stringify(descriptor).match(/(?<=cas:sha256-)[0-9a-f]{64}/gu))
+    expect(new Set([...needs.linked, ...needs.named])).toEqual(written)
+
+    const ref = parseCasRef(await putWasiProcV3Descriptor(cas, descriptor))
+    expect((await cas.get(ref, 'public'))?.links).toEqual(needs.linked)
+    // Along the links alone the image and its packages are missing
+    expect(await cas.reachable([ref])).not.toContain(parseCasRef(tool))
+    expect(await cas.reachable([ref, ...needs.named])).toContain(parseCasRef(tool))
+    // Without an image nothing is only named
+    const { image: _image, ...bare } = descriptor
+    expect(wasiProcV3Needs(bare)).toEqual({ linked: needs.linked, named: [] })
   })
 
   it('runs a step once: a drive changed only where the run did not read reuses its answer, a changed read runs it again', async () => {

@@ -273,9 +273,9 @@ verifyFinality(verifierState, evidence, proposal) -> { verifierState', decision 
 ```
 
 - `verifierState`: the verifier's own accumulated state for the domain, as a CAS-rooted value; for
-  example, an anchor book (signer chains), a QC chain, an open challenge set. The runtime stores it
+  example, each voter's chain of votes, a QC chain, an open challenge set. The runtime stores it
   per domain and caches it. It is part of what a checkpoint records.
-- `evidence`: one item, capped in bytes, typed by the verifier itself. Examples: an anchor statement,
+- `evidence`: one item, capped in bytes, typed by the verifier itself. Examples: a vote,
   a certified batch (`SequenceCertificate`), a fraud proof, an external
   Merkle inclusion against a committed root, a zk validity receipt. The registry (§4) supplies proof
   verifiers that a finality verifier may call.
@@ -308,7 +308,7 @@ source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 | Program | For | Evidence |
 | --- | --- | --- |
 | `chronolog/finality/none` | a domain nothing makes final | none |
-| `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideDomain`) | anchor statements; signer sets and their weights come from the authority context |
+| `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideDomain`) | votes; signer sets and their weights come from the authority context |
 | `bft-qc` | Malachite committees | a certified batch: precommits of more than two thirds of the weight, all in one round |
 | `crash-quorum` | Raft committees (one organization's servers) | a certified batch: signed commits of a majority of the named nodes |
 | `sequencer` | a single sequencer | a certified batch: its signature |
@@ -367,7 +367,7 @@ without touching anybody's device.
 
 - A session that orders gets it beside its identity: `new LogSession({ identity, orderingKey, … })`,
   and likewise `LogApplicationSession.open`. Make one with `createLogIdentity()`. `identity` signs
-  everything else: writes, anchor statements and checkpoints. It also reads, so in a private domain it
+  everything else: writes and votes. It also reads, so in a private domain it
   must hold the group's key.
 - `ORDERING_KEY_IN_USE` refuses a genesis or an authority fact that would mix the two: a policy that names
   a device of the log (also a removed one), a key with a role or in a group, a trusted issuer, or a key
@@ -409,7 +409,7 @@ Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/cont
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
 program always runs in the sandbox. Equivalence is shown two ways:
-- a differential property test over random statement books, held-fact sets, segments and late
+- a differential property test over random vote chains, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
   pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
@@ -424,12 +424,12 @@ Raft runs exactly like the Malachite driver below, for domains bound to `crash-q
 The `LogSession` committee driver runs the step machine over the session's `signing`
 journal, and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
 whose local device is a committee member. It produces batch certificates as ordinary evidence and
-publishes them like anchor statements. Every replica, members included, accepts them only through
+publishes them as it does votes. Every replica, members included, accepts them only through
 the `bft-qc` verifier. [Consensus engines](CONSENSUS_ENGINES.md#the-drivers) describes both drivers.
 
 A sequencer needs no driver: a session whose `orderingKey` is the sequencer's and that holds the
 domain's facts signs the batches itself (`publishBatches`). Two devices must not share that key, as
-with anchors.
+with a voter's.
 
 Give such a session a journal of what its `orderingKey` signed (`signing`, a `ProtocolStepJournal`
 opened for the log and that key). Every batch is written there before anyone sees it. After a crash the same
@@ -549,7 +549,7 @@ log can seal `authority_rules` to freeze its constitution.
 ```ts
 interface DomainPrivacy {
   readonly content: 'public' | { readonly group: string }  // a group: sealed under its ML-KEM-768 lockboxes
-  readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, envelopes seal the time
+  readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, entries seal the time
   readonly author: 'shown' | 'pseudonym'                    // pseudonym: the epoch's hidden-sender pseudonyms
   readonly hostView: 'store-and-relay' | 'opaque'           // what the hosting service may do with the data
   readonly disclosure: { readonly exports: 'none' | 'consented' | 'public' }  // page observations
@@ -560,19 +560,19 @@ Exports and consent live in the page outbox program.
 
 ### What each party sees
 
-| | Host / relays | Anchor signers, sequencer, committee | Readers (key holders) |
+| | Host / relays | Signers, sequencer, committee | Readers (key holders) |
 | --- | --- | --- | --- |
-| Public, time shown | fact, author, time | same | same |
-| Group, time shown | envelope, author or pseudonym, time | envelope id, time | inner fact |
-| Group, time sealed | envelope, pseudonym, no time | envelope id only (lists `null`) | inner fact and time |
+| Public, time shown | entry, author, time | same | same |
+| Group, time shown | sealed entry, author or pseudonym, time | copy, time | what is inside |
+| Group, time sealed | sealed entry, pseudonym, no time | copy only (lists `null`) | what is inside, and the time |
 
 ### Ordering and finality with hidden times
 
-- **`authored-order`, time sealed.** Blind signers list envelope ids with `null` times.
+- **`authored-order`, time sealed.** Blind signers list copies with `null` times.
   Readers decrypt and decide with the real time: a listing counts for the fact's window when the
-  statement's `atMs <= t + slack`. Readers who hold the key all reach the same decision; blind
+  vote's date `<= t + slack`. Readers who hold the key all reach the same decision; blind
   replicas cannot decide private facts and do not need to. The backdating window still binds, since
-  the author signs the time inside the envelope and readers check it. The cost is that a blind
+  the author signs the time inside the sealed part and readers check it. The cost is that a blind
   signer cannot refuse a backdated fact by itself; its listing time is the bound.
 - **`settled-sequence`.** Who orders a private domain must hold its group's key. Without it a device
   can read no author time and cannot tell a fact from junk, so it orders nothing and its
@@ -655,6 +655,8 @@ come from the authority domain's final cut:
     `{ lane: 'settled-sequence', height, head, atMs, authorityMs }`, whose evidence is the batch
     certificates from height 1 to that height; the digest and times are the last batch's, and are
     checked against it);
+  - `keys`: the whole keys of all who signed an entry or vote in it, each once. Everything else names them
+    by id;
   - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
     `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
     binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,

@@ -2,6 +2,8 @@ import type { BuildResult, Metafile } from 'esbuild'
 
 type Bundle = BuildResult<{ write: false; metafile: true }>
 export declare const pureExternals: string[]
+/** `./browser` takes the live view from this file. */
+export declare const LIVE_VIEW: string
 /** The entries that run anywhere, by name, as absolute paths. */
 export declare function portableEntries(root: string): Record<string, string>
 export declare function bundlePortableEntries(root: string, outdir: string): Promise<{ bundled: Bundle; browserBundled: Bundle }>

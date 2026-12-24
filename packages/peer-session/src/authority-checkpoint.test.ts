@@ -141,7 +141,12 @@ describe('authority checkpointing', () => {
     // Whoever isn't on the log's list of those who sign roots offers none, and nobody starts from its word
     const bundle = (await ownerApp.session.exportCheckpoint(AUTHORITY_DOMAIN))!, bytes = encodeCheckpointBundle(bundle), byAdmin = await saidBy(admin, bundle.base)
     await expect(offerSaid(host, bundle.base, byAdmin, admin, now())).rejects.toThrow('PATH_VOTE')
-    const bare = () => new LogSession({ logId: genesis.logId, identity: reader, host, domains: genesis.domains, now })
+    const bare = () => {
+      const session = new LogSession({ logId: genesis.logId, identity: reader, host, domains: genesis.domains, now })
+      // A boot brings the signers' keys beside the root; here the bundle comes alone
+      for (const { publicKey } of [owner, admin]) session.keys.add(publicKey)
+      return session
+    }
     const probe = bare(), refusedProbe = bare(), fooled = bare()
     // The keys come beside a checkpoint, as the genesis names them by their ids
     for (const s of [probe, refusedProbe, fooled]) s.passKeys([owner, admin].map(k => [KEY_SCHEME, k.publicKey]))
@@ -152,7 +157,7 @@ describe('authority checkpointing', () => {
 
     // Registers the history does not come to. Beside an honest root nobody takes them; signed by who signs for the page they are taken,
     // and whoever reads the history says so and goes by the history
-    const forged = otherAuthority(bundle, { displayNames: new Map([...bundle.base.authority!.registers.displayNames, [`pid:${reader.publicKeyHex}`, 'forged']]) })
+    const forged = otherAuthority(bundle, { displayNames: new Map([...bundle.base.authority!.registers.displayNames, [`pid:${reader.id}`, 'forged']]) })
     expect(await refusedProbe.installCheckpoints([{ checkpoint: await saidBy(owner, bundle.base), bundle: encodeCheckpointBundle(forged) }]))
       .toEqual({ installed: [], refused: [{ domain: AUTHORITY_DOMAIN, reason: 'CHECKPOINT_STATE_INVALID' }] })
     const told: string[] = []

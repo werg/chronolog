@@ -227,7 +227,7 @@ grant's or membership's `until` marks every key group that reader held as needin
 same on every replica. A quiet log needs no such fact. Each group records when its current epoch
 started (`startedMs`). Content authored at `t` under that epoch is `EPOCH_EXPIRED` once a device
 that could read the keys at the start has lost read through an `until` before `t`
-(`epochReaderExpired`). The service refuses such an envelope when it can see the author time.
+(`epochReaderExpired`). The service refuses such an entry when it can see the author time.
 Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
 may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
 stalls and the expired reader receives nothing written after its `until`.
@@ -236,10 +236,10 @@ is none, and the rest of that entry holds: a removal stays a removal, and marks 
 epoch, since the removed device may hold the key that counts. Nobody starts a circle under the name
 of one that ended, whatever the epoch: they would come back to its keys.
 Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
-envelope under an epoch that a rotation closed before the fact was written. History written before
-the rotation still passes from peer to peer. The writer seals its unsettled write again under the
-current epoch when it next sends it (`peerEntries`), so a revoked reader receives nothing new from a
-stale client, whether through the service or through peers.
+entry under an epoch that a rotation closed before the fact was written. History written before
+the rotation still passes from peer to peer. The writer seals its unsent write again under the newest
+key it has before it sends it (`sealForNow`), and when the service refuses it for its epoch: the
+entry keeps its id and is another copy (ENTRY_FORMAT.md §5).
 
 ### 2.6 Deriving `can`
 
@@ -1151,7 +1151,7 @@ differential tests and the benchmarks.
 ## 11. Privacy: who reads the rights
 
 The rights of a log are its authority domain: its genesis, members, accounts, roles, grants, groups, invitations,
-helpers and names, and the signers' statements on all of that.
+helpers and names, and the signers' votes on all of that.
 
 ### 11.1 The rule
 

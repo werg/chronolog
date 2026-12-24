@@ -107,7 +107,7 @@ export * from './application-binding.js'
 
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
-export { restoreLog, type LogHistorySource } from './log-session-recovery.js'
+export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
 export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
 export * from './log-programs.js'

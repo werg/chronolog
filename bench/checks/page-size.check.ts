@@ -11,7 +11,7 @@ import { BUDGET } from './budgets.js'
 
 const root = resolve(import.meta.dirname, '../..')
 
-const PAGE: Readonly<Record<keyof typeof BUDGET.pageSize, Readonly<Record<string, readonly string[]>>>> = {
+const PAGE: Readonly<Record<'tab' | 'worker', Readonly<Record<string, readonly string[]>>>> = {
   tab: {
     browser: ['SessionError', 'bindApplicationSession', 'connectTabWorkerOwner', 'createTabWorkerIdentity', 'persistentStorageState', 'requestPersistentStorage', 'serveWorkerWebRtcConnections', 'wipeBrowserProfile'],
   },
@@ -24,7 +24,9 @@ const PAGE: Readonly<Record<keyof typeof BUDGET.pageSize, Readonly<Record<string
 }
 
 /** Loads with its first use. */
-const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts)/u
+const LATER = /\/(?:std\/text\/|wasi-proc|derivation-(?:table|job)\.ts|wasm-continuation|tree-check-wasm|log-service-runtime\.ts|quickjs-sandbox|quickjs-emscripten-core|log-session-recovery\.ts)/u
+/** What a session loads as it opens, side by side (`LogApplicationSession.open`): it is on no first list, and still comes before the page's first program call. */
+const ON_OPEN = ['packages/materializer/src/reducer-host-local.ts', 'packages/peer-session/src/content.ts', 'packages/peer-session/src/content-mirror.ts', 'packages/peer-session/src/machine-provider.ts']
 
 for (const [part, entries] of Object.entries(PAGE)) {
   it(`a page's ${part} starts with little code`, async () => {
@@ -33,19 +35,28 @@ for (const [part, entries] of Object.entries(PAGE)) {
       tsconfig: resolve(root, 'tsconfig.base.json'), absWorkingDir: root, external: ['binaryen'], outdir: 'out', write: false, metafile: true, logLevel: 'error',
       bundle: true, splitting: true, minify: true, format: 'esm', platform: 'browser', target: 'es2022',
     })
-    const first = new Set<string>()
-    const add = (file: string): void => {
-      if (first.has(file)) return
-      first.add(file)
-      for (const { kind, path, external } of metafile.outputs[file]!.imports) if (kind === 'import-statement' && external !== true) add(path)
+    const add = (files: Set<string>, file: string): Set<string> => {
+      if (files.has(file)) return files
+      files.add(file)
+      for (const { kind, path, external } of metafile.outputs[file]!.imports) if (kind === 'import-statement' && external !== true) add(files, path)
+      return files
     }
-    add(Object.entries(metafile.outputs).find(([, output]) => output.entryPoint === '<stdin>')![0])
+    const outputOf = (entryPoint: string): string => {
+      const found = Object.entries(metafile.outputs).find(([, output]) => output.entryPoint === entryPoint)?.[0]
+      if (found === undefined) throw new Error(`Nothing loads ${entryPoint} on its own`)
+      return found
+    }
+    const first = add(new Set(), outputOf('<stdin>'))
     const early = [...first].flatMap(file => Object.entries(metafile.outputs[file]!.inputs)).filter(([input, { bytesInOutput }]) => bytesInOutput > 1024 && LATER.test('/' + input)).map(([input]) => input)
     expect(early).toEqual([])
-    const files = outputFiles.filter(file => [...first].some(name => file.path === resolve(root, name))).map(file => file.contents)
-    expect(files).toHaveLength(first.size)
-    const gzip = files.reduce((sum, bytes) => sum + gzipSync(bytes).length, 0)
-    console.log(`page-size ${part}: ${files.reduce((sum, bytes) => sum + bytes.length, 0)} bytes, gzip ${gzip}`)
-    expect(gzip).toBeLessThanOrEqual(BUDGET.pageSize[part as keyof typeof PAGE])
+    const within = (what: keyof typeof BUDGET.pageSize, names: ReadonlySet<string>): void => {
+      const files = outputFiles.filter(file => [...names].some(name => file.path === resolve(root, name))).map(file => file.contents)
+      expect(files).toHaveLength(names.size)
+      const gzip = files.reduce((sum, bytes) => sum + gzipSync(bytes).length, 0)
+      console.log(`page-size ${what}: ${files.reduce((sum, bytes) => sum + bytes.length, 0)} bytes, gzip ${gzip}`)
+      expect.soft(gzip, what).toBeLessThanOrEqual(BUDGET.pageSize[what])
+    }
+    within(part as keyof typeof PAGE, first)
+    if (part === 'worker') within('open', ON_OPEN.reduce((files, entry) => add(files, outputOf(entry)), new Set(first)))
   })
 }

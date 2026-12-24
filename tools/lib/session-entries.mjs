@@ -19,6 +19,16 @@ export const pureExternals = [
 // `./passkey` for any page, also one without a log.
 const browserThreadNames = new Set(['browser', 'live-view', 'passkey']);
 
+/** `./browser` takes the live view from `./live-view`'s file: a page that uses both holds it once. */
+export const LIVE_VIEW = './live-view.mjs';
+/** @type {import('esbuild').Plugin} */
+const liveViewFile = {
+  name: 'live-view-file',
+  setup(b) {
+    b.onResolve({ filter: /^\.\/live-view\.js$/ }, args => args.kind === 'entry-point' ? undefined : { path: LIVE_VIEW, external: true, sideEffects: false });
+  },
+};
+
 /**
  * The entries that run anywhere, by name, as absolute paths.
  * @param {string} root
@@ -59,6 +69,7 @@ export async function bundlePortableEntries(root, outdir) {
     external: pureExternals,
     outExtension: { '.js': '.mjs' },
     chunkNames: browserThread ? 'chunks/browser-[name]-[hash]' : 'chunks/[name]-[hash]',
+    plugins: browserThread ? [liveViewFile] : [],
   });
   const [bundled, browserBundled] = await Promise.all([bundle(false), bundle(true)]);
   return { bundled, browserBundled };

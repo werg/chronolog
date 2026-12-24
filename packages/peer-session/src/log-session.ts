@@ -6657,16 +6657,25 @@ export class LogSession {
    * it lacks after all, after a restore from an older copy for example, it says so, and that one goes again with them.
    */
   async #giveSigned<R extends { readonly ok: boolean; readonly code?: unknown }>(items: readonly GivenEntry[], send: (items: readonly GivenEntry[], again: boolean) => Promise<readonly R[]>): Promise<readonly R[]> {
-    const known = (key: WholeKey): boolean => this.#keysThere.has(idOfKey(key)!)
-    const results = [...await send(items.map(({ entry, keys }) => ({ entry, keys: keys.filter(key => !known(key)) })), false)]
-    const again = [...results.keys()].filter(i => { const res = results[i]!; return !res.ok && res.code === 'KEY_NEEDED' && items[i]!.keys.some(known) })
+    const given = items.map(item => this.#withoutKnown(item)), results = [...await send(given, false)]
+    const again = [...results.keys()].filter(i => { const res = results[i]!; return !res.ok && res.code === 'KEY_NEEDED' && given[i]!.keys.length < items[i]!.keys.length })
     if (again.length > 0) {
       for (const i of again) for (const key of items[i]!.keys) this.#keysThere.delete(idOfKey(key)!)
       for (const [j, res] of (await send(again.map(i => items[i]!), true)).entries()) results[again[j]!] = res
     }
-    // The service answers without a key that it got from here, also one of somebody else (a keyring's)
-    for (const [i, res] of results.entries()) if (res.ok) { this.passKeys(items[i]!.keys); for (const key of items[i]!.keys) this.#keysThere.add(idOfKey(key)!) }
+    for (const [i, res] of results.entries()) if (res.ok) this.#noteThere(items[i]!)
     return results
+  }
+
+  /** `given` without the keys the service has, as far as this device knows. */
+  #withoutKnown<G extends GivenEntry>(given: G): G {
+    return { ...given, keys: given.keys.filter(key => !this.#keysThere.has(idOfKey(key)!)) }
+  }
+
+  /** The service took an entry with these keys. It answers without them, so one that came from here, such as a keyring's, is kept now. */
+  #noteThere({ keys }: GivenEntry): void {
+    this.passKeys(keys)
+    for (const key of keys) this.#keysThere.add(idOfKey(key)!)
   }
 
   /** Hand entries to the service. */
@@ -11650,8 +11659,12 @@ export class LogSession {
     await this.#entries.send({
       one: (domain, items) => this.#submitEntries(domain, items),
       all: async entries => {
-        const taken = await this.#withHostClock(() => host.submitTogether(this.logId, { entries }))
-        if (taken.ok) for (const [i, { copy }] of taken.entries.entries()) this.#handIn(entries[i]!.domain, copy, entries[i]!.entry)
+        const taken = await this.#withHostClock(() => host.submitTogether(this.logId, { entries: entries.map(e => this.#withoutKnown(e)) }))
+        // Refused, each goes by itself and hears what is wrong with it, a key the service lacks too
+        if (taken.ok) for (const [i, { copy }] of taken.entries.entries()) {
+          this.#handIn(entries[i]!.domain, copy, entries[i]!.entry)
+          this.#noteThere(entries[i]!)
+        }
         return taken.ok
       },
     })

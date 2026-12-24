@@ -1,5 +1,5 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
-import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, checkedEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
+import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, type CheckedEntry, checkedEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
@@ -3647,20 +3647,20 @@ export class LogService {
     const entries = page.entries ?? [], votes = page.votes ?? []
     if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
     const records = votesRecord(spec), keyOf = keysBeside(page.keys)
-    const read: NewEntry[] = []
-    for (const entry of votes as readonly Uint8Array[]) {
-      const given = { entry, keys: page.keys }, signers = await this.#signersOf(genesis.logId, given), vote = this.#readGiven(genesis.logId, records, given, signers)
-      if ('ok' in vote || !signers!.holds()) throw new Error('RESTORE_ENTRY_INVALID')
-      read.push(vote)
-    }
+    const whole = ({ row, entry: said }: CheckedEntry): NewEntry => ({ row, said, keys: signerKeys([row.entry!], keyOf) })
     return {
-      votes: read,
+      votes: (votes as readonly Uint8Array[]).map(entry => {
+        const checked = checkedEntry(genesis, records, entry, keyOf)
+        if (checked === null) throw new Error('RESTORE_ENTRY_INVALID')
+        return whole(checked)
+      }),
       entries: (entries as readonly StoredLogEntry[]).map(entry => {
         // Of one whose content the log took back there is the place alone
         const checked = entry?.entry instanceof Uint8Array ? checkedEntry(genesis, spec, entry.entry, keyOf) : null
         if (entry?.domain !== page.domain || (entry.entry === undefined ? !isStub(spec, entry) : checked === null)) throw new Error('RESTORE_ENTRY_INVALID')
-        const row = checked?.row ?? { domain: entry.domain, label: entry.label, id: entry.id, copy: entry.copy, at: entry.at, ...(entry.pruned === true ? { pruned: true as const } : {}) }
-        return { row, said: checked?.entry ?? null, keys: row.entry === undefined ? [] : signerKeys([row.entry], keyOf) }
+        if (checked !== null) return whole(checked)
+        const { domain, label, id, copy, at } = entry
+        return { row: { domain, label, id, copy, at, ...(entry.pruned === true ? { pruned: true as const } : {}) }, said: null, keys: [] }
       }),
     }
   }

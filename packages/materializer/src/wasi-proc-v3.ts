@@ -244,12 +244,21 @@ const FILETYPE_SYMBOLIC_LINK = 7
 
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
 
+/**
+ * The fields of a descriptor, and how each holds content: `linked` is stored and copied with the
+ * descriptor, `named` is not (`WasiProcV3Descriptor.image`), null is none.
+ */
+const DESCRIPTOR_CONTENT = {
+  format: null, profile: null, program: 'linked', packages: 'linked', image: 'named',
+  queriesLog: null, processes: null, maxMemoryBytes: null, maxFuel: null,
+} as const satisfies Readonly<Record<keyof WasiProcV3Descriptor, 'linked' | 'named' | null>>
+
 export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descriptor {
   if (!isRecord(value) || value.format !== WASI_PROC_V3_DESCRIPTOR_FORMAT || value.profile !== WASI_PROC_V3_PROFILE) {
     throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
   }
   for (const k of Object.keys(value)) {
-    if (!['format', 'profile', 'program', 'packages', 'image', 'queriesLog', 'processes', 'maxMemoryBytes', 'maxFuel'].includes(k)) {
+    if (!Object.hasOwn(DESCRIPTOR_CONTENT, k)) {
       throw new Error('WASI_PROC_V3_DESCRIPTOR_INVALID')
     }
   }
@@ -295,13 +304,24 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
   }
 }
 
-function descriptorLinks(d: WasiProcV3Descriptor): string[] {
-  const seen = new Set<string>([parseCasRef(d.program)])
-  if (d.packages !== undefined) {
-    for (const ref of Object.values(d.packages)) seen.add(parseCasRef(ref))
+/**
+ * The hashes of the content that a program needs to run. The descriptor's node links `linked`; `named`
+ * it only names, so a walk along links does not come there. Who keeps a program, copies it or says that
+ * they hold it takes both, each with all it links.
+ */
+export function wasiProcV3Needs(d: WasiProcV3Descriptor): { readonly linked: readonly string[]; readonly named: readonly string[] } {
+  const hashes = (how: 'linked' | 'named') => {
+    const seen = new Set<string>()
+    for (const [field, holds] of Object.entries(DESCRIPTOR_CONTENT)) {
+      const value = d[field as keyof WasiProcV3Descriptor]
+      if (holds !== how || value === undefined) continue
+      for (const ref of typeof value === 'object' ? Object.values(value) : [value as string]) seen.add(parseCasRef(ref))
+    }
+    return [...seen].sort()
   }
-  return [...seen].sort()
+  return { linked: hashes('linked'), named: hashes('named') }
 }
+
 
 export async function putWasiProcV3Descriptor(
   cas: ContentAddressedStore,
@@ -314,7 +334,7 @@ export async function putWasiProcV3Descriptor(
   const program = await cas.get(parseCasRef(d.program), partition)
   const memory = program === null ? undefined : continuationProgramMemory(program.bytes)
   if (memory !== undefined) assertContinuationProgramAdmitted(memory, d.maxMemoryBytes)
-  return casRef(await cas.put(utf8(canonicalJson(d as unknown as JsonValue)), descriptorLinks(d), partition))
+  return casRef(await cas.put(utf8(canonicalJson(d as unknown as JsonValue)), wasiProcV3Needs(d).linked, partition))
 }
 
 export async function readWasiProcV3Descriptor(
@@ -326,7 +346,7 @@ export async function readWasiProcV3Descriptor(
   const node = await cas.get(hash, partition)
   if (node === null) throw new MissingDependencyError(hash, 'cas')
   const d = validateWasiProcV3Descriptor(JSON.parse(decodeUtf8(node.bytes)))
-  const expectedLinks = descriptorLinks(d)
+  const expectedLinks = wasiProcV3Needs(d).linked
   if (!equalBytes(node.bytes, utf8(canonicalJson(d as unknown as JsonValue))) ||
       node.links.length !== expectedLinks.length ||
       node.links.some((l, i) => l !== expectedLinks[i])) {

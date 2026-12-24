@@ -44,7 +44,7 @@ of them, but doesn't have to be.
 Authored order is `(authorTime, factId)` for every domain, including the authority domain. A fact's
 author time is part of what its author signs. Envelopes of a private domain carry the inner fact's
 author time in clear unless the domain's privacy seals it (`privacy.authorTime: 'sealed'`). Then a
-replica learns it only by decrypting the envelope, and a blind signer doesn't learn it.
+replica learns it only by opening the entry, and a blind signer doesn't learn it.
 
 **The author's clock.** An author signs `authorTime = max(now, last own authorTime + 1, newest
 time any signer has closed there + 1, newest fact time it holds in the domain or the authority
@@ -146,7 +146,7 @@ late write on a copy of the state, then its own newer writes to those topics on 
 - One would change something (a second entry of a list, a newer edit of the same record): the late
   write and the newer ones are written again now, in their old order. "Newer" is followed from write
   to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
-  another that moves (`assumes`) names the new one. Nothing limits how many move. With more than 256
+  another that moves (`expects`) names the new one. Nothing limits how many move. With more than 256
   newer ones the device doesn't try first whether the late one disturbs them: they all move.
 - One would change something and has to keep its place: it is in the log, or its date was asked for.
   Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
@@ -777,7 +777,7 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 
 A service is an untrusted peer with storage. It:
 
-- stores facts, envelopes, votes, content, lockboxes and checkpoints;
+- stores entries, votes, content, lockboxes and checkpoints;
 - serves them over plain HTTP: immutable `GET`s for content, cursor pages for facts and votes;
 - refuses writes it can show are unauthorized under its own provisional authority fold, to protect
   its storage, and rate-limits ingress by its own clock (a local decision);
@@ -1030,7 +1030,7 @@ stands and still uses `op.finalized()`, `whenFinal` or `queryFinal` for what nee
 | Part | Values | Source |
 | --- | --- | --- |
 | `ordering` | `state`: `final` when the state folds final facts only, else `provisional`; `finalThroughMs`; counts `final` (a checkpoint's facts included), `provisional` (folded on top, not final) and `refused` | The fold's final prefix and the domain's decisions: `final` is `finality(domain).finalCount`, `refused` its `refused`, and each provisional fact is `accepted` or `provisional` in `factStatus` |
-| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose claim a principal entitled to anchor it signed (`checkpoints.trust`) |
+| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose root enough of the log's signers voted for (`checkpoints.trust`) |
 | `availability` | `history-complete`, `checkpoint` (nothing held at or before its cut) or `pruned` (the service dropped history this device had not read) | The checkpoint base and `prunedBehind` |
 
 The authority domain is not a domain a view shows (`undefined`); `finality('authority')` reports
@@ -1120,13 +1120,12 @@ frontier digest.
   from it (a silent source asked alongside holds nothing up), kept and served on, and one nobody
   holds is unavailable at once while its domain's writes still fold; facts dated before the genesis
   are refused (`before_genesis`) at once on every replica and after a reopen, and a service refuses
-  to store one. Then a notary policy with a relay that reverses entries, drops statements and forges one
+  to store one. Then a notary policy with a relay that reverses entries, drops votes and forges one
   under a key the policy does not name: the order and the cut match the honest replica's.
-  `log-anchors.test.ts` unit-tests chains, votes, quorums (an accepting and a refusing quorum overlap
-  in more than `e` signers), one equivocator of four, cuts with late and hidden listings, and facts
-  before the genesis. Each decision there is checked against the same call over the verifier's state
-  (`AnchorChains`). `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
-  `log-peer-facts.test.ts` rejects forged facts and statements from a peer. The `guest limits in
+  `log-anchors.test.ts` checks the quorums of a policy (an accepting and a refusing quorum overlap
+  in more than `e` signers); `vote-book.test.ts`, `vote-decision.test.ts` and `vote-closing.test.ts`
+  check chains, decisions and closings. `finality-verifiers.test.ts` covers the jet's ratchet and proposal.
+  `log-peer-facts.test.ts` rejects a forged fact and a forged vote from a peer. The `guest limits in
   the fold` tests in `log-guest-writes.test.ts`: on an owners-finality log, a guest's write the service refused and an
   owner received over a link leaves `[a, b]` folded and final on every replica, a fresh one included;
   a third write is re-authored and lands in the next window, also when the device restarts between

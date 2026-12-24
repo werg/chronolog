@@ -261,7 +261,7 @@ A checkpoint is a header with the root of a domain's state at its final cut, sig
 - **The next checkpoint** uploads the parts that are new.
 - **Nothing under a root changes by time alone.** The same entries give the same root, however late somebody makes it. What has to grow old, such as the statement that a quiet log is
   still up to date, stands in the signed header and not under the root.
-- Beside the root the header has what a device needs to go on with the signers' statements (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
+- Beside the root the header has what a device needs to go on with the signers' votes (docs/FINALITY.md). It can differ between two devices, so it is not under the root.
 
 ## 5. What a page author or an agent notices
 
@@ -370,7 +370,7 @@ the tree covers, content is the databases' own nodes:
 | Wall, 300 posts in a list | 99,521 | 9 pages, 109 KB (29 KB) | all 9 | none | none |
 | The same posts as an object by id | | 11 pages, 129 KB (31 KB) | 2 pages, 21 KB (5 KB) | none | none |
 
-The state today is the checkpoint's header with its topics; it also has what a device needs to go on with the signers' statements, which the pages do not have.
+The state today is the checkpoint's header with its topics; it also has what a device needs to go on with the signers' votes, which the pages do not have.
 
 - **For pages with a database the tree itself saves little.** What saves is that each node is encrypted by itself. Today a *private* chat of 300 messages is one block of about
   700 KB, written and read whole (computed from the parts). Then a write adds about 15 KB.
@@ -703,6 +703,7 @@ another log can all use it. (In workerd install `tree-check.wasm` and the ML-DSA
 
 - *The log's steps,* each with the entries that made it: the ask and the words to it. The function takes them by the same rule as the log (`askSigners`, `saySigners`), so in the end it knows who signs now.
 - *Votes* under the last step, each with only its parts `under` and `root` ([The format of an entry, §11](ENTRY_FORMAT.md)). Who counts is on the domain's list `roots:<domain>`, or on `roots` where it has none of its own.
+- *The keys* of those who signed the steps' entries and the votes, whole and each once (`keys`). The function hashes each and matches it to the id it is named by.
 - *The path's proof* against the root that the votes agree on (§8.7).
 
 In a domain that a committee orders in batches it is the same: its members sign such votes too, and the cut is the date of a batch. They may leave some out, so the cut can be older than the last batch.
@@ -716,7 +717,7 @@ In a domain that a committee orders in batches it is the same: its members sign 
 | `step` | The step of the log that names these signers |
 | `signers` | Where the next check can start, so that a long chain is walked once |
 
-**The steps alone:** `walkSteps(from, steps)` gives who signs after them, for whoever has no path yet, such as a new device. `checkPath` calls the same function. Before anybody believes that list, enough
+**The steps alone:** `walkSteps(from, steps, keyOf)` gives who signs after them, for whoever has no path yet, such as a new device. `keyOf` finds a whole key by its id. `checkPath` calls the same function. Before anybody believes that list, enough
 of its signers have to have signed a root under its step.
 
 **What it doesn't show:**

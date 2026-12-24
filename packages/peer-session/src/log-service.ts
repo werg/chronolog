@@ -120,7 +120,7 @@ export {
   type TransferredCasNode,
   type SettledCommand,
 } from './log-session.js'
-export { restoreLog, type LogHistorySource } from './log-session-recovery.js'
+export { restoreLog, type LogHistorySource } from './log-restore.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
 export { FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
