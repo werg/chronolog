@@ -3,6 +3,7 @@
  * (docs/WASM_CONTINUATIONS.md). A state it is given is taken as it is: that is no evidence that the
  * state is correct. `compileWasmContinuation` makes the programs.
  */
+import { keptProgramBytes } from '@chronolog/kernel'
 import { canPause, pausable, type PausedReads, pausingImports } from './wasm-paused-reads.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { assertCallsOffered, type DeclaredCalls, declaredCalls, offersModule } from './wasm-call-types.js'
@@ -430,8 +431,9 @@ const cachedCommitments = new WeakMap<WasmContinuationProgram, string>()
 
 /**
  * Mark an immutable CAS-loaded `WasmContinuationProgram` as deeply frozen so repeated quanta skip
- * defensive cloning of its `globals` / `entries` (e.g. CPython's 7,192 exports) and reuse its
- * memoized cryptographic `programCommitment`.
+ * defensive cloning of its `globals` / `entries` (e.g. CPython's 7,192 exports) and of its bytes, check
+ * them against its hashes once, and reuse its memoized cryptographic `programCommitment`. Whoever
+ * freezes a program changes its bytes no more.
  */
 export function freezeContinuationProgram<T extends WasmContinuationProgram>(program: T): T {
   if (frozenPrograms.has(program)) return program
@@ -533,37 +535,74 @@ interface WarmContinuationInstance {
   readonly parkedAtMs: number
 }
 
-const MAX_WARM_INSTANCES = 2
-const MAX_WARM_MEMORY_BYTES = 160 * 1024 * 1024
-const WARM_INSTANCE_TTL_MS = 90_000
+/** Each kept instance also holds address space and compiled code that its bytes do not say. */
+const MAX_WARM_INSTANCES = 16
+/** How long a program is kept after its last step while somebody looks at the page (`setWarmContinuationIdle`). */
+const WARM_INSTANCE_IDLE_MS = 15 * 60_000
+let warmLimitBytes: number | undefined
+let warmIdleMs = WARM_INSTANCE_IDLE_MS
+let warmListener: ((kept: KeptPrograms) => void) | undefined
+const warmBytes = (): number => warmLimitBytes ??= keptProgramBytes()
+
+/** The programs a thread keeps between their steps: the checkpoints they stand at (hashes), and the memory they hold. */
+export interface KeptPrograms { readonly checkpoints: readonly string[]; readonly bytes: number }
+
+/** Hear of every change of what is kept here (a reducer worker tells its host, which sends a program's next step there). */
+export function onWarmContinuations(listener: ((kept: KeptPrograms) => void) | undefined): void { warmListener = listener }
+const warmChanged = (): void => {
+  // A checkpoint's key ends with its reference, and that with its hash
+  warmListener?.({ checkpoints: [...warmInstances.keys()].map(key => key.slice(-64)), bytes: warmInstanceBytes })
+}
+/** How much memory the kept instances may hold (undefined: what suits the device). */
+export function setWarmContinuationBytes(bytes: number | undefined): void {
+  warmLimitBytes = bytes
+  freeWarmContinuations(warmBytes())
+}
+/** How long an instance is kept after its last step, from now on. */
+export function setWarmContinuationIdle(ms: number): void {
+  warmIdleMs = ms
+  if (warmEvictTimer !== null) clearTimeout(warmEvictTimer)
+  warmEvictTimer = null
+  evictIdleWarm()
+}
+/** Let go of the oldest kept instances until they hold at most `bytes`. */
+export function freeWarmContinuations(bytes: number): void {
+  const before = warmInstances.size
+  shrinkWarmInstances(MAX_WARM_INSTANCES, bytes)
+  if (warmInstances.size !== before) warmChanged()
+}
 const warmInstances = new Map<string, WarmContinuationInstance>()
 let warmInstanceBytes = 0
 let warmEvictTimer: ReturnType<typeof setTimeout> | null = null
 
 function scheduleWarmEviction(): void {
   if (warmEvictTimer !== null || warmInstances.size === 0) return
-  warmEvictTimer = setTimeout(() => {
-    warmEvictTimer = null
-    const now = Date.now()
-    for (const [k, entry] of warmInstances) {
-      if (now - entry.parkedAtMs >= WARM_INSTANCE_TTL_MS) {
-        warmInstances.delete(k)
-        warmInstanceBytes -= entry.accountingBytes
-      }
-    }
-    scheduleWarmEviction()
-  }, WARM_INSTANCE_TTL_MS)
+  // They lie in the order they were parked in
+  const due = warmInstances.values().next().value!.parkedAtMs + warmIdleMs - Date.now()
+  warmEvictTimer = setTimeout(() => { warmEvictTimer = null; evictIdleWarm() }, Math.max(1, due))
   ;(warmEvictTimer as { unref?: () => void }).unref?.()
+}
+function evictIdleWarm(): void {
+  const now = Date.now(), before = warmInstances.size
+  for (const [k, entry] of warmInstances) {
+    if (now - entry.parkedAtMs < warmIdleMs) break
+    warmInstances.delete(k)
+    warmInstanceBytes -= entry.accountingBytes
+  }
+  if (warmInstances.size !== before) warmChanged()
+  scheduleWarmEviction()
 }
 
 /** Release all cached live Wasm continuation instances (e.g. on session close or test teardown). */
 export function clearWarmContinuationInstances(): void {
+  const held = warmInstances.size > 0
   warmInstances.clear()
   warmInstanceBytes = 0
   if (warmEvictTimer !== null) {
     clearTimeout(warmEvictTimer)
     warmEvictTimer = null
   }
+  if (held) warmChanged()
 }
 
 /**
@@ -608,6 +647,7 @@ function takeWarmInstance(
   // Move semantics: always remove on lookup so concurrent runs/branches can never alias memory.
   warmInstances.delete(key)
   warmInstanceBytes -= entry.accountingBytes
+  warmChanged()
   if (
     !allowedModules.includes(entry.module) ||
     entry.commitment !== commitment ||
@@ -642,17 +682,19 @@ export function warmContinuationInstances(): { readonly count: number; readonly 
 function parkWarmInstanceEntry(parked: WarmContinuationInstance): void {
   // The snapshot only saves the next step the work of finding what changed: a large program goes without it
   const { snapshotMemory: _, ...bare } = parked
-  const entry = parked.accountingBytes > MAX_WARM_MEMORY_BYTES ? { ...bare, accountingBytes: parked.imageBytes } : parked
-  if (entry.accountingBytes > MAX_WARM_MEMORY_BYTES) return
+  const entry = parked.accountingBytes > warmBytes() ? { ...bare, accountingBytes: parked.imageBytes } : parked
+  // A program is taken out for its step, which the listener has not heard of yet
+  if (entry.accountingBytes > warmBytes()) { warmChanged(); return }
   const existing = warmInstances.get(entry.key)
   if (existing !== undefined) {
     warmInstances.delete(entry.key)
     warmInstanceBytes -= existing.accountingBytes
   }
-  shrinkWarmInstances(MAX_WARM_INSTANCES - 1, MAX_WARM_MEMORY_BYTES - entry.accountingBytes)
+  shrinkWarmInstances(MAX_WARM_INSTANCES - 1, warmBytes() - entry.accountingBytes)
   warmInstances.set(entry.key, entry)
   warmInstanceBytes += entry.accountingBytes
   scheduleWarmEviction()
+  warmChanged()
 }
 
 const ERRNO_NOSYS_WARM = 52
@@ -990,11 +1032,15 @@ async function areNamed(bytes: Uint8Array, hash: string): Promise<boolean> {
   return true
 }
 
-/** Whether nobody else can change the bytes of `program`: they are the ones kept here. */
-const ownsBytes = (program: WasmContinuationProgram): boolean => verifiedPrograms.get(program.preparedHash) === program.prepared &&
+/** The bytes of frozen programs that were checked, each with the hash that names it. */
+const checkedBytes = new WeakMap<Uint8Array, string>()
+
+/** Whether nobody else can change the bytes of `program`: it is frozen, or they are the ones kept here. */
+const ownsBytes = (program: WasmContinuationProgram): boolean => frozenPrograms.has(program) || verifiedPrograms.get(program.preparedHash) === program.prepared &&
   ((precompiledPrograms.has(program) && compiled.has(program.moduleHash)) || verifiedPrograms.get(program.moduleHash) === program.bytes)
 const withOwnBytes = (program: WasmContinuationProgram): WasmContinuationProgram => {
   const own = (bytes: Uint8Array, hash: string): Uint8Array => verifiedPrograms.get(hash) === bytes ? bytes : new Uint8Array(bytes)
+  perfCount('wasm-continuation.program-copy')
   const copy = { ...program, bytes: own(program.bytes, program.moduleHash), prepared: own(program.prepared, program.preparedHash) }
   if (precompiledPrograms.has(program)) precompiledPrograms.add(copy)
   return copy
@@ -1002,8 +1048,15 @@ const withOwnBytes = (program: WasmContinuationProgram): WasmContinuationProgram
 
 /** Whether the module and the source of `program` (the caller's, captured) are the bytes its hashes name. */
 async function hasIdentity(program: WasmContinuationProgram): Promise<boolean> {
-  if (!(await areNamed(program.prepared, program.preparedHash))) return false
-  return (precompiledPrograms.has(program) && compiled.has(program.moduleHash)) || areNamed(program.bytes, program.moduleHash)
+  const frozen = frozenPrograms.has(program)
+  const named = async (bytes: Uint8Array, hash: string): Promise<boolean> => {
+    if (frozen && checkedBytes.get(bytes) === hash) return true
+    if (!(await areNamed(bytes, hash))) return false
+    if (frozen) checkedBytes.set(bytes, hash)
+    return true
+  }
+  if (!(await named(program.prepared, program.preparedHash))) return false
+  return (precompiledPrograms.has(program) && compiled.has(program.moduleHash)) || named(program.bytes, program.moduleHash)
 }
 
 /** Side modules compile while the main runs, inside its `dlopen`, unless `precompileSideModule` compiled them before. */
@@ -1293,7 +1346,7 @@ export async function runContinuationParts(
   }
   const memory = memoryExport(instance, PAUSE_MEMORY)
   // The kept ones and this one together stay within the bound, or this one is alone
-  if (canUseWarmCache && (warmHit === undefined || promotedFromWarm !== undefined)) shrinkWarmInstances(MAX_WARM_INSTANCES, Math.max(0, MAX_WARM_MEMORY_BYTES - Math.max(imageBytes, memory.buffer.byteLength)))
+  if (canUseWarmCache && (warmHit === undefined || promotedFromWarm !== undefined)) shrinkWarmInstances(MAX_WARM_INSTANCES, Math.max(0, warmBytes() - Math.max(imageBytes, memory.buffer.byteLength)))
   const fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
   const calls = new StoppableCalls(modules)
 

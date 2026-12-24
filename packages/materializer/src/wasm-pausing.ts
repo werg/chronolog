@@ -382,7 +382,7 @@ function readSource(bytes: Uint8Array, maxPages: number, linking: PausingOptions
           table = limits(s)
           break
         }
-        case 5: { const { min, max } = limits(s); memory = { min, max: Math.min(max ?? maxPages, maxPages) }; break }
+        case 5: { if (memory !== null) reject('several_memories'); const { min, max } = limits(s); memory = { min, max: Math.min(max ?? maxPages, maxPages) }; break }
         case 6: { const type = numeric(s.byte()), mutable = s.byte() === 1; globals.push({ type, mutable, init: constant(s, body) }); break }
         case 7: { const name = s.name(), kind = s.byte(); if (name.startsWith(PAUSE_MODULE)) reject('reserved_export'); exports.push({ name, kind, index: s.u32() }); break }
         case 9: {

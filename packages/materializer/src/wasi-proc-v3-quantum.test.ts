@@ -563,6 +563,25 @@ it('resumes a process with a 30 MiB memory image from a cold store', async () =>
   expect(resumed).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok\n' })
 }, 120_000)
 
+it('takes a stored program as it is at every step, without a copy', async () => {
+  const module = binaryen.parseText(`(module (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") 1) (func (export "_start") (loop $l (drop (call $wait (i32.const 0))) (br $l))))`)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), maxMemoryBytes = 1 << 20
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(module.emitBinary(), { allowWasi: true, maxMemoryBytes }), 'public')
+  module.dispose()
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes, maxFuel: 1_000_000 }
+  const before = perfCounters()
+  let at: { checkpointRoot?: string } = {}
+  for (let i = 0; i < 4; i++) {
+    at = (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', quantumFuel: 100_000, ...at } } })).output as typeof at
+    expect(at.checkpointRoot).toBeDefined()
+    at = { checkpointRoot: at.checkpointRoot! }
+  }
+  const more = (name: string) => (perfCounters()[name] ?? 0) - (before[name] ?? 0)
+  // Its module and its source are each checked once
+  expect({ copies: more('wasm-continuation.program-copy'), checks: more('wasm-continuation.program-hash') }).toEqual({ copies: 0, checks: 2 })
+})
+
 // `/dev/chronolog`: a program writes one JSON request (here in two pieces), reads the whole answer,
 // and finds end of file after it. `pause` waits for input between the write and the read, so a
 // resident process holds the answer across a checkpoint.

@@ -425,7 +425,8 @@ high; wall times are indicative, the test pins counters only):
   stays under 1 ms for ordinary reduces.
 - Workers start on demand: the first when a page log opens its sandbox (calls run in process until
   it listens), more only while every worker is busy (one per waiting call, one spare after 100 ms
-  of all-busy), and a worker beyond the first stops after 30 s idle. Sequential warm calls never
+  of all-busy), and a worker beyond the first stops after 30 s idle, unless it keeps a program between
+  two steps. Sequential warm calls never
   start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
 - WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
   (`ReducerSandbox.runJob`); a worker runs them with the session's live worker-safe jets

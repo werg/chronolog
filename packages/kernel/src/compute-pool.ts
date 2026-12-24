@@ -84,13 +84,15 @@ export interface ComputeBatchOptions {
 
 export interface ComputeEnvironment {
   readonly hardwareConcurrency?: number
+  /** `navigator.deviceMemory`: gigabytes, rounded by the browser. */
+  readonly deviceMemory?: number
   readonly mobile?: boolean
 }
 
-function detectEnvironment(): ComputeEnvironment {
-  const nav = (globalThis as { readonly navigator?: { readonly hardwareConcurrency?: number; readonly userAgent?: string; readonly userAgentData?: { readonly mobile?: boolean } } }).navigator
+export function detectEnvironment(): ComputeEnvironment {
+  const nav = (globalThis as { readonly navigator?: { readonly hardwareConcurrency?: number; readonly deviceMemory?: number; readonly userAgent?: string; readonly userAgentData?: { readonly mobile?: boolean } } }).navigator
   const mobile = nav?.userAgentData?.mobile ?? (typeof nav?.userAgent === 'string' && /Mobi|Android|iPhone|iPad/u.test(nav.userAgent))
-  return { ...(nav?.hardwareConcurrency === undefined ? {} : { hardwareConcurrency: nav.hardwareConcurrency }), mobile }
+  return { ...(nav?.hardwareConcurrency === undefined ? {} : { hardwareConcurrency: nav.hardwareConcurrency }), ...(nav?.deviceMemory === undefined ? {} : { deviceMemory: nav.deviceMemory }), mobile }
 }
 
 /** How many workers a pool may run: hardwareConcurrency − 1, at least 1, and 1 on a phone. */
@@ -99,6 +101,19 @@ export function computePoolCap(env: ComputeEnvironment = detectEnvironment()): n
   const cores = env.hardwareConcurrency
   if (cores === undefined || !Number.isFinite(cores)) return 1
   return Math.max(1, Math.floor(cores) - 1)
+}
+
+const MB = 1 << 20
+
+/**
+ * How much memory the programs kept between their steps may take on this device: a sixteenth of what the browser
+ * says it has, 512 MB where it doesn't say, 160 MB on a phone. At most 1 GB.
+ */
+export function keptProgramBytes(env: ComputeEnvironment = detectEnvironment()): number {
+  if (env.mobile === true) return 160 * MB
+  const gb = env.deviceMemory
+  if (gb === undefined || !Number.isFinite(gb)) return 512 * MB
+  return Math.min(1024, Math.max(160, Math.floor(gb * 64))) * MB
 }
 
 /** Run one task by its definition (a worker's or the in-process endpoint's side). */

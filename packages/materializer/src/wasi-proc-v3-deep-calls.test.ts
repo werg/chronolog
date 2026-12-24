@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { compileDeepCalls } from './wasm-deep-calls.js'
 
 // A command compiled with `compileDeepCalls` keeps the frames of nested calls in a second memory.
@@ -46,9 +46,9 @@ async function descriptor(cas: ContentAddressedStore, program: Uint8Array, child
   }
   return { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: await store(program), ...limits, packages }
 }
-const run = async (program: Uint8Array, child?: Uint8Array): Promise<unknown> => {
+const run = async (program: Uint8Array, child?: Uint8Array, kind: Pick<WasiProcV3Descriptor, 'processes'> = {}): Promise<unknown> => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  return (await executeWasiProcV3({ cas, descriptor: await descriptor(cas, program, child), partition: 'public', context: {}, inputs: { args: ['nest'] } })).output
+  return (await executeWasiProcV3({ cas, descriptor: { ...await descriptor(cas, program, child), ...kind }, partition: 'public', context: {}, inputs: { args: ['nest'] } })).output
 }
 
 describe('commands compiled for deep calls', () => {
@@ -68,9 +68,17 @@ describe('commands compiled for deep calls', () => {
     expect(output).toMatchObject({ status: 'exited', exitCode: 20_000 % 101 })
   })
 
-  it('cannot fork: a copy has the first memory only', async () => {
-    const forks = nest(5, '(import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))')
-    expect(await run(forks)).toMatchObject({ exitCode: 5 })
-    expect(await run((await compileDeepCalls(forks, frames)).bytes)).toEqual({ rejected: 'wasi:module_rejected' })
+  it('cannot fork: `fork` is not there for a program whose frames are in a second memory', async () => {
+    // Exits with what `fork` answers, or 77 as the child
+    const forks = wasm(`(module
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+      (memory (export "memory") 1 2)
+      (func $down (param i32) (result i32) (if (result i32) (local.get 0) (then (i32.add (i32.const 1) (call $down (i32.sub (local.get 0) (i32.const 1))))) (else (i32.const 0))))
+      (func (export "_start") (local i32) (i32.store (i32.const 68) (call $down (i32.const 9))) (local.set 0 (call $fork (i32.const 0) (i32.const 64)))
+        (if (i32.eqz (i32.or (local.get 0) (i32.load (i32.const 64)))) (then (call $exit (i32.const 77))))
+        (call $exit (local.get 0))))`)
+    expect(await run(forks, undefined, { processes: WASI_PROC_V3_PROCESSES_V1 })).toMatchObject({ exitCode: 0 })
+    expect(await run((await compileDeepCalls(forks, frames)).bytes, undefined, { processes: WASI_PROC_V3_PROCESSES_V1 })).toMatchObject({ exitCode: 52 })
   })
 })

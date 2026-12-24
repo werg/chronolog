@@ -13,7 +13,7 @@
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
+import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -195,6 +195,8 @@ export type ToWorker =
   | { readonly t: 'close'; readonly sid: number }
   | { readonly t: 'sqlite'; readonly module: WebAssembly.Module | null }
   | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
+  /** About the programs a worker keeps between their steps: how long from now on, and at once at most `bytes` of them. */
+  | { readonly t: 'keep'; readonly idleMs?: number; readonly bytes?: number }
   | { readonly t: 'merkle-memory'; readonly rootHash: string; readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }
   /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
   | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
@@ -218,6 +220,8 @@ export type FromWorker =
   | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:machine' | 'chronolog:sqlite'; readonly logId: string | null }
   /** A compiled WASI continuation module produced on a worker: broadcast to sibling workers. */
   | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
+  /** The programs this worker keeps between their steps, whenever they change (`KeptPrograms`). */
+  | { readonly t: 'kept'; readonly checkpoints: readonly string[]; readonly bytes: number }
   | {
     readonly t: 'done'
     readonly id: number
@@ -467,6 +471,15 @@ export const NESTED_WORKERS = 8
 /** How long a queued `long` call waits before it ranks with `ingest` (`WorkerReducerHostOptions.agingMs`). */
 export const LONG_AGING_MS = 2_000
 
+/** How long a program stays in memory after its last step while its page is seen, and while it is hidden (on a phone: not at all). */
+export const KEPT_IDLE_MS = 15 * 60_000, KEPT_IDLE_HIDDEN_MS = 30_000
+
+/** The checkpoint (its hash) a job's step goes on from, if it is a step of a process. */
+function resumesAt(job: DerivationJob): string | undefined {
+  const quantum = (job as { readonly inputs?: { readonly quantum?: { readonly checkpointRoot?: unknown } } }).inputs?.quantum
+  return typeof quantum?.checkpointRoot === 'string' ? quantum.checkpointRoot.slice(-64) : undefined
+}
+
 /** Host reads that run more work on the pool while the asking call keeps its worker. */
 const NESTING_READS: ReadonlySet<HostReadKind> = new Set<HostReadKind>(['derive', 'topicQuery'])
 
@@ -574,6 +587,9 @@ class PoolWorker {
   readonly opened = new Map<number, SandboxMirror>()
   #sentQuickjs = new WeakSet<WebAssembly.Module>()
   #sentSqlite: WebAssembly.Module | null | undefined = undefined
+  /** The programs it keeps between their steps, by the checkpoint each stands at (its hash). */
+  kept: ReadonlySet<string> = new Set()
+  keptBytes = 0
   /** Calls handed to this worker that have not finished (`WorkerReducerHost.acquire`). */
   inFlight = 0
   /** Host reads being served that run nested work on the pool (`NESTING_READS`): the worker waits, it does not compute. */
@@ -633,6 +649,11 @@ class PoolWorker {
     try {
       this.endpoint.postMessage({ t: 'merkle-memory', rootHash, bytes, ...(leafPages !== undefined ? { leafPages } : {}) })
     } catch { /* optional cache hint */ }
+  }
+
+  /** What of its programs it may go on keeping (`{ t: 'keep' }`). */
+  keep(what: { readonly idleMs?: number; readonly bytes?: number }): void {
+    if (this.ready) this.endpoint.postMessage({ t: 'keep', ...what } satisfies ToWorker)
   }
 
   open(sid: number, options: QuickJsSandboxOptions): SandboxMirror {
@@ -733,6 +754,7 @@ class PoolWorker {
       // Seed once, before queued jobs. Subsequent insertions are pushed directly.
       for (const [hash, module] of this.#host.wasmContinuations) this.shareContinuation(hash, module)
       for (const [hash, entry] of this.#host.merkleMemories) this.shareMerkleMemory(hash, entry.bytes, entry.leafPages)
+      if (this.#host.keptIdleMs !== undefined) this.keep({ idleMs: this.#host.keptIdleMs })
       this.#flush()
       this.#host.workerReady(this)
       return
@@ -788,6 +810,12 @@ class PoolWorker {
     if (message.t === 'use') { this.#host.noteUse(message.sid, message.builtin, message.logId); return }
     if (message.t === 'wasm-continuation') {
       this.#host.useWasmContinuation(message.moduleHash, message.module, this.endpoint)
+      return
+    }
+    if (message.t === 'kept') {
+      this.kept = new Set(message.checkpoints)
+      this.keptBytes = message.bytes
+      this.#host.programsKept(this)
       return
     }
     const pending = this.#pending.get(message.id)
@@ -991,7 +1019,7 @@ class WorkerSandbox implements ReducerSandbox {
       // A derivation job is long work from its start: by default it waits behind everything else;
       // one a call waits on takes that call's priority and never queues (`DeriveScheduling`)
       if (env.background === true && !this.#host.parallel) throw new ComputeSkippedError(job.kind)
-      const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true })
+      const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true, checkpoint: resumesAt(job) })
       this.#host.markJob(worker)
       try {
         if (env.background === true && worker.loopback) throw new ComputeSkippedError(job.kind)
@@ -1171,6 +1199,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     this.#sqliteWasm = options.sqliteWasmModule ?? null
     this.#cap = options.spawn === undefined ? 0 : Math.max(1, Math.floor(options.maxWorkers ?? computePoolCap()))
     this.#ceiling = this.#cap + Math.max(0, Math.floor(options.nestedWorkers ?? NESTED_WORKERS))
+    this.#document?.addEventListener('visibilitychange', this.#visibilityChanged)
   }
 
   /** The most workers not waiting on a nested run (0: no workers, every call in process). */
@@ -1434,8 +1463,35 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     }
   }
 
-  #free(): PoolWorker | undefined {
-    return this.#workers.find(w => w.ready && !w.busy)
+  /** A worker with nothing to run: the one that keeps the program standing at `checkpoint`, if it is free. */
+  #free(checkpoint?: string): PoolWorker | undefined {
+    const free = (w: PoolWorker): boolean => w.ready && !w.busy
+    return (checkpoint === undefined ? undefined : this.#workers.find(w => free(w) && w.kept.has(checkpoint))) ?? this.#workers.find(free)
+  }
+
+  /**
+   * What `worker` keeps changed. Each worker bounds its own; together they hold no more than the device should
+   * (`keptProgramBytes`): beyond that the ones that ran least recently let go first.
+   */
+  programsKept(worker: PoolWorker): void {
+    let over = this.#workers.reduce((sum, w) => sum + w.keptBytes, 0) - keptProgramBytes()
+    for (const other of [...this.#workers].sort((a, b) => a.busySince - b.busySince)) {
+      if (over <= 0) return
+      if (other === worker || other.keptBytes === 0) continue
+      const bytes = Math.max(0, other.keptBytes - over)
+      over -= other.keptBytes - bytes
+      other.keep({ bytes })
+    }
+  }
+
+  /** How long workers keep a program after its last step, once the page was hidden or shown again. */
+  keptIdleMs: number | undefined
+  readonly #document = typeof globalThis.document?.addEventListener === 'function' ? globalThis.document : null
+  readonly #visibilityChanged = (): void => {
+    // A phone's browser ends a page behind another app first if it holds much memory
+    const hidden = this.#document?.visibilityState === 'hidden'
+    this.keptIdleMs = !hidden ? KEPT_IDLE_MS : detectEnvironment().mobile === true ? 0 : KEPT_IDLE_HIDDEN_MS
+    for (const worker of [...this.#workers, ...this.#loopback === null ? [] : [this.#loopback]]) worker.keep({ idleMs: this.keptIdleMs })
   }
 
   /**
@@ -1450,11 +1506,11 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
    * (`#armLongFallback`). An `opportunistic` task takes a free worker or is skipped. Where a call
    * runs never changes its result.
    */
-  async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string } = {}): Promise<PoolWorker> {
+  async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string; readonly checkpoint?: string | undefined } = {}): Promise<PoolWorker> {
     if (this.#closed) throw new Error('REDUCER_HOST_CLOSED')
     // `inProcess`: the in-process endpoint (a call that must keep this thread's jets)
     if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker(), priority)
-    const free = this.#free()
+    const free = this.#free(options.checkpoint)
     if (free !== undefined) {
       this.#take(free, priority)
       this.#armSpare()
@@ -1543,7 +1599,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   /** Stop an idle worker while another is free too (the first one always stays). */
   #reap(worker: PoolWorker): void {
     if (worker.busy || worker.dead || worker === this.#workers[0]) return
-    if (this.#workers.filter(w => w.ready && !w.busy).length < 2) {
+    // One that keeps a program stays until it has let go of it
+    if (worker.keptBytes > 0 || this.#workers.filter(w => w.ready && !w.busy).length < 2) {
       worker.armIdle(this.#options.idleMs ?? 30_000, () => { this.#reap(worker) })
       return
     }
@@ -1734,6 +1791,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    this.#document?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#wasmContinuations.clear()
     this.#merkleMemories.clear()
     this.#merkleMemoryBytes = 0

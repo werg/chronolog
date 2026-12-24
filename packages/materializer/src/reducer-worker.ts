@@ -392,10 +392,16 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   }
 
   /** What runs a process loads with the first one. A worker tells its host of each program it compiled. */
+  /** How long the host lets programs be kept after their last step, once it said so. */
+  let keptIdleMs: number | undefined
   let continuationModule: Promise<typeof Continuations> | undefined
   const continuations = (): Promise<typeof Continuations> => {
     const loading = continuationModule ??= import('./wasm-continuation-prototype.js').then(module => {
-      if (!loopback) module.setWasmContinuationCompiledListener((moduleHash, compiled) => { post({ t: 'wasm-continuation', moduleHash, module: compiled }) })
+      if (!loopback) {
+        module.setWasmContinuationCompiledListener((moduleHash, compiled) => { post({ t: 'wasm-continuation', moduleHash, module: compiled }) })
+        module.onWarmContinuations(kept => { post({ t: 'kept', ...kept }) })
+      }
+      if (keptIdleMs !== undefined) module.setWarmContinuationIdle(keptIdleMs)
       return module
     })
     // One that did not load is asked for again
@@ -410,6 +416,13 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         return
       case 'wasm-continuation':
         (await continuations()).installCompiledWasmContinuation(message.moduleHash, message.module)
+        return
+      case 'keep':
+        // One that has not run a program yet keeps none
+        if (message.idleMs !== undefined) keptIdleMs = message.idleMs
+        if (continuationModule === undefined) return
+        if (message.idleMs !== undefined) (await continuations()).setWarmContinuationIdle(message.idleMs)
+        if (message.bytes !== undefined) (await continuations()).freeWarmContinuations(message.bytes)
         return
       case 'merkle-memory':
         (await import('./wasi-proc-v3-quantum.js')).installStreamedMerkleMemory(message.rootHash, message.bytes, message.leafPages)

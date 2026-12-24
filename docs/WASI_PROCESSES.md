@@ -1040,6 +1040,15 @@ running code unless the program takes its signals itself, that an ignored signal
 and that a finished process takes no signals. Tests:
 `wasm-continuation-slices.test.ts`, `proc-tree-interrupt.test.ts` and `wasi-run-lane.test.ts`.
 
+### A program between its steps
+
+A device keeps the instance a step left, so the next step goes on in it and loads nothing. That is a cache: a
+device without it goes on from the checkpoint with the same result. The step goes to the worker that keeps the
+instance if that worker is free, and to any other if not. All workers of a page together keep at most
+`keptProgramBytes()`: a sixteenth of `navigator.deviceMemory` (160 MB to 1 GB), 512 MB where the browser doesn't
+say, 160 MB on a phone. What ran longest ago goes first. An instance nobody uses goes after 15 minutes, after 30
+seconds while the page is hidden, and on a phone as soon as it is hidden.
+
 ### Child processes
 
 A job compiled with `polls: 'io+fuel'` runs a package command it spawns (`posix_spawn` of
